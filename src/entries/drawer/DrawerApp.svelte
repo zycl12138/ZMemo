@@ -324,9 +324,7 @@
     const overdueCount = notes.filter(
       (n) => !n.isArchived && !n.isDone && n.remindAt !== null && n.remindAt < now
     ).length;
-    if (overdueCount > 0) {
-      emitPet({ type: 'overdue', count: overdueCount });
-    }
+    emitPet({ type: 'overdue', count: overdueCount });
   }
 
   function syncSpotlightRect(): void {
@@ -472,6 +470,9 @@
       selectedGroupId = null;
     }
     archiveRefreshToken += 1;
+    if (!drawerState.collapsed) {
+      checkAndEmitOverdue();
+    }
   }
 
   // Bootstrap state & Tauri event subscriptions

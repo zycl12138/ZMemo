@@ -519,12 +519,27 @@
   }
 
   function handleOverdueEvent(count: number): void {
-    overdueCount = Math.max(0, count);
-    if (context !== 'drawer' || !interactive || effectiveSleeping) return;
+    const nextCount = Math.max(0, count);
+    const prevCount = overdueCount;
+    overdueCount = nextCount;
+    if (context !== 'drawer') return;
 
-    if (overdueCount > 0) {
-      wakeIfAsleep();
-      if (mischiefActive || anim === 'walk') return;
+    if (nextCount === 0) {
+      if (pose === 'worried') {
+        pose = 'sit';
+        if (anim === 'worried-shake') {
+          actionTimer = cancelTimer(actionTimer);
+          anim = 'none';
+        }
+      }
+      return;
+    }
+
+    if (!interactive || effectiveSleeping) return;
+
+    wakeIfAsleep();
+    if (mischiefActive || anim === 'walk') return;
+    if (prevCount === 0 || pose !== 'worried') {
       actionTimer = cancelTimer(actionTimer);
       pose = 'worried';
       anim = 'worried-shake';
@@ -535,8 +550,6 @@
           pose = 'worried';
         }
       }, 680);
-    } else if (pose === 'worried') {
-      settleToRestPose();
     }
   }
 
@@ -596,9 +609,14 @@
   }
 
   function handlePetEvent(evt: PetEvent): void {
-    if (!species || effectiveSleeping) return;
+    if (!species || context === 'empty') return;
 
-    if (context === 'empty') return;
+    if (evt.type === 'overdue') {
+      handleOverdueEvent(evt.count);
+      return;
+    }
+
+    if (effectiveSleeping) return;
 
     if (context === 'sticky') {
       if (evt.type === 'note-completed' || evt.type === 'all-done') {
@@ -635,9 +653,6 @@
       case 'row-hover':
         markUserActivity();
         triggerRowHoverMischief(evt.top, evt.left, evt.height);
-        break;
-      case 'overdue':
-        handleOverdueEvent(evt.count);
         break;
       case 'onboarding':
         if (interactive) {
