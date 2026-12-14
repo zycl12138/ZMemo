@@ -416,23 +416,20 @@
     color: var(--text-muted);
   }
 
-  /* Floating overlay actions aligned to first line, zero resting width */
+  /* Floating pill toolbar aligned to first line, zero resting width */
   .todo-actions {
     position: absolute;
-    top: -1px;
+    top: -4px;
     right: 0;
     z-index: 2;
     display: flex;
     align-items: center;
-    gap: 2px;
-    padding: 1px 2px 1px 26px;
-    border-radius: 0 6px 6px 0;
-    background: linear-gradient(
-      90deg,
-      transparent 0%,
-      var(--bg-popover, #ffffff) 24px,
-      var(--bg-popover, #ffffff) 100%
-    );
+    gap: 0;
+    padding: 2px;
+    border-radius: 8px;
+    background: var(--bg-popover, #ffffff);
+    border: 1px solid var(--border-subtle, rgba(15, 23, 42, 0.08));
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
     opacity: 0;
     pointer-events: none;
     transform: translate3d(4px, 0, 0);

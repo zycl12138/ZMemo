@@ -1144,6 +1144,19 @@
         </div>
       {/if}
 
+      <!-- Popover Scrim (only for Skin Gallery & Settings popovers) -->
+      {#if activePopover === 'skins' || activePopover === 'settings'}
+        <button
+          type="button"
+          class="popover-scrim"
+          aria-label="关闭面板"
+          onclick={() => {
+            activePopover = 'none';
+          }}
+          transition:fade={{ duration: motionDuration(140) }}
+        ></button>
+      {/if}
+
       <!-- Skin Gallery Popover -->
       {#if activePopover === 'skins'}
         <SkinGalleryPopover
@@ -1446,6 +1459,21 @@
 
   .more-menu-item.is-active svg {
     color: var(--accent);
+  }
+
+  /* Scrim under Skin Gallery & Settings Popovers */
+  .popover-scrim {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    z-index: 29;
+    border: 0;
+    margin: 0;
+    padding: 0;
+    background: var(--bg-shell);
+    opacity: 0.72;
+    cursor: default;
   }
 
   /* Group Bar */
