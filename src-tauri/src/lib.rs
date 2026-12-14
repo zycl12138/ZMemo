@@ -1,0 +1,103 @@
+pub mod commands;
+pub mod db;
+pub mod platform;
+pub mod state;
+pub mod sync;
+pub mod window;
+
+use tauri::{Manager, WindowEvent};
+
+use crate::db::NoteRepository;
+use crate::state::AppState;
+use crate::window::drawer::{self, DRAWER_LABEL};
+use crate::window::geometry::DockSide;
+use crate::window::sticky;
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .setup(|app| {
+            let app_data_dir = app
+                .path()
+                .app_data_dir()
+                .map_err(|e| format!("failed to resolve app_data_dir: {e}"))?;
+            let db_path = app_data_dir.join("zmemo.db");
+
+            let repo = NoteRepository::open(&db_path)?;
+            let settings = repo.get_settings()?;
+
+            // Silently archive done items past configured threshold on launch
+            let _ = repo.run_auto_archive();
+
+            app.manage(AppState::new(repo, settings.dock_side.clone()));
+
+            let handle = app.handle().clone();
+
+            if let Err(err) = platform::tray::setup_tray(&handle) {
+                eprintln!("[ZMemo] warning: tray initialization failed: {err}");
+            }
+
+            if let Some(drawer_win) = app.get_webview_window(DRAWER_LABEL) {
+                platform::apply_window_effects(&drawer_win, true, false);
+                let side = DockSide::parse(&settings.dock_side).unwrap_or(DockSide::Right);
+                let _ = drawer::snap_drawer_window(&drawer_win, side, false);
+                let _ = drawer_win.set_content_protected(settings.content_protected);
+
+                let close_handle = handle.clone();
+                drawer_win.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        let _ = drawer::drawer_collapse(&close_handle);
+                    }
+                });
+            }
+
+            platform::set_dock_or_taskbar_visibility(&handle, settings.show_in_dock_or_taskbar);
+
+            if let Err(err) = drawer::apply_global_shortcut(&handle, &settings.global_shortcut) {
+                eprintln!("[ZMemo] warning: global shortcut registration skipped: {err}");
+            }
+
+            sticky::restore_open_stickies(&handle);
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            // Groups & Notes CRUD
+            commands::notes::list_groups,
+            commands::notes::create_group,
+            commands::notes::delete_group,
+            commands::notes::list_notes,
+            commands::notes::create_note,
+            commands::notes::update_note,
+            commands::notes::toggle_note_done,
+            commands::notes::set_note_archived,
+            commands::notes::pin_note_to_menubar,
+            commands::notes::delete_note,
+            commands::notes::restore_note,
+            commands::notes::run_auto_archive,
+            commands::notes::export_notes,
+            // Drawer docking & control
+            commands::drawer::get_drawer_state,
+            commands::drawer::drawer_expand,
+            commands::drawer::drawer_collapse,
+            commands::drawer::drawer_set_pinned,
+            commands::drawer::drawer_set_dock_side,
+            commands::drawer::drawer_drag_start,
+            commands::drawer::drawer_drag_end,
+            // Torn-off sticky windows
+            commands::sticky::list_sticky_windows,
+            commands::sticky::get_sticky_window,
+            commands::sticky::open_sticky_window,
+            commands::sticky::close_sticky_window,
+            commands::sticky::set_sticky_skin,
+            commands::sticky::set_sticky_always_on_top,
+            // Settings & Sync seam
+            commands::settings::get_settings,
+            commands::settings::update_settings,
+            commands::settings::get_sync_status,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running ZMemo Tauri application");
+}

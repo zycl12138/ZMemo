@@ -1,0 +1,304 @@
+use serde::{Deserialize, Deserializer, Serialize};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const VALID_SKIN_IDS: &[&str] = &[
+    "auto",
+    "macos-native",
+    "windows-native",
+    "creamy-puppy",
+    "strawberry-journal",
+    "pixel-pet",
+    "cloud-cat",
+    "aurora-glass",
+    "craft-paper",
+    "cyber-neon",
+];
+
+pub fn current_platform() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "macos"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "windows"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "linux"
+    }
+}
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+pub fn is_valid_skin_id(skin_id: &str) -> bool {
+    VALID_SKIN_IDS.contains(&skin_id)
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupDto {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+    pub sort_order: f64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub version: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteDto {
+    pub id: String,
+    pub group_id: Option<String>,
+    pub title: String,
+    pub content: String,
+    pub is_done: bool,
+    pub done_at: Option<i64>,
+    pub is_pinned: bool,
+    pub is_menubar_pinned: bool,
+    pub is_archived: bool,
+    pub sort_order: f64,
+    pub remind_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub version: i64,
+    pub device_id: String,
+    pub sync_status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StickyWindowDto {
+    pub id: String,
+    pub target_type: String,
+    pub target_id: String,
+    pub skin_id: Option<String>,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub always_on_top: bool,
+    pub is_open: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettingsDto {
+    #[serde(default = "default_skin_id")]
+    pub skin_id: String,
+    #[serde(default = "default_resolved_platform")]
+    pub resolved_platform: String,
+    #[serde(default = "default_dock_side")]
+    pub dock_side: String,
+    #[serde(default = "default_hover_expand_delay_ms")]
+    pub hover_expand_delay_ms: u64,
+    #[serde(default = "default_leave_collapse_delay_ms")]
+    pub leave_collapse_delay_ms: u64,
+    #[serde(default = "default_auto_archive_done_hours")]
+    pub auto_archive_done_hours: u64,
+    #[serde(default = "default_global_shortcut")]
+    pub global_shortcut: String,
+    #[serde(default)]
+    pub sound_enabled: bool,
+    #[serde(default)]
+    pub content_protected: bool,
+    #[serde(default = "default_true")]
+    pub show_in_dock_or_taskbar: bool,
+    #[serde(default)]
+    pub custom_sticker_data_url: Option<String>,
+    #[serde(default)]
+    pub custom_sticker_label: Option<String>,
+}
+
+fn default_skin_id() -> String {
+    "auto".to_string()
+}
+
+fn default_resolved_platform() -> String {
+    current_platform().to_string()
+}
+
+fn default_dock_side() -> String {
+    "right".to_string()
+}
+
+fn default_hover_expand_delay_ms() -> u64 {
+    180
+}
+
+fn default_leave_collapse_delay_ms() -> u64 {
+    450
+}
+
+fn default_auto_archive_done_hours() -> u64 {
+    24
+}
+
+fn default_global_shortcut() -> String {
+    "Alt+Space".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for AppSettingsDto {
+    fn default() -> Self {
+        Self {
+            skin_id: default_skin_id(),
+            resolved_platform: default_resolved_platform(),
+            dock_side: default_dock_side(),
+            hover_expand_delay_ms: default_hover_expand_delay_ms(),
+            leave_collapse_delay_ms: default_leave_collapse_delay_ms(),
+            auto_archive_done_hours: default_auto_archive_done_hours(),
+            global_shortcut: default_global_shortcut(),
+            sound_enabled: false,
+            content_protected: false,
+            show_in_dock_or_taskbar: true,
+            custom_sticker_data_url: None,
+            custom_sticker_label: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DrawerStateDto {
+    pub collapsed: bool,
+    pub pinned: bool,
+    pub dock_side: String,
+    pub sleeping: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncStatusDto {
+    pub enabled: bool,
+    pub provider: String,
+    pub device_id: String,
+    pub pending_count: i64,
+    pub last_sync_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateGroupInput {
+    pub name: String,
+    pub color: String,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListNotesQuery {
+    #[serde(default)]
+    pub group_id: Option<String>,
+    #[serde(default)]
+    pub include_archived: Option<bool>,
+    #[serde(default)]
+    pub search: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateNoteInput {
+    pub title: String,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub group_id: Option<String>,
+    #[serde(default)]
+    pub remind_at: Option<i64>,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateNoteInput {
+    pub id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub group_id: Option<String>,
+    #[serde(default)]
+    pub clear_group: Option<bool>,
+    #[serde(default)]
+    pub is_pinned: Option<bool>,
+    #[serde(default)]
+    pub remind_at: Option<i64>,
+    #[serde(default)]
+    pub clear_remind: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenStickyWindowInput {
+    pub target_type: String,
+    pub target_id: String,
+    #[serde(default)]
+    pub skin_id: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateSettingsInput {
+    #[serde(default)]
+    pub skin_id: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub resolved_platform: Option<String>,
+    #[serde(default)]
+    pub dock_side: Option<String>,
+    #[serde(default)]
+    pub hover_expand_delay_ms: Option<u64>,
+    #[serde(default)]
+    pub leave_collapse_delay_ms: Option<u64>,
+    #[serde(default)]
+    pub auto_archive_done_hours: Option<u64>,
+    #[serde(default)]
+    pub global_shortcut: Option<String>,
+    #[serde(default)]
+    pub sound_enabled: Option<bool>,
+    #[serde(default)]
+    pub content_protected: Option<bool>,
+    #[serde(default)]
+    pub show_in_dock_or_taskbar: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub custom_sticker_data_url: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub custom_sticker_label: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotesChangedPayload {
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StickySleepPayload {
+    pub label: String,
+    pub sleeping: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayBadgeInfo {
+    pub pinned_title: Option<String>,
+    pub active_undone_count: i64,
+}

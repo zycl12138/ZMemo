@@ -1,0 +1,179 @@
+use rusqlite::{params, Connection, OptionalExtension};
+use ulid::Ulid;
+
+use crate::db::models::now_ms;
+
+pub const META_DEVICE_ID: &str = "device_id";
+pub const META_LAST_SYNC_CURSOR: &str = "last_sync_cursor";
+pub const META_SYNC_PROVIDER: &str = "sync_provider";
+pub const META_APP_SETTINGS_JSON: &str = "app_settings_json";
+const META_INITIAL_SEED_DONE: &str = "initial_seed_done";
+
+const DEFAULT_GROUPS: &[(&str, &str, f64)] = &[
+    ("工作", "#5AC8FA", 1000.0),
+    ("生活", "#FF7A90", 2000.0),
+    ("灵感", "#FFCC00", 3000.0),
+];
+
+pub fn init_schema(conn: &mut Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "
+        PRAGMA journal_mode = WAL;
+        PRAGMA foreign_keys = ON;
+        PRAGMA busy_timeout = 5000;
+        ",
+    )
+    .map_err(|e| format!("failed to configure SQLite pragmas: {e}"))?;
+
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("failed to start schema transaction: {e}"))?;
+
+    tx.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS groups (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            color TEXT NOT NULL,
+            sort_order REAL NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            deleted_at INTEGER,
+            version INTEGER NOT NULL DEFAULT 1,
+            device_id TEXT NOT NULL,
+            sync_status TEXT NOT NULL DEFAULT 'pending'
+        );
+
+        CREATE TABLE IF NOT EXISTS notes (
+            id TEXT PRIMARY KEY,
+            group_id TEXT REFERENCES groups(id) ON DELETE SET NULL,
+            title TEXT NOT NULL,
+            content TEXT NOT NULL DEFAULT '',
+            is_done INTEGER NOT NULL DEFAULT 0,
+            done_at INTEGER,
+            is_pinned INTEGER NOT NULL DEFAULT 0,
+            is_menubar_pinned INTEGER NOT NULL DEFAULT 0,
+            is_archived INTEGER NOT NULL DEFAULT 0,
+            sort_order REAL NOT NULL,
+            remind_at INTEGER,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            deleted_at INTEGER,
+            version INTEGER NOT NULL DEFAULT 1,
+            device_id TEXT NOT NULL,
+            sync_status TEXT NOT NULL DEFAULT 'pending'
+        );
+
+        CREATE TABLE IF NOT EXISTS sticky_windows (
+            id TEXT PRIMARY KEY,
+            target_type TEXT NOT NULL CHECK (target_type IN ('note', 'group')),
+            target_id TEXT NOT NULL,
+            skin_id TEXT,
+            x REAL NOT NULL,
+            y REAL NOT NULL,
+            width REAL NOT NULL,
+            height REAL NOT NULL,
+            always_on_top INTEGER NOT NULL DEFAULT 1,
+            is_open INTEGER NOT NULL DEFAULT 1,
+            updated_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_groups_active
+            ON groups (deleted_at, sort_order ASC);
+
+        CREATE INDEX IF NOT EXISTS idx_notes_active_sort
+            ON notes (deleted_at, is_archived, is_pinned DESC, is_done ASC, sort_order DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_notes_group
+            ON notes (group_id) WHERE deleted_at IS NULL;
+
+        CREATE INDEX IF NOT EXISTS idx_notes_menubar
+            ON notes (is_menubar_pinned) WHERE is_menubar_pinned = 1 AND deleted_at IS NULL;
+
+        CREATE INDEX IF NOT EXISTS idx_notes_done_archive
+            ON notes (is_done, is_archived, done_at) WHERE deleted_at IS NULL;
+
+        CREATE INDEX IF NOT EXISTS idx_sticky_target
+            ON sticky_windows (target_type, target_id);
+        ",
+    )
+    .map_err(|e| format!("failed to initialize database schema: {e}"))?;
+
+    // Ensure stable ULID device_id in sync_meta
+    let existing_device_id: Option<String> = tx
+        .query_row(
+            "SELECT value FROM sync_meta WHERE key = ?1",
+            params![META_DEVICE_ID],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("failed to read device_id: {e}"))?;
+
+    let device_id = match existing_device_id {
+        Some(id) if !id.trim().is_empty() => id,
+        _ => {
+            let generated = Ulid::new().to_string();
+            tx.execute(
+                "INSERT INTO sync_meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![META_DEVICE_ID, generated],
+            )
+            .map_err(|e| format!("failed to persist device_id: {e}"))?;
+            generated
+        }
+    };
+
+    // Ensure sync_provider defaults to 'noop'
+    tx.execute(
+        "INSERT OR IGNORE INTO sync_meta (key, value) VALUES (?1, ?2)",
+        params![META_SYNC_PROVIDER, "noop"],
+    )
+    .map_err(|e| format!("failed to persist default sync_provider: {e}"))?;
+
+    // Seed 3 default color-dot groups on first initialization only
+    let seeded: Option<String> = tx
+        .query_row(
+            "SELECT value FROM sync_meta WHERE key = ?1",
+            params![META_INITIAL_SEED_DONE],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("failed to read seed flag: {e}"))?;
+
+    if seeded.is_none() {
+        let total_groups: i64 = tx
+            .query_row("SELECT COUNT(*) FROM groups", [], |row| row.get(0))
+            .map_err(|e| format!("failed to count groups: {e}"))?;
+
+        if total_groups == 0 {
+            let ts = now_ms();
+            for (name, color, sort_order) in DEFAULT_GROUPS {
+                let id = Ulid::new().to_string();
+                tx.execute(
+                    "INSERT INTO groups
+                        (id, name, color, sort_order, created_at, updated_at, deleted_at, version, device_id, sync_status)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, 1, ?7, 'pending')",
+                    params![id, name, color, sort_order, ts, ts, device_id],
+                )
+                .map_err(|e| format!("failed to seed default group {name}: {e}"))?;
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO sync_meta (key, value) VALUES (?1, '1')
+             ON CONFLICT(key) DO UPDATE SET value = '1'",
+            params![META_INITIAL_SEED_DONE],
+        )
+        .map_err(|e| format!("failed to persist seed flag: {e}"))?;
+    }
+
+    tx.commit()
+        .map_err(|e| format!("failed to commit schema transaction: {e}"))?;
+
+    Ok(())
+}

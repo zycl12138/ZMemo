@@ -1,0 +1,47 @@
+use tauri::{AppHandle, Emitter, State};
+
+use crate::db::{AppSettingsDto, SyncStatusDto, UpdateSettingsInput};
+use crate::platform;
+use crate::state::AppState;
+use crate::window::drawer::{self, EVENT_SETTINGS_CHANGED};
+
+#[tauri::command]
+pub fn get_settings(state: State<'_, AppState>) -> Result<AppSettingsDto, String> {
+    state.repo.get_settings()
+}
+
+#[tauri::command]
+pub fn update_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: UpdateSettingsInput,
+) -> Result<AppSettingsDto, String> {
+    let previous = state.repo.get_settings()?;
+    let updated = state.repo.update_settings(input)?;
+
+    if updated.content_protected != previous.content_protected {
+        platform::apply_content_protection_all(&app, updated.content_protected);
+    }
+
+    if updated.show_in_dock_or_taskbar != previous.show_in_dock_or_taskbar {
+        platform::set_dock_or_taskbar_visibility(&app, updated.show_in_dock_or_taskbar);
+    }
+
+    if updated.dock_side != previous.dock_side {
+        drawer::sync_drawer_dock_side_from_settings(&app, &updated.dock_side);
+    }
+
+    if updated.global_shortcut != previous.global_shortcut {
+        if let Err(err) = drawer::apply_global_shortcut(&app, &updated.global_shortcut) {
+            eprintln!("[ZMemo] warning: failed to update global shortcut: {err}");
+        }
+    }
+
+    let _ = app.emit(EVENT_SETTINGS_CHANGED, &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+pub fn get_sync_status(state: State<'_, AppState>) -> Result<SyncStatusDto, String> {
+    state.sync_provider.status(&state.repo)
+}

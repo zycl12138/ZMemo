@@ -1,0 +1,1101 @@
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+
+use rusqlite::types::Value;
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
+use serde_json::json;
+use ulid::Ulid;
+
+use crate::db::models::{
+    current_platform, is_valid_skin_id, now_ms, AppSettingsDto, CreateGroupInput, CreateNoteInput,
+    GroupDto, ListNotesQuery, NoteDto, StickyWindowDto, TrayBadgeInfo, UpdateNoteInput,
+    UpdateSettingsInput,
+};
+use crate::db::schema::{
+    init_schema, META_APP_SETTINGS_JSON, META_DEVICE_ID, META_LAST_SYNC_CURSOR, META_SYNC_PROVIDER,
+};
+
+pub struct NoteRepository {
+    conn: Mutex<Connection>,
+}
+
+impl NoteRepository {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create database directory: {e}"))?;
+        }
+        let mut conn =
+            Connection::open(path).map_err(|e| format!("failed to open SQLite database: {e}"))?;
+        init_schema(&mut conn)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn open_in_memory() -> Result<Self, String> {
+        let mut conn = Connection::open_in_memory()
+            .map_err(|e| format!("failed to open in-memory SQLite database: {e}"))?;
+        init_schema(&mut conn)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn lock_conn(&self) -> Result<MutexGuard<'_, Connection>, String> {
+        self.conn
+            .lock()
+            .map_err(|e| format!("database mutex poisoned: {e}"))
+    }
+
+    pub fn get_device_id(&self) -> Result<String, String> {
+        let conn = self.lock_conn()?;
+        read_device_id(&conn)
+    }
+
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>, String> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT value FROM sync_meta WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("failed to read sync_meta '{key}': {e}"))
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO sync_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )
+        .map_err(|e| format!("failed to write sync_meta '{key}': {e}"))?;
+        Ok(())
+    }
+
+    pub fn count_pending_sync(&self) -> Result<i64, String> {
+        let conn = self.lock_conn()?;
+        let notes_pending: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM notes WHERE sync_status = 'pending'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("failed to count pending notes: {e}"))?;
+        let groups_pending: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM groups WHERE sync_status = 'pending'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("failed to count pending groups: {e}"))?;
+        Ok(notes_pending + groups_pending)
+    }
+
+    pub fn get_last_sync_cursor(&self) -> Result<Option<String>, String> {
+        self.get_meta(META_LAST_SYNC_CURSOR)
+    }
+
+    pub fn get_sync_provider_name(&self) -> Result<String, String> {
+        Ok(self
+            .get_meta(META_SYNC_PROVIDER)?
+            .unwrap_or_else(|| "noop".to_string()))
+    }
+
+    // ==================== Groups ====================
+
+    pub fn list_groups(&self) -> Result<Vec<GroupDto>, String> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, color, sort_order, created_at, updated_at, version
+                 FROM groups
+                 WHERE deleted_at IS NULL
+                 ORDER BY sort_order ASC, created_at ASC",
+            )
+            .map_err(|e| format!("failed to prepare list_groups: {e}"))?;
+
+        let rows = stmt
+            .query_map([], map_group_row)
+            .map_err(|e| format!("failed to query groups: {e}"))?;
+
+        let mut groups = Vec::new();
+        for row in rows {
+            groups.push(row.map_err(|e| format!("failed to decode group row: {e}"))?);
+        }
+        Ok(groups)
+    }
+
+    pub fn create_group(&self, input: CreateGroupInput) -> Result<GroupDto, String> {
+        let name = input.name.trim().to_string();
+        if name.is_empty() {
+            return Err("group name cannot be empty".to_string());
+        }
+        let color = input.color.trim().to_string();
+        if color.is_empty() {
+            return Err("group color cannot be empty".to_string());
+        }
+
+        let conn = self.lock_conn()?;
+        let device_id = read_device_id(&conn)?;
+        let ts = now_ms();
+        let id = Ulid::new().to_string();
+        let next_order: f64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(sort_order), 0.0) + 1000.0 FROM groups WHERE deleted_at IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("failed to compute next group sort_order: {e}"))?;
+
+        conn.execute(
+            "INSERT INTO groups
+                (id, name, color, sort_order, created_at, updated_at, deleted_at, version, device_id, sync_status)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, 1, ?7, 'pending')",
+            params![id, name, color, next_order, ts, ts, device_id],
+        )
+        .map_err(|e| format!("failed to insert group: {e}"))?;
+
+        Ok(GroupDto {
+            id,
+            name,
+            color,
+            sort_order: next_order,
+            created_at: ts,
+            updated_at: ts,
+            version: 1,
+        })
+    }
+
+    pub fn delete_group(&self, id: &str) -> Result<(), String> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("failed to start delete_group transaction: {e}"))?;
+        let ts = now_ms();
+
+        let affected = tx
+            .execute(
+                "UPDATE groups
+                 SET deleted_at = ?1, updated_at = ?1, version = version + 1, sync_status = 'pending'
+                 WHERE id = ?2 AND deleted_at IS NULL",
+                params![ts, id],
+            )
+            .map_err(|e| format!("failed to soft-delete group: {e}"))?;
+
+        if affected == 0 {
+            return Err(format!("group not found: {id}"));
+        }
+
+        // Move active notes in this group back to inbox (group_id = NULL)
+        tx.execute(
+            "UPDATE notes
+             SET group_id = NULL, updated_at = ?1, version = version + 1, sync_status = 'pending'
+             WHERE group_id = ?2 AND deleted_at IS NULL",
+            params![ts, id],
+        )
+        .map_err(|e| format!("failed to detach notes from deleted group: {e}"))?;
+
+        tx.commit()
+            .map_err(|e| format!("failed to commit delete_group transaction: {e}"))?;
+        Ok(())
+    }
+
+    // ==================== Notes ====================
+
+    pub fn list_notes(&self, query: ListNotesQuery) -> Result<Vec<NoteDto>, String> {
+        let conn = self.lock_conn()?;
+        let mut sql = String::from(
+            "SELECT id, group_id, title, content, is_done, done_at, is_pinned,
+                    is_menubar_pinned, is_archived, sort_order, remind_at,
+                    created_at, updated_at, version, device_id, sync_status
+             FROM notes
+             WHERE deleted_at IS NULL",
+        );
+        let mut params_vec: Vec<Value> = Vec::new();
+
+        if !query.include_archived.unwrap_or(false) {
+            sql.push_str(" AND is_archived = 0");
+        }
+
+        if let Some(group_id) = query.group_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            sql.push_str(" AND group_id = ?");
+            params_vec.push(Value::Text(group_id.to_string()));
+        }
+
+        if let Some(search) = query.search.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let pattern = format!("%{}%", escape_like(&search.to_lowercase()));
+            sql.push_str(" AND (LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(content) LIKE ? ESCAPE '\\')");
+            params_vec.push(Value::Text(pattern.clone()));
+            params_vec.push(Value::Text(pattern));
+        }
+
+        sql.push_str(" ORDER BY is_pinned DESC, is_done ASC, sort_order DESC, created_at DESC");
+
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| format!("failed to prepare list_notes: {e}"))?;
+
+        let rows = stmt
+            .query_map(params_from_iter(params_vec), map_note_row)
+            .map_err(|e| format!("failed to query notes: {e}"))?;
+
+        let mut notes = Vec::new();
+        for row in rows {
+            notes.push(row.map_err(|e| format!("failed to decode note row: {e}"))?);
+        }
+        Ok(notes)
+    }
+
+    pub fn get_note(&self, id: &str) -> Result<Option<NoteDto>, String> {
+        let conn = self.lock_conn()?;
+        read_note_by_id(&conn, id, false)
+    }
+
+    pub fn create_note(&self, input: CreateNoteInput) -> Result<NoteDto, String> {
+        let title = input.title.trim().to_string();
+        if title.is_empty() {
+            return Err("note title cannot be empty".to_string());
+        }
+        let content = input.content.unwrap_or_default();
+        let group_id = input
+            .group_id
+            .map(|g| g.trim().to_string())
+            .filter(|g| !g.is_empty());
+
+        let conn = self.lock_conn()?;
+        if let Some(ref gid) = group_id {
+            ensure_active_group_exists(&conn, gid)?;
+        }
+
+        let device_id = read_device_id(&conn)?;
+        let ts = now_ms();
+        let id = Ulid::new().to_string();
+        let next_order: f64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(sort_order), 0.0) + 1000.0 FROM notes",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("failed to compute next note sort_order: {e}"))?;
+
+        conn.execute(
+            "INSERT INTO notes
+                (id, group_id, title, content, is_done, done_at, is_pinned, is_menubar_pinned,
+                 is_archived, sort_order, remind_at, created_at, updated_at, deleted_at, version,
+                 device_id, sync_status)
+             VALUES (?1, ?2, ?3, ?4, 0, NULL, 0, 0, 0, ?5, ?6, ?7, ?8, NULL, 1, ?9, 'pending')",
+            params![
+                id,
+                group_id,
+                title,
+                content,
+                next_order,
+                input.remind_at,
+                ts,
+                ts,
+                device_id
+            ],
+        )
+        .map_err(|e| format!("failed to insert note: {e}"))?;
+
+        Ok(NoteDto {
+            id,
+            group_id,
+            title,
+            content,
+            is_done: false,
+            done_at: None,
+            is_pinned: false,
+            is_menubar_pinned: false,
+            is_archived: false,
+            sort_order: next_order,
+            remind_at: input.remind_at,
+            created_at: ts,
+            updated_at: ts,
+            version: 1,
+            device_id,
+            sync_status: "pending".to_string(),
+        })
+    }
+
+    pub fn update_note(&self, input: UpdateNoteInput) -> Result<NoteDto, String> {
+        let conn = self.lock_conn()?;
+        let mut note = read_note_by_id(&conn, &input.id, false)?
+            .ok_or_else(|| format!("note not found: {}", input.id))?;
+
+        if let Some(title) = input.title {
+            let trimmed = title.trim().to_string();
+            if trimmed.is_empty() {
+                return Err("note title cannot be empty".to_string());
+            }
+            note.title = trimmed;
+        }
+        if let Some(content) = input.content {
+            note.content = content;
+        }
+        if input.clear_group.unwrap_or(false) {
+            note.group_id = None;
+        } else if let Some(gid) = input.group_id {
+            let trimmed = gid.trim().to_string();
+            if trimmed.is_empty() {
+                note.group_id = None;
+            } else {
+                ensure_active_group_exists(&conn, &trimmed)?;
+                note.group_id = Some(trimmed);
+            }
+        }
+        if let Some(is_pinned) = input.is_pinned {
+            note.is_pinned = is_pinned;
+        }
+        if input.clear_remind.unwrap_or(false) {
+            note.remind_at = None;
+        } else if let Some(remind_at) = input.remind_at {
+            note.remind_at = Some(remind_at);
+        }
+
+        let ts = now_ms();
+        note.updated_at = ts;
+        note.version += 1;
+        note.sync_status = "pending".to_string();
+
+        conn.execute(
+            "UPDATE notes
+             SET title = ?1, content = ?2, group_id = ?3, is_pinned = ?4, remind_at = ?5,
+                 updated_at = ?6, version = ?7, sync_status = 'pending'
+             WHERE id = ?8 AND deleted_at IS NULL",
+            params![
+                note.title,
+                note.content,
+                note.group_id,
+                bool_to_i64(note.is_pinned),
+                note.remind_at,
+                note.updated_at,
+                note.version,
+                note.id
+            ],
+        )
+        .map_err(|e| format!("failed to update note: {e}"))?;
+
+        Ok(note)
+    }
+
+    pub fn toggle_note_done(&self, id: &str) -> Result<NoteDto, String> {
+        self.toggle_note_done_at(id, now_ms())
+    }
+
+    pub fn toggle_note_done_at(&self, id: &str, ts: i64) -> Result<NoteDto, String> {
+        let conn = self.lock_conn()?;
+        let mut note =
+            read_note_by_id(&conn, id, false)?.ok_or_else(|| format!("note not found: {id}"))?;
+
+        note.is_done = !note.is_done;
+        note.done_at = if note.is_done { Some(ts) } else { None };
+        note.updated_at = ts;
+        note.version += 1;
+        note.sync_status = "pending".to_string();
+
+        conn.execute(
+            "UPDATE notes
+             SET is_done = ?1, done_at = ?2, updated_at = ?3, version = ?4, sync_status = 'pending'
+             WHERE id = ?5 AND deleted_at IS NULL",
+            params![
+                bool_to_i64(note.is_done),
+                note.done_at,
+                note.updated_at,
+                note.version,
+                note.id
+            ],
+        )
+        .map_err(|e| format!("failed to toggle note done state: {e}"))?;
+
+        Ok(note)
+    }
+
+    pub fn set_note_archived(&self, id: &str, archived: bool) -> Result<NoteDto, String> {
+        let conn = self.lock_conn()?;
+        let mut note =
+            read_note_by_id(&conn, id, false)?.ok_or_else(|| format!("note not found: {id}"))?;
+
+        let ts = now_ms();
+        note.is_archived = archived;
+        if archived {
+            note.is_menubar_pinned = false;
+        }
+        note.updated_at = ts;
+        note.version += 1;
+        note.sync_status = "pending".to_string();
+
+        conn.execute(
+            "UPDATE notes
+             SET is_archived = ?1, is_menubar_pinned = ?2, updated_at = ?3, version = ?4, sync_status = 'pending'
+             WHERE id = ?5 AND deleted_at IS NULL",
+            params![
+                bool_to_i64(note.is_archived),
+                bool_to_i64(note.is_menubar_pinned),
+                note.updated_at,
+                note.version,
+                note.id
+            ],
+        )
+        .map_err(|e| format!("failed to update note archive state: {e}"))?;
+
+        Ok(note)
+    }
+
+    pub fn pin_note_to_menubar(&self, id: Option<&str>) -> Result<(), String> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("failed to start pin_note_to_menubar transaction: {e}"))?;
+        let ts = now_ms();
+
+        match id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(target_id) => {
+                let exists: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM notes WHERE id = ?1 AND deleted_at IS NULL",
+                        params![target_id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| format!("failed to check note existence: {e}"))?;
+
+                if exists.is_none() {
+                    return Err(format!("note not found: {target_id}"));
+                }
+
+                // Enforce exclusivity: unpin any previously pinned note
+                tx.execute(
+                    "UPDATE notes
+                     SET is_menubar_pinned = 0, updated_at = ?1, version = version + 1, sync_status = 'pending'
+                     WHERE is_menubar_pinned = 1 AND id != ?2",
+                    params![ts, target_id],
+                )
+                .map_err(|e| format!("failed to clear previous menubar pin: {e}"))?;
+
+                tx.execute(
+                    "UPDATE notes
+                     SET is_menubar_pinned = 1, is_archived = 0, updated_at = ?1, version = version + 1, sync_status = 'pending'
+                     WHERE id = ?2 AND deleted_at IS NULL",
+                    params![ts, target_id],
+                )
+                .map_err(|e| format!("failed to pin note to menubar: {e}"))?;
+            }
+            None => {
+                tx.execute(
+                    "UPDATE notes
+                     SET is_menubar_pinned = 0, updated_at = ?1, version = version + 1, sync_status = 'pending'
+                     WHERE is_menubar_pinned = 1",
+                    params![ts],
+                )
+                .map_err(|e| format!("failed to unpin menubar note: {e}"))?;
+            }
+        }
+
+        tx.commit()
+            .map_err(|e| format!("failed to commit pin_note_to_menubar transaction: {e}"))?;
+        Ok(())
+    }
+
+    pub fn delete_note(&self, id: &str) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        let ts = now_ms();
+        let affected = conn
+            .execute(
+                "UPDATE notes
+                 SET deleted_at = ?1, is_menubar_pinned = 0, updated_at = ?1,
+                     version = version + 1, sync_status = 'pending'
+                 WHERE id = ?2 AND deleted_at IS NULL",
+                params![ts, id],
+            )
+            .map_err(|e| format!("failed to soft-delete note: {e}"))?;
+
+        if affected == 0 {
+            return Err(format!("note not found: {id}"));
+        }
+        Ok(())
+    }
+
+    pub fn restore_note(&self, id: &str) -> Result<NoteDto, String> {
+        let conn = self.lock_conn()?;
+        let existing = read_note_by_id(&conn, id, true)?
+            .ok_or_else(|| format!("note not found for restore: {id}"))?;
+
+        let ts = now_ms();
+        conn.execute(
+            "UPDATE notes
+             SET deleted_at = NULL, updated_at = ?1, version = version + 1, sync_status = 'pending'
+             WHERE id = ?2",
+            params![ts, existing.id],
+        )
+        .map_err(|e| format!("failed to restore note: {e}"))?;
+
+        read_note_by_id(&conn, id, false)?
+            .ok_or_else(|| format!("failed to reload restored note: {id}"))
+    }
+
+    pub fn run_auto_archive(&self) -> Result<u64, String> {
+        let settings = self.get_settings()?;
+        self.run_auto_archive_at(now_ms(), settings.auto_archive_done_hours)
+    }
+
+    pub fn run_auto_archive_at(&self, current_ms: i64, hours: u64) -> Result<u64, String> {
+        if hours == 0 {
+            return Ok(0);
+        }
+        let window_ms = (hours as i64).saturating_mul(3_600_000);
+        let cutoff_ms = current_ms.saturating_sub(window_ms);
+
+        let conn = self.lock_conn()?;
+        let affected = conn
+            .execute(
+                "UPDATE notes
+                 SET is_archived = 1, is_menubar_pinned = 0, updated_at = ?1,
+                     version = version + 1, sync_status = 'pending'
+                 WHERE deleted_at IS NULL
+                   AND is_archived = 0
+                   AND is_done = 1
+                   AND done_at IS NOT NULL
+                   AND done_at <= ?2",
+                params![current_ms, cutoff_ms],
+            )
+            .map_err(|e| format!("failed to run auto-archive: {e}"))?;
+
+        Ok(affected as u64)
+    }
+
+    pub fn export_notes(&self, format: &str) -> Result<String, String> {
+        let fmt = format.trim().to_lowercase();
+        let groups = self.list_groups()?;
+        let notes = self.list_notes(ListNotesQuery {
+            group_id: None,
+            include_archived: Some(true),
+            search: None,
+        })?;
+        let device_id = self.get_device_id()?;
+
+        match fmt.as_str() {
+            "json" => {
+                let payload = json!({
+                    "exportedAt": now_ms(),
+                    "deviceId": device_id,
+                    "groups": groups,
+                    "notes": notes,
+                });
+                serde_json::to_string_pretty(&payload)
+                    .map_err(|e| format!("failed to serialize JSON export: {e}"))
+            }
+            "markdown" | "md" => Ok(render_markdown_export(&groups, &notes)),
+            _ => Err(format!(
+                "unsupported export format '{format}': expected 'markdown' or 'json'"
+            )),
+        }
+    }
+
+    pub fn get_tray_badge_info(&self) -> Result<TrayBadgeInfo, String> {
+        let conn = self.lock_conn()?;
+        let pinned_title: Option<String> = conn
+            .query_row(
+                "SELECT title FROM notes
+                 WHERE is_menubar_pinned = 1 AND deleted_at IS NULL AND is_archived = 0
+                 ORDER BY updated_at DESC
+                 LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("failed to query menubar-pinned note: {e}"))?;
+
+        let active_undone_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM notes
+                 WHERE deleted_at IS NULL AND is_archived = 0 AND is_done = 0",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("failed to count active undone notes: {e}"))?;
+
+        Ok(TrayBadgeInfo {
+            pinned_title,
+            active_undone_count,
+        })
+    }
+
+    // ==================== Sticky Windows ====================
+
+    pub fn list_sticky_windows(&self) -> Result<Vec<StickyWindowDto>, String> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, is_open
+                 FROM sticky_windows
+                 ORDER BY updated_at DESC",
+            )
+            .map_err(|e| format!("failed to prepare list_sticky_windows: {e}"))?;
+
+        let rows = stmt
+            .query_map([], map_sticky_row)
+            .map_err(|e| format!("failed to query sticky_windows: {e}"))?;
+
+        let mut list = Vec::new();
+        for row in rows {
+            list.push(row.map_err(|e| format!("failed to decode sticky_window row: {e}"))?);
+        }
+        Ok(list)
+    }
+
+    pub fn list_open_sticky_windows(&self) -> Result<Vec<StickyWindowDto>, String> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, is_open
+                 FROM sticky_windows
+                 WHERE is_open = 1
+                 ORDER BY updated_at ASC",
+            )
+            .map_err(|e| format!("failed to prepare list_open_sticky_windows: {e}"))?;
+
+        let rows = stmt
+            .query_map([], map_sticky_row)
+            .map_err(|e| format!("failed to query open sticky_windows: {e}"))?;
+
+        let mut list = Vec::new();
+        for row in rows {
+            list.push(row.map_err(|e| format!("failed to decode sticky_window row: {e}"))?);
+        }
+        Ok(list)
+    }
+
+    pub fn get_sticky_window(&self, id: &str) -> Result<Option<StickyWindowDto>, String> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, is_open
+             FROM sticky_windows
+             WHERE id = ?1",
+            params![id],
+            map_sticky_row,
+        )
+        .optional()
+        .map_err(|e| format!("failed to query sticky_window '{id}': {e}"))
+    }
+
+    pub fn find_sticky_by_target(
+        &self,
+        target_type: &str,
+        target_id: &str,
+    ) -> Result<Option<StickyWindowDto>, String> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, is_open
+             FROM sticky_windows
+             WHERE target_type = ?1 AND target_id = ?2
+             ORDER BY is_open DESC, updated_at DESC
+             LIMIT 1",
+            params![target_type, target_id],
+            map_sticky_row,
+        )
+        .optional()
+        .map_err(|e| format!("failed to find sticky_window by target: {e}"))
+    }
+
+    pub fn upsert_sticky_window(
+        &self,
+        sticky: &StickyWindowDto,
+    ) -> Result<StickyWindowDto, String> {
+        let conn = self.lock_conn()?;
+        let ts = now_ms();
+        conn.execute(
+            "INSERT INTO sticky_windows
+                (id, target_type, target_id, skin_id, x, y, width, height, always_on_top, is_open, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(id) DO UPDATE SET
+                target_type = excluded.target_type,
+                target_id = excluded.target_id,
+                skin_id = excluded.skin_id,
+                x = excluded.x,
+                y = excluded.y,
+                width = excluded.width,
+                height = excluded.height,
+                always_on_top = excluded.always_on_top,
+                is_open = excluded.is_open,
+                updated_at = excluded.updated_at",
+            params![
+                sticky.id,
+                sticky.target_type,
+                sticky.target_id,
+                sticky.skin_id,
+                sticky.x,
+                sticky.y,
+                sticky.width,
+                sticky.height,
+                bool_to_i64(sticky.always_on_top),
+                bool_to_i64(sticky.is_open),
+                ts
+            ],
+        )
+        .map_err(|e| format!("failed to upsert sticky_window: {e}"))?;
+
+        Ok(sticky.clone())
+    }
+
+    pub fn update_sticky_bounds(
+        &self,
+        id: &str,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    ) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        let ts = now_ms();
+        conn.execute(
+            "UPDATE sticky_windows
+             SET x = ?1, y = ?2, width = ?3, height = ?4, updated_at = ?5
+             WHERE id = ?6",
+            params![x, y, width, height, ts, id],
+        )
+        .map_err(|e| format!("failed to update sticky bounds: {e}"))?;
+        Ok(())
+    }
+
+    pub fn set_sticky_open(&self, id: &str, is_open: bool) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        let ts = now_ms();
+        conn.execute(
+            "UPDATE sticky_windows SET is_open = ?1, updated_at = ?2 WHERE id = ?3",
+            params![bool_to_i64(is_open), ts, id],
+        )
+        .map_err(|e| format!("failed to update sticky is_open: {e}"))?;
+        Ok(())
+    }
+
+    pub fn set_sticky_skin(
+        &self,
+        id: &str,
+        skin_id: Option<String>,
+    ) -> Result<StickyWindowDto, String> {
+        let normalized = skin_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(ref sid) = normalized {
+            if !is_valid_skin_id(sid) {
+                return Err(format!("invalid skinId: {sid}"));
+            }
+        }
+
+        let conn = self.lock_conn()?;
+        let ts = now_ms();
+        let affected = conn
+            .execute(
+                "UPDATE sticky_windows SET skin_id = ?1, updated_at = ?2 WHERE id = ?3",
+                params![normalized, ts, id],
+            )
+            .map_err(|e| format!("failed to update sticky skin: {e}"))?;
+
+        if affected == 0 {
+            return Err(format!("sticky window not found: {id}"));
+        }
+
+        conn.query_row(
+            "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, is_open
+             FROM sticky_windows WHERE id = ?1",
+            params![id],
+            map_sticky_row,
+        )
+        .map_err(|e| format!("failed to reload sticky window: {e}"))
+    }
+
+    pub fn set_sticky_always_on_top(
+        &self,
+        id: &str,
+        always_on_top: bool,
+    ) -> Result<StickyWindowDto, String> {
+        let conn = self.lock_conn()?;
+        let ts = now_ms();
+        let affected = conn
+            .execute(
+                "UPDATE sticky_windows SET always_on_top = ?1, updated_at = ?2 WHERE id = ?3",
+                params![bool_to_i64(always_on_top), ts, id],
+            )
+            .map_err(|e| format!("failed to update sticky always_on_top: {e}"))?;
+
+        if affected == 0 {
+            return Err(format!("sticky window not found: {id}"));
+        }
+
+        conn.query_row(
+            "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, is_open
+             FROM sticky_windows WHERE id = ?1",
+            params![id],
+            map_sticky_row,
+        )
+        .map_err(|e| format!("failed to reload sticky window: {e}"))
+    }
+
+    // ==================== Settings ====================
+
+    pub fn get_settings(&self) -> Result<AppSettingsDto, String> {
+        let raw = self.get_meta(META_APP_SETTINGS_JSON)?;
+        let mut settings = match raw {
+            Some(json_str) => {
+                serde_json::from_str::<AppSettingsDto>(&json_str).unwrap_or_default()
+            }
+            None => AppSettingsDto::default(),
+        };
+        settings.resolved_platform = current_platform().to_string();
+        Ok(settings)
+    }
+
+    pub fn update_settings(&self, input: UpdateSettingsInput) -> Result<AppSettingsDto, String> {
+        let mut settings = self.get_settings()?;
+
+        if let Some(skin_id) = input.skin_id {
+            let trimmed = skin_id.trim();
+            if !is_valid_skin_id(trimmed) {
+                return Err(format!("invalid skinId: {trimmed}"));
+            }
+            settings.skin_id = trimmed.to_string();
+        }
+        if let Some(dock_side) = input.dock_side {
+            let trimmed = dock_side.trim().to_lowercase();
+            if trimmed != "left" && trimmed != "right" {
+                return Err(format!("invalid dockSide: {dock_side}"));
+            }
+            settings.dock_side = trimmed;
+        }
+        if let Some(v) = input.hover_expand_delay_ms {
+            settings.hover_expand_delay_ms = v;
+        }
+        if let Some(v) = input.leave_collapse_delay_ms {
+            settings.leave_collapse_delay_ms = v;
+        }
+        if let Some(v) = input.auto_archive_done_hours {
+            settings.auto_archive_done_hours = v;
+        }
+        if let Some(v) = input.global_shortcut {
+            settings.global_shortcut = v.trim().to_string();
+        }
+        if let Some(v) = input.sound_enabled {
+            settings.sound_enabled = v;
+        }
+        if let Some(v) = input.content_protected {
+            settings.content_protected = v;
+        }
+        if let Some(v) = input.show_in_dock_or_taskbar {
+            settings.show_in_dock_or_taskbar = v;
+        }
+        if let Some(sticker_url) = input.custom_sticker_data_url {
+            settings.custom_sticker_data_url = sticker_url.filter(|s| !s.trim().is_empty());
+        }
+        if let Some(sticker_label) = input.custom_sticker_label {
+            settings.custom_sticker_label = sticker_label
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
+
+        settings.resolved_platform = current_platform().to_string();
+
+        let serialized = serde_json::to_string(&settings)
+            .map_err(|e| format!("failed to serialize settings: {e}"))?;
+        self.set_meta(META_APP_SETTINGS_JSON, &serialized)?;
+
+        Ok(settings)
+    }
+
+    #[cfg(test)]
+    pub fn query_journal_mode(&self) -> Result<String, String> {
+        let conn = self.lock_conn()?;
+        conn.query_row("PRAGMA journal_mode;", [], |row| row.get(0))
+            .map_err(|e| format!("failed to read journal_mode: {e}"))
+    }
+
+    #[cfg(test)]
+    pub fn get_note_deleted_at(&self, id: &str) -> Result<Option<i64>, String> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT deleted_at FROM notes WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("failed to read deleted_at: {e}"))
+    }
+}
+
+fn read_device_id(conn: &Connection) -> Result<String, String> {
+    conn.query_row(
+        "SELECT value FROM sync_meta WHERE key = ?1",
+        params![META_DEVICE_ID],
+        |row| row.get(0),
+    )
+    .map_err(|e| format!("failed to read device_id from sync_meta: {e}"))
+}
+
+fn ensure_active_group_exists(conn: &Connection, group_id: &str) -> Result<(), String> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM groups WHERE id = ?1 AND deleted_at IS NULL",
+            params![group_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("failed to verify group_id: {e}"))?;
+
+    if exists.is_none() {
+        return Err(format!("group not found: {group_id}"));
+    }
+    Ok(())
+}
+
+fn read_note_by_id(
+    conn: &Connection,
+    id: &str,
+    include_deleted: bool,
+) -> Result<Option<NoteDto>, String> {
+    let sql = if include_deleted {
+        "SELECT id, group_id, title, content, is_done, done_at, is_pinned,
+                is_menubar_pinned, is_archived, sort_order, remind_at,
+                created_at, updated_at, version, device_id, sync_status
+         FROM notes WHERE id = ?1"
+    } else {
+        "SELECT id, group_id, title, content, is_done, done_at, is_pinned,
+                is_menubar_pinned, is_archived, sort_order, remind_at,
+                created_at, updated_at, version, device_id, sync_status
+         FROM notes WHERE id = ?1 AND deleted_at IS NULL"
+    };
+
+    conn.query_row(sql, params![id], map_note_row)
+        .optional()
+        .map_err(|e| format!("failed to read note '{id}': {e}"))
+}
+
+fn map_group_row(row: &Row<'_>) -> rusqlite::Result<GroupDto> {
+    Ok(GroupDto {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        color: row.get(2)?,
+        sort_order: row.get(3)?,
+        created_at: row.get(4)?,
+        updated_at: row.get(5)?,
+        version: row.get(6)?,
+    })
+}
+
+fn map_note_row(row: &Row<'_>) -> rusqlite::Result<NoteDto> {
+    Ok(NoteDto {
+        id: row.get(0)?,
+        group_id: row.get(1)?,
+        title: row.get(2)?,
+        content: row.get(3)?,
+        is_done: row.get::<_, i64>(4)? != 0,
+        done_at: row.get(5)?,
+        is_pinned: row.get::<_, i64>(6)? != 0,
+        is_menubar_pinned: row.get::<_, i64>(7)? != 0,
+        is_archived: row.get::<_, i64>(8)? != 0,
+        sort_order: row.get(9)?,
+        remind_at: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
+        version: row.get(13)?,
+        device_id: row.get(14)?,
+        sync_status: row.get(15)?,
+    })
+}
+
+fn map_sticky_row(row: &Row<'_>) -> rusqlite::Result<StickyWindowDto> {
+    Ok(StickyWindowDto {
+        id: row.get(0)?,
+        target_type: row.get(1)?,
+        target_id: row.get(2)?,
+        skin_id: row.get(3)?,
+        x: row.get(4)?,
+        y: row.get(5)?,
+        width: row.get(6)?,
+        height: row.get(7)?,
+        always_on_top: row.get::<_, i64>(8)? != 0,
+        is_open: row.get::<_, i64>(9)? != 0,
+    })
+}
+
+fn bool_to_i64(b: bool) -> i64 {
+    if b {
+        1
+    } else {
+        0
+    }
+}
+
+fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn render_markdown_export(groups: &[GroupDto], notes: &[NoteDto]) -> String {
+    let mut out = String::from("# ZMemo 导出\n\n");
+
+    let mut by_group: HashMap<Option<&str>, Vec<&NoteDto>> = HashMap::new();
+    let mut archived_notes: Vec<&NoteDto> = Vec::new();
+
+    for note in notes {
+        if note.is_archived {
+            archived_notes.push(note);
+        } else {
+            by_group.entry(note.group_id.as_deref()).or_default().push(note);
+        }
+    }
+
+    if let Some(inbox) = by_group.get(&None) {
+        if !inbox.is_empty() {
+            out.push_str("## 收件箱\n\n");
+            for note in inbox {
+                append_markdown_note(&mut out, note);
+            }
+            out.push('\n');
+        }
+    }
+
+    for group in groups {
+        if let Some(group_notes) = by_group.get(&Some(group.id.as_str())) {
+            if !group_notes.is_empty() {
+                out.push_str(&format!("## {} ({})\n\n", group.name, group.color));
+                for note in group_notes {
+                    append_markdown_note(&mut out, note);
+                }
+                out.push('\n');
+            }
+        }
+    }
+
+    if !archived_notes.is_empty() {
+        out.push_str("## 已归档\n\n");
+        for note in archived_notes {
+            append_markdown_note(&mut out, note);
+        }
+        out.push('\n');
+    }
+
+    out
+}
+
+fn append_markdown_note(out: &mut String, note: &NoteDto) {
+    let check = if note.is_done { "x" } else { " " };
+    let pin = if note.is_pinned { " 📌" } else { "" };
+    out.push_str(&format!("- [{}] **{}**{}\n", check, note.title, pin));
+    if !note.content.trim().is_empty() {
+        for line in note.content.lines() {
+            out.push_str(&format!("  {}\n", line));
+        }
+    }
+}
