@@ -2,7 +2,29 @@
   import { ICONS } from '../../../lib/components/icons';
   import { exportNotes, runAutoArchive } from '../../../lib/ipc';
   import type { AppSettingsDto, ExportFormat, SyncStatusDto } from '../../../lib/ipc/types';
+  import { PET_OPTIONS, normalizePetId, type PetId } from '../../../lib/pet/species';
+  import {
+    PET_AVATAR_AUTO_SVG,
+    PET_AVATAR_CAT_SVG,
+    PET_AVATAR_NONE_SVG,
+    PET_AVATAR_PIXEL_SVG,
+    PET_AVATAR_PUPPY_SVG
+  } from '../../../lib/skins/mascots';
   import { shortDeviceId } from '../../../lib/utils/format';
+
+  type SettingsWithPet = AppSettingsDto & {
+    onboardingDone?: boolean;
+    petId?: string;
+    petInteractive?: boolean;
+  };
+
+  const PET_AVATARS: Record<PetId, string> = {
+    auto: PET_AVATAR_AUTO_SVG,
+    puppy: PET_AVATAR_PUPPY_SVG,
+    cat: PET_AVATAR_CAT_SVG,
+    pixel: PET_AVATAR_PIXEL_SVG,
+    none: PET_AVATAR_NONE_SVG
+  };
 
   interface Props {
     settings: AppSettingsDto;
@@ -27,6 +49,24 @@
   let archiveHours = $state(24);
   let shortcutText = $state('Alt+Space');
   let busy = $state(false);
+
+  const extSettings = $derived(settings as SettingsWithPet);
+  const currentPetId = $derived<PetId>(normalizePetId(extSettings.petId));
+  const currentPetInteractive = $derived(extSettings.petInteractive ?? true);
+
+  async function patchPetSettings(patch: Partial<SettingsWithPet>): Promise<void> {
+    await onupdatesettings(patch as Partial<AppSettingsDto>);
+  }
+
+  async function handleSelectPet(petId: PetId): Promise<void> {
+    if (petId === currentPetId) return;
+    await patchPetSettings({ petId });
+  }
+
+  async function handleReplayOnboarding(): Promise<void> {
+    await patchPetSettings({ onboardingDone: false });
+    onclose();
+  }
 
   $effect(() => {
     hoverDelay = settings.hoverExpandDelayMs;
@@ -117,6 +157,49 @@
       <span title={syncStatus.deviceId}>设备 {shortDeviceId(syncStatus.deviceId)}</span>
       <span>待同步变更 {syncStatus.pendingCount} 条</span>
     </div>
+  </div>
+
+  <!-- Desktop Pet Companion -->
+  <div class="setting-group">
+    <div class="group-heading">桌面伙伴</div>
+    <div class="pet-option-grid" role="radiogroup" aria-label="选择桌面伙伴">
+      {#each PET_OPTIONS as opt (opt.id)}
+        <button
+          type="button"
+          role="radio"
+          aria-checked={currentPetId === opt.id}
+          class="pet-option-card"
+          class:is-selected={currentPetId === opt.id}
+          title={opt.title}
+          onclick={() => void handleSelectPet(opt.id)}
+        >
+          <span class="pet-option-avatar" aria-hidden="true">
+            {@html PET_AVATARS[opt.id]}
+          </span>
+          <span class="pet-option-label">{opt.label}</span>
+        </button>
+      {/each}
+    </div>
+
+    <label class="toggle-row">
+      <span>伙伴互动</span>
+      <input
+        type="checkbox"
+        checked={currentPetInteractive}
+        onchange={(e) =>
+          void patchPetSettings({
+            petInteractive: (e.currentTarget as HTMLInputElement).checked
+          })}
+      />
+    </label>
+
+    <button
+      type="button"
+      class="guide-replay-btn"
+      onclick={() => void handleReplayOnboarding()}
+    >
+      重新查看使用引导
+    </button>
   </div>
 
   <!-- Docking & Auto-Archive Timers -->
@@ -486,5 +569,77 @@
   .export-btn:hover {
     border-color: var(--accent);
     color: var(--accent);
+  }
+
+  .pet-option-grid {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 5px;
+  }
+
+  .pet-option-card {
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    background: var(--bg-card);
+    color: var(--text-secondary);
+    padding: 6px 2px 5px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    cursor: pointer;
+    transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+  }
+
+  .pet-option-card:hover {
+    border-color: var(--border-outer);
+    color: var(--text-primary);
+  }
+
+  .pet-option-card.is-selected {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .pet-option-avatar {
+    width: 24px;
+    height: 24px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .pet-option-label {
+    font-size: 10px;
+    line-height: 1.2;
+    white-space: nowrap;
+  }
+
+  .guide-replay-btn {
+    width: 100%;
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    background: var(--bg-card);
+    color: var(--text-primary);
+    font-size: 11.5px;
+    padding: 6px 10px;
+    cursor: pointer;
+    text-align: center;
+    transition: border-color 140ms ease, color 140ms ease;
+  }
+
+  .guide-replay-btn:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .pet-option-card,
+    .guide-replay-btn {
+      transition-duration: 0ms;
+    }
   }
 </style>

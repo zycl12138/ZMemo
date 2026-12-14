@@ -30,6 +30,8 @@
   } from '../../lib/ipc/types';
   import { SKIN_MANIFESTS, applySkinAttributes, resolveSkinId } from '../../lib/skins/registry';
   import { playSkinSound } from '../../lib/skins/sound';
+  import PetCompanion from '../../lib/pet/PetCompanion.svelte';
+  import { emitPet } from '../../lib/pet/bus';
   import { formatShortDateTime } from '../../lib/utils/format';
 
   const runtimeKind = isTauriRuntime() ? 'tauri' : 'browser';
@@ -82,6 +84,11 @@
   const isSleeping = $derived(remoteSleeping || windowBlurred || docHidden);
   const effectiveSkinSetting = $derived(sticky?.skinId ?? settings.skinId);
   const resolvedSkin = $derived(resolveSkinId(effectiveSkinSetting, settings.resolvedPlatform));
+  const petSettingsView = $derived(
+    settings as AppSettingsDto & { petId?: string; petInteractive?: boolean }
+  );
+  const stickyPetId = $derived(petSettingsView.petId ?? 'auto');
+  const stickyPetInteractive = $derived(petSettingsView.petInteractive ?? true);
 
   const targetGroup = $derived.by(() => {
     if (!sticky) return undefined;
@@ -268,6 +275,7 @@
     const updated = await toggleNoteDone(note.id);
     if (updated.isDone) {
       triggerCelebration();
+      emitPet({ type: 'note-completed', remaining: Math.max(0, totalCount - doneCount - 1) });
       if (settings.soundEnabled) playSkinSound(resolvedSkin, 'check');
     } else if (settings.soundEnabled) {
       playSkinSound(resolvedSkin, 'uncheck');
@@ -514,6 +522,14 @@
         </div>
       {/if}
     </main>
+
+    <PetCompanion
+      petId={stickyPetId}
+      skinId={resolvedSkin}
+      context="sticky"
+      interactive={stickyPetInteractive}
+      sleeping={isSleeping}
+    />
   </div>
 </div>
 

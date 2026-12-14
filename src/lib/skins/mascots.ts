@@ -116,3 +116,72 @@ export const CLOUD_CAT_SVG = `
   <text class="cloud-cat-zzz-sm" x="75" y="13" fill="#A5C2E8" font-size="8" font-weight="700" font-family="sans-serif">z</text>
 </svg>
 `;
+
+/**
+ * Compact 24x24 mini avatars for SettingsPopover desktop pet selector.
+ */
+export const PET_AVATAR_AUTO_SVG = `
+<svg viewBox="0 0 24 24" width="22" height="22" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <circle cx="12" cy="12" r="9.5" fill="var(--accent-soft, rgba(10,132,255,0.14))" stroke="var(--accent, #0a84ff)" stroke-width="1.4"/>
+  <path d="M12 5.8 L13.4 9.7 L17.3 11.1 L13.4 12.5 L12 16.4 L10.6 12.5 L6.7 11.1 L10.6 9.7 Z" fill="var(--accent, #0a84ff)"/>
+  <circle cx="16.8" cy="16.2" r="1.4" fill="var(--accent, #0a84ff)" opacity="0.72"/>
+</svg>
+`;
+
+export const PET_AVATAR_PUPPY_SVG = `
+<svg viewBox="0 0 24 24" width="22" height="22" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <path d="M6.4 9.5 C3.4 10.2 2.4 14.3 4.2 16.5 C5.4 17.6 7.4 16.2 7.8 13.4" fill="#F4E2C6" stroke="#43362B" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M17.6 9.5 C20.6 10.2 21.6 14.3 19.8 16.5 C18.6 17.6 16.6 16.2 16.2 13.4" fill="#F4E2C6" stroke="#43362B" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <ellipse cx="12" cy="12.6" rx="6.6" ry="6.2" fill="#FFFDF7" stroke="#43362B" stroke-width="1.5"/>
+  <circle cx="9.6" cy="11.8" r="1.15" fill="#43362B"/>
+  <circle cx="14.4" cy="11.8" r="1.15" fill="#43362B"/>
+  <ellipse cx="7.7" cy="13.8" rx="1.4" ry="0.8" fill="#F7B3C0"/>
+  <ellipse cx="16.3" cy="13.8" rx="1.4" ry="0.8" fill="#F7B3C0"/>
+  <path d="M11 13.1 C11 12.4 13 12.4 13 13.1 C13 13.8 12 14.4 12 14.4 C12 14.4 11 13.8 11 13.1 Z" fill="#43362B"/>
+  <path d="M10.4 15.2 C11.1 16 11.7 15.7 12 14.9 C12.3 15.7 12.9 16 13.6 15.2" stroke="#43362B" stroke-width="1.15" stroke-linecap="round"/>
+</svg>
+`;
+
+export const PET_AVATAR_CAT_SVG = `
+<svg viewBox="0 0 24 24" width="22" height="22" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <path d="M6.4 9.6 L5.2 4.6 L9.6 7.3 C11.1 6.7 12.9 6.7 14.4 7.3 L18.8 4.6 L17.6 9.6 C19.1 11.4 19.3 14.6 17.6 16.9 C15.7 19.2 8.3 19.2 6.4 16.9 C4.7 14.6 4.9 11.4 6.4 9.6 Z" fill="#FFFFFF" stroke="#6285B0" stroke-width="1.5" stroke-linejoin="round"/>
+  <path d="M6.9 8.5 L6.3 6.2 L8.7 7.6 Z" fill="#FFD3DF"/>
+  <path d="M17.1 8.5 L17.7 6.2 L15.3 7.6 Z" fill="#FFD3DF"/>
+  <circle cx="9.5" cy="12.5" r="1.1" fill="#3D5676"/>
+  <circle cx="14.5" cy="12.5" r="1.1" fill="#3D5676"/>
+  <ellipse cx="7.7" cy="14.4" rx="1.4" ry="0.8" fill="#FFB8C9"/>
+  <ellipse cx="16.3" cy="14.4" rx="1.4" ry="0.8" fill="#FFB8C9"/>
+  <path d="M11.2 13.6 L12.8 13.6 L12 14.7 Z" fill="#F291AA"/>
+</svg>
+`;
+
+export const PET_AVATAR_PIXEL_SVG = `
+<svg viewBox="0 0 24 24" width="22" height="22" shape-rendering="crispEdges" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <rect x="11" y="2" width="2" height="3" fill="#3FA877"/>
+  <rect x="13" y="2" width="3" height="2" fill="#63D29E"/>
+  <rect x="8" y="3" width="3" height="2" fill="#63D29E"/>
+  <rect x="7" y="5" width="10" height="2" fill="#3C4E48"/>
+  <rect x="5" y="7" width="2" height="2" fill="#3C4E48"/>
+  <rect x="17" y="7" width="2" height="2" fill="#3C4E48"/>
+  <rect x="4" y="9" width="2" height="8" fill="#3C4E48"/>
+  <rect x="18" y="9" width="2" height="8" fill="#3C4E48"/>
+  <rect x="6" y="17" width="12" height="2" fill="#3C4E48"/>
+  <rect x="7" y="7" width="10" height="10" fill="#FFFDF7"/>
+  <rect x="6" y="9" width="12" height="8" fill="#FFFDF7"/>
+  <rect x="7" y="15" width="10" height="2" fill="#DDF5E8"/>
+  <rect x="8" y="11" width="2" height="2" fill="#2A3934"/>
+  <rect x="14" y="11" width="2" height="2" fill="#2A3934"/>
+  <rect x="6" y="13" width="2" height="1" fill="#FF84AA"/>
+  <rect x="16" y="13" width="2" height="1" fill="#FF84AA"/>
+  <rect x="11" y="13" width="2" height="1" fill="#3C4E48"/>
+  <rect x="7" y="19" width="3" height="2" fill="#FF7EA7"/>
+  <rect x="14" y="19" width="3" height="2" fill="#FF7EA7"/>
+</svg>
+`;
+
+export const PET_AVATAR_NONE_SVG = `
+<svg viewBox="0 0 24 24" width="22" height="22" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <circle cx="12" cy="12" r="8.5" stroke="var(--text-muted, #868a94)" stroke-width="1.5" stroke-dasharray="2.5 2"/>
+  <path d="M8.5 8.5 L15.5 15.5" stroke="var(--text-muted, #868a94)" stroke-width="1.6" stroke-linecap="round"/>
+</svg>
+`;

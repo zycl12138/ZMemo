@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { hasActivePet } from '../pet/active.svelte';
   import { CLOUD_CAT_SVG, WASHI_TAPE_SVG } from '../skins/mascots';
   import type { ConcreteSkinId } from '../skins/types';
 
@@ -7,14 +8,18 @@
     customStickerDataUrl?: string | null;
     customStickerLabel?: string | null;
     compact?: boolean;
+    hideMascot?: boolean;
   }
 
   let {
     skinId,
     customStickerDataUrl = null,
     customStickerLabel = null,
-    compact = false
+    compact = false,
+    hideMascot = false
   }: Props = $props();
+
+  const petActive = $derived(hideMascot || hasActivePet());
 </script>
 
 <!-- Aurora Glass drifting mesh & mouse spotlight -->
@@ -40,7 +45,7 @@
 {/if}
 
 <!-- Cloud Cat napping kitten peeking from bottom-right corner -->
-{#if skinId === 'cloud-cat' && !customStickerDataUrl}
+{#if skinId === 'cloud-cat' && !customStickerDataUrl && !petActive}
   <div class="cloud-cat-corner" class:is-compact={compact} aria-hidden="true">
     {@html CLOUD_CAT_SVG}
   </div>

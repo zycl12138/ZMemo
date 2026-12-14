@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { hasActivePet } from '../pet/active.svelte';
   import { CREAMY_PUPPY_SVG, PIXEL_CLOUD_SVG, PIXEL_PET_SVG } from '../skins/mascots';
   import type { ConcreteSkinId } from '../skins/types';
 
@@ -8,6 +9,7 @@
     doneCount?: number;
     totalCount?: number;
     compact?: boolean;
+    hideMascot?: boolean;
   }
 
   let {
@@ -15,8 +17,11 @@
     celebrating = false,
     doneCount = 0,
     totalCount = 0,
-    compact = false
+    compact = false,
+    hideMascot = false
   }: Props = $props();
+
+  const petActive = $derived(hideMascot || hasActivePet());
 
   const filledHearts = $derived.by(() => {
     if (totalCount <= 0) return 1;
@@ -27,7 +32,7 @@
   const allDone = $derived(totalCount > 0 && doneCount >= totalCount);
 </script>
 
-{#if skinId === 'creamy-puppy'}
+{#if skinId === 'creamy-puppy' && !petActive}
   <div
     class="puppy-peek-bar"
     class:is-celebrating={celebrating}
@@ -48,9 +53,11 @@
       <span class="pixel-cloud-item pixel-cloud-b">{@html PIXEL_CLOUD_SVG}</span>
     </div>
     <div class="pixel-hud">
-      <div class="pixel-pet-avatar" class:is-happy={allDone || celebrating}>
-        {@html PIXEL_PET_SVG}
-      </div>
+      {#if !petActive}
+        <div class="pixel-pet-avatar" class:is-happy={allDone || celebrating}>
+          {@html PIXEL_PET_SVG}
+        </div>
+      {/if}
       <div class="pixel-hearts" title={`完成度 ${doneCount}/${totalCount}`}>
         {#each [0, 1, 2, 3, 4] as idx (idx)}
           <svg
