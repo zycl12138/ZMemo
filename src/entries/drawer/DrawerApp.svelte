@@ -13,6 +13,7 @@
     drawerCollapse,
     drawerExpand,
     drawerSetDockSide,
+    drawerSetPeek,
     drawerSetPinned,
     getDrawerState,
     getSettings,
@@ -42,6 +43,8 @@
     UnlistenFn,
     UpdateNoteInput
   } from '../../lib/ipc/types';
+  import { emitPet } from '../../lib/pet/bus';
+  import PetCompanion from '../../lib/pet/PetCompanion.svelte';
   import {
     CREAMY_PUPPY_QUOTES,
     applySkinAttributes,
@@ -49,6 +52,7 @@
     resolveSkinId
   } from '../../lib/skins';
   import ArchiveView from './components/ArchiveView.svelte';
+  import Onboarding from './components/Onboarding.svelte';
   import SettingsPopover from './components/SettingsPopover.svelte';
   import SkinGalleryPopover from './components/SkinGalleryPopover.svelte';
   import TodoItem from './components/TodoItem.svelte';
@@ -64,9 +68,78 @@
   ] as const;
 
   const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'] as const;
+  const PEEK_CENTER_Y = 90;
+  const PEEK_MIN_Y = 28;
+  const PEEK_MAX_Y = 152;
+  const EXPAND_ANIM_MS = 260;
+  const COLLAPSE_ANIM_MS = 180;
+  const REDUCED_MOTION_MS = 120;
+  const STRIP_POP_MS = 120;
+
+  function getTimeGreeting(hour: number): string {
+    if (hour >= 5 && hour < 11) return '早上好';
+    if (hour >= 11 && hour < 13) return '中午好';
+    if (hour >= 13 && hour < 18) return '下午好';
+    if (hour >= 18 && hour < 23) return '晚上好';
+    return '夜深了';
+  }
 
   function formatHeroDate(d: Date): string {
-    return `${d.getMonth() + 1}月${d.getDate()}日 ${WEEKDAYS[d.getDay()]}`;
+    const greeting = getTimeGreeting(d.getHours());
+    return `${greeting} · ${d.getMonth() + 1}月${d.getDate()}日 ${WEEKDAYS[d.getDay()]}`;
+  }
+
+  function buildDropletPath(side: 'left' | 'right', rawCy: number): string {
+    const cy = Math.max(PEEK_MIN_Y, Math.min(PEEK_MAX_Y, rawCy));
+    const r = 12.2;
+    const topY = Math.max(24, cy - 30);
+    const botY = Math.min(156, cy + 30);
+    // Smooth concave meniscus joining the 6px strip tangent to the ~250deg water drop bulb
+    const joinAngle = 0.72; // radians (~41deg from horizontal toward the strip)
+    const joinDx = r * Math.cos(joinAngle);
+    const joinDy = r * Math.sin(joinAngle);
+
+    if (side === 'right') {
+      const cx = 16.2;
+      const jx = cx + joinDx;
+      const topJy = cy - joinDy;
+      const botJy = cy + joinDy;
+      const neckBotCtrl1Y = botY - (botY - botJy) * 0.56;
+      const neckTopCtrl2Y = topY + (topJy - topY) * 0.56;
+      return [
+        'M 36 22',
+        'L 36 158',
+        'L 33 158',
+        'Q 30 158 30 155',
+        `L 30 ${botY.toFixed(1)}`,
+        `C 30 ${neckBotCtrl1Y.toFixed(1)} 28.4 ${(botJy + 4.2).toFixed(1)} ${jx.toFixed(1)} ${botJy.toFixed(1)}`,
+        `A ${r} ${r} 0 1 1 ${jx.toFixed(1)} ${topJy.toFixed(1)}`,
+        `C 28.4 ${(topJy - 4.2).toFixed(1)} 30 ${neckTopCtrl2Y.toFixed(1)} 30 ${topY.toFixed(1)}`,
+        'L 30 25',
+        'Q 30 22 33 22',
+        'Z'
+      ].join(' ');
+    }
+
+    const cx = 19.8;
+    const jx = cx - joinDx;
+    const topJy = cy - joinDy;
+    const botJy = cy + joinDy;
+    const neckBotCtrl1Y = botY - (botY - botJy) * 0.56;
+    const neckTopCtrl2Y = topY + (topJy - topY) * 0.56;
+    return [
+      'M 0 22',
+      'L 0 158',
+      'L 3 158',
+      'Q 6 158 6 155',
+      `L 6 ${botY.toFixed(1)}`,
+      `C 6 ${neckBotCtrl1Y.toFixed(1)} 7.6 ${(botJy + 4.2).toFixed(1)} ${jx.toFixed(1)} ${botJy.toFixed(1)}`,
+      `A ${r} ${r} 0 1 0 ${jx.toFixed(1)} ${topJy.toFixed(1)}`,
+      `C 7.6 ${(topJy - 4.2).toFixed(1)} 6 ${neckTopCtrl2Y.toFixed(1)} 6 ${topY.toFixed(1)}`,
+      'L 6 25',
+      'Q 6 22 3 22',
+      'Z'
+    ].join(' ');
   }
 
   function prefersReducedMotion(): boolean {
@@ -100,7 +173,10 @@
     contentProtected: false,
     showInDockOrTaskbar: true,
     customStickerDataUrl: null,
-    customStickerLabel: null
+    customStickerLabel: null,
+    onboardingDone: true,
+    petId: 'auto',
+    petInteractive: true
   });
 
   let syncStatus = $state<SyncStatusDto>({
@@ -127,13 +203,29 @@
   let heroDateText = $state(formatHeroDate(new Date()));
   let isDroppingText = $state(false);
   let docHidden = $state(typeof document !== 'undefined' ? document.hidden : false);
+  let winBlurred = $state(false);
   let toast = $state<ToastState | null>(null);
   let archiveRefreshToken = $state(0);
   let cascadeAnimating = $state(false);
   let completingNoteId = $state<string | null>(null);
 
+  // Onboarding state
+  let onboardingStep = $state<1 | 2 | 3>(1);
+  let onboardingAwaitingReopen = $state(false);
+  let onboardingStep3Done = $state(false);
+  let onboardingSpotlightBottom = $state(164);
+
+  // Droplet peek & expand/collapse transition state
+  let isPeeking = $state(false);
+  let dropletY = $state(PEEK_CENTER_Y);
+  let expandPhase = $state<'idle' | 'expanding' | 'collapsing'>('idle');
+  let expandOriginY = $state(290);
+  let stripPopping = $state(false);
+
   let shellEl = $state<HTMLDivElement | null>(null);
+  let quickComposeEl = $state<HTMLDivElement | null>(null);
   let quickInputEl = $state<HTMLInputElement | null>(null);
+  let peekZoneEl = $state<HTMLButtonElement | null>(null);
   let moreMenuEl = $state<HTMLDivElement | null>(null);
   let moreBtnEl = $state<HTMLButtonElement | null>(null);
 
@@ -143,14 +235,31 @@
   let celebrateTimer: ReturnType<typeof setTimeout> | null = null;
   let cascadeTimer: ReturnType<typeof setTimeout> | null = null;
   let completingTimer: ReturnType<typeof setTimeout> | null = null;
+  let expandAnimTimer: ReturnType<typeof setTimeout> | null = null;
+  let collapseAnimTimer: ReturnType<typeof setTimeout> | null = null;
+  let stripPopTimer: ReturnType<typeof setTimeout> | null = null;
+  let onboardingFinishTimer: ReturnType<typeof setTimeout> | null = null;
   let spotlightRaf: number | null = null;
+  let dropletRaf: number | null = null;
+  let pendingDropletY = PEEK_CENTER_Y;
   let toastSeq = 0;
   let wasCollapsed = false;
+  let prevOnboardingDone = true;
+  let expandingFromFrontend = false;
+  let collapsingFromFrontend = false;
 
   const runtimeKind = isTauriRuntime() ? 'tauri' : 'browser';
   const resolvedSkin = $derived(resolveSkinId(settings.skinId, settings.resolvedPlatform));
-  const isSleeping = $derived(drawerState.sleeping || docHidden);
+  const onboardingActive = $derived(!settings.onboardingDone);
+  const isSleeping = $derived(
+    (drawerState.sleeping && !stripPopping && !isPeeking) ||
+      docHidden ||
+      (!drawerState.collapsed && winBlurred)
+  );
   const groupMap = $derived(new Map(groups.map((g) => [g.id, g])));
+  const dropletPath = $derived(buildDropletPath(drawerState.dockSide, dropletY));
+  const dropletCenterX = $derived(drawerState.dockSide === 'right' ? 16.2 : 19.8);
+  const dropletClampedY = $derived(Math.max(PEEK_MIN_Y, Math.min(PEEK_MAX_Y, dropletY)));
 
   const filteredNotes = $derived(
     selectedGroupId === null
@@ -177,6 +286,7 @@
   const totalUnarchivedCount = $derived(notes.filter((n) => !n.isArchived).length);
   const totalDoneCount = $derived(notes.filter((n) => !n.isArchived && n.isDone).length);
   const totalActiveCount = $derived(totalUnarchivedCount - totalDoneCount);
+  const dropletBadgeText = $derived(totalActiveCount > 99 ? '99+' : String(totalActiveCount));
   const heroActiveCount = $derived(viewMode === 'archive' ? totalActiveCount : activeNotes.length);
   const heroDoneCount = $derived(viewMode === 'archive' ? totalDoneCount : doneNotes.length);
   const currentQuote = $derived(CREAMY_PUPPY_QUOTES[quoteIndex % CREAMY_PUPPY_QUOTES.length]);
@@ -195,7 +305,35 @@
     if (cascadeTimer) clearTimeout(cascadeTimer);
     cascadeTimer = setTimeout(() => {
       cascadeAnimating = false;
+      cascadeTimer = null;
     }, 300);
+  }
+
+  function triggerStripPop(): void {
+    if (prefersReducedMotion()) return;
+    stripPopping = true;
+    if (stripPopTimer) clearTimeout(stripPopTimer);
+    stripPopTimer = setTimeout(() => {
+      stripPopping = false;
+      stripPopTimer = null;
+    }, STRIP_POP_MS);
+  }
+
+  function checkAndEmitOverdue(): void {
+    const now = Date.now();
+    const overdueCount = notes.filter(
+      (n) => !n.isArchived && !n.isDone && n.remindAt !== null && n.remindAt < now
+    ).length;
+    if (overdueCount > 0) {
+      emitPet({ type: 'overdue', count: overdueCount });
+    }
+  }
+
+  function syncSpotlightRect(): void {
+    if (!quickComposeEl || !shellEl) return;
+    const shellRect = shellEl.getBoundingClientRect();
+    const composeRect = quickComposeEl.getBoundingClientRect();
+    onboardingSpotlightBottom = Math.round(composeRect.bottom - shellRect.top);
   }
 
   // Sync skin, dock-side, and zero-CPU sleep attributes onto <html>
@@ -207,21 +345,115 @@
       sleeping: isSleeping,
       runtime: runtimeKind
     });
-    if (isSleeping && spotlightRaf !== null) {
-      cancelAnimationFrame(spotlightRaf);
-      spotlightRaf = null;
+    if (isSleeping) {
+      if (spotlightRaf !== null) {
+        cancelAnimationFrame(spotlightRaf);
+        spotlightRaf = null;
+      }
+      if (dropletRaf !== null) {
+        cancelAnimationFrame(dropletRaf);
+        dropletRaf = null;
+      }
     }
   });
 
-  // Auto-focus quick input & trigger list cascade whenever drawer expands
+  // React to settings.onboardingDone changes (fresh install or Settings "重新查看使用引导")
+  $effect(() => {
+    const doneNow = settings.onboardingDone;
+    if (prevOnboardingDone && !doneNow) {
+      onboardingStep = 1;
+      onboardingAwaitingReopen = false;
+      onboardingStep3Done = false;
+      activePopover = 'none';
+      viewMode = 'list';
+      if (onboardingFinishTimer) {
+        clearTimeout(onboardingFinishTimer);
+        onboardingFinishTimer = null;
+      }
+      emitPet({ type: 'onboarding', step: 1 });
+    } else if (!prevOnboardingDone && doneNow) {
+      onboardingAwaitingReopen = false;
+      onboardingStep3Done = false;
+      if (onboardingFinishTimer) {
+        clearTimeout(onboardingFinishTimer);
+        onboardingFinishTimer = null;
+      }
+    }
+    prevOnboardingDone = doneNow;
+  });
+
+  // Keep Step 2 spotlight aligned and focused
+  $effect(() => {
+    if (
+      onboardingActive &&
+      onboardingStep === 2 &&
+      !drawerState.collapsed &&
+      viewMode === 'list' &&
+      quickComposeEl &&
+      shellEl
+    ) {
+      const _skinDep = resolvedSkin;
+      void _skinDep;
+      queueMicrotask(() => {
+        syncSpotlightRect();
+        quickInputEl?.focus();
+      });
+    }
+  });
+
+  // Handle expand/collapse transitions (droplet reveal, cascade, pet events, onboarding step 3)
   $effect(() => {
     const collapsedNow = drawerState.collapsed;
     if (wasCollapsed && !collapsedNow) {
+      if (!expandingFromFrontend) {
+        expandOriginY = 290;
+      }
+      expandingFromFrontend = false;
+      isPeeking = false;
+      stripPopping = false;
+      winBlurred = false;
+
       quoteIndex = (quoteIndex + 1) % CREAMY_PUPPY_QUOTES.length;
       heroDateText = formatHeroDate(new Date());
-      triggerExpandCascade();
-      if (viewMode === 'list' && activePopover === 'none') {
+
+      if (onboardingActive && onboardingStep === 3 && onboardingAwaitingReopen) {
+        onboardingAwaitingReopen = false;
+        onboardingStep3Done = true;
+        emitPet({ type: 'onboarding', step: 3 });
+        if (onboardingFinishTimer) clearTimeout(onboardingFinishTimer);
+        onboardingFinishTimer = setTimeout(() => {
+          onboardingFinishTimer = null;
+          void handleUpdateSettings({ onboardingDone: true });
+        }, 1500);
+      }
+
+      const animMs = prefersReducedMotion() ? REDUCED_MOTION_MS : EXPAND_ANIM_MS;
+      expandPhase = 'expanding';
+      if (expandAnimTimer) clearTimeout(expandAnimTimer);
+      expandAnimTimer = setTimeout(() => {
+        expandPhase = 'idle';
+        expandAnimTimer = null;
+        triggerExpandCascade();
+        emitPet({ type: 'drawer-opened' });
+        checkAndEmitOverdue();
+      }, animMs);
+
+      if (viewMode === 'list' && activePopover === 'none' && !onboardingActive) {
         queueMicrotask(() => quickInputEl?.focus());
+      }
+    } else if (!wasCollapsed && collapsedNow) {
+      if (expandAnimTimer) {
+        clearTimeout(expandAnimTimer);
+        expandAnimTimer = null;
+      }
+      if (leaveTimer) {
+        clearTimeout(leaveTimer);
+        leaveTimer = null;
+      }
+      expandPhase = 'idle';
+      isPeeking = false;
+      if (!collapsingFromFrontend) {
+        triggerStripPop();
       }
     }
     wasCollapsed = collapsedNow;
@@ -249,11 +481,22 @@
 
     const handleVisibility = (): void => {
       docHidden = document.hidden;
-      if (!document.hidden) {
+      if (!document.hidden && !drawerState.collapsed) {
         heroDateText = formatHeroDate(new Date());
       }
     };
+    const handleWindowBlur = (): void => {
+      winBlurred = true;
+      if (isPeeking) {
+        handleStripLeave();
+      }
+    };
+    const handleWindowFocus = (): void => {
+      winBlurred = false;
+    };
     document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('blur', handleWindowBlur);
+    window.addEventListener('focus', handleWindowFocus);
 
     void (async () => {
       try {
@@ -265,6 +508,9 @@
         drawerState = initialDrawer;
         wasCollapsed = initialDrawer.collapsed;
         settings = initialSettings;
+        if (!initialDrawer.collapsed) {
+          heroDateText = formatHeroDate(new Date());
+        }
 
         await refreshData();
         const archivedCount = await runAutoArchive().catch(() => 0);
@@ -272,7 +518,11 @@
           await refreshData();
         }
         if (active && !initialDrawer.collapsed) {
-          queueMicrotask(() => quickInputEl?.focus());
+          emitPet({ type: 'drawer-opened' });
+          checkAndEmitOverdue();
+          if (initialSettings.onboardingDone) {
+            queueMicrotask(() => quickInputEl?.focus());
+          }
         }
 
         const u1 = await onNotesChanged(() => {
@@ -299,6 +549,8 @@
     return () => {
       active = false;
       document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('blur', handleWindowBlur);
+      window.removeEventListener('focus', handleWindowFocus);
       unlisteners.forEach((fn) => fn());
       clearAllTimers();
     };
@@ -311,14 +563,24 @@
     if (celebrateTimer) clearTimeout(celebrateTimer);
     if (cascadeTimer) clearTimeout(cascadeTimer);
     if (completingTimer) clearTimeout(completingTimer);
+    if (expandAnimTimer) clearTimeout(expandAnimTimer);
+    if (collapseAnimTimer) clearTimeout(collapseAnimTimer);
+    if (stripPopTimer) clearTimeout(stripPopTimer);
+    if (onboardingFinishTimer) clearTimeout(onboardingFinishTimer);
     if (spotlightRaf !== null) cancelAnimationFrame(spotlightRaf);
+    if (dropletRaf !== null) cancelAnimationFrame(dropletRaf);
     hoverTimer = null;
     leaveTimer = null;
     toastTimer = null;
     celebrateTimer = null;
     cascadeTimer = null;
     completingTimer = null;
+    expandAnimTimer = null;
+    collapseAnimTimer = null;
+    stripPopTimer = null;
+    onboardingFinishTimer = null;
     spotlightRaf = null;
+    dropletRaf = null;
   }
 
   function showToast(
@@ -351,15 +613,71 @@
     }, 950);
   }
 
-  // Edge strip hover -> expand
-  function handleStripEnter(): void {
+  // Edge strip hover -> water-drop peek -> expand
+  async function expandFromDroplet(): Promise<void> {
+    if (hoverTimer) {
+      clearTimeout(hoverTimer);
+      hoverTimer = null;
+    }
+    if (dropletRaf !== null) {
+      cancelAnimationFrame(dropletRaf);
+      dropletRaf = null;
+    }
+    if (stripPopTimer) {
+      clearTimeout(stripPopTimer);
+      stripPopTimer = null;
+    }
+    const clampedY = Math.max(PEEK_MIN_Y, Math.min(PEEK_MAX_Y, dropletY));
+    // 580px expanded drawer centered with 180px peek box -> 200px vertical offset
+    expandOriginY = Math.round(200 + clampedY);
+    expandingFromFrontend = true;
+    isPeeking = false;
+    stripPopping = false;
+    winBlurred = false;
+
+    const state = await drawerExpand();
+    drawerState = state;
+  }
+
+  function handleStripEnter(event: MouseEvent): void {
     if (hoverTimer) clearTimeout(hoverTimer);
+    if (stripPopTimer) {
+      clearTimeout(stripPopTimer);
+      stripPopTimer = null;
+    }
+    stripPopping = false;
+
+    if (prefersReducedMotion()) {
+      dropletY = PEEK_CENTER_Y;
+    } else if (peekZoneEl) {
+      const rect = peekZoneEl.getBoundingClientRect();
+      // If entering the 136px resting strip, offset by +22px for 180px peek window height
+      const offset = isPeeking ? 0 : 22;
+      dropletY = Math.max(PEEK_MIN_Y, Math.min(PEEK_MAX_Y, event.clientY - rect.top + offset));
+    } else {
+      dropletY = PEEK_CENTER_Y;
+    }
+
+    isPeeking = true;
+    void drawerSetPeek(true);
+
     const delay = Math.max(0, settings.hoverExpandDelayMs);
     hoverTimer = setTimeout(() => {
-      void drawerExpand().then((state) => {
-        drawerState = state;
-      });
+      hoverTimer = null;
+      void expandFromDroplet();
     }, delay);
+  }
+
+  function handleStripMove(event: MouseEvent): void {
+    if (!isPeeking || prefersReducedMotion() || !peekZoneEl) return;
+    const rect = peekZoneEl.getBoundingClientRect();
+    pendingDropletY = Math.max(PEEK_MIN_Y, Math.min(PEEK_MAX_Y, event.clientY - rect.top));
+    if (dropletRaf !== null) return;
+    dropletRaf = requestAnimationFrame(() => {
+      dropletRaf = null;
+      if (!isPeeking) return;
+      dropletY = pendingDropletY;
+    });
   }
 
   function handleStripLeave(): void {
@@ -367,13 +685,18 @@
       clearTimeout(hoverTimer);
       hoverTimer = null;
     }
+    if (dropletRaf !== null) {
+      cancelAnimationFrame(dropletRaf);
+      dropletRaf = null;
+    }
+    if (isPeeking) {
+      isPeeking = false;
+      void drawerSetPeek(false);
+    }
   }
 
   function handleStripClick(): void {
-    handleStripLeave();
-    void drawerExpand().then((state) => {
-      drawerState = state;
-    });
+    void expandFromDroplet();
   }
 
   // Expanded drawer hover/leave -> auto-collapse when unpinned & idle
@@ -386,20 +709,21 @@
 
   function handleDrawerLeave(): void {
     if (
+      onboardingActive ||
       drawerState.pinned ||
       activePopover !== 'none' ||
       expandedNoteId !== null ||
       isComposingInput ||
-      quickInput.trim().length > 0
+      quickInput.trim().length > 0 ||
+      expandPhase === 'collapsing'
     ) {
       return;
     }
     if (leaveTimer) clearTimeout(leaveTimer);
     const delay = Math.max(100, settings.leaveCollapseDelayMs);
     leaveTimer = setTimeout(() => {
-      void drawerCollapse().then((state) => {
-        drawerState = state;
-      });
+      leaveTimer = null;
+      void collapseWithAnimation();
     }, delay);
   }
 
@@ -435,17 +759,74 @@
     drawerState = await drawerSetPinned(!drawerState.pinned);
   }
 
-  async function collapseNow(): Promise<void> {
+  async function collapseWithAnimation(): Promise<void> {
+    if (drawerState.collapsed || expandPhase === 'collapsing') return;
     if (leaveTimer) {
       clearTimeout(leaveTimer);
       leaveTimer = null;
     }
+    if (expandAnimTimer) {
+      clearTimeout(expandAnimTimer);
+      expandAnimTimer = null;
+    }
     activePopover = 'none';
-    drawerState = await drawerCollapse();
+    collapsingFromFrontend = true;
+    expandPhase = 'collapsing';
+
+    const animMs = prefersReducedMotion() ? REDUCED_MOTION_MS : COLLAPSE_ANIM_MS;
+    if (collapseAnimTimer) clearTimeout(collapseAnimTimer);
+    collapseAnimTimer = setTimeout(() => {
+      collapseAnimTimer = null;
+      void drawerCollapse().then((state) => {
+        expandPhase = 'idle';
+        drawerState = state;
+        triggerStripPop();
+        collapsingFromFrontend = false;
+      });
+    }, animMs);
+  }
+
+  async function collapseNow(): Promise<void> {
+    await collapseWithAnimation();
   }
 
   async function handleUpdateSettings(patch: Partial<AppSettingsDto>): Promise<void> {
     settings = await updateSettings(patch);
+  }
+
+  function handleOnboardingNext(): void {
+    if (onboardingStep === 1) {
+      onboardingStep = 2;
+    } else if (onboardingStep === 2) {
+      onboardingStep = 3;
+    }
+  }
+
+  function handleOnboardingPracticeCollapse(): void {
+    onboardingAwaitingReopen = true;
+    void collapseWithAnimation();
+  }
+
+  function handleOnboardingSkip(): void {
+    if (onboardingFinishTimer) {
+      clearTimeout(onboardingFinishTimer);
+      onboardingFinishTimer = null;
+    }
+    onboardingAwaitingReopen = false;
+    onboardingStep3Done = false;
+    void handleUpdateSettings({ onboardingDone: true });
+  }
+
+  function handleTodoRowHover(rowEl: HTMLElement): void {
+    if (isSleeping || onboardingActive || !shellEl) return;
+    const shellRect = shellEl.getBoundingClientRect();
+    const rowRect = rowEl.getBoundingClientRect();
+    emitPet({
+      type: 'row-hover',
+      top: Math.round(rowRect.top - shellRect.top),
+      left: Math.round(rowRect.left - shellRect.left),
+      height: Math.round(rowRect.height)
+    });
   }
 
   // Quick note creation
@@ -461,6 +842,11 @@
       playSkinSound(resolvedSkin, 'create');
     }
     await refreshData();
+    emitPet({ type: 'note-added' });
+    if (onboardingActive && onboardingStep === 2) {
+      emitPet({ type: 'onboarding', step: 2 });
+      onboardingStep = 3;
+    }
   }
 
   function handleQuickKeydown(event: KeyboardEvent): void {
@@ -514,6 +900,11 @@
       playSkinSound(resolvedSkin, 'create');
     }
     await refreshData();
+    emitPet({ type: 'note-added' });
+    if (onboardingActive && onboardingStep === 2) {
+      emitPet({ type: 'onboarding', step: 2 });
+      onboardingStep = 3;
+    }
     showToast('已拖入创建新备忘');
   }
 
@@ -543,6 +934,13 @@
       playSkinSound(resolvedSkin, 'uncheck');
     }
     await refreshData();
+    if (updated.isDone) {
+      const remaining = notes.filter((n) => !n.isArchived && !n.isDone).length;
+      emitPet({ type: 'note-completed', remaining });
+      if (remaining === 0) {
+        emitPet({ type: 'all-done' });
+      }
+    }
   }
 
   async function handleUpdateNote(input: UpdateNoteInput): Promise<void> {
@@ -588,6 +986,7 @@
     if (expandedNoteId === note.id) expandedNoteId = null;
     await deleteNote(note.id);
     await refreshData();
+    emitPet({ type: 'note-deleted' });
     showToast(`已删除「${note.title.slice(0, 14)}」`, {
       undoLabel: '撤回',
       onUndo: async () => {
@@ -649,20 +1048,61 @@
   class:is-collapsed={drawerState.collapsed}
 >
   {#if drawerState.collapsed}
-    <!-- Sleek 6px vertical edge trigger handle strip -->
+    <!-- Collapsed 6px edge strip / 36x180 transparent water-drop peek trigger -->
     <button
+      bind:this={peekZoneEl}
       type="button"
       class="edge-handle-strip"
       class:is-left={drawerState.dockSide === 'left'}
       class:is-right={drawerState.dockSide === 'right'}
+      class:is-peeking={isPeeking}
+      class:is-popping={stripPopping}
       aria-label="展开 ZMemo 抽屉"
       onmouseenter={handleStripEnter}
+      onmousemove={handleStripMove}
       onmouseleave={handleStripLeave}
       onclick={handleStripClick}
     >
-      <span class="edge-glow-bar" aria-hidden="true"></span>
-      {#if totalActiveCount > 0}
-        <span class="edge-unread-dot" aria-hidden="true"></span>
+      {#if isPeeking}
+        <svg
+          class="droplet-svg"
+          viewBox="0 0 36 180"
+          width="36"
+          height="180"
+          xmlns="http://www.w3.org/2000/svg"
+          aria-hidden="true"
+        >
+          <path class="droplet-body" d={dropletPath} />
+          <circle
+            class="droplet-sheen"
+            cx={drawerState.dockSide === 'right' ? dropletCenterX - 3.6 : dropletCenterX + 3.6}
+            cy={dropletClampedY - 4.2}
+            r="2.4"
+          />
+          {#if totalActiveCount > 0}
+            <text
+              class="droplet-count"
+              x={dropletCenterX}
+              y={dropletClampedY + 0.5}
+              text-anchor="middle"
+              dominant-baseline="central"
+            >
+              {dropletBadgeText}
+            </text>
+          {:else}
+            <circle
+              class="droplet-idle-dot"
+              cx={dropletCenterX}
+              cy={dropletClampedY}
+              r="3"
+            />
+          {/if}
+        </svg>
+      {:else}
+        <span class="edge-glow-bar" aria-hidden="true"></span>
+        {#if totalActiveCount > 0}
+          <span class="edge-unread-dot" aria-hidden="true"></span>
+        {/if}
       {/if}
     </button>
   {:else}
@@ -671,6 +1111,11 @@
       bind:this={shellEl}
       class="drawer-shell skin-surface"
       class:is-dropping={isDroppingText}
+      class:is-expanding={expandPhase === 'expanding'}
+      class:is-collapsing={expandPhase === 'collapsing'}
+      class:is-dock-left={drawerState.dockSide === 'left'}
+      class:is-dock-right={drawerState.dockSide === 'right'}
+      style={`--droplet-origin-y:${expandOriginY}px`}
       onmouseenter={handleDrawerEnter}
       onmouseleave={handleDrawerLeave}
       onmousemove={handleShellMouseMove}
@@ -890,7 +1335,11 @@
         {/if}
 
         <!-- Quiet Zero-Friction Quick Input -->
-        <div class="quick-compose">
+        <div
+          bind:this={quickComposeEl}
+          class="quick-compose"
+          class:is-onboarding-spotlight={onboardingActive && onboardingStep === 2 && viewMode === 'list'}
+        >
           {#if resolvedSkin === 'cyber-neon'}
             <span class="compose-prefix" aria-hidden="true">&gt;_</span>
           {:else}
@@ -939,6 +1388,13 @@
         <main class="todo-list zm-scroll">
           {#if activeNotes.length === 0 && doneNotes.length === 0}
             <div class="empty-state">
+              <PetCompanion
+                petId={settings.petId}
+                skinId={resolvedSkin}
+                context="empty"
+                interactive={settings.petInteractive}
+                sleeping={isSleeping}
+              />
               <div class="empty-title">此刻轻装上阵</div>
               <div class="empty-sub">在上方输入后回车，或直接把文字 / 链接拖进抽屉</div>
             </div>
@@ -973,6 +1429,8 @@
                   onpinmenubar={(n) => void handlePinMenubar(n)}
                   onpintop={(n) => void handlePinTop(n)}
                   ondelete={(n) => void handleDeleteNote(n)}
+                  onrowhover={handleTodoRowHover}
+                  suppressTearoffTip={onboardingActive}
                 />
               </div>
             {/each}
@@ -1037,6 +1495,8 @@
                           onpintop={(n) => void handlePinTop(n)}
                           onarchive={(n) => void handleArchiveNote(n)}
                           ondelete={(n) => void handleDeleteNote(n)}
+                          onrowhover={handleTodoRowHover}
+                          suppressTearoffTip={onboardingActive}
                         />
                       </div>
                     {/each}
@@ -1063,9 +1523,7 @@
               type="button"
               class="preview-collapse-btn"
               onclick={() => {
-                void drawerSetPinned(false).then(() => drawerCollapse()).then((st) => {
-                  drawerState = st;
-                });
+                void drawerSetPinned(false).then(() => collapseWithAnimation());
               }}
             >
               模拟收起
@@ -1189,6 +1647,22 @@
         </div>
       {/if}
 
+      <!-- First-Run Onboarding Guide -->
+      {#if onboardingActive}
+        <Onboarding
+          step={onboardingStep}
+          step3Completed={onboardingStep3Done}
+          spotlightBottom={onboardingSpotlightBottom}
+          dockSide={drawerState.dockSide}
+          {settings}
+          skinId={resolvedSkin}
+          onupdatesettings={handleUpdateSettings}
+          onnext={handleOnboardingNext}
+          onpracticecollapse={handleOnboardingPracticeCollapse}
+          onskip={handleOnboardingSkip}
+        />
+      {/if}
+
       <!-- 2-Second Undo Toast -->
       {#if toast}
         <div
@@ -1213,6 +1687,15 @@
           {/if}
         </div>
       {/if}
+
+      <!-- Desktop Pet Companion (must remain last child inside .drawer-shell) -->
+      <PetCompanion
+        petId={settings.petId}
+        skinId={resolvedSkin}
+        context="drawer"
+        interactive={settings.petInteractive}
+        sleeping={isSleeping}
+      />
     </div>
   {/if}
 </div>
@@ -1246,6 +1729,11 @@
     height: 136px;
   }
 
+  :global(html[data-runtime="browser"]) .edge-handle-strip.is-peeking {
+    width: 36px;
+    height: 180px;
+  }
+
   /* Collapsed 6px vertical edge handle strip */
   .edge-handle-strip {
     position: relative;
@@ -1261,16 +1749,62 @@
     align-items: center;
     justify-content: center;
     outline: none;
-    transition: width 150ms cubic-bezier(0.22, 1, 0.36, 1),
-      box-shadow 150ms cubic-bezier(0.22, 1, 0.36, 1);
+    overflow: visible;
   }
 
   .edge-handle-strip.is-right {
     border-radius: 6px 0 0 6px;
+    transform-origin: right center;
   }
 
   .edge-handle-strip.is-left {
     border-radius: 0 6px 6px 0;
+    transform-origin: left center;
+  }
+
+  .edge-handle-strip.is-peeking {
+    width: 36px;
+    height: 100%;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+
+  .edge-handle-strip.is-popping {
+    animation: zm-strip-pop 120ms cubic-bezier(0.22, 1, 0.36, 1) 1 both;
+  }
+
+  .droplet-svg {
+    display: block;
+    width: 36px;
+    height: 180px;
+    overflow: visible;
+    pointer-events: none;
+  }
+
+  .droplet-body {
+    fill: var(--edge-strip-bg);
+    stroke: var(--accent);
+    stroke-opacity: 0.45;
+    stroke-width: 1;
+    filter: drop-shadow(0 2px 6px var(--edge-strip-glow));
+  }
+
+  .droplet-sheen {
+    fill: rgba(255, 255, 255, 0.55);
+  }
+
+  .droplet-count {
+    fill: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: 10.5px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .droplet-idle-dot {
+    fill: var(--accent);
+    opacity: 0.9;
   }
 
   .edge-glow-bar {
@@ -1298,6 +1832,106 @@
     display: flex;
     flex-direction: column;
     position: relative;
+  }
+
+  .drawer-shell.is-expanding.is-dock-right {
+    animation: zm-droplet-expand-right 260ms cubic-bezier(0.25, 0.85, 0.35, 1) 1 both;
+  }
+
+  .drawer-shell.is-expanding.is-dock-left {
+    animation: zm-droplet-expand-left 260ms cubic-bezier(0.25, 0.85, 0.35, 1) 1 both;
+  }
+
+  .drawer-shell.is-collapsing.is-dock-right {
+    animation: zm-droplet-collapse-right 180ms cubic-bezier(0.4, 0, 1, 1) 1 forwards;
+    pointer-events: none;
+  }
+
+  .drawer-shell.is-collapsing.is-dock-left {
+    animation: zm-droplet-collapse-left 180ms cubic-bezier(0.4, 0, 1, 1) 1 forwards;
+    pointer-events: none;
+  }
+
+  @keyframes zm-droplet-expand-right {
+    from {
+      -webkit-clip-path: circle(14px at 100% var(--droplet-origin-y, 50%));
+      clip-path: circle(14px at 100% var(--droplet-origin-y, 50%));
+      opacity: 0.72;
+    }
+    to {
+      -webkit-clip-path: circle(720px at 100% var(--droplet-origin-y, 50%));
+      clip-path: circle(720px at 100% var(--droplet-origin-y, 50%));
+      opacity: 1;
+    }
+  }
+
+  @keyframes zm-droplet-expand-left {
+    from {
+      -webkit-clip-path: circle(14px at 0% var(--droplet-origin-y, 50%));
+      clip-path: circle(14px at 0% var(--droplet-origin-y, 50%));
+      opacity: 0.72;
+    }
+    to {
+      -webkit-clip-path: circle(720px at 0% var(--droplet-origin-y, 50%));
+      clip-path: circle(720px at 0% var(--droplet-origin-y, 50%));
+      opacity: 1;
+    }
+  }
+
+  @keyframes zm-droplet-collapse-right {
+    from {
+      -webkit-clip-path: circle(720px at 100% 50%);
+      clip-path: circle(720px at 100% 50%);
+      opacity: 1;
+    }
+    to {
+      -webkit-clip-path: circle(8px at 100% 50%);
+      clip-path: circle(8px at 100% 50%);
+      opacity: 0.45;
+    }
+  }
+
+  @keyframes zm-droplet-collapse-left {
+    from {
+      -webkit-clip-path: circle(720px at 0% 50%);
+      clip-path: circle(720px at 0% 50%);
+      opacity: 1;
+    }
+    to {
+      -webkit-clip-path: circle(8px at 0% 50%);
+      clip-path: circle(8px at 0% 50%);
+      opacity: 0.45;
+    }
+  }
+
+  @keyframes zm-strip-pop {
+    0% {
+      transform: scale(1);
+    }
+    45% {
+      transform: scale(1.15);
+    }
+    100% {
+      transform: scale(1);
+    }
+  }
+
+  @keyframes zm-reduced-fade-in {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  @keyframes zm-reduced-fade-out {
+    from {
+      opacity: 1;
+    }
+    to {
+      opacity: 0;
+    }
   }
 
   .drawer-shell.is-dropping {
@@ -1700,6 +2334,14 @@
     box-shadow: var(--focus-ring, 0 0 0 3px var(--accent-soft));
   }
 
+  .quick-compose.is-onboarding-spotlight {
+    z-index: 32;
+    background: var(--bg-popover);
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--accent), 0 0 0 6px var(--accent-soft),
+      0 10px 26px rgba(0, 0, 0, 0.22);
+  }
+
   .compose-plus {
     color: var(--text-muted);
     opacity: 0.72;
@@ -2001,8 +2643,19 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .todo-card.is-cascading {
+    .todo-card.is-cascading,
+    .edge-handle-strip.is-popping {
       animation: none;
+    }
+
+    .drawer-shell.is-expanding.is-dock-right,
+    .drawer-shell.is-expanding.is-dock-left {
+      animation: zm-reduced-fade-in 120ms ease-out 1 both;
+    }
+
+    .drawer-shell.is-collapsing.is-dock-right,
+    .drawer-shell.is-collapsing.is-dock-left {
+      animation: zm-reduced-fade-out 120ms ease-in 1 forwards;
     }
 
     .edge-handle-strip,

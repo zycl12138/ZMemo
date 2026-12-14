@@ -8,12 +8,13 @@ use serde_json::json;
 use ulid::Ulid;
 
 use crate::db::models::{
-    current_platform, is_valid_skin_id, now_ms, AppSettingsDto, CreateGroupInput, CreateNoteInput,
-    GroupDto, ListNotesQuery, NoteDto, StickyWindowDto, TrayBadgeInfo, UpdateNoteInput,
-    UpdateSettingsInput,
+    current_platform, is_valid_pet_id, is_valid_skin_id, now_ms, AppSettingsDto, CreateGroupInput,
+    CreateNoteInput, GroupDto, ListNotesQuery, NoteDto, StickyWindowDto, TrayBadgeInfo,
+    UpdateNoteInput, UpdateSettingsInput,
 };
 use crate::db::schema::{
-    init_schema, META_APP_SETTINGS_JSON, META_DEVICE_ID, META_LAST_SYNC_CURSOR, META_SYNC_PROVIDER,
+    init_schema, META_APP_SETTINGS_JSON, META_DEVICE_ID, META_LAST_SYNC_CURSOR,
+    META_ONBOARDING_PENDING, META_SYNC_PROVIDER,
 };
 
 pub struct NoteRepository {
@@ -73,6 +74,13 @@ impl NoteRepository {
             params![key, value],
         )
         .map_err(|e| format!("failed to write sync_meta '{key}': {e}"))?;
+        Ok(())
+    }
+
+    pub fn delete_meta(&self, key: &str) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        conn.execute("DELETE FROM sync_meta WHERE key = ?1", params![key])
+            .map_err(|e| format!("failed to delete sync_meta '{key}': {e}"))?;
         Ok(())
     }
 
@@ -844,8 +852,19 @@ impl NoteRepository {
             Some(json_str) => {
                 serde_json::from_str::<AppSettingsDto>(&json_str).unwrap_or_default()
             }
-            None => AppSettingsDto::default(),
+            None => {
+                let mut defaults = AppSettingsDto::default();
+                let pending = self.get_meta(META_ONBOARDING_PENDING)?.is_some();
+                defaults.onboarding_done = !pending;
+                defaults
+            }
         };
+        let normalized_pet = settings.pet_id.trim();
+        if is_valid_pet_id(normalized_pet) {
+            settings.pet_id = normalized_pet.to_string();
+        } else {
+            settings.pet_id = "auto".to_string();
+        }
         settings.resolved_platform = current_platform().to_string();
         Ok(settings)
     }
@@ -896,12 +915,29 @@ impl NoteRepository {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
         }
+        if let Some(v) = input.onboarding_done {
+            settings.onboarding_done = v;
+        }
+        if let Some(pet_id) = input.pet_id {
+            let trimmed = pet_id.trim();
+            if !is_valid_pet_id(trimmed) {
+                return Err(format!("invalid petId: {trimmed}"));
+            }
+            settings.pet_id = trimmed.to_string();
+        }
+        if let Some(v) = input.pet_interactive {
+            settings.pet_interactive = v;
+        }
 
         settings.resolved_platform = current_platform().to_string();
 
         let serialized = serde_json::to_string(&settings)
             .map_err(|e| format!("failed to serialize settings: {e}"))?;
         self.set_meta(META_APP_SETTINGS_JSON, &serialized)?;
+
+        if input.onboarding_done == Some(true) {
+            self.delete_meta(META_ONBOARDING_PENDING)?;
+        }
 
         Ok(settings)
     }

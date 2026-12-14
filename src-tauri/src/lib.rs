@@ -82,6 +82,7 @@ pub fn run() {
             commands::drawer::get_drawer_state,
             commands::drawer::drawer_expand,
             commands::drawer::drawer_collapse,
+            commands::drawer::drawer_set_peek,
             commands::drawer::drawer_set_pinned,
             commands::drawer::drawer_set_dock_side,
             commands::drawer::drawer_drag_start,

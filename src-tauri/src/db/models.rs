@@ -36,8 +36,14 @@ pub fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
+pub const VALID_PET_IDS: &[&str] = &["auto", "none", "puppy", "cat", "pixel"];
+
 pub fn is_valid_skin_id(skin_id: &str) -> bool {
     VALID_SKIN_IDS.contains(&skin_id)
+}
+
+pub fn is_valid_pet_id(pet_id: &str) -> bool {
+    VALID_PET_IDS.contains(&pet_id)
 }
 
 fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -123,6 +129,12 @@ pub struct AppSettingsDto {
     pub custom_sticker_data_url: Option<String>,
     #[serde(default)]
     pub custom_sticker_label: Option<String>,
+    #[serde(default = "default_true")]
+    pub onboarding_done: bool,
+    #[serde(default = "default_pet_id")]
+    pub pet_id: String,
+    #[serde(default = "default_true")]
+    pub pet_interactive: bool,
 }
 
 fn default_skin_id() -> String {
@@ -157,6 +169,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_pet_id() -> String {
+    "auto".to_string()
+}
+
 impl Default for AppSettingsDto {
     fn default() -> Self {
         Self {
@@ -172,6 +188,9 @@ impl Default for AppSettingsDto {
             show_in_dock_or_taskbar: true,
             custom_sticker_data_url: None,
             custom_sticker_label: None,
+            onboarding_done: true,
+            pet_id: default_pet_id(),
+            pet_interactive: true,
         }
     }
 }
@@ -282,6 +301,12 @@ pub struct UpdateSettingsInput {
     pub custom_sticker_data_url: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub custom_sticker_label: Option<Option<String>>,
+    #[serde(default)]
+    pub onboarding_done: Option<bool>,
+    #[serde(default)]
+    pub pet_id: Option<String>,
+    #[serde(default)]
+    pub pet_interactive: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
