@@ -24,7 +24,7 @@ export const SKIN_MANIFESTS: readonly SkinManifest[] = [
   {
     id: 'macos-native',
     name: '苹果原生毛玻璃',
-    subtitle: '通透毛玻璃与系统深浅自适应',
+    subtitle: '通透毛玻璃，深浅自适应',
     category: 'native',
     isDark: 'auto',
     swatches: ['#F5F6FA', '#0A84FF', '#1E2028'],
@@ -34,7 +34,7 @@ export const SKIN_MANIFESTS: readonly SkinManifest[] = [
   {
     id: 'windows-native',
     name: '微软原生流光',
-    subtitle: 'Fluent 云母光泽与利落圆角',
+    subtitle: 'Fluent 云母与利落圆角',
     category: 'native',
     isDark: 'auto',
     swatches: ['#F3F5F9', '#0067C0', '#20222A'],
@@ -44,7 +44,7 @@ export const SKIN_MANIFESTS: readonly SkinManifest[] = [
   {
     id: 'creamy-puppy',
     name: '奶油线条小狗',
-    subtitle: '炭笔手绘小狗 · 爪印勾选治愈风',
+    subtitle: '手绘小狗与爪印治愈风',
     category: 'cute',
     isDark: false,
     swatches: ['#FDF8EE', '#EE8A9B', '#43362B'],
@@ -56,7 +56,7 @@ export const SKIN_MANIFESTS: readonly SkinManifest[] = [
   {
     id: 'strawberry-journal',
     name: '草莓奶昔手账',
-    subtitle: '和纸胶带 · 草莓波浪荧光划除',
+    subtitle: '和纸胶带，粉嫩波浪划除',
     category: 'cute',
     isDark: false,
     swatches: ['#FFF5F8', '#F06A8E', '#C8A8E9'],
@@ -67,7 +67,7 @@ export const SKIN_MANIFESTS: readonly SkinManifest[] = [
   {
     id: 'pixel-pet',
     name: '元气像素宠物机',
-    subtitle: '掌机边框 · 打勾喂满宠物爱心槽',
+    subtitle: '像素掌机，打勾喂满爱心',
     category: 'cute',
     isDark: false,
     swatches: ['#EAFBF3', '#FF5D8F', '#4A5D57'],
@@ -79,7 +79,7 @@ export const SKIN_MANIFESTS: readonly SkinManifest[] = [
   {
     id: 'cloud-cat',
     name: '云朵奶猫绘本',
-    subtitle: '棉花糖柔蓝 · 角落打盹圆脸猫',
+    subtitle: '柔蓝云朵，角落打盹小猫',
     category: 'cute',
     isDark: false,
     swatches: ['#EEF6FF', '#6DA7E8', '#FFB8C9'],
@@ -90,7 +90,7 @@ export const SKIN_MANIFESTS: readonly SkinManifest[] = [
   {
     id: 'aurora-glass',
     name: '液态极光玻璃',
-    subtitle: '缓流极光色块 · 柔和鼠标探照灯',
+    subtitle: '流光极光，冰透玻璃胶囊',
     category: 'vibe',
     isDark: true,
     swatches: ['#10182E', '#2DD4BF', '#A78BFA'],
@@ -101,7 +101,7 @@ export const SKIN_MANIFESTS: readonly SkinManifest[] = [
   {
     id: 'craft-paper',
     name: '牛皮纸极简便签',
-    subtitle: '暖色纤维质感 · 折角阴影与钢笔划除',
+    subtitle: '暖棕信纸格与钢笔划除',
     category: 'vibe',
     isDark: false,
     swatches: ['#E9D8BE', '#8C4A27', '#3D2E1E'],
@@ -112,7 +112,7 @@ export const SKIN_MANIFESTS: readonly SkinManifest[] = [
   {
     id: 'cyber-neon',
     name: '赛博暗夜终端',
-    subtitle: '深黑霓虹描边 · 激光划除与等宽字体',
+    subtitle: '暗夜终端，青粉激光划除',
     category: 'vibe',
     isDark: true,
     swatches: ['#090D16', '#1FF0FF', '#FF2A9D'],
