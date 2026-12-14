@@ -53,6 +53,11 @@ html[data-sleeping="true"] *::after {
   transition-duration: 0ms !important;
 }
 
+/* Completed items synced while window is unfocused must still render full strikethrough */
+html[data-sleeping="true"] .todo-title-text.is-done {
+  animation: none !important;
+}
+
 /* ==========================================================================
    Default Design Tokens (Fallback / macOS Native Light)
    ========================================================================== */
