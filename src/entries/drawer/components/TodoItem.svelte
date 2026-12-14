@@ -120,218 +120,203 @@
   }
 </script>
 
-<div class="todo-card" class:is-done={note.isDone} class:is-expanded={expanded}>
-  <div class="todo-row">
-    <TodoCheckbox
-      checked={note.isDone}
-      {skinId}
-      ariaLabel={note.isDone ? '标记为未完成' : '标记为已完成'}
-      ontoggle={() => ontoggle(note)}
-    />
+<div class="todo-row">
+  <TodoCheckbox
+    checked={note.isDone}
+    {skinId}
+    ariaLabel={note.isDone ? '标记为未完成' : '标记为已完成'}
+    ontoggle={() => ontoggle(note)}
+  />
+
+  <button
+    type="button"
+    class="todo-body-btn"
+    onclick={toggleExpand}
+    title="点击展开备注与提醒"
+  >
+    <div class="todo-headline">
+      {#if skinId === 'cyber-neon'}
+        <span class="cyber-prompt" aria-hidden="true">&gt;</span>
+      {/if}
+      <span class="todo-title-text" class:is-done={note.isDone}>{note.title}</span>
+    </div>
+
+    {#if !expanded && (group || note.content.trim() || note.remindAt || note.isPinned || note.isMenubarPinned)}
+      <div class="todo-meta">
+        {#if group}
+          <span class="meta-dot-tag">
+            <span class="dot" style={`background:${group.color}`}></span>
+            {group.name}
+          </span>
+        {/if}
+        {#if note.isPinned}
+          <span class="meta-icon" title="已置顶" aria-label="已置顶">
+            <svg viewBox="0 0 16 16" width="11" height="11" fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" aria-hidden="true">
+              <path d={ICONS.star} />
+            </svg>
+          </span>
+        {/if}
+        {#if note.isMenubarPinned}
+          <span class="meta-icon is-accent" title="已钉在菜单栏" aria-label="已钉在菜单栏">
+            <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d={ICONS.menubar} />
+            </svg>
+          </span>
+        {/if}
+        {#if note.remindAt}
+          <span class="meta-remind" class:is-overdue={isOverdue}>
+            {formatShortDateTime(note.remindAt)}
+          </span>
+        {/if}
+        {#if note.content.trim()}
+          <span class="meta-snippet">{note.content.trim()}</span>
+        {/if}
+      </div>
+    {/if}
+  </button>
+
+  <div class="todo-actions">
+    <button
+      type="button"
+      class="action-btn"
+      title="撕出为桌面便签"
+      onclick={(e) => {
+        e.stopPropagation();
+        ontearoff(note);
+      }}
+    >
+      <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+        <path d={ICONS.tearOff} />
+      </svg>
+    </button>
 
     <button
       type="button"
-      class="todo-body-btn"
-      onclick={toggleExpand}
-      title="点击展开备注与提醒"
+      class="action-btn"
+      class:is-active={note.isMenubarPinned}
+      title={note.isMenubarPinned ? '取消钉在菜单栏' : '钉在菜单栏'}
+      onclick={(e) => {
+        e.stopPropagation();
+        onpinmenubar(note);
+      }}
     >
-      <div class="todo-headline">
-        {#if skinId === 'cyber-neon'}
-          <span class="cyber-prompt" aria-hidden="true">&gt;</span>
-        {/if}
-        <span class="todo-title-text" class:is-done={note.isDone}>{note.title}</span>
-      </div>
-
-      {#if !expanded && (group || note.content.trim() || note.remindAt || note.isPinned || note.isMenubarPinned)}
-        <div class="todo-meta">
-          {#if group}
-            <span class="meta-dot-tag">
-              <span class="dot" style={`background:${group.color}`}></span>
-              {group.name}
-            </span>
-          {/if}
-          {#if note.isPinned}
-            <span class="meta-pill">置顶</span>
-          {/if}
-          {#if note.isMenubarPinned}
-            <span class="meta-pill is-accent">菜单栏</span>
-          {/if}
-          {#if note.remindAt}
-            <span class="meta-pill" class:is-overdue={isOverdue}>
-              {formatShortDateTime(note.remindAt)}
-            </span>
-          {/if}
-          {#if note.content.trim()}
-            <span class="meta-snippet">{note.content.trim()}</span>
-          {/if}
-        </div>
-      {/if}
+      <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+        <path d={ICONS.menubar} />
+      </svg>
     </button>
 
-    <div class="todo-actions">
+    <button
+      type="button"
+      class="action-btn"
+      class:is-active={note.isPinned}
+      title={note.isPinned ? '取消置顶' : '列表置顶'}
+      onclick={(e) => {
+        e.stopPropagation();
+        onpintop(note);
+      }}
+    >
+      <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+        <path d={ICONS.star} />
+      </svg>
+    </button>
+
+    {#if note.isDone && onarchive}
       <button
         type="button"
         class="action-btn"
-        title="撕出为桌面便签"
+        title="移入归档"
         onclick={(e) => {
           e.stopPropagation();
-          ontearoff(note);
+          onarchive(note);
         }}
       >
         <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-          <path d={ICONS.tearOff} />
+          <path d={ICONS.archive} />
         </svg>
       </button>
+    {/if}
 
-      <button
-        type="button"
-        class="action-btn"
-        class:is-active={note.isMenubarPinned}
-        title={note.isMenubarPinned ? '取消钉在菜单栏' : '钉在菜单栏'}
-        onclick={(e) => {
-          e.stopPropagation();
-          onpinmenubar(note);
-        }}
-      >
-        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-          <path d={ICONS.menubar} />
-        </svg>
-      </button>
-
-      <button
-        type="button"
-        class="action-btn"
-        class:is-active={note.isPinned}
-        title={note.isPinned ? '取消置顶' : '列表置顶'}
-        onclick={(e) => {
-          e.stopPropagation();
-          onpintop(note);
-        }}
-      >
-        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-          <path d={ICONS.star} />
-        </svg>
-      </button>
-
-      {#if note.isDone && onarchive}
-        <button
-          type="button"
-          class="action-btn"
-          title="移入归档"
-          onclick={(e) => {
-            e.stopPropagation();
-            onarchive(note);
-          }}
-        >
-          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-            <path d={ICONS.archive} />
-          </svg>
-        </button>
-      {/if}
-
-      <button
-        type="button"
-        class="action-btn is-danger"
-        title="删除"
-        onclick={(e) => {
-          e.stopPropagation();
-          ondelete(note);
-        }}
-      >
-        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-          <path d={ICONS.trash} />
-        </svg>
-      </button>
-    </div>
+    <button
+      type="button"
+      class="action-btn is-danger"
+      title="删除"
+      onclick={(e) => {
+        e.stopPropagation();
+        ondelete(note);
+      }}
+    >
+      <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+        <path d={ICONS.trash} />
+      </svg>
+    </button>
   </div>
-
-  {#if expanded}
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="inline-editor" onkeydown={handleEditorKeydown}>
-      <input
-        class="editor-title-input"
-        type="text"
-        bind:value={draftTitle}
-        placeholder="备忘标题"
-      />
-      <textarea
-        class="editor-remarks"
-        rows="3"
-        bind:value={draftContent}
-        placeholder="添加详细备注、链接或步骤…"
-      ></textarea>
-
-      <div class="editor-controls">
-        <label class="editor-field">
-          <span>分组</span>
-          <select bind:value={draftGroupId}>
-            <option value="">默认收件箱</option>
-            {#each groups as g (g.id)}
-              <option value={g.id}>{g.name}</option>
-            {/each}
-          </select>
-        </label>
-
-        <label class="editor-field">
-          <span>提醒</span>
-          <input type="datetime-local" bind:value={draftRemind} />
-        </label>
-      </div>
-
-      <div class="editor-footer">
-        {#if draftRemind}
-          <button
-            type="button"
-            class="editor-link-btn"
-            onclick={() => {
-              draftRemind = '';
-            }}
-          >
-            清除提醒
-          </button>
-        {/if}
-        <div class="editor-footer-right">
-          <button type="button" class="editor-btn" onclick={() => onexpand(null)}>
-            取消
-          </button>
-          <button
-            type="button"
-            class="editor-btn is-primary"
-            disabled={saving}
-            onclick={() => void saveEdits()}
-          >
-            {saving ? '保存中…' : '保存'}
-          </button>
-        </div>
-      </div>
-    </div>
-  {/if}
 </div>
 
+{#if expanded}
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div class="inline-editor" onkeydown={handleEditorKeydown}>
+    <input
+      class="editor-title-input"
+      type="text"
+      bind:value={draftTitle}
+      placeholder="备忘标题"
+    />
+    <textarea
+      class="editor-remarks"
+      rows="3"
+      bind:value={draftContent}
+      placeholder="添加详细备注、链接或步骤…"
+    ></textarea>
+
+    <div class="editor-controls">
+      <label class="editor-field">
+        <span>分组</span>
+        <select bind:value={draftGroupId}>
+          <option value="">默认收件箱</option>
+          {#each groups as g (g.id)}
+            <option value={g.id}>{g.name}</option>
+          {/each}
+        </select>
+      </label>
+
+      <label class="editor-field">
+        <span>提醒</span>
+        <input type="datetime-local" bind:value={draftRemind} />
+      </label>
+    </div>
+
+    <div class="editor-footer">
+      {#if draftRemind}
+        <button
+          type="button"
+          class="editor-link-btn"
+          onclick={() => {
+            draftRemind = '';
+          }}
+        >
+          清除提醒
+        </button>
+      {/if}
+      <div class="editor-footer-right">
+        <button type="button" class="editor-btn" onclick={() => onexpand(null)}>
+          取消
+        </button>
+        <button
+          type="button"
+          class="editor-btn is-primary"
+          disabled={saving}
+          onclick={() => void saveEdits()}
+        >
+          {saving ? '保存中…' : '保存'}
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}
+
 <style>
-  .todo-card {
-    position: relative;
-    background: var(--bg-card);
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-card);
-    padding: 8px 9px;
-    transition: background-color 140ms ease, border-color 140ms ease;
-  }
-
-  .todo-card:hover {
-    background: var(--bg-card-hover);
-  }
-
-  .todo-card.is-done {
-    opacity: 0.78;
-  }
-
-  .todo-card.is-expanded {
-    background: var(--bg-card-hover);
-    border-color: var(--accent);
-  }
-
   .todo-row {
+    position: relative;
     display: flex;
     align-items: flex-start;
     gap: 8px;
@@ -340,7 +325,7 @@
   .todo-body-btn {
     flex: 1;
     min-width: 0;
-    padding: 0;
+    padding: 1px 0 0;
     border: 0;
     background: transparent;
     text-align: left;
@@ -351,6 +336,7 @@
   }
 
   .todo-headline {
+    width: 100%;
     font-size: 13px;
     line-height: 1.42;
     color: var(--text-primary);
@@ -363,15 +349,19 @@
     color: var(--accent);
     font-weight: 700;
     font-size: 12px;
+    flex-shrink: 0;
   }
 
   .todo-meta {
     display: flex;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     align-items: center;
-    gap: 5px;
+    gap: 6px;
     font-size: 11px;
+    line-height: 1.35;
     color: var(--text-muted);
+    min-width: 0;
+    overflow: hidden;
   }
 
   .meta-dot-tag {
@@ -379,6 +369,7 @@
     align-items: center;
     gap: 4px;
     color: var(--text-secondary);
+    flex-shrink: 0;
   }
 
   .meta-dot-tag .dot {
@@ -388,45 +379,73 @@
     flex-shrink: 0;
   }
 
-  .meta-pill {
-    padding: 0 5px;
-    border-radius: 999px;
-    background: var(--bg-chip);
-    color: var(--text-secondary);
-    font-size: 10px;
-    line-height: 1.5;
+  .meta-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-muted);
+    flex-shrink: 0;
+    line-height: 1;
   }
 
-  .meta-pill.is-accent {
-    background: var(--accent-soft);
+  .meta-icon.is-accent {
     color: var(--accent);
   }
 
-  .meta-pill.is-overdue {
-    background: rgba(229, 72, 77, 0.16);
-    color: var(--danger);
-  }
-
-  .meta-snippet {
-    max-width: 170px;
-    overflow: hidden;
-    text-overflow: ellipsis;
+  .meta-remind {
+    color: var(--text-secondary);
+    font-size: 10.5px;
+    flex-shrink: 0;
     white-space: nowrap;
   }
 
+  .meta-remind.is-overdue {
+    padding: 0 5px;
+    border-radius: 999px;
+    background: rgba(229, 72, 77, 0.14);
+    color: var(--danger);
+    font-weight: 500;
+  }
+
+  .meta-snippet {
+    flex: 1 1 0;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-muted);
+  }
+
+  /* Floating overlay actions aligned to first line, zero resting width */
   .todo-actions {
+    position: absolute;
+    top: -1px;
+    right: 0;
+    z-index: 2;
     display: flex;
     align-items: center;
     gap: 2px;
+    padding: 1px 2px 1px 26px;
+    border-radius: 0 6px 6px 0;
+    background: linear-gradient(
+      90deg,
+      transparent 0%,
+      var(--bg-popover, #ffffff) 24px,
+      var(--bg-popover, #ffffff) 100%
+    );
     opacity: 0;
-    transition: opacity 120ms ease;
-    flex-shrink: 0;
+    pointer-events: none;
+    transform: translate3d(4px, 0, 0);
+    transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
-  .todo-card:hover .todo-actions,
-  .todo-card:focus-within .todo-actions,
-  .todo-card.is-expanded .todo-actions {
+  :global(.todo-card:hover) .todo-actions,
+  :global(.todo-card:focus-within) .todo-actions,
+  :global(.todo-card.is-expanded) .todo-actions {
     opacity: 1;
+    pointer-events: auto;
+    transform: translate3d(0, 0, 0);
   }
 
   .action-btn {
@@ -441,7 +460,8 @@
     align-items: center;
     justify-content: center;
     cursor: pointer;
-    transition: background-color 120ms ease, color 120ms ease;
+    transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+      color 150ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .action-btn:hover {
@@ -480,13 +500,16 @@
     font-size: 12px;
     padding: 5px 8px;
     outline: none;
+    transition: border-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+      box-shadow 150ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .editor-title-input:focus,
   .editor-remarks:focus,
   .editor-field select:focus,
   .editor-field input:focus {
-    border-color: var(--accent);
+    border-color: var(--border-subtle);
+    box-shadow: var(--focus-ring, 0 0 0 3px var(--accent-soft));
   }
 
   .editor-remarks {
@@ -531,6 +554,7 @@
     font-size: 11px;
     cursor: pointer;
     padding: 2px 4px;
+    transition: color 150ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .editor-link-btn:hover {
@@ -545,11 +569,40 @@
     font-size: 11px;
     padding: 4px 10px;
     cursor: pointer;
+    transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+      color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .editor-btn:hover {
+    color: var(--text-primary);
   }
 
   .editor-btn.is-primary {
     background: var(--accent);
     border-color: var(--accent);
     color: var(--accent-contrast);
+  }
+
+  .editor-btn.is-primary:hover {
+    color: var(--accent-contrast);
+    opacity: 0.92;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .todo-actions,
+    .action-btn,
+    .editor-title-input,
+    .editor-remarks,
+    .editor-field select,
+    .editor-field input,
+    .editor-link-btn,
+    .editor-btn {
+      transition-duration: 0ms;
+    }
+
+    .todo-actions {
+      transform: none;
+    }
   }
 </style>

@@ -22,6 +22,7 @@
   let burstTimer: ReturnType<typeof setTimeout> | null = null;
 
   const checkboxStyle = $derived(getSkinManifest(skinId).checkboxStyle);
+  const visualChecked = $derived(checked || burst);
 
   function handleClick(event: MouseEvent): void {
     event.stopPropagation();
@@ -32,6 +33,12 @@
       burstTimer = setTimeout(() => {
         burst = false;
       }, 620);
+    } else {
+      burst = false;
+      if (burstTimer) {
+        clearTimeout(burstTimer);
+        burstTimer = null;
+      }
     }
     ontoggle();
   }
@@ -46,7 +53,7 @@
 <button
   type="button"
   class="zm-checkbox"
-  class:is-checked={checked}
+  class:is-checked={visualChecked}
   class:is-burst={burst}
   data-style={checkboxStyle}
   aria-label={ariaLabel}
@@ -67,9 +74,16 @@
     {/if}
   {:else if checkboxStyle === 'strawberry'}
     <span class="strawberry-box">
-      {#if checked}
+      {#if visualChecked}
         <svg viewBox="0 0 12 12" width="10" height="10" fill="none" aria-hidden="true">
-          <path d="M2.2 6.2 L4.9 8.8 L9.8 3.4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+          <path
+            class="check-stroke"
+            d="M2.2 6.2 L4.9 8.8 L9.8 3.4"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
         </svg>
       {/if}
     </span>
@@ -79,28 +93,41 @@
     {/if}
   {:else if checkboxStyle === 'pixel'}
     <span class="pixel-box">
-      {#if checked}
+      {#if visualChecked}
         <svg viewBox="0 0 10 10" width="10" height="10" shape-rendering="crispEdges" aria-hidden="true">
-          <rect x="2" y="5" width="2" height="2" fill="currentColor" />
-          <rect x="4" y="7" width="2" height="2" fill="currentColor" />
-          <rect x="6" y="4" width="2" height="3" fill="currentColor" />
-          <rect x="8" y="2" width="2" height="2" fill="currentColor" />
+          <rect class="pixel-step pixel-step-1" x="2" y="5" width="2" height="2" fill="currentColor" />
+          <rect class="pixel-step pixel-step-2" x="4" y="7" width="2" height="2" fill="currentColor" />
+          <rect class="pixel-step pixel-step-3" x="6" y="4" width="2" height="3" fill="currentColor" />
+          <rect class="pixel-step pixel-step-4" x="8" y="2" width="2" height="2" fill="currentColor" />
         </svg>
       {/if}
     </span>
   {:else if checkboxStyle === 'terminal'}
     <span class="terminal-box">
-      {#if checked}
+      {#if visualChecked}
         <svg viewBox="0 0 12 12" width="10" height="10" fill="none" aria-hidden="true">
-          <path d="M2 6.2 L4.8 9 L10 3" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" />
+          <path
+            class="check-stroke"
+            d="M2 6.2 L4.8 9 L10 3"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="square"
+          />
         </svg>
       {/if}
     </span>
   {:else}
     <span class="round-box" class:is-cloud={checkboxStyle === 'cloud'} class:is-ink={checkboxStyle === 'ink'}>
-      {#if checked}
+      {#if visualChecked}
         <svg viewBox="0 0 12 12" width="10" height="10" fill="none" aria-hidden="true">
-          <path d="M2.3 6.2 L4.9 8.8 L9.7 3.5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+          <path
+            class="check-stroke"
+            d="M2.3 6.2 L4.9 8.8 L9.7 3.5"
+            stroke="currentColor"
+            stroke-width="1.9"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
         </svg>
       {/if}
     </span>
@@ -124,10 +151,21 @@
   }
 
   .zm-checkbox:focus-visible {
-    box-shadow: 0 0 0 2px var(--accent-soft);
+    box-shadow: var(--focus-ring, 0 0 0 3px var(--accent-soft));
     border-radius: 6px;
   }
 
+  .check-stroke {
+    stroke-dasharray: 12;
+    stroke-dashoffset: 0;
+  }
+
+  .zm-checkbox.is-burst .check-stroke {
+    stroke-dashoffset: 12;
+    animation: zm-check-draw 200ms cubic-bezier(0.22, 1, 0.36, 1) 30ms 1 forwards;
+  }
+
+  /* Round / Ink / Cloud checkboxes */
   .round-box {
     width: 17px;
     height: 17px;
@@ -138,7 +176,9 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    transition: background-color 140ms ease, border-color 140ms ease, transform 140ms ease;
+    transition: background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .round-box.is-ink {
@@ -161,7 +201,7 @@
   }
 
   .zm-checkbox.is-burst .round-box {
-    animation: zm-check-pop 280ms ease-out 1;
+    animation: zm-check-pop 260ms cubic-bezier(0.22, 1, 0.36, 1) 1;
   }
 
   /* Creamy Puppy paw checkbox */
@@ -169,7 +209,9 @@
     fill: transparent;
     stroke: #7c6450;
     stroke-width: 1.35;
-    transition: fill 160ms ease, stroke 160ms ease, transform 160ms ease;
+    transition: fill 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      stroke 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .zm-checkbox:hover .paw-svg {
@@ -182,7 +224,7 @@
   }
 
   .zm-checkbox.is-burst .paw-svg {
-    animation: zm-check-pop 320ms ease-out 1;
+    animation: zm-check-pop 300ms cubic-bezier(0.22, 1, 0.36, 1) 1;
   }
 
   .burst-heart {
@@ -192,7 +234,7 @@
     font-size: 11px;
     color: #ee8a9b;
     pointer-events: none;
-    animation: zm-heart-float 580ms ease-out 1 forwards;
+    animation: zm-heart-float 580ms cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
   }
 
   /* Strawberry Journal checkbox + sparkles */
@@ -206,7 +248,13 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    transition: background-color 150ms ease, border-color 150ms ease;
+    transition: background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .zm-checkbox:hover .strawberry-box {
+    border-color: #f06a8e;
   }
 
   .zm-checkbox.is-checked .strawberry-box {
@@ -215,7 +263,7 @@
   }
 
   .zm-checkbox.is-burst .strawberry-box {
-    animation: zm-check-pop 300ms ease-out 1;
+    animation: zm-check-pop 280ms cubic-bezier(0.22, 1, 0.36, 1) 1;
   }
 
   .burst-sparkle {
@@ -223,7 +271,7 @@
     pointer-events: none;
     font-size: 10px;
     color: #f06a8e;
-    animation: zm-sparkle-pop 560ms ease-out 1 forwards;
+    animation: zm-sparkle-pop 560ms cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
   }
 
   .burst-sparkle.s1 {
@@ -248,11 +296,43 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .zm-checkbox:hover .pixel-box {
+    border-color: #ff5d8f;
   }
 
   .zm-checkbox.is-checked .pixel-box {
     background: #ff5d8f;
     border-color: #4a5d57;
+  }
+
+  .zm-checkbox.is-burst .pixel-box {
+    animation: zm-check-pop 240ms steps(4, end) 1;
+  }
+
+  .zm-checkbox.is-burst .pixel-step {
+    opacity: 0;
+    animation: zm-pixel-reveal 60ms steps(1, end) 1 forwards;
+  }
+
+  .zm-checkbox.is-burst .pixel-step-1 {
+    animation-delay: 20ms;
+  }
+
+  .zm-checkbox.is-burst .pixel-step-2 {
+    animation-delay: 70ms;
+  }
+
+  .zm-checkbox.is-burst .pixel-step-3 {
+    animation-delay: 120ms;
+  }
+
+  .zm-checkbox.is-burst .pixel-step-4 {
+    animation-delay: 165ms;
   }
 
   /* Cyber Neon terminal checkbox */
@@ -266,7 +346,10 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    transition: box-shadow 150ms ease, background-color 150ms ease;
+    transition: box-shadow 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .zm-checkbox:hover .terminal-box {
@@ -280,15 +363,52 @@
     box-shadow: 0 0 10px rgba(31, 240, 255, 0.55);
   }
 
+  .zm-checkbox.is-burst .terminal-box {
+    animation: zm-terminal-pop 260ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+  }
+
+  @keyframes zm-check-draw {
+    from {
+      stroke-dashoffset: 12;
+    }
+    to {
+      stroke-dashoffset: 0;
+    }
+  }
+
   @keyframes zm-check-pop {
     0% {
-      transform: scale(0.82);
+      transform: scale(0.84);
     }
     55% {
-      transform: scale(1.22);
+      transform: scale(1.18);
     }
     100% {
       transform: scale(1);
+    }
+  }
+
+  @keyframes zm-terminal-pop {
+    0% {
+      transform: scale(0.86);
+      box-shadow: 0 0 4px rgba(31, 240, 255, 0.4);
+    }
+    50% {
+      transform: scale(1.16);
+      box-shadow: 0 0 16px rgba(31, 240, 255, 0.85);
+    }
+    100% {
+      transform: scale(1);
+      box-shadow: 0 0 10px rgba(31, 240, 255, 0.55);
+    }
+  }
+
+  @keyframes zm-pixel-reveal {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
     }
   }
 
@@ -304,6 +424,36 @@
     100% {
       opacity: 0;
       transform: scale(0.8) translate3d(2px, -9px, 0);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .zm-checkbox.is-burst .check-stroke {
+      stroke-dashoffset: 0;
+      animation: none;
+    }
+
+    .zm-checkbox.is-burst .round-box,
+    .zm-checkbox.is-burst .paw-svg,
+    .zm-checkbox.is-burst .strawberry-box,
+    .zm-checkbox.is-burst .pixel-box,
+    .zm-checkbox.is-burst .terminal-box,
+    .zm-checkbox.is-burst .pixel-step {
+      animation: none;
+      opacity: 1;
+    }
+
+    .burst-heart,
+    .burst-sparkle {
+      display: none;
+    }
+
+    .round-box,
+    .paw-svg,
+    .strawberry-box,
+    .pixel-box,
+    .terminal-box {
+      transition-duration: 0ms;
     }
   }
 </style>
