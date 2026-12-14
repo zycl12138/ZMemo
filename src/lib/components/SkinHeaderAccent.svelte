@@ -80,17 +80,24 @@
     position: relative;
     display: flex;
     justify-content: center;
-    height: 36px;
-    margin-top: -2px;
-    margin-bottom: -4px;
+    align-items: flex-end;
+    height: 46px;
+    margin-top: 2px;
+    margin-bottom: 4px;
     pointer-events: none;
     z-index: 2;
+    flex-shrink: 0;
   }
 
   .puppy-peek-bar.is-compact {
-    height: 28px;
-    transform: scale(0.8);
-    transform-origin: center bottom;
+    height: 38px;
+    margin-top: 0;
+    margin-bottom: 4px;
+  }
+
+  .puppy-peek-bar.is-compact :global(.mascot-puppy-svg) {
+    height: 36px;
+    width: auto;
   }
 
   :global(.puppy-tail) {

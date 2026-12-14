@@ -1,7 +1,8 @@
-use tauri::{
-    AppHandle, Emitter, LogicalSize, Manager, Monitor, PhysicalPosition, Position, Size,
-    WebviewWindow,
-};
+#[cfg(target_os = "macos")]
+use tauri::LogicalPosition;
+#[cfg(not(target_os = "macos"))]
+use tauri::PhysicalPosition;
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, Monitor, Position, Size, WebviewWindow};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 use crate::db::{DrawerStateDto, UpdateSettingsInput};
@@ -34,30 +35,66 @@ fn monitor_to_rect(monitor: &Monitor, primary_sig: Option<(i32, i32, u32, u32)>)
     let size = monitor.size();
     let work = monitor.work_area();
     let is_primary = primary_sig == Some((pos.x, pos.y, size.width, size.height));
+    let scale = monitor.scale_factor().max(0.5);
 
-    MonitorRect {
-        x: pos.x as f64,
-        y: pos.y as f64,
-        width: size.width as f64,
-        height: size.height as f64,
-        work_x: work.position.x as f64,
-        work_y: work.position.y as f64,
-        work_width: work.size.width as f64,
-        work_height: work.size.height as f64,
-        scale_factor: monitor.scale_factor(),
-        is_primary,
+    // On macOS, AppKit's virtual desktop coordinate space is unified in logical points across
+    // mixed-DPI monitors (e.g. 2x Retina + 1x external). Normalizing each monitor by its own
+    // scale factor guarantees exact seam detection and pixel-accurate cross-monitor snapping.
+    #[cfg(target_os = "macos")]
+    {
+        MonitorRect {
+            x: pos.x as f64 / scale,
+            y: pos.y as f64 / scale,
+            width: size.width as f64 / scale,
+            height: size.height as f64 / scale,
+            work_x: work.position.x as f64 / scale,
+            work_y: work.position.y as f64 / scale,
+            work_width: work.size.width as f64 / scale,
+            work_height: work.size.height as f64 / scale,
+            scale_factor: 1.0,
+            is_primary,
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        MonitorRect {
+            x: pos.x as f64,
+            y: pos.y as f64,
+            width: size.width as f64,
+            height: size.height as f64,
+            work_x: work.position.x as f64,
+            work_y: work.position.y as f64,
+            work_width: work.size.width as f64,
+            work_height: work.size.height as f64,
+            scale_factor: scale,
+            is_primary,
+        }
     }
 }
 
 fn read_current_window_rect(window: &WebviewWindow) -> Option<WindowRect> {
     let pos = window.outer_position().ok()?;
     let size = window.outer_size().ok()?;
-    Some(WindowRect {
-        x: pos.x as f64,
-        y: pos.y as f64,
-        width: size.width as f64,
-        height: size.height as f64,
-    })
+    #[cfg(target_os = "macos")]
+    {
+        let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+        Some(WindowRect {
+            x: pos.x as f64 / scale,
+            y: pos.y as f64 / scale,
+            width: size.width as f64 / scale,
+            height: size.height as f64 / scale,
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Some(WindowRect {
+            x: pos.x as f64,
+            y: pos.y as f64,
+            width: size.width as f64,
+            height: size.height as f64,
+        })
+    }
 }
 
 pub fn snap_drawer_window(
@@ -75,6 +112,12 @@ pub fn snap_drawer_window(
         placement.logical_width,
         placement.logical_height,
     ));
+    #[cfg(target_os = "macos")]
+    let target_pos = Position::Logical(LogicalPosition::new(
+        placement.physical_x as f64,
+        placement.physical_y as f64,
+    ));
+    #[cfg(not(target_os = "macos"))]
     let target_pos = Position::Physical(PhysicalPosition::new(
         placement.physical_x,
         placement.physical_y,

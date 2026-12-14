@@ -290,6 +290,8 @@
     bottom: 10px;
     z-index: 30;
     background: var(--bg-popover);
+    -webkit-backdrop-filter: blur(24px);
+    backdrop-filter: blur(24px);
     border: 1px solid var(--border-subtle);
     border-radius: 12px;
     box-shadow: var(--shadow-popover);

@@ -24,5 +24,7 @@ export const ICONS = {
   star: 'M8 2.5l1.6 3.3 3.6.5-2.6 2.5.6 3.6L8 10.7l-3.2 1.7.6-3.6-2.6-2.5 3.6-.5L8 2.5Z',
   upload: 'M8 10.5V3.5m0 0L5.2 6.3M8 3.5l2.8 2.8M3 12.5h10',
   copy: 'M5.5 5.5h7v7h-7v-7Zm-2 4.5v-6.5h6.5',
-  download: 'M8 3v7m0 0L5.2 7.2M8 10l2.8-2.8M3 12.5h10'
+  download: 'M8 3v7m0 0L5.2 7.2M8 10l2.8-2.8M3 12.5h10',
+  collapseRight: 'M4.5 4.5 8 8l-3.5 3.5M11.5 3.5v9',
+  collapseLeft: 'M11.5 4.5 8 8l3.5 3.5M4.5 3.5v9'
 } as const;

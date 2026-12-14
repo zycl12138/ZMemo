@@ -460,4 +460,45 @@ mod tests {
         assert_eq!(collapsed.physical_x, 2880 - 12);
         assert!(collapsed.physical_y >= 50);
     }
+
+    #[test]
+    fn mixed_dpi_normalized_logical_monitors_avoid_seam_on_both_sides() {
+        // Simulates macOS unified logical space: 2K external (1x) left of Retina laptop (2x normalized to logical)
+        let left_external = MonitorRect::simple(-2560.0, 0.0, 2560.0, 1440.0, false);
+        let right_retina = MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1710.0,
+            height: 1107.0,
+            work_x: 0.0,
+            work_y: 34.0,
+            work_width: 1710.0,
+            work_height: 1073.0,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let monitors = vec![right_retina, left_external];
+
+        // Seam between x=0 on laptop and right=0 on external must never be chosen
+        assert!(!is_outer_edge(&monitors, 0, DockSide::Left));
+        assert!(is_outer_edge(&monitors, 0, DockSide::Right));
+        assert!(is_outer_edge(&monitors, 1, DockSide::Left));
+        assert!(!is_outer_edge(&monitors, 1, DockSide::Right));
+
+        let on_laptop = WindowRect {
+            x: 1362.0,
+            y: 281.0,
+            width: 348.0,
+            height: 580.0,
+        };
+        let left_dock =
+            compute_drawer_rect(&monitors, DockSide::Left, false, Some(on_laptop)).unwrap();
+        assert_eq!(left_dock.monitor_index, 1);
+        assert_eq!(left_dock.physical_x, -2560);
+
+        let right_collapsed =
+            compute_drawer_rect(&monitors, DockSide::Right, true, Some(on_laptop)).unwrap();
+        assert_eq!(right_collapsed.monitor_index, 0);
+        assert_eq!(right_collapsed.physical_x, 1710 - 6);
+    }
 }
