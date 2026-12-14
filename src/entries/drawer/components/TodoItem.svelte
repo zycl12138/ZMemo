@@ -1,3 +1,30 @@
+<script module lang="ts">
+  const TEAROFF_TIP_STORAGE_KEY = 'zmemo.tip.tearoff.v1';
+  let tearoffTipFallbackSeen = false;
+
+  function hasSeenTearoffTip(): boolean {
+    if (typeof window !== 'undefined') {
+      try {
+        return window.localStorage.getItem(TEAROFF_TIP_STORAGE_KEY) !== null;
+      } catch {
+        return tearoffTipFallbackSeen;
+      }
+    }
+    return tearoffTipFallbackSeen;
+  }
+
+  function markTearoffTipSeen(): void {
+    tearoffTipFallbackSeen = true;
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.setItem(TEAROFF_TIP_STORAGE_KEY, '1');
+      } catch {
+        // Ignore restricted storage errors
+      }
+    }
+  }
+</script>
+
 <script lang="ts">
   import TodoCheckbox from '../../../lib/components/TodoCheckbox.svelte';
   import { ICONS } from '../../../lib/components/icons';
@@ -23,6 +50,8 @@
     onpintop: (note: NoteDto) => void;
     onarchive?: (note: NoteDto) => void;
     ondelete: (note: NoteDto) => void;
+    onrowhover?: (rowEl: HTMLElement) => void;
+    suppressTearoffTip?: boolean;
   }
 
   let {
@@ -38,7 +67,9 @@
     onpinmenubar,
     onpintop,
     onarchive,
-    ondelete
+    ondelete,
+    onrowhover,
+    suppressTearoffTip = false
   }: Props = $props();
 
   let draftTitle = $state('');
@@ -46,6 +77,41 @@
   let draftGroupId = $state('');
   let draftRemind = $state('');
   let saving = $state(false);
+  let rowEl = $state<HTMLDivElement | null>(null);
+  let showTearoffTip = $state(false);
+  let tearoffTipTimer: ReturnType<typeof setTimeout> | null = null;
+
+  $effect(() => {
+    return () => {
+      if (tearoffTipTimer) {
+        clearTimeout(tearoffTipTimer);
+        tearoffTipTimer = null;
+      }
+    };
+  });
+
+  function dismissTearoffTip(): void {
+    showTearoffTip = false;
+    if (tearoffTipTimer) {
+      clearTimeout(tearoffTipTimer);
+      tearoffTipTimer = null;
+    }
+  }
+
+  function handleRowMouseEnter(): void {
+    if (rowEl && onrowhover) {
+      onrowhover(rowEl);
+    }
+    if (!suppressTearoffTip && !hasSeenTearoffTip()) {
+      markTearoffTipSeen();
+      showTearoffTip = true;
+      if (tearoffTipTimer) clearTimeout(tearoffTipTimer);
+      tearoffTipTimer = setTimeout(() => {
+        showTearoffTip = false;
+        tearoffTipTimer = null;
+      }, 3000);
+    }
+  }
 
   $effect(() => {
     if (expanded) {
@@ -120,7 +186,8 @@
   }
 </script>
 
-<div class="todo-row">
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div bind:this={rowEl} class="todo-row" onmouseenter={handleRowMouseEnter}>
   <TodoCheckbox
     checked={note.isDone}
     {skinId}
@@ -175,13 +242,17 @@
     {/if}
   </button>
 
-  <div class="todo-actions">
+  <div class="todo-actions" class:has-tip={showTearoffTip}>
+    {#if showTearoffTip}
+      <div class="tearoff-tip-bubble" role="tooltip">拖出来可以钉在桌面哦</div>
+    {/if}
     <button
       type="button"
       class="action-btn"
       title="撕出为桌面便签"
       onclick={(e) => {
         e.stopPropagation();
+        dismissTearoffTip();
         ontearoff(note);
       }}
     >
@@ -439,10 +510,39 @@
 
   :global(.todo-card:hover) .todo-actions,
   :global(.todo-card:focus-within) .todo-actions,
-  :global(.todo-card.is-expanded) .todo-actions {
+  :global(.todo-card.is-expanded) .todo-actions,
+  .todo-actions.has-tip {
     opacity: 1;
     pointer-events: auto;
     transform: translate3d(0, 0, 0);
+  }
+
+  .tearoff-tip-bubble {
+    position: absolute;
+    right: calc(100% + 7px);
+    top: 50%;
+    transform: translateY(-50%);
+    padding: 4px 8px;
+    border-radius: 7px;
+    background: var(--accent);
+    color: var(--accent-contrast);
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.3;
+    white-space: nowrap;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
+    pointer-events: none;
+    z-index: 6;
+  }
+
+  .tearoff-tip-bubble::after {
+    content: '';
+    position: absolute;
+    left: 100%;
+    top: 50%;
+    transform: translateY(-50%);
+    border: 4px solid transparent;
+    border-left-color: var(--accent);
   }
 
   .action-btn {

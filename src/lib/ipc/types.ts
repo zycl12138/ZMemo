@@ -2,6 +2,7 @@ export type PlatformKind = 'macos' | 'windows' | 'linux';
 export type DockSide = 'left' | 'right';
 export type StickyTargetType = 'note' | 'group';
 export type ExportFormat = 'markdown' | 'json';
+export type PetId = 'auto' | 'none' | 'puppy' | 'cat' | 'pixel';
 
 export interface GroupDto {
   id: string;
@@ -58,6 +59,9 @@ export interface AppSettingsDto {
   showInDockOrTaskbar: boolean;
   customStickerDataUrl: string | null;
   customStickerLabel: string | null;
+  onboardingDone: boolean;
+  petId: PetId;
+  petInteractive: boolean;
 }
 
 export interface DrawerStateDto {

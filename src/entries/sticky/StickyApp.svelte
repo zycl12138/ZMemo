@@ -52,7 +52,10 @@
     contentProtected: false,
     showInDockOrTaskbar: true,
     customStickerDataUrl: null,
-    customStickerLabel: null
+    customStickerLabel: null,
+    onboardingDone: true,
+    petId: 'auto',
+    petInteractive: true
   });
 
   let groups = $state<GroupDto[]>([]);

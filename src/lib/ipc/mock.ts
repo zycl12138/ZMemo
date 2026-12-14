@@ -12,6 +12,7 @@ import {
   type ListNotesQuery,
   type NoteDto,
   type OpenStickyInput,
+  type PetId,
   type PlatformKind,
   type StickyWindowDto,
   type SyncStatusDto,
@@ -34,12 +35,31 @@ interface MockStore {
 
 const STORAGE_KEY = 'zmemo.preview.store.v1';
 const CHANNEL_NAME = 'zmemo-preview-bus';
+const VALID_PET_IDS: ReadonlySet<PetId> = new Set<PetId>(['auto', 'none', 'puppy', 'cat', 'pixel']);
 
 type EventHandler = (payload: unknown) => void;
 const listeners = new Map<string, Set<EventHandler>>();
 
 let broadcastChannel: BroadcastChannel | null = null;
 let storeCache: MockStore | null = null;
+let urlOnboardingOverride = detectUrlOnboardingParam();
+
+function detectUrlOnboardingParam(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const params = new URLSearchParams(window.location.search);
+    return params.get('onboarding') === '1';
+  } catch {
+    return false;
+  }
+}
+
+function normalizePetId(raw: unknown): PetId {
+  if (typeof raw === 'string' && VALID_PET_IDS.has(raw as PetId)) {
+    return raw as PetId;
+  }
+  return 'auto';
+}
 
 function detectPlatform(): PlatformKind {
   if (typeof navigator === 'undefined') return 'macos';
@@ -188,7 +208,10 @@ function createSeedStore(): MockStore {
       contentProtected: false,
       showInDockOrTaskbar: true,
       customStickerDataUrl: null,
-      customStickerLabel: null
+      customStickerLabel: null,
+      onboardingDone: true,
+      petId: 'auto',
+      petInteractive: true
     },
     drawer: {
       collapsed: false,
@@ -207,6 +230,18 @@ function readStore(): MockStore {
       if (raw) {
         const parsed = JSON.parse(raw) as MockStore;
         if (parsed && Array.isArray(parsed.groups) && Array.isArray(parsed.notes) && parsed.settings) {
+          parsed.settings = {
+            ...parsed.settings,
+            onboardingDone:
+              typeof parsed.settings.onboardingDone === 'boolean'
+                ? parsed.settings.onboardingDone
+                : true,
+            petId: normalizePetId(parsed.settings.petId),
+            petInteractive:
+              typeof parsed.settings.petInteractive === 'boolean'
+                ? parsed.settings.petInteractive
+                : true
+          };
           storeCache = parsed;
           return storeCache;
         }
@@ -538,13 +573,15 @@ export async function mockDrawerExpand(): Promise<DrawerStateDto> {
 
 export async function mockDrawerCollapse(): Promise<DrawerStateDto> {
   const store = readStore();
-  if (!store.drawer.pinned) {
-    store.drawer.collapsed = true;
-    store.drawer.sleeping = true;
-    persistStore(store);
-    emitEvent(EVENT_DRAWER_STATE, { ...store.drawer });
-  }
+  store.drawer.collapsed = true;
+  store.drawer.sleeping = true;
+  persistStore(store);
+  emitEvent(EVENT_DRAWER_STATE, { ...store.drawer });
   return { ...store.drawer };
+}
+
+export async function mockDrawerSetPeek(_peeking: boolean): Promise<void> {
+  // Browser preview handles peek dimensions directly in DrawerApp
 }
 
 export async function mockDrawerSetPinned(pinned: boolean): Promise<DrawerStateDto> {
@@ -650,22 +687,40 @@ export async function mockSetStickyAlwaysOnTop(
 
 export async function mockGetSettings(): Promise<AppSettingsDto> {
   const store = readStore();
-  return { ...store.settings };
+  return {
+    ...store.settings,
+    ...(urlOnboardingOverride ? { onboardingDone: false } : {})
+  };
 }
 
 export async function mockUpdateSettings(input: Partial<AppSettingsDto>): Promise<AppSettingsDto> {
   const store = readStore();
-  store.settings = {
+  const next: AppSettingsDto = {
     ...store.settings,
     ...input
   };
+  if (input.petId !== undefined) {
+    const trimmed = String(input.petId).trim();
+    if (!VALID_PET_IDS.has(trimmed as PetId)) {
+      throw new Error(`invalid petId: ${trimmed}`);
+    }
+    next.petId = trimmed as PetId;
+  }
+  if (input.onboardingDone !== undefined) {
+    urlOnboardingOverride = false;
+  }
+  store.settings = next;
   if (input.dockSide) {
     store.drawer.dockSide = input.dockSide;
     emitEvent(EVENT_DRAWER_STATE, { ...store.drawer });
   }
   persistStore(store);
-  emitEvent(EVENT_SETTINGS_CHANGED, { ...store.settings });
-  return { ...store.settings };
+  const emitted: AppSettingsDto = {
+    ...store.settings,
+    ...(urlOnboardingOverride ? { onboardingDone: false } : {})
+  };
+  emitEvent(EVENT_SETTINGS_CHANGED, emitted);
+  return emitted;
 }
 
 export async function mockGetSyncStatus(): Promise<SyncStatusDto> {

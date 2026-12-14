@@ -1,6 +1,7 @@
 use serde_json::Value;
 use ulid::Ulid;
 
+use crate::db::schema::{META_APP_SETTINGS_JSON, META_ONBOARDING_PENDING};
 use crate::db::{
     CreateGroupInput, CreateNoteInput, ListNotesQuery, NoteRepository, StickyWindowDto,
     UpdateNoteInput, UpdateSettingsInput,
@@ -410,4 +411,103 @@ fn sticky_window_persistence_lifecycle() {
     repo.set_sticky_open(&id, false).expect("mark closed");
     assert!(repo.list_open_sticky_windows().expect("open list").is_empty());
     assert_eq!(repo.list_sticky_windows().expect("all list").len(), 1);
+}
+
+#[test]
+fn onboarding_and_pet_settings_fresh_install_and_legacy_compat() {
+    // 1. Fresh DB without settings record -> onboarding_done=false, pet defaults intact
+    let fresh = NoteRepository::open_in_memory().expect("fresh in-memory repo");
+    assert_eq!(
+        fresh
+            .get_meta(META_ONBOARDING_PENDING)
+            .expect("read onboarding_pending")
+            .as_deref(),
+        Some("1")
+    );
+    let fresh_settings = fresh.get_settings().expect("fresh settings");
+    assert!(!fresh_settings.onboarding_done);
+    assert_eq!(fresh_settings.pet_id, "auto");
+    assert!(fresh_settings.pet_interactive);
+
+    // 2. Completing onboarding persists onboarding_done=true and clears onboarding_pending
+    let completed = fresh
+        .update_settings(UpdateSettingsInput {
+            onboarding_done: Some(true),
+            pet_id: Some("puppy".to_string()),
+            pet_interactive: Some(false),
+            ..Default::default()
+        })
+        .expect("complete onboarding");
+    assert!(completed.onboarding_done);
+    assert_eq!(completed.pet_id, "puppy");
+    assert!(!completed.pet_interactive);
+    assert_eq!(
+        fresh
+            .get_meta(META_ONBOARDING_PENDING)
+            .expect("pending cleared"),
+        None
+    );
+    let reloaded = fresh.get_settings().expect("reload after complete");
+    assert!(reloaded.onboarding_done);
+    assert_eq!(reloaded.pet_id, "puppy");
+    assert!(!reloaded.pet_interactive);
+
+    // Invalid pet_id rejected on write
+    assert!(fresh
+        .update_settings(UpdateSettingsInput {
+            pet_id: Some("dragon".to_string()),
+            ..Default::default()
+        })
+        .is_err());
+
+    // 3. Simulated legacy DB (initial_seed_done exists, no onboarding_pending, no settings JSON) -> true
+    let temp_dir = std::env::temp_dir().join(format!("zmemo_legacy_{}", Ulid::new()));
+    let db_path = temp_dir.join("zmemo.db");
+    {
+        let repo = NoteRepository::open(&db_path).expect("open temp db");
+        repo.delete_meta(META_ONBOARDING_PENDING)
+            .expect("simulate legacy db without onboarding_pending");
+    }
+    {
+        // Reopening existing legacy DB must NOT re-insert onboarding_pending
+        let legacy = NoteRepository::open(&db_path).expect("reopen legacy db");
+        assert_eq!(
+            legacy.get_meta(META_ONBOARDING_PENDING).expect("meta"),
+            None
+        );
+        let legacy_settings = legacy.get_settings().expect("legacy settings");
+        assert!(legacy_settings.onboarding_done);
+        assert_eq!(legacy_settings.pet_id, "auto");
+        assert!(legacy_settings.pet_interactive);
+    }
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    // 4. Legacy settings JSON missing onboardingDone/petId/petInteractive -> defaults (true / auto / true)
+    let legacy_json_repo = NoteRepository::open_in_memory().expect("legacy json repo");
+    legacy_json_repo
+        .set_meta(
+            META_APP_SETTINGS_JSON,
+            r#"{"skinId":"craft-paper","dockSide":"left","soundEnabled":true}"#,
+        )
+        .expect("seed legacy json");
+    let parsed_legacy = legacy_json_repo
+        .get_settings()
+        .expect("read legacy json settings");
+    assert!(parsed_legacy.onboarding_done);
+    assert_eq!(parsed_legacy.skin_id, "craft-paper");
+    assert_eq!(parsed_legacy.pet_id, "auto");
+    assert!(parsed_legacy.pet_interactive);
+
+    // 5. Invalid petId in persisted JSON falls back to 'auto' on read
+    legacy_json_repo
+        .set_meta(
+            META_APP_SETTINGS_JSON,
+            r#"{"onboardingDone":true,"petId":"unknown-pet","petInteractive":false}"#,
+        )
+        .expect("seed invalid petId json");
+    let fallback_pet = legacy_json_repo
+        .get_settings()
+        .expect("read invalid petId settings");
+    assert_eq!(fallback_pet.pet_id, "auto");
+    assert!(!fallback_pet.pet_interactive);
 }

@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 #[cfg(target_os = "macos")]
 use tauri::LogicalPosition;
 #[cfg(not(target_os = "macos"))]
@@ -7,11 +9,15 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 use crate::db::{DrawerStateDto, UpdateSettingsInput};
 use crate::state::AppState;
-use crate::window::geometry::{compute_drawer_rect, DockSide, MonitorRect, WindowRect};
+use crate::window::geometry::{
+    compute_drawer_rect_for_mode, DockSide, DrawerSizeMode, MonitorRect, WindowRect,
+};
 
 pub const DRAWER_LABEL: &str = "drawer";
 pub const EVENT_DRAWER_STATE: &str = "zmemo://drawer-state";
 pub const EVENT_SETTINGS_CHANGED: &str = "zmemo://settings-changed";
+
+static DRAWER_PEEKING: AtomicBool = AtomicBool::new(false);
 
 pub fn collect_monitors(window: &WebviewWindow) -> Vec<MonitorRect> {
     let primary_pos = window
@@ -97,14 +103,58 @@ fn read_current_window_rect(window: &WebviewWindow) -> Option<WindowRect> {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn set_drawer_vibrancy_enabled(window: &WebviewWindow, enabled: bool) {
+    let win = window.clone();
+    let _ = window.run_on_main_thread(move || {
+        let _ = window_vibrancy::clear_vibrancy(&win);
+        if enabled {
+            if let Err(err) = window_vibrancy::apply_vibrancy(
+                &win,
+                window_vibrancy::NSVisualEffectMaterial::HudWindow,
+                None,
+                Some(16.0),
+            ) {
+                eprintln!("[ZMemo][macOS] apply_vibrancy skipped: {err}");
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
+fn set_drawer_vibrancy_enabled(window: &WebviewWindow, enabled: bool) {
+    if enabled {
+        crate::platform::apply_window_effects(window, true, false);
+    } else {
+        let _ = window_vibrancy::clear_mica(window);
+        let _ = window_vibrancy::clear_acrylic(window);
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn set_drawer_vibrancy_enabled(_window: &WebviewWindow, _enabled: bool) {}
+
 pub fn snap_drawer_window(
     window: &WebviewWindow,
     side: DockSide,
     collapsed: bool,
 ) -> Result<(), String> {
+    let mode = if collapsed {
+        DrawerSizeMode::Collapsed
+    } else {
+        DrawerSizeMode::Expanded
+    };
+    snap_drawer_window_mode(window, side, mode)
+}
+
+pub fn snap_drawer_window_mode(
+    window: &WebviewWindow,
+    side: DockSide,
+    mode: DrawerSizeMode,
+) -> Result<(), String> {
     let monitors = collect_monitors(window);
     let current_rect = read_current_window_rect(window);
-    let Some(placement) = compute_drawer_rect(&monitors, side, collapsed, current_rect) else {
+    let Some(placement) = compute_drawer_rect_for_mode(&monitors, side, mode, current_rect) else {
         return Ok(());
     };
 
@@ -123,8 +173,8 @@ pub fn snap_drawer_window(
         placement.physical_y,
     ));
 
-    if collapsed {
-        // Shrink first so macOS/Windows doesn't clamp position using expanded width
+    if mode == DrawerSizeMode::Collapsed {
+        // Shrink first so macOS/Windows doesn't clamp position using expanded/peek width
         window
             .set_size(target_size)
             .map_err(|e| format!("failed to resize drawer for collapse: {e}"))?;
@@ -132,14 +182,14 @@ pub fn snap_drawer_window(
             .set_position(target_pos)
             .map_err(|e| format!("failed to position collapsed drawer: {e}"))?;
     } else {
-        // Reposition before expanding, then re-snap for pixel-exact alignment
+        // Reposition before growing, then re-snap for pixel-exact alignment
         let _ = window.set_position(target_pos);
         window
             .set_size(target_size)
-            .map_err(|e| format!("failed to resize drawer for expand: {e}"))?;
+            .map_err(|e| format!("failed to resize drawer for expand/peek: {e}"))?;
         window
             .set_position(target_pos)
-            .map_err(|e| format!("failed to position expanded drawer: {e}"))?;
+            .map_err(|e| format!("failed to position expanded/peek drawer: {e}"))?;
     }
 
     Ok(())
@@ -155,6 +205,7 @@ pub fn get_drawer_state(app: &AppHandle) -> Result<DrawerStateDto, String> {
 }
 
 pub fn drawer_expand(app: &AppHandle) -> Result<DrawerStateDto, String> {
+    DRAWER_PEEKING.store(false, Ordering::SeqCst);
     let state = app.state::<AppState>();
     let snapshot = {
         let mut guard = state
@@ -168,7 +219,8 @@ pub fn drawer_expand(app: &AppHandle) -> Result<DrawerStateDto, String> {
 
     let side = DockSide::parse(&snapshot.dock_side).unwrap_or(DockSide::Right);
     if let Some(window) = app.get_webview_window(DRAWER_LABEL) {
-        let _ = snap_drawer_window(&window, side, false);
+        let _ = snap_drawer_window_mode(&window, side, DrawerSizeMode::Expanded);
+        set_drawer_vibrancy_enabled(&window, true);
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
@@ -179,6 +231,7 @@ pub fn drawer_expand(app: &AppHandle) -> Result<DrawerStateDto, String> {
 }
 
 pub fn drawer_collapse(app: &AppHandle) -> Result<DrawerStateDto, String> {
+    DRAWER_PEEKING.store(false, Ordering::SeqCst);
     let state = app.state::<AppState>();
     let snapshot = {
         let mut guard = state
@@ -192,12 +245,40 @@ pub fn drawer_collapse(app: &AppHandle) -> Result<DrawerStateDto, String> {
 
     let side = DockSide::parse(&snapshot.dock_side).unwrap_or(DockSide::Right);
     if let Some(window) = app.get_webview_window(DRAWER_LABEL) {
-        let _ = snap_drawer_window(&window, side, true);
+        set_drawer_vibrancy_enabled(&window, false);
+        let _ = snap_drawer_window_mode(&window, side, DrawerSizeMode::Collapsed);
         let _ = window.show();
     }
 
     let _ = app.emit(EVENT_DRAWER_STATE, &snapshot);
     Ok(snapshot)
+}
+
+/// Expand/shrink the collapsed edge-docked window between 6×136 and 36×180 transparent peek region.
+pub fn drawer_set_peek(app: &AppHandle, peeking: bool) -> Result<(), String> {
+    let snapshot = get_drawer_state(app)?;
+    if !snapshot.collapsed {
+        DRAWER_PEEKING.store(false, Ordering::SeqCst);
+        return Ok(());
+    }
+
+    let prev = DRAWER_PEEKING.swap(peeking, Ordering::SeqCst);
+    if prev == peeking {
+        return Ok(());
+    }
+
+    let side = DockSide::parse(&snapshot.dock_side).unwrap_or(DockSide::Right);
+    let mode = if peeking {
+        DrawerSizeMode::Peek
+    } else {
+        DrawerSizeMode::Collapsed
+    };
+    if let Some(window) = app.get_webview_window(DRAWER_LABEL) {
+        set_drawer_vibrancy_enabled(&window, false);
+        let _ = snap_drawer_window_mode(&window, side, mode);
+    }
+
+    Ok(())
 }
 
 pub fn toggle_drawer(app: &AppHandle) -> Result<DrawerStateDto, String> {
@@ -244,6 +325,7 @@ pub fn drawer_set_dock_side(app: &AppHandle, side_str: &str) -> Result<DrawerSta
         let _ = app.emit(EVENT_SETTINGS_CHANGED, &updated_settings);
     }
 
+    DRAWER_PEEKING.store(false, Ordering::SeqCst);
     if let Some(window) = app.get_webview_window(DRAWER_LABEL) {
         let _ = snap_drawer_window(&window, side, snapshot.collapsed);
     }
@@ -270,6 +352,7 @@ pub fn sync_drawer_dock_side_from_settings(app: &AppHandle, side_str: &str) {
         guard.clone()
     };
 
+    DRAWER_PEEKING.store(false, Ordering::SeqCst);
     if let Some(window) = app.get_webview_window(DRAWER_LABEL) {
         let _ = snap_drawer_window(&window, side, snapshot.collapsed);
     }

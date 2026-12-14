@@ -20,6 +20,11 @@ pub fn drawer_collapse(app: AppHandle) -> Result<DrawerStateDto, String> {
 }
 
 #[tauri::command]
+pub fn drawer_set_peek(app: AppHandle, peeking: bool) -> Result<(), String> {
+    drawer::drawer_set_peek(&app, peeking)
+}
+
+#[tauri::command]
 pub fn drawer_set_pinned(app: AppHandle, pinned: bool) -> Result<DrawerStateDto, String> {
     drawer::drawer_set_pinned(&app, pinned)
 }

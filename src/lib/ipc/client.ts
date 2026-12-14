@@ -10,6 +10,7 @@ import {
   mockDrawerCollapse,
   mockDrawerExpand,
   mockDrawerSetDockSide,
+  mockDrawerSetPeek,
   mockDrawerSetPinned,
   mockExportNotes,
   mockGetDrawerState,
@@ -160,6 +161,11 @@ export async function drawerExpand(): Promise<DrawerStateDto> {
 export async function drawerCollapse(): Promise<DrawerStateDto> {
   if (!isTauriRuntime()) return mockDrawerCollapse();
   return invoke<DrawerStateDto>('drawer_collapse');
+}
+
+export async function drawerSetPeek(peeking: boolean): Promise<void> {
+  if (!isTauriRuntime()) return mockDrawerSetPeek(peeking);
+  return invoke<void>('drawer_set_peek', { peeking });
 }
 
 export async function drawerSetPinned(pinned: boolean): Promise<DrawerStateDto> {

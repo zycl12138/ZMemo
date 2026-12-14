@@ -2,6 +2,15 @@ pub const DRAWER_EXPANDED_WIDTH: f64 = 348.0;
 pub const DRAWER_EXPANDED_HEIGHT: f64 = 580.0;
 pub const DRAWER_COLLAPSED_WIDTH: f64 = 6.0;
 pub const DRAWER_COLLAPSED_HEIGHT: f64 = 136.0;
+pub const DRAWER_PEEK_WIDTH: f64 = 36.0;
+pub const DRAWER_PEEK_HEIGHT: f64 = 180.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrawerSizeMode {
+    Expanded,
+    Collapsed,
+    Peek,
+}
 
 pub const STICKY_DEFAULT_WIDTH: f64 = 280.0;
 pub const STICKY_DEFAULT_HEIGHT: f64 = 300.0;
@@ -234,6 +243,21 @@ pub fn compute_drawer_rect(
     collapsed: bool,
     current_rect: Option<WindowRect>,
 ) -> Option<ResolvedDrawerPlacement> {
+    let mode = if collapsed {
+        DrawerSizeMode::Collapsed
+    } else {
+        DrawerSizeMode::Expanded
+    };
+    compute_drawer_rect_for_mode(monitors, side, mode, current_rect)
+}
+
+/// Compute exact flush edge-docked placement for expanded, collapsed, or peek drawer modes.
+pub fn compute_drawer_rect_for_mode(
+    monitors: &[MonitorRect],
+    side: DockSide,
+    mode: DrawerSizeMode,
+    current_rect: Option<WindowRect>,
+) -> Option<ResolvedDrawerPlacement> {
     let current_center = current_rect.map(|r| r.center());
     let prev_monitor = find_preferred_monitor(monitors, current_center);
     let target_idx = select_dock_monitor(monitors, side, current_center)?;
@@ -244,10 +268,10 @@ pub fn compute_drawer_rect(
         1.0
     };
 
-    let (logical_w, logical_h) = if collapsed {
-        (DRAWER_COLLAPSED_WIDTH, DRAWER_COLLAPSED_HEIGHT)
-    } else {
-        (DRAWER_EXPANDED_WIDTH, DRAWER_EXPANDED_HEIGHT)
+    let (logical_w, logical_h) = match mode {
+        DrawerSizeMode::Expanded => (DRAWER_EXPANDED_WIDTH, DRAWER_EXPANDED_HEIGHT),
+        DrawerSizeMode::Collapsed => (DRAWER_COLLAPSED_WIDTH, DRAWER_COLLAPSED_HEIGHT),
+        DrawerSizeMode::Peek => (DRAWER_PEEK_WIDTH, DRAWER_PEEK_HEIGHT),
     };
 
     let phys_w = (logical_w * scale).round().max(1.0);
@@ -500,5 +524,77 @@ mod tests {
             compute_drawer_rect(&monitors, DockSide::Right, true, Some(on_laptop)).unwrap();
         assert_eq!(right_collapsed.monitor_index, 0);
         assert_eq!(right_collapsed.physical_x, 1710 - 6);
+    }
+
+    #[test]
+    fn peek_mode_keeps_edge_flush_and_preserves_vertical_center_on_both_sides() {
+        let monitors = vec![MonitorRect::simple(0.0, 0.0, 1920.0, 1080.0, true)];
+
+        // Right dock: collapsed -> peek -> collapsed -> expanded preserves vertical center
+        let collapsed_right = compute_drawer_rect_for_mode(
+            &monitors,
+            DockSide::Right,
+            DrawerSizeMode::Collapsed,
+            None,
+        )
+        .expect("collapsed right");
+        let collapsed_right_rect = WindowRect {
+            x: collapsed_right.physical_x as f64,
+            y: collapsed_right.physical_y as f64,
+            width: collapsed_right.physical_width as f64,
+            height: collapsed_right.physical_height as f64,
+        };
+
+        let peek_right = compute_drawer_rect_for_mode(
+            &monitors,
+            DockSide::Right,
+            DrawerSizeMode::Peek,
+            Some(collapsed_right_rect),
+        )
+        .expect("peek right");
+        assert_eq!(peek_right.logical_width, 36.0);
+        assert_eq!(peek_right.logical_height, 180.0);
+        assert_eq!(peek_right.physical_width, 36);
+        assert_eq!(peek_right.physical_height, 180);
+        assert_eq!(peek_right.physical_x, 1920 - 36);
+        assert_eq!(
+            peek_right.physical_y + (peek_right.physical_height as i32) / 2,
+            collapsed_right.physical_y + (collapsed_right.physical_height as i32) / 2
+        );
+
+        // Left dock at a non-center vertical offset on Retina 2x display
+        let retina = MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 2880.0,
+            height: 1800.0,
+            work_x: 0.0,
+            work_y: 50.0,
+            work_width: 2880.0,
+            work_height: 1650.0,
+            scale_factor: 2.0,
+            is_primary: true,
+        };
+        let retina_monitors = vec![retina];
+        let custom_left_collapsed = WindowRect {
+            x: 0.0,
+            y: 400.0,
+            width: 12.0,  // 6pt * 2x
+            height: 272.0, // 136pt * 2x
+        };
+        let peek_left = compute_drawer_rect_for_mode(
+            &retina_monitors,
+            DockSide::Left,
+            DrawerSizeMode::Peek,
+            Some(custom_left_collapsed),
+        )
+        .expect("peek left");
+        assert_eq!(peek_left.logical_width, 36.0);
+        assert_eq!(peek_left.logical_height, 180.0);
+        assert_eq!(peek_left.physical_width, 72);
+        assert_eq!(peek_left.physical_height, 360);
+        assert_eq!(peek_left.physical_x, 0);
+        // Center Y = 400 + 136 = 536 -> peek top = 536 - 180 = 356
+        assert_eq!(peek_left.physical_y, 356);
     }
 }
