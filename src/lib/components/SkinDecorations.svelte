@@ -1,0 +1,208 @@
+<script lang="ts">
+  import { CLOUD_CAT_SVG, WASHI_TAPE_SVG } from '../skins/mascots';
+  import type { ConcreteSkinId } from '../skins/types';
+
+  interface Props {
+    skinId: ConcreteSkinId;
+    customStickerDataUrl?: string | null;
+    customStickerLabel?: string | null;
+    compact?: boolean;
+  }
+
+  let {
+    skinId,
+    customStickerDataUrl = null,
+    customStickerLabel = null,
+    compact = false
+  }: Props = $props();
+</script>
+
+<!-- Aurora Glass drifting mesh & mouse spotlight -->
+{#if skinId === 'aurora-glass'}
+  <div class="aurora-layer" aria-hidden="true">
+    <div class="aurora-orb aurora-orb-a"></div>
+    <div class="aurora-orb aurora-orb-b"></div>
+    <div class="aurora-spotlight"></div>
+  </div>
+{/if}
+
+<!-- Strawberry Journal diagonal translucent Washi Tape -->
+{#if skinId === 'strawberry-journal'}
+  <div class="washi-tape-wrap" class:is-compact={compact} aria-hidden="true">
+    {@html WASHI_TAPE_SVG}
+  </div>
+{/if}
+
+<!-- Craft Paper folded-corner triangle shadow -->
+{#if skinId === 'craft-paper'}
+  <div class="craft-fold-corner" aria-hidden="true"></div>
+{/if}
+
+<!-- Cloud Cat napping kitten peeking from bottom-right corner -->
+{#if skinId === 'cloud-cat' && !customStickerDataUrl}
+  <div class="cloud-cat-corner" class:is-compact={compact} aria-hidden="true">
+    {@html CLOUD_CAT_SVG}
+  </div>
+{/if}
+
+<!-- Custom Corner Sticker Companion Badge -->
+{#if customStickerDataUrl}
+  <div
+    class="custom-sticker-badge"
+    class:is-compact={compact}
+    title={customStickerLabel || '我的桌面萌物'}
+  >
+    <img src={customStickerDataUrl} alt={customStickerLabel || '贴纸'} draggable="false" />
+    {#if customStickerLabel && !compact}
+      <span class="custom-sticker-label">{customStickerLabel}</span>
+    {/if}
+  </div>
+{/if}
+
+<style>
+  .aurora-layer {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    overflow: hidden;
+    z-index: 0;
+  }
+
+  .aurora-orb {
+    position: absolute;
+    border-radius: 50%;
+    filter: blur(42px);
+    opacity: 0.34;
+    will-change: transform;
+  }
+
+  .aurora-orb-a {
+    width: 240px;
+    height: 240px;
+    top: -60px;
+    left: -50px;
+    background: radial-gradient(circle, #2dd4bf 0%, #6366f1 55%, transparent 75%);
+    animation: zm-aurora-drift-a 16s ease-in-out infinite;
+  }
+
+  .aurora-orb-b {
+    width: 260px;
+    height: 260px;
+    bottom: -80px;
+    right: -60px;
+    background: radial-gradient(circle, #a855f7 0%, #ec4899 52%, transparent 75%);
+    animation: zm-aurora-drift-b 20s ease-in-out infinite;
+  }
+
+  .aurora-spotlight {
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(
+      180px circle at var(--mx, 50%) var(--my, 28%),
+      rgba(165, 243, 252, 0.16),
+      transparent 72%
+    );
+    opacity: 0.85;
+  }
+
+  .washi-tape-wrap {
+    position: absolute;
+    top: -7px;
+    left: 50%;
+    transform: translateX(-50%) rotate(-3deg);
+    pointer-events: none;
+    z-index: 5;
+    filter: drop-shadow(0 2px 3px rgba(206, 118, 145, 0.16));
+  }
+
+  .washi-tape-wrap.is-compact {
+    transform: translateX(-50%) rotate(-2.5deg) scale(0.84);
+  }
+
+  .craft-fold-corner {
+    position: absolute;
+    right: 0;
+    bottom: 0;
+    width: 26px;
+    height: 26px;
+    pointer-events: none;
+    z-index: 3;
+    background: linear-gradient(
+      135deg,
+      rgba(220, 198, 162, 0.96) 0%,
+      rgba(195, 167, 126, 0.96) 49%,
+      rgba(90, 64, 38, 0.14) 50%,
+      rgba(90, 64, 38, 0.04) 100%
+    );
+    border-top-left-radius: 4px;
+    box-shadow: -2px -2px 5px rgba(74, 52, 30, 0.14);
+  }
+
+  .cloud-cat-corner {
+    position: absolute;
+    right: 6px;
+    bottom: 2px;
+    pointer-events: none;
+    z-index: 2;
+    opacity: 0.92;
+  }
+
+  .cloud-cat-corner.is-compact {
+    transform: scale(0.76);
+    transform-origin: bottom right;
+    right: 2px;
+    bottom: 0;
+  }
+
+  :global(.cloud-cat-zzz) {
+    animation: zm-cat-zzz 3.2s ease-in-out infinite;
+  }
+
+  :global(.cloud-cat-zzz-sm) {
+    animation: zm-cat-zzz 3.2s ease-in-out 0.6s infinite;
+  }
+
+  .custom-sticker-badge {
+    position: absolute;
+    right: 10px;
+    bottom: 10px;
+    z-index: 4;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    pointer-events: none;
+  }
+
+  .custom-sticker-badge img {
+    width: 48px;
+    height: 48px;
+    object-fit: contain;
+    border-radius: 10px;
+    filter: drop-shadow(0 3px 6px rgba(0, 0, 0, 0.16));
+  }
+
+  .custom-sticker-badge.is-compact {
+    right: 6px;
+    bottom: 6px;
+  }
+
+  .custom-sticker-badge.is-compact img {
+    width: 34px;
+    height: 34px;
+  }
+
+  .custom-sticker-label {
+    font-size: 10px;
+    line-height: 1.2;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--bg-popover);
+    color: var(--text-secondary);
+    border: 1px solid var(--border-subtle);
+    max-width: 84px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+</style>
