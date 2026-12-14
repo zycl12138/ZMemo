@@ -1,7 +1,8 @@
+import type { PetId } from '../ipc/types';
 import type { ConcreteSkinId } from '../skins/types';
 
+export type { PetId };
 export type PetSpecies = 'puppy' | 'cat' | 'pixel';
-export type PetId = 'auto' | 'none' | PetSpecies;
 export type PetContext = 'drawer' | 'sticky' | 'empty';
 export type PetPose = 'stand' | 'walk' | 'sit' | 'sleep' | 'happy' | 'worried';
 export type PetAnim =

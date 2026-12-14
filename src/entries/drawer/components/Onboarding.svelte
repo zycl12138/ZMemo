@@ -1,6 +1,14 @@
 <script lang="ts">
   import type { AppSettingsDto, DockSide, PetId, PlatformKind } from '../../../lib/ipc/types';
-  import { CLOUD_CAT_SVG, CREAMY_PUPPY_SVG, PIXEL_PET_SVG } from '../../../lib/skins/mascots';
+  import {
+    CLOUD_CAT_SVG,
+    CREAMY_PUPPY_SVG,
+    PET_AVATAR_CAT_SVG,
+    PET_AVATAR_NONE_SVG,
+    PET_AVATAR_PIXEL_SVG,
+    PET_AVATAR_PUPPY_SVG,
+    PIXEL_PET_SVG
+  } from '../../../lib/skins/mascots';
   import type { CheckboxStyle, ConcreteSkinId } from '../../../lib/skins/types';
 
   interface Props {
@@ -40,13 +48,14 @@
   interface PartnerOption {
     id: Exclude<PetId, 'auto'>;
     label: string;
+    avatar: string;
   }
 
   const PARTNER_OPTIONS: readonly PartnerOption[] = [
-    { id: 'puppy', label: '小狗' },
-    { id: 'cat', label: '奶猫' },
-    { id: 'pixel', label: '像素' },
-    { id: 'none', label: '不要伙伴' }
+    { id: 'puppy', label: '小狗', avatar: PET_AVATAR_PUPPY_SVG },
+    { id: 'cat', label: '奶猫', avatar: PET_AVATAR_CAT_SVG },
+    { id: 'pixel', label: '像素', avatar: PET_AVATAR_PIXEL_SVG },
+    { id: 'none', label: '不要伙伴', avatar: PET_AVATAR_NONE_SVG }
   ];
 
   const nativePreviewId = $derived<ConcreteSkinId>(
@@ -285,7 +294,10 @@
               class:is-selected={effectivePartner === partner.id}
               onclick={() => void pickPartner(partner.id)}
             >
-              {partner.label}
+              <span class="partner-avatar" aria-hidden="true">
+                {@html partner.avatar}
+              </span>
+              <span class="partner-label">{partner.label}</span>
             </button>
           {/each}
         </div>
@@ -710,12 +722,29 @@
     border-radius: 8px;
     background: var(--bg-card);
     color: var(--text-secondary);
-    font-size: 11.5px;
-    padding: 6px 4px;
+    padding: 6px 4px 5px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
     cursor: pointer;
     text-align: center;
     white-space: nowrap;
     transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+  }
+
+  .partner-avatar {
+    width: 24px;
+    height: 24px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .partner-label {
+    font-size: 10.5px;
+    line-height: 1.2;
   }
 
   .partner-chip:hover {

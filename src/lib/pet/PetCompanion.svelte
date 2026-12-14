@@ -396,7 +396,16 @@
     if (!interactive) return;
 
     wakeIfAsleep();
-    if (mischiefActive) return;
+    if (mischiefActive) {
+      mischiefTimer = cancelTimer(mischiefTimer);
+      stepTimer = cancelTimer(stepTimer);
+      const { floorBottom } = measurePromenade();
+      mischiefActive = false;
+      showPatPuff = false;
+      moveDurationMs = prefersReducedMotion() ? 0 : 220;
+      petBottom = floorBottom;
+      petX = returnHomeX;
+    }
     actionTimer = cancelTimer(actionTimer);
     pose = 'happy';
     anim = 'hop';
@@ -408,14 +417,18 @@
 
   function triggerAllDoneCelebration(): void {
     if (effectiveSleeping) return;
+    overdueCount = 0;
     triggerHearts();
     if (!interactive) return;
 
     wakeIfAsleep();
     mischiefTimer = cancelTimer(mischiefTimer);
+    stepTimer = cancelTimer(stepTimer);
     if (mischiefActive) {
       const { floorBottom } = measurePromenade();
       mischiefActive = false;
+      showPatPuff = false;
+      moveDurationMs = prefersReducedMotion() ? 0 : 220;
       petBottom = floorBottom;
       petX = returnHomeX;
     }

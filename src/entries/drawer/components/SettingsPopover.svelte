@@ -1,8 +1,8 @@
 <script lang="ts">
   import { ICONS } from '../../../lib/components/icons';
   import { exportNotes, runAutoArchive } from '../../../lib/ipc';
-  import type { AppSettingsDto, ExportFormat, SyncStatusDto } from '../../../lib/ipc/types';
-  import { PET_OPTIONS, normalizePetId, type PetId } from '../../../lib/pet/species';
+  import type { AppSettingsDto, ExportFormat, PetId, SyncStatusDto } from '../../../lib/ipc/types';
+  import { PET_OPTIONS, normalizePetId } from '../../../lib/pet/species';
   import {
     PET_AVATAR_AUTO_SVG,
     PET_AVATAR_CAT_SVG,
@@ -11,12 +11,6 @@
     PET_AVATAR_PUPPY_SVG
   } from '../../../lib/skins/mascots';
   import { shortDeviceId } from '../../../lib/utils/format';
-
-  type SettingsWithPet = AppSettingsDto & {
-    onboardingDone?: boolean;
-    petId?: string;
-    petInteractive?: boolean;
-  };
 
   const PET_AVATARS: Record<PetId, string> = {
     auto: PET_AVATAR_AUTO_SVG,
@@ -50,21 +44,15 @@
   let shortcutText = $state('Alt+Space');
   let busy = $state(false);
 
-  const extSettings = $derived(settings as SettingsWithPet);
-  const currentPetId = $derived<PetId>(normalizePetId(extSettings.petId));
-  const currentPetInteractive = $derived(extSettings.petInteractive ?? true);
-
-  async function patchPetSettings(patch: Partial<SettingsWithPet>): Promise<void> {
-    await onupdatesettings(patch as Partial<AppSettingsDto>);
-  }
+  const currentPetId = $derived<PetId>(normalizePetId(settings.petId));
 
   async function handleSelectPet(petId: PetId): Promise<void> {
     if (petId === currentPetId) return;
-    await patchPetSettings({ petId });
+    await onupdatesettings({ petId });
   }
 
   async function handleReplayOnboarding(): Promise<void> {
-    await patchPetSettings({ onboardingDone: false });
+    await onupdatesettings({ onboardingDone: false });
     onclose();
   }
 
@@ -185,9 +173,9 @@
       <span>伙伴互动</span>
       <input
         type="checkbox"
-        checked={currentPetInteractive}
+        checked={settings.petInteractive}
         onchange={(e) =>
-          void patchPetSettings({
+          void onupdatesettings({
             petInteractive: (e.currentTarget as HTMLInputElement).checked
           })}
       />

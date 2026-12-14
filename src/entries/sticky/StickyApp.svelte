@@ -87,11 +87,6 @@
   const isSleeping = $derived(remoteSleeping || windowBlurred || docHidden);
   const effectiveSkinSetting = $derived(sticky?.skinId ?? settings.skinId);
   const resolvedSkin = $derived(resolveSkinId(effectiveSkinSetting, settings.resolvedPlatform));
-  const petSettingsView = $derived(
-    settings as AppSettingsDto & { petId?: string; petInteractive?: boolean }
-  );
-  const stickyPetId = $derived(petSettingsView.petId ?? 'auto');
-  const stickyPetInteractive = $derived(petSettingsView.petInteractive ?? true);
 
   const targetGroup = $derived.by(() => {
     if (!sticky) return undefined;
@@ -527,10 +522,10 @@
     </main>
 
     <PetCompanion
-      petId={stickyPetId}
+      petId={settings.petId}
       skinId={resolvedSkin}
       context="sticky"
-      interactive={stickyPetInteractive}
+      interactive={settings.petInteractive}
       sleeping={isSleeping}
     />
   </div>
