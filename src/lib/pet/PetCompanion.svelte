@@ -452,8 +452,7 @@
       !interactive ||
       effectiveSleeping ||
       mischiefActive ||
-      anim === 'celebrate' ||
-      anim === 'roll'
+      anim !== 'none'
     ) {
       return;
     }
@@ -657,18 +656,27 @@
 
   // Register active pet presence before paint so SkinHeaderAccent / SkinDecorations deduplicate without flicker
   $effect.pre(() => {
-    if (context === 'drawer' || context === 'sticky') {
-      setPetInstanceActive(instanceId, species);
-      return () => {
-        clearPetInstanceActive(instanceId);
-      };
-    }
-    if (context === 'empty') {
-      setEmptyPetActive(instanceId, species !== null);
-      return () => {
+    const curContext = context;
+    const curSpecies = species;
+    untrack(() => {
+      if (curContext === 'drawer' || curContext === 'sticky') {
+        setPetInstanceActive(instanceId, curSpecies);
         setEmptyPetActive(instanceId, false);
-      };
-    }
+      } else if (curContext === 'empty') {
+        setEmptyPetActive(instanceId, curSpecies !== null);
+        clearPetInstanceActive(instanceId);
+      }
+    });
+  });
+
+  // Clean up active/empty registry entries only when this component unmounts
+  $effect.pre(() => {
+    return () => {
+      untrack(() => {
+        clearPetInstanceActive(instanceId);
+        setEmptyPetActive(instanceId, false);
+      });
+    };
   });
 
   // Track document visibility so background tabs immediately clear all timers

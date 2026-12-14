@@ -1,52 +1,49 @@
 import type { PetSpecies } from './species';
 
-let activeInstances = $state<Record<string, PetSpecies>>({});
-let emptyInstances = $state<Record<string, true>>({});
+// Plain non-reactive registries so mutating them never creates reactive read dependencies
+const activeMap = new Map<string, PetSpecies>();
+const emptySet = new Set<string>();
+
+let activeCount = $state(0);
+let emptyCount = $state(0);
 
 export function setPetInstanceActive(instanceId: string, species: PetSpecies | null): void {
   if (species === null) {
-    if (instanceId in activeInstances) {
-      const next = { ...activeInstances };
-      delete next[instanceId];
-      activeInstances = next;
+    if (activeMap.delete(instanceId)) {
+      activeCount = activeMap.size;
     }
     return;
   }
-  if (activeInstances[instanceId] === species) return;
-  activeInstances = {
-    ...activeInstances,
-    [instanceId]: species
-  };
+  const had = activeMap.has(instanceId);
+  activeMap.set(instanceId, species);
+  if (!had) {
+    activeCount = activeMap.size;
+  }
 }
 
 export function clearPetInstanceActive(instanceId: string): void {
-  if (!(instanceId in activeInstances)) return;
-  const next = { ...activeInstances };
-  delete next[instanceId];
-  activeInstances = next;
+  if (activeMap.delete(instanceId)) {
+    activeCount = activeMap.size;
+  }
 }
 
 export function hasActivePet(): boolean {
-  return Object.keys(activeInstances).length > 0;
+  return activeCount > 0;
 }
 
 export function setEmptyPetActive(instanceId: string, visible: boolean): void {
   if (!visible) {
-    if (instanceId in emptyInstances) {
-      const next = { ...emptyInstances };
-      delete next[instanceId];
-      emptyInstances = next;
+    if (emptySet.delete(instanceId)) {
+      emptyCount = emptySet.size;
     }
     return;
   }
-  if (emptyInstances[instanceId]) return;
-  emptyInstances = {
-    ...emptyInstances,
-    [instanceId]: true
-  };
+  if (!emptySet.has(instanceId)) {
+    emptySet.add(instanceId);
+    emptyCount = emptySet.size;
+  }
 }
 
 export function hasEmptyPetActive(): boolean {
-  return Object.keys(emptyInstances).length > 0;
+  return emptyCount > 0;
 }
-
