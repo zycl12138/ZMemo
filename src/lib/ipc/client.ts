@@ -1,0 +1,294 @@
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import {
+  mockCloseStickyWindow,
+  mockCreateGroup,
+  mockCreateNote,
+  mockDeleteGroup,
+  mockDeleteNote,
+  mockDrawerCollapse,
+  mockDrawerExpand,
+  mockDrawerSetDockSide,
+  mockDrawerSetPinned,
+  mockExportNotes,
+  mockGetDrawerState,
+  mockGetSettings,
+  mockGetStickyWindow,
+  mockGetSyncStatus,
+  mockListGroups,
+  mockListNotes,
+  mockListStickyWindows,
+  mockListen,
+  mockOpenStickyWindow,
+  mockPinNoteToMenubar,
+  mockRestoreNote,
+  mockRunAutoArchive,
+  mockSetNoteArchived,
+  mockSetStickyAlwaysOnTop,
+  mockSetStickySkin,
+  mockToggleNoteDone,
+  mockUpdateNote,
+  mockUpdateSettings
+} from './mock';
+import {
+  EVENT_DRAWER_STATE,
+  EVENT_NOTES_CHANGED,
+  EVENT_SETTINGS_CHANGED,
+  EVENT_STICKY_SLEEP,
+  type AppSettingsDto,
+  type CreateGroupInput,
+  type CreateNoteInput,
+  type DockSide,
+  type DrawerStateDto,
+  type ExportFormat,
+  type GroupDto,
+  type ListNotesQuery,
+  type NoteDto,
+  type NotesChangedEvent,
+  type OpenStickyInput,
+  type StickySleepEvent,
+  type StickyWindowDto,
+  type SyncStatusDto,
+  type UnlistenFn,
+  type UpdateNoteInput
+} from './types';
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+export function getCurrentWindowLabel(): string {
+  if (isTauriRuntime()) {
+    try {
+      return getCurrentWindow().label;
+    } catch {
+      return 'drawer';
+    }
+  }
+  if (typeof window !== 'undefined') {
+    const params = new URLSearchParams(window.location.search);
+    const id = params.get('id');
+    if (id) return `sticky-${id}`;
+  }
+  return 'drawer';
+}
+
+// ============================================================
+// Groups & Notes CRUD
+// ============================================================
+
+export async function listGroups(): Promise<GroupDto[]> {
+  if (!isTauriRuntime()) return mockListGroups();
+  return invoke<GroupDto[]>('list_groups');
+}
+
+export async function createGroup(input: CreateGroupInput): Promise<GroupDto> {
+  if (!isTauriRuntime()) return mockCreateGroup(input);
+  return invoke<GroupDto>('create_group', { input });
+}
+
+export async function deleteGroup(id: string): Promise<void> {
+  if (!isTauriRuntime()) return mockDeleteGroup(id);
+  return invoke<void>('delete_group', { id });
+}
+
+export async function listNotes(query: ListNotesQuery = {}): Promise<NoteDto[]> {
+  if (!isTauriRuntime()) return mockListNotes(query);
+  return invoke<NoteDto[]>('list_notes', { query });
+}
+
+export async function createNote(input: CreateNoteInput): Promise<NoteDto> {
+  if (!isTauriRuntime()) return mockCreateNote(input);
+  return invoke<NoteDto>('create_note', { input });
+}
+
+export async function updateNote(input: UpdateNoteInput): Promise<NoteDto> {
+  if (!isTauriRuntime()) return mockUpdateNote(input);
+  return invoke<NoteDto>('update_note', { input });
+}
+
+export async function toggleNoteDone(id: string): Promise<NoteDto> {
+  if (!isTauriRuntime()) return mockToggleNoteDone(id);
+  return invoke<NoteDto>('toggle_note_done', { id });
+}
+
+export async function setNoteArchived(id: string, archived: boolean): Promise<NoteDto> {
+  if (!isTauriRuntime()) return mockSetNoteArchived(id, archived);
+  return invoke<NoteDto>('set_note_archived', { id, archived });
+}
+
+export async function pinNoteToMenubar(id: string | null): Promise<void> {
+  if (!isTauriRuntime()) return mockPinNoteToMenubar(id);
+  return invoke<void>('pin_note_to_menubar', { id });
+}
+
+export async function deleteNote(id: string): Promise<void> {
+  if (!isTauriRuntime()) return mockDeleteNote(id);
+  return invoke<void>('delete_note', { id });
+}
+
+export async function restoreNote(id: string): Promise<NoteDto> {
+  if (!isTauriRuntime()) return mockRestoreNote(id);
+  return invoke<NoteDto>('restore_note', { id });
+}
+
+export async function runAutoArchive(): Promise<number> {
+  if (!isTauriRuntime()) return mockRunAutoArchive();
+  return invoke<number>('run_auto_archive');
+}
+
+export async function exportNotes(format: ExportFormat): Promise<string> {
+  if (!isTauriRuntime()) return mockExportNotes(format);
+  return invoke<string>('export_notes', { format });
+}
+
+// ============================================================
+// Main Drawer Docking & Window Control
+// ============================================================
+
+export async function getDrawerState(): Promise<DrawerStateDto> {
+  if (!isTauriRuntime()) return mockGetDrawerState();
+  return invoke<DrawerStateDto>('get_drawer_state');
+}
+
+export async function drawerExpand(): Promise<DrawerStateDto> {
+  if (!isTauriRuntime()) return mockDrawerExpand();
+  return invoke<DrawerStateDto>('drawer_expand');
+}
+
+export async function drawerCollapse(): Promise<DrawerStateDto> {
+  if (!isTauriRuntime()) return mockDrawerCollapse();
+  return invoke<DrawerStateDto>('drawer_collapse');
+}
+
+export async function drawerSetPinned(pinned: boolean): Promise<DrawerStateDto> {
+  if (!isTauriRuntime()) return mockDrawerSetPinned(pinned);
+  return invoke<DrawerStateDto>('drawer_set_pinned', { pinned });
+}
+
+export async function drawerSetDockSide(side: DockSide): Promise<DrawerStateDto> {
+  if (!isTauriRuntime()) return mockDrawerSetDockSide(side);
+  return invoke<DrawerStateDto>('drawer_set_dock_side', { side });
+}
+
+export async function drawerDragStart(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>('drawer_drag_start');
+}
+
+export async function drawerDragEnd(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>('drawer_drag_end');
+}
+
+/**
+ * Initiates native OS window drag with Win10 Acrylic stutter prevention hooks.
+ */
+export async function startWindowDrag(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await drawerDragStart();
+    await getCurrentWindow().startDragging();
+  } finally {
+    await drawerDragEnd().catch(() => {
+      // Best-effort drag cleanup
+    });
+  }
+}
+
+/**
+ * Lightweight native drag for torn-off sticky windows.
+ */
+export async function startStickyDrag(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await getCurrentWindow().startDragging();
+}
+
+// ============================================================
+// Torn-Off Desktop Sticky Windows
+// ============================================================
+
+export async function listStickyWindows(): Promise<StickyWindowDto[]> {
+  if (!isTauriRuntime()) return mockListStickyWindows();
+  return invoke<StickyWindowDto[]>('list_sticky_windows');
+}
+
+export async function getStickyWindow(id: string): Promise<StickyWindowDto | null> {
+  if (!isTauriRuntime()) return mockGetStickyWindow(id);
+  return invoke<StickyWindowDto | null>('get_sticky_window', { id });
+}
+
+export async function openStickyWindow(input: OpenStickyInput): Promise<StickyWindowDto> {
+  if (!isTauriRuntime()) return mockOpenStickyWindow(input);
+  return invoke<StickyWindowDto>('open_sticky_window', { input });
+}
+
+export async function closeStickyWindow(id: string): Promise<void> {
+  if (!isTauriRuntime()) return mockCloseStickyWindow(id);
+  return invoke<void>('close_sticky_window', { id });
+}
+
+export async function setStickySkin(id: string, skinId: string | null): Promise<StickyWindowDto> {
+  if (!isTauriRuntime()) return mockSetStickySkin(id, skinId);
+  return invoke<StickyWindowDto>('set_sticky_skin', { id, skinId });
+}
+
+export async function setStickyAlwaysOnTop(
+  id: string,
+  alwaysOnTop: boolean
+): Promise<StickyWindowDto> {
+  if (!isTauriRuntime()) return mockSetStickyAlwaysOnTop(id, alwaysOnTop);
+  return invoke<StickyWindowDto>('set_sticky_always_on_top', { id, alwaysOnTop });
+}
+
+// ============================================================
+// Settings & Sync Status
+// ============================================================
+
+export async function getSettings(): Promise<AppSettingsDto> {
+  if (!isTauriRuntime()) return mockGetSettings();
+  return invoke<AppSettingsDto>('get_settings');
+}
+
+export async function updateSettings(input: Partial<AppSettingsDto>): Promise<AppSettingsDto> {
+  if (!isTauriRuntime()) return mockUpdateSettings(input);
+  return invoke<AppSettingsDto>('update_settings', { input });
+}
+
+export async function getSyncStatus(): Promise<SyncStatusDto> {
+  if (!isTauriRuntime()) return mockGetSyncStatus();
+  return invoke<SyncStatusDto>('get_sync_status');
+}
+
+// ============================================================
+// Event Subscriptions
+// ============================================================
+
+export async function onNotesChanged(
+  handler: (payload: NotesChangedEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return mockListen<NotesChangedEvent>(EVENT_NOTES_CHANGED, handler);
+  return listen<NotesChangedEvent>(EVENT_NOTES_CHANGED, (event) => handler(event.payload));
+}
+
+export async function onDrawerState(
+  handler: (payload: DrawerStateDto) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return mockListen<DrawerStateDto>(EVENT_DRAWER_STATE, handler);
+  return listen<DrawerStateDto>(EVENT_DRAWER_STATE, (event) => handler(event.payload));
+}
+
+export async function onSettingsChanged(
+  handler: (payload: AppSettingsDto) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return mockListen<AppSettingsDto>(EVENT_SETTINGS_CHANGED, handler);
+  return listen<AppSettingsDto>(EVENT_SETTINGS_CHANGED, (event) => handler(event.payload));
+}
+
+export async function onStickySleep(
+  handler: (payload: StickySleepEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return mockListen<StickySleepEvent>(EVENT_STICKY_SLEEP, handler);
+  return listen<StickySleepEvent>(EVENT_STICKY_SLEEP, (event) => handler(event.payload));
+}

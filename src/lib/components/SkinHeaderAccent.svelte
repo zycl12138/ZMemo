@@ -1,0 +1,206 @@
+<script lang="ts">
+  import { CREAMY_PUPPY_SVG, PIXEL_CLOUD_SVG, PIXEL_PET_SVG } from '../skins/mascots';
+  import type { ConcreteSkinId } from '../skins/types';
+
+  interface Props {
+    skinId: ConcreteSkinId;
+    celebrating?: boolean;
+    doneCount?: number;
+    totalCount?: number;
+    compact?: boolean;
+  }
+
+  let {
+    skinId,
+    celebrating = false,
+    doneCount = 0,
+    totalCount = 0,
+    compact = false
+  }: Props = $props();
+
+  const filledHearts = $derived.by(() => {
+    if (totalCount <= 0) return 1;
+    const ratio = doneCount / totalCount;
+    return Math.max(0, Math.min(5, Math.round(ratio * 5)));
+  });
+
+  const allDone = $derived(totalCount > 0 && doneCount >= totalCount);
+</script>
+
+{#if skinId === 'creamy-puppy'}
+  <div
+    class="puppy-peek-bar"
+    class:is-celebrating={celebrating}
+    class:is-compact={compact}
+    aria-hidden="true"
+  >
+    {@html CREAMY_PUPPY_SVG}
+  </div>
+{:else if skinId === 'pixel-pet'}
+  <div class="pixel-stage" class:is-compact={compact} aria-hidden="true">
+    <div class="pixel-clouds">
+      <span class="pixel-cloud-item">{@html PIXEL_CLOUD_SVG}</span>
+      <span class="pixel-cloud-item pixel-cloud-b">{@html PIXEL_CLOUD_SVG}</span>
+    </div>
+    <div class="pixel-hud">
+      <div class="pixel-pet-avatar" class:is-happy={allDone || celebrating}>
+        {@html PIXEL_PET_SVG}
+      </div>
+      <div class="pixel-hearts" title={`完成度 ${doneCount}/${totalCount}`}>
+        {#each [0, 1, 2, 3, 4] as idx (idx)}
+          <svg
+            viewBox="0 0 9 8"
+            width="11"
+            height="10"
+            shape-rendering="crispEdges"
+            class="pixel-heart-icon"
+            class:is-filled={idx < filledHearts}
+          >
+            <rect x="1" y="0" width="2" height="1" />
+            <rect x="6" y="0" width="2" height="1" />
+            <rect x="0" y="1" width="4" height="2" />
+            <rect x="5" y="1" width="4" height="2" />
+            <rect x="0" y="3" width="9" height="1" />
+            <rect x="1" y="4" width="7" height="1" />
+            <rect x="2" y="5" width="5" height="1" />
+            <rect x="3" y="6" width="3" height="1" />
+            <rect x="4" y="7" width="1" height="1" />
+          </svg>
+        {/each}
+      </div>
+      {#if allDone}
+        <span class="pixel-clear-tag">CLEAR!</span>
+      {/if}
+    </div>
+  </div>
+{/if}
+
+<style>
+  .puppy-peek-bar {
+    position: relative;
+    display: flex;
+    justify-content: center;
+    height: 36px;
+    margin-top: -2px;
+    margin-bottom: -4px;
+    pointer-events: none;
+    z-index: 2;
+  }
+
+  .puppy-peek-bar.is-compact {
+    height: 28px;
+    transform: scale(0.8);
+    transform-origin: center bottom;
+  }
+
+  :global(.puppy-tail) {
+    transform-origin: 85px 33px;
+  }
+
+  :global(.puppy-ear-l) {
+    transform-origin: 35px 25px;
+  }
+
+  :global(.puppy-ear-r) {
+    transform-origin: 73px 25px;
+  }
+
+  :global(.puppy-heart) {
+    opacity: 0;
+  }
+
+  .puppy-peek-bar.is-celebrating :global(.puppy-tail) {
+    animation: zm-puppy-wag 560ms ease-in-out 2;
+  }
+
+  .puppy-peek-bar.is-celebrating :global(.puppy-ear-l),
+  .puppy-peek-bar.is-celebrating :global(.puppy-ear-r) {
+    animation: zm-puppy-ear-hop 460ms ease-in-out 2;
+  }
+
+  .puppy-peek-bar.is-celebrating :global(.puppy-heart) {
+    animation: zm-heart-float 850ms ease-out 1;
+  }
+
+  .pixel-stage {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 12px 6px;
+    border-bottom: 1.5px dashed rgba(74, 93, 87, 0.24);
+    overflow: hidden;
+    z-index: 2;
+  }
+
+  .pixel-stage.is-compact {
+    padding: 3px 10px 4px;
+  }
+
+  .pixel-clouds {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    opacity: 0.72;
+  }
+
+  .pixel-cloud-item {
+    position: absolute;
+    top: 3px;
+    left: 14%;
+    animation: zm-cloud-drift 10s ease-in-out infinite;
+  }
+
+  .pixel-cloud-b {
+    top: 8px;
+    left: 64%;
+    transform: scale(0.75);
+    animation: zm-cloud-drift 14s ease-in-out 1.5s infinite;
+  }
+
+  .pixel-hud {
+    position: relative;
+    z-index: 2;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .pixel-pet-avatar {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .pixel-pet-avatar.is-happy {
+    animation: zm-pet-bounce 620ms ease-in-out infinite;
+  }
+
+  .pixel-hearts {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+  }
+
+  .pixel-heart-icon {
+    fill: rgba(74, 93, 87, 0.2);
+    transition: fill 160ms ease, transform 160ms ease;
+  }
+
+  .pixel-heart-icon.is-filled {
+    fill: #ff5d8f;
+  }
+
+  .pixel-clear-tag {
+    margin-left: auto;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: #ffd6e5;
+    color: #4a5d57;
+    border: 1px solid #4a5d57;
+  }
+</style>

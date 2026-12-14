@@ -1,0 +1,488 @@
+<script lang="ts">
+  import { ICONS } from '../../../lib/components/icons';
+  import { exportNotes, runAutoArchive } from '../../../lib/ipc';
+  import type { AppSettingsDto, ExportFormat, SyncStatusDto } from '../../../lib/ipc/types';
+  import { shortDeviceId } from '../../../lib/utils/format';
+
+  interface Props {
+    settings: AppSettingsDto;
+    syncStatus: SyncStatusDto;
+    onupdatesettings: (patch: Partial<AppSettingsDto>) => Promise<void>;
+    onarchived: () => Promise<void>;
+    onnotify: (message: string) => void;
+    onclose: () => void;
+  }
+
+  let {
+    settings,
+    syncStatus,
+    onupdatesettings,
+    onarchived,
+    onnotify,
+    onclose
+  }: Props = $props();
+
+  let hoverDelay = $state(180);
+  let leaveDelay = $state(450);
+  let archiveHours = $state(24);
+  let shortcutText = $state('Alt+Space');
+  let busy = $state(false);
+
+  $effect(() => {
+    hoverDelay = settings.hoverExpandDelayMs;
+    leaveDelay = settings.leaveCollapseDelayMs;
+    archiveHours = settings.autoArchiveDoneHours;
+    shortcutText = settings.globalShortcut;
+  });
+
+  async function commitNumber(
+    field: 'hoverExpandDelayMs' | 'leaveCollapseDelayMs' | 'autoArchiveDoneHours',
+    value: number,
+    min: number,
+    max: number
+  ): Promise<void> {
+    const clamped = Math.max(min, Math.min(max, Math.round(Number(value) || min)));
+    await onupdatesettings({ [field]: clamped });
+  }
+
+  async function commitShortcut(): Promise<void> {
+    const trimmed = shortcutText.trim() || 'Alt+Space';
+    shortcutText = trimmed;
+    if (trimmed !== settings.globalShortcut) {
+      await onupdatesettings({ globalShortcut: trimmed });
+      onnotify(`已更新快捷键：${trimmed}`);
+    }
+  }
+
+  async function handleRunAutoArchive(): Promise<void> {
+    busy = true;
+    try {
+      const count = await runAutoArchive();
+      await onarchived();
+      onnotify(count > 0 ? `已归档 ${count} 条已完成备忘` : '暂无超时可归档条目');
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function handleExport(format: ExportFormat, action: 'copy' | 'download'): Promise<void> {
+    busy = true;
+    try {
+      const content = await exportNotes(format);
+      if (action === 'copy') {
+        if (navigator.clipboard) {
+          await navigator.clipboard.writeText(content);
+          onnotify(`已复制 ${format === 'markdown' ? 'Markdown' : 'JSON'} 到剪贴板`);
+        } else {
+          onnotify('当前环境不支持自动复制，请使用下载导出');
+        }
+        return;
+      }
+
+      const ext = format === 'markdown' ? 'md' : 'json';
+      const mime = format === 'markdown' ? 'text/markdown;charset=utf-8' : 'application/json;charset=utf-8';
+      const blob = new Blob([content], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `zmemo-export-${new Date().toISOString().slice(0, 10)}.${ext}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      onnotify(`已导出 zmemo-export.${ext}`);
+    } finally {
+      busy = false;
+    }
+  }
+</script>
+
+<div class="popover-panel zm-scroll" role="dialog" aria-label="偏好设置">
+  <div class="popover-head">
+    <span class="popover-title">偏好设置</span>
+    <button type="button" class="icon-close" onclick={onclose} aria-label="关闭">
+      <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+        <path d={ICONS.close} />
+      </svg>
+    </button>
+  </div>
+
+  <!-- Sync Reservation Status Badge -->
+  <div class="sync-card">
+    <div class="sync-badge-row">
+      <span class="sync-dot" aria-hidden="true"></span>
+      <span class="sync-label">纯本地离线 · 已预留同步口子</span>
+    </div>
+    <div class="sync-meta">
+      <span title={syncStatus.deviceId}>设备 {shortDeviceId(syncStatus.deviceId)}</span>
+      <span>待同步变更 {syncStatus.pendingCount} 条</span>
+    </div>
+  </div>
+
+  <!-- Docking & Auto-Archive Timers -->
+  <div class="setting-group">
+    <div class="group-heading">贴边磁吸与归档</div>
+
+    <label class="setting-row">
+      <span>悬停滑出延迟 (ms)</span>
+      <input
+        type="number"
+        min="0"
+        max="1200"
+        step="20"
+        bind:value={hoverDelay}
+        onblur={() => void commitNumber('hoverExpandDelayMs', hoverDelay, 0, 1200)}
+      />
+    </label>
+
+    <label class="setting-row">
+      <span>移开收起延迟 (ms)</span>
+      <input
+        type="number"
+        min="100"
+        max="3000"
+        step="50"
+        bind:value={leaveDelay}
+        onblur={() => void commitNumber('leaveCollapseDelayMs', leaveDelay, 100, 3000)}
+      />
+    </label>
+
+    <div class="setting-row">
+      <span>已完成自动归档 (小时)</span>
+      <div class="inline-pair">
+        <input
+          type="number"
+          min="1"
+          max="720"
+          step="1"
+          bind:value={archiveHours}
+          onblur={() => void commitNumber('autoArchiveDoneHours', archiveHours, 1, 720)}
+        />
+        <button
+          type="button"
+          class="mini-btn"
+          disabled={busy}
+          onclick={() => void handleRunAutoArchive()}
+        >
+          立即归档
+        </button>
+      </div>
+    </div>
+
+    <label class="setting-row">
+      <span>全局呼出快捷键</span>
+      <input
+        type="text"
+        class="shortcut-input"
+        bind:value={shortcutText}
+        onblur={() => void commitShortcut()}
+        onkeydown={(e) => {
+          if (e.key === 'Enter') {
+            (e.currentTarget as HTMLInputElement).blur();
+          }
+        }}
+      />
+    </label>
+  </div>
+
+  <!-- Toggles -->
+  <div class="setting-group">
+    <div class="group-heading">交互与隐私</div>
+
+    <label class="toggle-row">
+      <span>打勾轻音效（Web Audio）</span>
+      <input
+        type="checkbox"
+        checked={settings.soundEnabled}
+        onchange={(e) =>
+          void onupdatesettings({ soundEnabled: (e.currentTarget as HTMLInputElement).checked })}
+      />
+    </label>
+
+    <label class="toggle-row">
+      <span>在程序坞 / 任务栏显示图标</span>
+      <input
+        type="checkbox"
+        checked={settings.showInDockOrTaskbar}
+        onchange={(e) =>
+          void onupdatesettings({
+            showInDockOrTaskbar: (e.currentTarget as HTMLInputElement).checked
+          })}
+      />
+    </label>
+
+    <div class="privacy-box">
+      <label class="toggle-row">
+        <span>防录屏 / 共享屏幕隐藏</span>
+        <input
+          type="checkbox"
+          checked={settings.contentProtected}
+          onchange={(e) =>
+            void onupdatesettings({
+              contentProtected: (e.currentTarget as HTMLInputElement).checked
+            })}
+        />
+      </label>
+      <p class="privacy-note">
+        诚实说明：macOS 15+ 下部分基于 ScreenCaptureKit 的录屏或会议软件可能忽略系统的窗口防共享保护标记，敏感内容仍建议收起抽屉。
+      </p>
+    </div>
+  </div>
+
+  <!-- Data Export -->
+  <div class="setting-group">
+    <div class="group-heading">数据导出（离线明文备份）</div>
+    <div class="export-grid">
+      <button
+        type="button"
+        class="export-btn"
+        disabled={busy}
+        onclick={() => void handleExport('markdown', 'copy')}
+      >
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <path d={ICONS.copy} />
+        </svg>
+        复制 MD
+      </button>
+      <button
+        type="button"
+        class="export-btn"
+        disabled={busy}
+        onclick={() => void handleExport('markdown', 'download')}
+      >
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <path d={ICONS.download} />
+        </svg>
+        下载 MD
+      </button>
+      <button
+        type="button"
+        class="export-btn"
+        disabled={busy}
+        onclick={() => void handleExport('json', 'copy')}
+      >
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <path d={ICONS.copy} />
+        </svg>
+        复制 JSON
+      </button>
+      <button
+        type="button"
+        class="export-btn"
+        disabled={busy}
+        onclick={() => void handleExport('json', 'download')}
+      >
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <path d={ICONS.download} />
+        </svg>
+        下载 JSON
+      </button>
+    </div>
+  </div>
+</div>
+
+<style>
+  .popover-panel {
+    position: absolute;
+    top: 44px;
+    left: 10px;
+    right: 10px;
+    bottom: 10px;
+    z-index: 30;
+    background: var(--bg-popover);
+    border: 1px solid var(--border-subtle);
+    border-radius: 12px;
+    box-shadow: var(--shadow-popover);
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .popover-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .popover-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .icon-close {
+    width: 24px;
+    height: 24px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+
+  .icon-close:hover {
+    background: var(--bg-chip);
+    color: var(--text-primary);
+  }
+
+  .sync-card {
+    padding: 9px 10px;
+    border-radius: 9px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .sync-badge-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .sync-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #34c759;
+    box-shadow: 0 0 0 2px rgba(52, 199, 89, 0.22);
+  }
+
+  .sync-meta {
+    display: flex;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .setting-group {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .group-heading {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-muted);
+  }
+
+  .setting-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--text-primary);
+  }
+
+  .setting-row input[type='number'],
+  .shortcut-input {
+    width: 82px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    background: var(--bg-input);
+    color: var(--text-primary);
+    font-size: 12px;
+    padding: 4px 7px;
+    text-align: right;
+    outline: none;
+  }
+
+  .shortcut-input {
+    width: 112px;
+    text-align: center;
+  }
+
+  .inline-pair {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .inline-pair input[type='number'] {
+    width: 56px;
+  }
+
+  .mini-btn {
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-chip);
+    color: var(--text-secondary);
+    border-radius: 6px;
+    font-size: 11px;
+    padding: 4px 8px;
+    cursor: pointer;
+  }
+
+  .mini-btn:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .toggle-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 12px;
+    color: var(--text-primary);
+    cursor: pointer;
+  }
+
+  .toggle-row input[type='checkbox'] {
+    width: 15px;
+    height: 15px;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+
+  .privacy-box {
+    padding: 8px 9px;
+    border-radius: 8px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .privacy-note {
+    margin: 0;
+    font-size: 10.5px;
+    line-height: 1.45;
+    color: var(--text-muted);
+  }
+
+  .export-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .export-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    padding: 6px 8px;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-card);
+    color: var(--text-primary);
+    font-size: 11.5px;
+    cursor: pointer;
+  }
+
+  .export-btn:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+</style>

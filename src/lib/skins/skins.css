@@ -1,0 +1,724 @@
+/* ==========================================================================
+   ZMemo Unified Skin Engine & Base Reset
+   Hard Safari 15 (macOS 12 Monterey WKWebView) Compatibility Rules:
+   - NO native CSS nesting (& .foo)
+   - NO color-mix(), oklch(), oklab(), @starting-style, 100dvh, :has()
+   - Every backdrop-filter is paired with -webkit-backdrop-filter
+   - Zero idle CPU: html[data-sleeping="true"] freezes ALL animations
+   ========================================================================== */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+input,
+textarea {
+  user-select: text;
+  -webkit-user-select: text;
+  font-family: inherit;
+}
+
+button {
+  font-family: inherit;
+  color: inherit;
+}
+
+/* Browser preview backdrop only (never active inside Tauri native WebView) */
+html[data-runtime="browser"] body {
+  background: radial-gradient(circle at 20% 20%, #dbeafe 0%, #f1f5f9 50%, #e2e8f0 100%);
+}
+
+/* Zero-CPU Sleep Freeze */
+html[data-sleeping="true"] *,
+html[data-sleeping="true"] *::before,
+html[data-sleeping="true"] *::after {
+  animation-play-state: paused !important;
+  transition-duration: 0ms !important;
+}
+
+/* ==========================================================================
+   Default Design Tokens (Fallback / macOS Native Light)
+   ========================================================================== */
+
+:root {
+  --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Helvetica Neue',
+    sans-serif;
+  --bg-shell: rgba(249, 250, 252, 0.76);
+  --bg-shell-image: none;
+  --bg-card: rgba(255, 255, 255, 0.62);
+  --bg-card-hover: rgba(255, 255, 255, 0.86);
+  --bg-input: rgba(255, 255, 255, 0.7);
+  --bg-popover: rgba(252, 252, 254, 0.95);
+  --bg-chip: rgba(15, 23, 42, 0.055);
+  --bg-chip-active: rgba(10, 132, 255, 0.14);
+  --border-shell: rgba(255, 255, 255, 0.65);
+  --border-outer: rgba(15, 23, 42, 0.1);
+  --border-subtle: rgba(15, 23, 42, 0.08);
+  --text-primary: #1d1d1f;
+  --text-secondary: #51545c;
+  --text-muted: #868a94;
+  --accent: #0a84ff;
+  --accent-soft: rgba(10, 132, 255, 0.14);
+  --accent-contrast: #ffffff;
+  --danger: #e5484d;
+  --shadow-shell: 0 12px 34px rgba(15, 23, 42, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.72);
+  --shadow-popover: 0 12px 32px rgba(15, 23, 42, 0.18);
+  --radius-shell: 14px;
+  --radius-card: 10px;
+  --radius-input: 10px;
+  --shell-blur: 28px;
+  --shell-saturate: 180%;
+  --edge-strip-bg: rgba(255, 255, 255, 0.74);
+  --edge-strip-glow: rgba(10, 132, 255, 0.48);
+  --scrollbar-thumb: rgba(15, 23, 42, 0.18);
+  --done-strike-color: #868a94;
+  --done-bg-highlight: transparent;
+}
+
+/* ==========================================================================
+   1. macOS Native (苹果原生毛玻璃)
+   ========================================================================== */
+
+html[data-skin="macos-native"] {
+  --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Helvetica Neue',
+    sans-serif;
+  --radius-shell: 14px;
+  --radius-card: 10px;
+  --shell-blur: 28px;
+  --shell-saturate: 180%;
+}
+
+@media (prefers-color-scheme: dark) {
+  html[data-skin="macos-native"] {
+    --bg-shell: rgba(28, 30, 36, 0.74);
+    --bg-card: rgba(255, 255, 255, 0.065);
+    --bg-card-hover: rgba(255, 255, 255, 0.11);
+    --bg-input: rgba(255, 255, 255, 0.08);
+    --bg-popover: rgba(34, 36, 44, 0.96);
+    --bg-chip: rgba(255, 255, 255, 0.08);
+    --bg-chip-active: rgba(10, 132, 255, 0.28);
+    --border-shell: rgba(255, 255, 255, 0.14);
+    --border-outer: rgba(0, 0, 0, 0.42);
+    --border-subtle: rgba(255, 255, 255, 0.09);
+    --text-primary: #f5f5f7;
+    --text-secondary: #b4b7c2;
+    --text-muted: #7f8391;
+    --accent: #3b9eff;
+    --accent-soft: rgba(59, 158, 255, 0.22);
+    --shadow-shell: 0 14px 36px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+    --shadow-popover: 0 14px 36px rgba(0, 0, 0, 0.55);
+    --edge-strip-bg: rgba(44, 47, 56, 0.84);
+    --edge-strip-glow: rgba(59, 158, 255, 0.62);
+    --scrollbar-thumb: rgba(255, 255, 255, 0.2);
+    --done-strike-color: #7f8391;
+  }
+}
+
+/* Docked-edge flat 0px corners on macOS Native drawer */
+html[data-skin="macos-native"][data-dock-side="right"] .drawer-shell {
+  border-radius: 14px 0 0 14px;
+  border-right-width: 0;
+}
+
+html[data-skin="macos-native"][data-dock-side="left"] .drawer-shell {
+  border-radius: 0 14px 14px 0;
+  border-left-width: 0;
+}
+
+/* ==========================================================================
+   2. Windows Native (微软原生流光 Fluent Mica / Acrylic)
+   ========================================================================== */
+
+html[data-skin="windows-native"] {
+  --font-sans: 'Segoe UI Variable', 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
+  --bg-shell: rgba(243, 245, 249, 0.8);
+  --bg-shell-image: linear-gradient(
+    160deg,
+    rgba(255, 255, 255, 0.42) 0%,
+    rgba(230, 238, 249, 0.22) 100%
+  );
+  --bg-card: rgba(255, 255, 255, 0.68);
+  --bg-card-hover: rgba(255, 255, 255, 0.92);
+  --bg-input: rgba(255, 255, 255, 0.82);
+  --bg-popover: rgba(248, 250, 253, 0.96);
+  --bg-chip: rgba(15, 23, 42, 0.05);
+  --bg-chip-active: rgba(0, 103, 192, 0.14);
+  --border-shell: rgba(255, 255, 255, 0.72);
+  --border-outer: rgba(0, 0, 0, 0.09);
+  --border-subtle: rgba(0, 0, 0, 0.075);
+  --text-primary: #1a1c20;
+  --text-secondary: #535862;
+  --text-muted: #7c828f;
+  --accent: #0067c0;
+  --accent-soft: rgba(0, 103, 192, 0.13);
+  --shadow-shell: 0 10px 28px rgba(0, 0, 0, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.82);
+  --radius-shell: 8px;
+  --radius-card: 6px;
+  --radius-input: 6px;
+  --shell-blur: 24px;
+  --shell-saturate: 150%;
+  --edge-strip-bg: rgba(243, 245, 249, 0.88);
+  --edge-strip-glow: rgba(0, 103, 192, 0.5);
+}
+
+@media (prefers-color-scheme: dark) {
+  html[data-skin="windows-native"] {
+    --bg-shell: rgba(32, 34, 41, 0.82);
+    --bg-shell-image: linear-gradient(
+      160deg,
+      rgba(255, 255, 255, 0.06) 0%,
+      rgba(76, 194, 255, 0.04) 100%
+    );
+    --bg-card: rgba(255, 255, 255, 0.06);
+    --bg-card-hover: rgba(255, 255, 255, 0.11);
+    --bg-input: rgba(255, 255, 255, 0.08);
+    --bg-popover: rgba(38, 40, 48, 0.97);
+    --bg-chip: rgba(255, 255, 255, 0.07);
+    --bg-chip-active: rgba(96, 205, 255, 0.2);
+    --border-shell: rgba(255, 255, 255, 0.12);
+    --border-outer: rgba(0, 0, 0, 0.45);
+    --border-subtle: rgba(255, 255, 255, 0.08);
+    --text-primary: #f3f4f6;
+    --text-secondary: #b7bcc7;
+    --text-muted: #828895;
+    --accent: #60cdff;
+    --accent-soft: rgba(96, 205, 255, 0.2);
+    --accent-contrast: #0f172a;
+    --shadow-shell: 0 12px 32px rgba(0, 0, 0, 0.44), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+    --edge-strip-bg: rgba(38, 40, 48, 0.9);
+    --edge-strip-glow: rgba(96, 205, 255, 0.58);
+    --scrollbar-thumb: rgba(255, 255, 255, 0.2);
+  }
+}
+
+/* ==========================================================================
+   3. Creamy Puppy (奶油线条小狗 — 小红书治愈手绘风)
+   ========================================================================== */
+
+html[data-skin="creamy-puppy"] {
+  --font-sans: 'PingFang SC', 'Hiragino Sans GB', 'SF Pro Rounded', 'Microsoft YaHei', sans-serif;
+  --bg-shell: #fdf8ee;
+  --bg-shell-image: radial-gradient(rgba(181, 152, 118, 0.16) 1px, transparent 1px),
+    linear-gradient(180deg, #fffbf2 0%, #f9f0df 100%);
+  --bg-card: rgba(255, 253, 247, 0.92);
+  --bg-card-hover: #ffffff;
+  --bg-input: #f7eedc;
+  --bg-popover: #fffdf7;
+  --bg-chip: rgba(120, 93, 66, 0.08);
+  --bg-chip-active: rgba(238, 138, 155, 0.22);
+  --border-shell: #e6d7be;
+  --border-outer: rgba(92, 70, 50, 0.16);
+  --border-subtle: rgba(120, 93, 66, 0.14);
+  --text-primary: #43362b;
+  --text-secondary: #756150;
+  --text-muted: #a38f7c;
+  --accent: #ee8a9b;
+  --accent-soft: rgba(238, 138, 155, 0.18);
+  --accent-contrast: #ffffff;
+  --danger: #d96464;
+  --shadow-shell: 0 12px 30px rgba(105, 81, 56, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --radius-shell: 18px;
+  --radius-card: 13px;
+  --radius-input: 13px;
+  --shell-blur: 0px;
+  --shell-saturate: 100%;
+  --edge-strip-bg: #f9eedb;
+  --edge-strip-glow: rgba(238, 138, 155, 0.65);
+  --scrollbar-thumb: rgba(120, 93, 66, 0.22);
+  --done-strike-color: #d696a1;
+}
+
+html[data-skin="creamy-puppy"] .skin-surface {
+  background-size: 14px 14px, 100% 100%;
+}
+
+html[data-skin="creamy-puppy"] .todo-card {
+  border-style: dashed;
+  border-color: rgba(133, 106, 80, 0.24);
+}
+
+/* ==========================================================================
+   4. Strawberry Journal (草莓奶昔手账)
+   ========================================================================== */
+
+html[data-skin="strawberry-journal"] {
+  --font-sans: 'PingFang SC', 'Hiragino Maru Gothic ProN', 'SF Pro Rounded', 'Microsoft YaHei',
+    sans-serif;
+  --bg-shell: #fff6f8;
+  --bg-shell-image: radial-gradient(circle at 12% 10%, rgba(255, 227, 236, 0.85) 0%, transparent 45%),
+    radial-gradient(circle at 88% 85%, rgba(231, 217, 252, 0.65) 0%, transparent 48%),
+    linear-gradient(180deg, #fff5f8 0%, #fffbf0 100%);
+  --bg-card: rgba(255, 255, 255, 0.86);
+  --bg-card-hover: #ffffff;
+  --bg-input: rgba(255, 241, 246, 0.92);
+  --bg-popover: #fffbfd;
+  --bg-chip: rgba(240, 106, 142, 0.08);
+  --bg-chip-active: rgba(240, 106, 142, 0.2);
+  --border-shell: #f8cbd9;
+  --border-outer: rgba(226, 118, 150, 0.2);
+  --border-subtle: rgba(240, 106, 142, 0.16);
+  --text-primary: #573642;
+  --text-secondary: #895f6f;
+  --text-muted: #b58d9d;
+  --accent: #f06a8e;
+  --accent-soft: rgba(240, 106, 142, 0.16);
+  --accent-contrast: #ffffff;
+  --danger: #e05272;
+  --shadow-shell: 0 12px 30px rgba(210, 110, 140, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.95);
+  --radius-shell: 18px;
+  --radius-card: 14px;
+  --radius-input: 14px;
+  --shell-blur: 0px;
+  --shell-saturate: 100%;
+  --edge-strip-bg: #ffe4ec;
+  --edge-strip-glow: rgba(240, 106, 142, 0.62);
+  --scrollbar-thumb: rgba(240, 106, 142, 0.26);
+  --done-strike-color: #f06a8e;
+  --done-bg-highlight: rgba(255, 212, 226, 0.45);
+}
+
+html[data-skin="strawberry-journal"] .drawer-header,
+html[data-skin="strawberry-journal"] .sticky-toolbar {
+  border-bottom: 1.5px dotted rgba(240, 106, 142, 0.32);
+}
+
+/* ==========================================================================
+   5. Pixel Pet (元气像素宠物机)
+   ========================================================================== */
+
+html[data-skin="pixel-pet"] {
+  --font-sans: 'SF Mono', 'PingFang SC', 'Microsoft YaHei', ui-monospace, monospace;
+  --bg-shell: #eafbf3;
+  --bg-shell-image: linear-gradient(180deg, #d7f5e8 0%, #eafbf3 28%, #fff4f8 100%);
+  --bg-card: #ffffff;
+  --bg-card-hover: #fff9fc;
+  --bg-input: #ffffff;
+  --bg-popover: #f4fef9;
+  --bg-chip: rgba(74, 93, 87, 0.08);
+  --bg-chip-active: rgba(255, 93, 143, 0.2);
+  --border-shell: #4a5d57;
+  --border-outer: #4a5d57;
+  --border-subtle: rgba(74, 93, 87, 0.24);
+  --text-primary: #2d3e38;
+  --text-secondary: #526c64;
+  --text-muted: #7c968d;
+  --accent: #ff5d8f;
+  --accent-soft: rgba(255, 93, 143, 0.18);
+  --accent-contrast: #ffffff;
+  --danger: #e5486c;
+  --shadow-shell: 0 10px 26px rgba(56, 86, 76, 0.18), inset 0 0 0 3px #ffd6e5;
+  --radius-shell: 12px;
+  --radius-card: 6px;
+  --radius-input: 6px;
+  --shell-blur: 0px;
+  --shell-saturate: 100%;
+  --edge-strip-bg: #ffd6e5;
+  --edge-strip-glow: rgba(255, 93, 143, 0.65);
+  --scrollbar-thumb: rgba(74, 93, 87, 0.3);
+  --done-strike-color: #7c968d;
+}
+
+html[data-skin="pixel-pet"] .skin-surface {
+  border-width: 2px;
+  border-color: #4a5d57;
+}
+
+html[data-skin="pixel-pet"] .todo-card {
+  border-width: 1.5px;
+  border-color: rgba(74, 93, 87, 0.32);
+  box-shadow: 2px 2px 0 rgba(74, 93, 87, 0.14);
+}
+
+/* ==========================================================================
+   6. Cloud Cat (云朵奶猫绘本)
+   ========================================================================== */
+
+html[data-skin="cloud-cat"] {
+  --font-sans: 'PingFang SC', 'Hiragino Maru Gothic ProN', 'SF Pro Rounded', 'Microsoft YaHei',
+    sans-serif;
+  --bg-shell: #eef6ff;
+  --bg-shell-image: radial-gradient(circle at 82% 16%, rgba(255, 255, 255, 0.92) 0%, transparent 45%),
+    linear-gradient(180deg, #e5f2ff 0%, #f5faff 55%, #ffffff 100%);
+  --bg-card: rgba(255, 255, 255, 0.92);
+  --bg-card-hover: #ffffff;
+  --bg-input: rgba(255, 255, 255, 0.88);
+  --bg-popover: #fafdff;
+  --bg-chip: rgba(109, 167, 232, 0.12);
+  --bg-chip-active: rgba(109, 167, 232, 0.24);
+  --border-shell: rgba(255, 255, 255, 0.95);
+  --border-outer: rgba(130, 168, 214, 0.28);
+  --border-subtle: rgba(130, 168, 214, 0.2);
+  --text-primary: #354a66;
+  --text-secondary: #637c9c;
+  --text-muted: #93aac7;
+  --accent: #6da7e8;
+  --accent-soft: rgba(109, 167, 232, 0.18);
+  --accent-contrast: #ffffff;
+  --danger: #e26d85;
+  --shadow-shell: 0 12px 32px rgba(110, 152, 204, 0.2), inset 0 2px 8px rgba(255, 255, 255, 0.96);
+  --radius-shell: 20px;
+  --radius-card: 16px;
+  --radius-input: 16px;
+  --shell-blur: 0px;
+  --shell-saturate: 100%;
+  --edge-strip-bg: #dbeeff;
+  --edge-strip-glow: rgba(109, 167, 232, 0.65);
+  --scrollbar-thumb: rgba(109, 167, 232, 0.3);
+  --done-strike-color: #93aac7;
+}
+
+html[data-skin="cloud-cat"] .todo-card {
+  box-shadow: 0 3px 10px rgba(130, 168, 214, 0.1), inset 0 1px 2px rgba(255, 255, 255, 0.95);
+}
+
+/* ==========================================================================
+   7. Aurora Glass (液态极光玻璃)
+   ========================================================================== */
+
+html[data-skin="aurora-glass"] {
+  --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Segoe UI',
+    sans-serif;
+  --bg-shell: rgba(14, 20, 38, 0.74);
+  --bg-shell-image: linear-gradient(155deg, rgba(24, 34, 62, 0.76) 0%, rgba(12, 17, 32, 0.84) 100%);
+  --bg-card: rgba(255, 255, 255, 0.07);
+  --bg-card-hover: rgba(255, 255, 255, 0.125);
+  --bg-input: rgba(255, 255, 255, 0.085);
+  --bg-popover: rgba(18, 26, 48, 0.96);
+  --bg-chip: rgba(255, 255, 255, 0.085);
+  --bg-chip-active: rgba(45, 212, 191, 0.24);
+  --border-shell: rgba(165, 243, 252, 0.22);
+  --border-outer: rgba(94, 234, 212, 0.22);
+  --border-subtle: rgba(255, 255, 255, 0.11);
+  --text-primary: #eef6ff;
+  --text-secondary: #a9bfd8;
+  --text-muted: #768eab;
+  --accent: #2dd4bf;
+  --accent-soft: rgba(45, 212, 191, 0.2);
+  --accent-contrast: #062124;
+  --danger: #fb7185;
+  --shadow-shell: 0 16px 40px rgba(4, 8, 20, 0.54), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  --shadow-popover: 0 16px 38px rgba(4, 8, 20, 0.65);
+  --radius-shell: 16px;
+  --radius-card: 11px;
+  --radius-input: 11px;
+  --shell-blur: 26px;
+  --shell-saturate: 165%;
+  --edge-strip-bg: rgba(22, 34, 60, 0.88);
+  --edge-strip-glow: rgba(45, 212, 191, 0.7);
+  --scrollbar-thumb: rgba(165, 243, 252, 0.24);
+  --done-strike-color: #768eab;
+}
+
+/* ==========================================================================
+   8. Craft Paper (牛皮纸极简便签)
+   ========================================================================== */
+
+html[data-skin="craft-paper"] {
+  --font-sans: 'PingFang SC', 'Songti SC', 'Georgia', 'Microsoft YaHei', serif;
+  --bg-shell: #e9d8be;
+  --bg-shell-image: repeating-linear-gradient(
+      0deg,
+      rgba(95, 68, 40, 0.028) 0px,
+      rgba(95, 68, 40, 0.028) 1px,
+      transparent 1px,
+      transparent 4px
+    ),
+    radial-gradient(rgba(102, 74, 42, 0.09) 0.8px, transparent 0.8px),
+    linear-gradient(155deg, #efe0c7 0%, #e4cfaf 100%);
+  --bg-card: rgba(248, 238, 220, 0.72);
+  --bg-card-hover: rgba(252, 245, 232, 0.92);
+  --bg-input: rgba(250, 241, 224, 0.82);
+  --bg-popover: #f3e6cf;
+  --bg-chip: rgba(74, 52, 30, 0.08);
+  --bg-chip-active: rgba(140, 74, 39, 0.18);
+  --border-shell: #d2ba95;
+  --border-outer: rgba(74, 52, 30, 0.24);
+  --border-subtle: rgba(90, 64, 38, 0.18);
+  --text-primary: #3b2c1d;
+  --text-secondary: #685038;
+  --text-muted: #93785c;
+  --accent: #8c4a27;
+  --accent-soft: rgba(140, 74, 39, 0.16);
+  --accent-contrast: #fffaf2;
+  --danger: #b53f2f;
+  --shadow-shell: 0 12px 28px rgba(68, 48, 24, 0.22), inset 0 1px 0 rgba(255, 248, 234, 0.5);
+  --radius-shell: 6px;
+  --radius-card: 5px;
+  --radius-input: 5px;
+  --shell-blur: 0px;
+  --shell-saturate: 100%;
+  --edge-strip-bg: #dec7a4;
+  --edge-strip-glow: rgba(140, 74, 39, 0.62);
+  --scrollbar-thumb: rgba(90, 64, 38, 0.26);
+  --done-strike-color: #4b3825;
+}
+
+html[data-skin="craft-paper"] .skin-surface {
+  background-size: 100% 100%, 10px 10px, 100% 100%;
+}
+
+/* ==========================================================================
+   9. Cyber Neon (赛博暗夜终端)
+   ========================================================================== */
+
+html[data-skin="cyber-neon"] {
+  --font-sans: 'SF Mono', 'JetBrains Mono', 'Cascadia Code', ui-monospace, Menlo, Consolas,
+    monospace;
+  --bg-shell: rgba(9, 13, 22, 0.88);
+  --bg-shell-image: repeating-linear-gradient(
+      0deg,
+      rgba(31, 240, 255, 0.025) 0px,
+      rgba(31, 240, 255, 0.025) 1px,
+      transparent 1px,
+      transparent 3px
+    ),
+    linear-gradient(160deg, rgba(12, 18, 32, 0.94) 0%, rgba(9, 13, 22, 0.9) 100%);
+  --bg-card: rgba(16, 24, 40, 0.72);
+  --bg-card-hover: rgba(22, 34, 56, 0.88);
+  --bg-input: rgba(12, 20, 34, 0.92);
+  --bg-popover: rgba(11, 16, 28, 0.98);
+  --bg-chip: rgba(31, 240, 255, 0.07);
+  --bg-chip-active: rgba(31, 240, 255, 0.2);
+  --border-shell: rgba(31, 240, 255, 0.42);
+  --border-outer: rgba(255, 42, 157, 0.34);
+  --border-subtle: rgba(31, 240, 255, 0.16);
+  --text-primary: #e4fbff;
+  --text-secondary: #89b9cc;
+  --text-muted: #567d91;
+  --accent: #1ff0ff;
+  --accent-soft: rgba(31, 240, 255, 0.18);
+  --accent-contrast: #06101a;
+  --danger: #ff2a9d;
+  --shadow-shell: 0 14px 36px rgba(0, 0, 0, 0.62), 0 0 18px rgba(31, 240, 255, 0.16),
+    inset 0 0 0 1px rgba(255, 42, 157, 0.18);
+  --shadow-popover: 0 14px 36px rgba(0, 0, 0, 0.74), 0 0 16px rgba(31, 240, 255, 0.18);
+  --radius-shell: 8px;
+  --radius-card: 5px;
+  --radius-input: 5px;
+  --shell-blur: 18px;
+  --shell-saturate: 140%;
+  --edge-strip-bg: rgba(9, 13, 22, 0.94);
+  --edge-strip-glow: rgba(31, 240, 255, 0.85);
+  --scrollbar-thumb: rgba(31, 240, 255, 0.28);
+  --done-strike-color: #1ff0ff;
+}
+
+/* ==========================================================================
+   Shared Surface & Frosted Glass Helpers
+   ========================================================================== */
+
+.skin-surface {
+  position: relative;
+  font-family: var(--font-sans);
+  color: var(--text-primary);
+  background-color: var(--bg-shell);
+  background-image: var(--bg-shell-image);
+  border: 1px solid var(--border-shell);
+  box-shadow: var(--shadow-shell);
+  border-radius: var(--radius-shell);
+  -webkit-backdrop-filter: blur(var(--shell-blur)) saturate(var(--shell-saturate));
+  backdrop-filter: blur(var(--shell-blur)) saturate(var(--shell-saturate));
+  overflow: hidden;
+}
+
+/* Custom thin scrollbars */
+.zm-scroll {
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+
+.zm-scroll::-webkit-scrollbar {
+  width: 5px;
+}
+
+.zm-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.zm-scroll::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 999px;
+}
+
+/* ==========================================================================
+   Skin-Specific Strikethrough Styles
+   ========================================================================== */
+
+.todo-title-text {
+  position: relative;
+  display: inline;
+  word-break: break-word;
+}
+
+.todo-title-text.is-done {
+  color: var(--text-muted);
+  text-decoration: line-through;
+  text-decoration-color: var(--done-strike-color);
+  text-decoration-thickness: 1.5px;
+}
+
+/* Strawberry Journal: wavy pink highlighter strikethrough */
+html[data-skin="strawberry-journal"] .todo-title-text.is-done {
+  background: var(--done-bg-highlight);
+  padding: 0 3px;
+  border-radius: 4px;
+  text-decoration-style: wavy;
+  text-decoration-color: #f06a8e;
+  text-decoration-thickness: 1.5px;
+}
+
+/* Craft Paper: animated ink-pen horizontal line */
+html[data-skin="craft-paper"] .todo-title-text.is-done {
+  text-decoration: none;
+  background-image: linear-gradient(var(--done-strike-color), var(--done-strike-color));
+  background-repeat: no-repeat;
+  background-position: 0 54%;
+  background-size: 100% 1.8px;
+  animation: zm-ink-strike 240ms ease-out 1;
+}
+
+@keyframes zm-ink-strike {
+  from {
+    background-size: 0% 1.8px;
+  }
+  to {
+    background-size: 100% 1.8px;
+  }
+}
+
+/* Cyber Neon: glowing laser strikethrough */
+html[data-skin="cyber-neon"] .todo-title-text.is-done {
+  text-decoration: none;
+  color: rgba(137, 185, 204, 0.72);
+  background-image: linear-gradient(90deg, #1ff0ff 0%, #ff2a9d 100%);
+  background-repeat: no-repeat;
+  background-position: 0 54%;
+  background-size: 100% 1.6px;
+  text-shadow: 0 0 8px rgba(31, 240, 255, 0.3);
+  animation: zm-ink-strike 200ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+
+/* ==========================================================================
+   Decoration Animations (All auto-paused when html[data-sleeping="true"])
+   ========================================================================== */
+
+@keyframes zm-aurora-drift-a {
+  0% {
+    transform: translate3d(-12%, -10%, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(14%, 10%, 0) scale(1.12);
+  }
+  100% {
+    transform: translate3d(-12%, -10%, 0) scale(1);
+  }
+}
+
+@keyframes zm-aurora-drift-b {
+  0% {
+    transform: translate3d(12%, 12%, 0) scale(1.06);
+  }
+  50% {
+    transform: translate3d(-10%, -8%, 0) scale(0.95);
+  }
+  100% {
+    transform: translate3d(12%, 12%, 0) scale(1.06);
+  }
+}
+
+@keyframes zm-puppy-wag {
+  0%,
+  100% {
+    transform: rotate(0deg);
+  }
+  25% {
+    transform: rotate(16deg);
+  }
+  55% {
+    transform: rotate(-12deg);
+  }
+  80% {
+    transform: rotate(10deg);
+  }
+}
+
+@keyframes zm-puppy-ear-hop {
+  0%,
+  100% {
+    transform: rotate(0deg);
+  }
+  40% {
+    transform: rotate(-11deg);
+  }
+  70% {
+    transform: rotate(6deg);
+  }
+}
+
+@keyframes zm-heart-float {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0) scale(0.5);
+  }
+  30% {
+    opacity: 1;
+    transform: translate3d(0, -2px, 0) scale(1.15);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(2px, -12px, 0) scale(0.9);
+  }
+}
+
+@keyframes zm-cloud-drift {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(14px, 0, 0);
+  }
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes zm-pet-bounce {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+  45% {
+    transform: translate3d(0, -4px, 0);
+  }
+}
+
+@keyframes zm-cat-zzz {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: translate3d(0, 2px, 0);
+  }
+  50% {
+    opacity: 0.95;
+    transform: translate3d(2px, -3px, 0);
+  }
+}
