@@ -443,6 +443,7 @@ html[data-skin="windows-native"] .todo-card.is-expanded::before,
   transform: translateY(-50%) scaleY(1);
 }
 
+html[data-skin] [data-skin-preview="windows-native"] .todo-card::before,
 [data-skin-preview="windows-native"] .todo-card::before {
   left: 1.5px;
   width: 2px;
@@ -578,8 +579,10 @@ html[data-skin="creamy-puppy"] .todo-card,
   box-shadow: var(--row-shadow);
 }
 
+html[data-skin] [data-skin-preview="creamy-puppy"] .todo-card,
 [data-skin-preview="creamy-puppy"] .todo-card {
   border-width: 0;
+  padding: 1.5px 4px;
 }
 
 html[data-skin="creamy-puppy"] .todo-card:hover,
@@ -611,12 +614,18 @@ html[data-skin="creamy-puppy"] .todo-card + .todo-card::after,
   pointer-events: none;
 }
 
+html[data-skin] [data-skin-preview="creamy-puppy"] .todo-card + .todo-card::after,
 [data-skin-preview="creamy-puppy"] .todo-card + .todo-card::after {
   top: -1px;
   left: 4px;
   right: 4px;
   height: 3px;
+  background-color: transparent;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='36' height='6' viewBox='0 0 36 6' fill='none'%3E%3Cpath d='M1 3.4 Q5.5 1.1 10 3.2 T16.5 3.1 M21.5 3.1 Q26 5.0 30.5 2.8 T35 3.2' stroke='%23856a50' stroke-opacity='0.34' stroke-width='1.35' stroke-linecap='round'/%3E%3C/svg%3E");
+  background-repeat: repeat-x;
+  background-position: left center;
   background-size: 20px 3px;
+  transform: none;
 }
 
 html[data-skin="creamy-puppy"] .todo-card:hover::after,
@@ -742,9 +751,11 @@ html[data-skin="strawberry-journal"] .todo-list {
   padding-top: 6px;
 }
 
+html[data-skin] [data-skin-preview="strawberry-journal"] .todo-list,
 [data-skin-preview="strawberry-journal"] .todo-list {
   gap: var(--row-gap);
   padding-top: 1.5px;
+  padding-bottom: 0;
 }
 
 html[data-skin="strawberry-journal"] .done-items {
@@ -767,8 +778,12 @@ html[data-skin="strawberry-journal"] .todo-card,
   overflow: visible;
 }
 
+html[data-skin] [data-skin-preview="strawberry-journal"] .todo-card,
 [data-skin-preview="strawberry-journal"] .todo-card {
   border-width: 0;
+  padding: 1px 4px;
+  border-radius: 2px;
+  box-shadow: var(--row-shadow);
 }
 
 html[data-skin="strawberry-journal"] .todo-card:hover:not(.is-expanded),
@@ -814,6 +829,7 @@ html[data-skin="strawberry-journal"] .todo-card:nth-child(4n + 4)::before,
   transform: rotate(3.5deg);
 }
 
+html[data-skin] [data-skin-preview="strawberry-journal"] .todo-card::before,
 [data-skin-preview="strawberry-journal"] .todo-card::before {
   top: -1.5px;
   left: 4px;
@@ -901,6 +917,8 @@ html[data-skin="pixel-pet"] .skin-surface {
     inset 0 10px 14px -8px rgba(45, 62, 56, 0.14);
 }
 
+html[data-skin] [data-skin-preview="pixel-pet"].skin-surface,
+html[data-skin] [data-skin-preview="pixel-pet"] .skin-surface,
 [data-skin-preview="pixel-pet"].skin-surface,
 [data-skin-preview="pixel-pet"] .skin-surface {
   border: 1.5px solid #4a5d57;
@@ -964,8 +982,12 @@ html[data-skin="pixel-pet"] .todo-card,
   box-shadow: var(--row-shadow);
 }
 
+html[data-skin] [data-skin-preview="pixel-pet"] .todo-card,
 [data-skin-preview="pixel-pet"] .todo-card {
   border-width: 1px;
+  padding: 1px 4px;
+  border-radius: 2px;
+  box-shadow: var(--row-shadow);
 }
 
 html[data-skin="pixel-pet"] .todo-card:hover:not(.is-expanded),
@@ -1080,8 +1102,10 @@ html[data-skin="cloud-cat"] .todo-list {
   padding-bottom: 56px;
 }
 
+html[data-skin] [data-skin-preview="cloud-cat"] .todo-list,
 [data-skin-preview="cloud-cat"] .todo-list {
   gap: var(--row-gap);
+  padding-top: 0;
   padding-bottom: 0;
 }
 
@@ -1099,8 +1123,12 @@ html[data-skin="cloud-cat"] .todo-card,
   box-shadow: var(--row-shadow);
 }
 
+html[data-skin] [data-skin-preview="cloud-cat"] .todo-card,
 [data-skin-preview="cloud-cat"] .todo-card {
   border-width: 0;
+  padding: 1px 5px;
+  border-radius: 7px;
+  box-shadow: var(--row-shadow);
 }
 
 html[data-skin="cloud-cat"] .todo-card:hover:not(.is-expanded),
@@ -1305,6 +1333,7 @@ html[data-skin="craft-paper"] .hero-label,
   font-family: var(--font-display);
 }
 
+html[data-skin] [data-skin-preview="craft-paper"] .hero-count,
 [data-skin-preview="craft-paper"] .hero-count {
   padding: 0 3.5px;
   border-width: 1px;
@@ -1533,6 +1562,7 @@ html[data-skin="strawberry-journal"] .todo-title-text.is-done,
   text-decoration-thickness: 1px;
 }
 
+html[data-skin] [data-skin-preview="strawberry-journal"] .todo-title-text.is-done,
 [data-skin-preview="strawberry-journal"] .todo-title-text.is-done {
   padding: 0 1.5px;
   border-radius: 2px;
@@ -1689,8 +1719,106 @@ html[data-skin="cyber-neon"] .todo-title-text.is-done,
   animation: none;
 }
 
-[data-skin-preview]:not([data-skin-preview="windows-native"]) .todo-card::before {
+html[data-skin] [data-skin-preview]:not([data-skin-preview="windows-native"]):not([data-skin-preview="strawberry-journal"]) .todo-card::before,
+[data-skin-preview]:not([data-skin-preview="windows-native"]):not([data-skin-preview="strawberry-journal"]) .todo-card::before {
   content: none;
+}
+
+html[data-skin] [data-skin-preview] .todo-list {
+  padding-top: 0;
+  padding-bottom: 0;
+}
+
+html[data-skin] [data-skin-preview="strawberry-journal"] .todo-list {
+  padding-top: 1.5px;
+}
+
+html[data-skin] [data-skin-preview]:not([data-skin-preview="pixel-pet"]) .skin-surface {
+  border-width: 1px;
+  border-style: solid;
+  border-color: var(--border-shell);
+  border-radius: 8px;
+  padding: 5px 6px 5px;
+  box-shadow: none;
+}
+
+html[data-skin] [data-skin-preview="creamy-puppy"] .skin-surface {
+  background-size: 14px 14px, 100% 100%;
+}
+
+html[data-skin] [data-skin-preview="strawberry-journal"] .skin-surface {
+  background-size: 16px 16px, 16px 16px, 100% 100%, 100% 100%, 100% 100%;
+}
+
+html[data-skin] [data-skin-preview]:not([data-skin-preview="strawberry-journal"]) .drawer-header {
+  border-bottom: 0;
+}
+
+html[data-skin] [data-skin-preview]:not([data-skin-preview="creamy-puppy"]) .todo-card + .todo-card::after {
+  top: 0;
+  left: 4px;
+  right: 4px;
+  height: 1px;
+  background-image: none;
+  background-color: var(--row-divider);
+  background-size: auto;
+  transform: none;
+}
+
+html[data-skin] [data-skin-preview="creamy-puppy"] .todo-title-text.is-done,
+html[data-skin] [data-skin-preview="pixel-pet"] .todo-title-text.is-done,
+html[data-skin] [data-skin-preview="cloud-cat"] .todo-title-text.is-done {
+  padding: 0;
+  border-radius: 0;
+  color: var(--text-muted);
+  text-decoration: none;
+  background-color: transparent;
+  background-image: linear-gradient(var(--done-strike-color), var(--done-strike-color));
+  background-repeat: no-repeat;
+  background-position: 0 54%;
+  background-size: 100% 1px;
+}
+
+html[data-skin] [data-skin-preview="creamy-puppy"] .todo-card,
+html[data-skin] [data-skin-preview="strawberry-journal"] .todo-card,
+html[data-skin] [data-skin-preview="cloud-cat"] .todo-card {
+  background-image: none;
+  border-width: 0;
+  border-style: solid;
+  border-color: transparent;
+  box-shadow: var(--row-shadow);
+}
+
+html[data-skin] [data-skin-preview="pixel-pet"] .todo-card {
+  background-image: none;
+  border-width: 1px;
+  border-style: solid;
+  border-color: var(--row-border);
+  box-shadow: var(--row-shadow);
+}
+
+html[data-skin] [data-skin-preview="macos-native"] .todo-card,
+html[data-skin] [data-skin-preview="windows-native"] .todo-card,
+html[data-skin] [data-skin-preview="aurora-glass"] .todo-card,
+html[data-skin] [data-skin-preview="craft-paper"] .todo-card {
+  padding: 2px 4px;
+  border-radius: 3px;
+}
+
+html[data-skin] [data-skin-preview="windows-native"] .todo-card {
+  padding-left: 6px;
+  border-radius: 2.5px;
+}
+
+html[data-skin] [data-skin-preview="aurora-glass"] .todo-card {
+  border-radius: 5px;
+}
+
+html[data-skin] [data-skin-preview="cyber-neon"] .todo-card {
+  padding: 2px 4px;
+  border-radius: 3px;
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
 }
 
 [data-skin-preview]:not([data-skin-preview="aurora-glass"]) .hero-count {
