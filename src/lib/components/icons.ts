@@ -26,5 +26,6 @@ export const ICONS = {
   copy: 'M5.5 5.5h7v7h-7v-7Zm-2 4.5v-6.5h6.5',
   download: 'M8 3v7m0 0L5.2 7.2M8 10l2.8-2.8M3 12.5h10',
   collapseRight: 'M4.5 4.5 8 8l-3.5 3.5M11.5 3.5v9',
-  collapseLeft: 'M11.5 4.5 8 8l3.5 3.5M4.5 3.5v9'
+  collapseLeft: 'M11.5 4.5 8 8l3.5 3.5M4.5 3.5v9',
+  more: 'M3.5 6.9a1.1 1.1 0 1 1 0 2.2 1.1 1.1 0 0 1 0-2.2ZM8 6.9a1.1 1.1 0 1 1 0 2.2 1.1 1.1 0 0 1 0-2.2Zm4.5 0a1.1 1.1 0 1 1 0 2.2 1.1 1.1 0 0 1 0-2.2Z'
 } as const;

@@ -606,27 +606,30 @@
     display: flex;
     align-items: center;
     gap: 2px;
-    opacity: 0.35;
-    transition: opacity 140ms ease;
+    opacity: 0.4;
+    transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .sticky-card:hover .toolbar-actions,
+  .sticky-card:focus-within .toolbar-actions,
   .toolbar-actions.is-visible {
     opacity: 1;
   }
 
   .mini-tool {
-    width: 22px;
-    height: 22px;
+    width: 24px;
+    height: 24px;
     padding: 0;
     border: 0;
-    border-radius: 6px;
+    border-radius: 7px;
     background: transparent;
     color: var(--text-secondary);
     display: inline-flex;
     align-items: center;
     justify-content: center;
     cursor: pointer;
+    transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+      color 150ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .mini-tool:hover {
@@ -652,6 +655,8 @@
     max-height: 215px;
     z-index: 25;
     background: var(--bg-popover);
+    -webkit-backdrop-filter: blur(24px);
+    backdrop-filter: blur(24px);
     border: 1px solid var(--border-subtle);
     border-radius: 10px;
     box-shadow: var(--shadow-popover);
@@ -673,6 +678,8 @@
     gap: 7px;
     cursor: pointer;
     text-align: left;
+    transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+      color 150ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .skin-opt:hover {
@@ -791,34 +798,71 @@
   .group-quick-input {
     width: 100%;
     height: 30px;
-    border: 1px solid var(--border-subtle);
+    border: 1px solid var(--input-border-idle, transparent);
     border-radius: var(--radius-input);
-    background: var(--bg-input);
+    background: var(--input-bg-idle, transparent);
     color: var(--text-primary);
     font-size: 12px;
     padding: 0 9px;
     outline: none;
     flex-shrink: 0;
+    transition: background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      box-shadow 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .group-quick-input:hover {
+    background: var(--row-bg-hover, var(--bg-chip, rgba(15, 23, 42, 0.045)));
   }
 
   .group-quick-input:focus {
-    border-color: var(--accent);
+    background: var(--bg-input);
+    border-color: var(--border-subtle);
+    box-shadow: var(--focus-ring, 0 0 0 3px var(--accent-soft));
   }
 
   .group-checklist {
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: var(--row-gap, 0px);
   }
 
   .group-row {
+    position: relative;
     display: flex;
     align-items: flex-start;
     gap: 7px;
-    padding: 6px 8px;
-    border-radius: var(--radius-card);
-    background: var(--bg-card);
-    border: 1px solid var(--border-subtle);
+    padding: var(--row-padding, 7px 8px);
+    border-radius: var(--row-radius, 8px);
+    background: var(--row-bg, transparent);
+    border: 1px var(--row-border-style, solid) var(--row-border, transparent);
+    box-shadow: var(--row-shadow, none);
+    transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+      box-shadow 150ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .group-row:hover {
+    background: var(--row-bg-hover, var(--bg-chip, rgba(15, 23, 42, 0.045)));
+  }
+
+  .todo-card + :global(.todo-card::after) {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: 8px;
+    right: 8px;
+    height: 1px;
+    background: var(--row-divider, var(--border-subtle, rgba(15, 23, 42, 0.07)));
+    pointer-events: none;
+    transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .todo-card + .todo-card:hover::after,
+  .todo-card:hover + .todo-card::after,
+  .todo-card + .todo-card:focus-within::after,
+  .todo-card:focus-within + .todo-card::after {
+    opacity: 0;
   }
 
   .group-row.is-done {
@@ -829,5 +873,16 @@
     font-size: 12.5px;
     line-height: 1.4;
     color: var(--text-primary);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .toolbar-actions,
+    .mini-tool,
+    .skin-opt,
+    .group-quick-input,
+    .group-row,
+    .todo-card + :global(.todo-card::after) {
+      transition-duration: 0ms;
+    }
   }
 </style>

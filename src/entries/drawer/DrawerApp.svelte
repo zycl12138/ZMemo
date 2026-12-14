@@ -1,4 +1,7 @@
 <script lang="ts">
+  import { flip } from 'svelte/animate';
+  import { cubicOut } from 'svelte/easing';
+  import { fade, slide } from 'svelte/transition';
   import SkinDecorations from '../../lib/components/SkinDecorations.svelte';
   import SkinHeaderAccent from '../../lib/components/SkinHeaderAccent.svelte';
   import { ICONS } from '../../lib/components/icons';
@@ -60,6 +63,17 @@
     '#2DD4BF'
   ] as const;
 
+  const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'] as const;
+
+  function formatHeroDate(d: Date): string {
+    return `${d.getMonth() + 1}月${d.getDate()}日 ${WEEKDAYS[d.getDay()]}`;
+  }
+
+  function prefersReducedMotion(): boolean {
+    if (typeof window === 'undefined' || !window.matchMedia) return false;
+    return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  }
+
   interface ToastState {
     id: number;
     message: string;
@@ -101,7 +115,7 @@
   let notes = $state<NoteDto[]>([]);
   let selectedGroupId = $state<string | null>(null);
   let viewMode = $state<'list' | 'archive'>('list');
-  let activePopover = $state<'none' | 'skins' | 'settings' | 'new-group'>('none');
+  let activePopover = $state<'none' | 'more' | 'skins' | 'settings' | 'new-group'>('none');
   let expandedNoteId = $state<string | null>(null);
   let doneCollapsed = $state(false);
   let quickInput = $state('');
@@ -110,18 +124,25 @@
   let newGroupColor = $state<string>(GROUP_COLOR_PRESETS[0]);
   let celebrating = $state(false);
   let quoteIndex = $state(0);
+  let heroDateText = $state(formatHeroDate(new Date()));
   let isDroppingText = $state(false);
   let docHidden = $state(typeof document !== 'undefined' ? document.hidden : false);
   let toast = $state<ToastState | null>(null);
   let archiveRefreshToken = $state(0);
+  let cascadeAnimating = $state(false);
+  let completingNoteId = $state<string | null>(null);
 
   let shellEl = $state<HTMLDivElement | null>(null);
   let quickInputEl = $state<HTMLInputElement | null>(null);
+  let moreMenuEl = $state<HTMLDivElement | null>(null);
+  let moreBtnEl = $state<HTMLButtonElement | null>(null);
 
   let hoverTimer: ReturnType<typeof setTimeout> | null = null;
   let leaveTimer: ReturnType<typeof setTimeout> | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   let celebrateTimer: ReturnType<typeof setTimeout> | null = null;
+  let cascadeTimer: ReturnType<typeof setTimeout> | null = null;
+  let completingTimer: ReturnType<typeof setTimeout> | null = null;
   let spotlightRaf: number | null = null;
   let toastSeq = 0;
   let wasCollapsed = false;
@@ -156,7 +177,26 @@
   const totalUnarchivedCount = $derived(notes.filter((n) => !n.isArchived).length);
   const totalDoneCount = $derived(notes.filter((n) => !n.isArchived && n.isDone).length);
   const totalActiveCount = $derived(totalUnarchivedCount - totalDoneCount);
+  const heroActiveCount = $derived(viewMode === 'archive' ? totalActiveCount : activeNotes.length);
+  const heroDoneCount = $derived(viewMode === 'archive' ? totalDoneCount : doneNotes.length);
   const currentQuote = $derived(CREAMY_PUPPY_QUOTES[quoteIndex % CREAMY_PUPPY_QUOTES.length]);
+  const hasFooterQuote = $derived(
+    resolvedSkin === 'creamy-puppy' || resolvedSkin === 'cyber-neon'
+  );
+  const hasFooterContent = $derived(hasFooterQuote || runtimeKind === 'browser');
+
+  function motionDuration(ms: number): number {
+    return prefersReducedMotion() || isSleeping ? 0 : ms;
+  }
+
+  function triggerExpandCascade(): void {
+    if (prefersReducedMotion() || isSleeping) return;
+    cascadeAnimating = true;
+    if (cascadeTimer) clearTimeout(cascadeTimer);
+    cascadeTimer = setTimeout(() => {
+      cascadeAnimating = false;
+    }, 300);
+  }
 
   // Sync skin, dock-side, and zero-CPU sleep attributes onto <html>
   $effect(() => {
@@ -173,11 +213,13 @@
     }
   });
 
-  // Auto-focus quick input whenever drawer expands
+  // Auto-focus quick input & trigger list cascade whenever drawer expands
   $effect(() => {
     const collapsedNow = drawerState.collapsed;
     if (wasCollapsed && !collapsedNow) {
       quoteIndex = (quoteIndex + 1) % CREAMY_PUPPY_QUOTES.length;
+      heroDateText = formatHeroDate(new Date());
+      triggerExpandCascade();
       if (viewMode === 'list' && activePopover === 'none') {
         queueMicrotask(() => quickInputEl?.focus());
       }
@@ -207,6 +249,9 @@
 
     const handleVisibility = (): void => {
       docHidden = document.hidden;
+      if (!document.hidden) {
+        heroDateText = formatHeroDate(new Date());
+      }
     };
     document.addEventListener('visibilitychange', handleVisibility);
 
@@ -264,11 +309,15 @@
     if (leaveTimer) clearTimeout(leaveTimer);
     if (toastTimer) clearTimeout(toastTimer);
     if (celebrateTimer) clearTimeout(celebrateTimer);
+    if (cascadeTimer) clearTimeout(cascadeTimer);
+    if (completingTimer) clearTimeout(completingTimer);
     if (spotlightRaf !== null) cancelAnimationFrame(spotlightRaf);
     hoverTimer = null;
     leaveTimer = null;
     toastTimer = null;
     celebrateTimer = null;
+    cascadeTimer = null;
+    completingTimer = null;
     spotlightRaf = null;
   }
 
@@ -470,6 +519,15 @@
 
   // Note operations
   async function handleToggleDone(note: NoteDto): Promise<void> {
+    if (!note.isDone) {
+      completingNoteId = note.id;
+      if (completingTimer) clearTimeout(completingTimer);
+      completingTimer = setTimeout(() => {
+        if (completingNoteId === note.id) {
+          completingNoteId = null;
+        }
+      }, 600);
+    }
     const updated = await toggleNoteDone(note.id);
     if (updated.isDone) {
       triggerCelebration();
@@ -573,9 +631,17 @@
       }
     }
   }
+
+  function handleWindowMouseDown(event: MouseEvent): void {
+    if (activePopover !== 'more') return;
+    const target = event.target as Node | null;
+    if (!target) return;
+    if (moreMenuEl?.contains(target) || moreBtnEl?.contains(target)) return;
+    activePopover = 'none';
+  }
 </script>
 
-<svelte:window onkeydown={handleWindowKeydown} />
+<svelte:window onkeydown={handleWindowKeydown} onmousedown={handleWindowMouseDown} />
 
 <div
   class="drawer-viewport"
@@ -618,43 +684,33 @@
         customStickerLabel={settings.customStickerLabel}
       />
 
-      <!-- Compact Minimalist Header -->
+      <!-- Hero Header & Collapsed 3-Button Toolbar -->
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <header class="drawer-header" onmousedown={handleHeaderMouseDown}>
-        <div class="header-brand" title="拖动调整位置">
-          <svg
-            class="drag-grip"
-            viewBox="0 0 16 16"
-            width="13"
-            height="13"
-            fill="currentColor"
-            aria-hidden="true"
-          >
-            <path d={ICONS.grip} />
-          </svg>
-          <span class="brand-name">ZMemo</span>
-          {#if totalActiveCount > 0}
-            <span class="count-pill">{totalActiveCount}</span>
-          {/if}
+        <div class="drawer-hero" title="拖动调整位置">
+          <div class="hero-main">
+            {#if heroActiveCount > 0}
+              <span class="hero-count">{heroActiveCount}</span>
+              <span class="hero-label">项待办</span>
+            {:else if heroDoneCount > 0}
+              <span class="hero-label is-all-done">全部完成</span>
+            {:else}
+              <span class="hero-count">0</span>
+              <span class="hero-label">项待办</span>
+            {/if}
+          </div>
+          <div class="hero-date">{heroDateText}</div>
         </div>
 
         <div class="header-tools">
           <button
             type="button"
             class="tool-btn"
-            title={drawerState.dockSide === 'right' ? '切换到左侧吸附' : '切换到右侧吸附'}
-            onclick={() => void toggleDockSide()}
-          >
-            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-              <path d={drawerState.dockSide === 'right' ? ICONS.dockLeft : ICONS.dockRight} />
-            </svg>
-          </button>
-
-          <button
-            type="button"
-            class="tool-btn"
             class:is-active={drawerState.pinned}
-            title={drawerState.pinned ? '已钉住（移开不自动收起）' : '钉住抽屉（防自动收起）'}
+            title={drawerState.pinned
+              ? '已钉住 · 点击恢复贴边自动收起'
+              : '钉住抽屉（未钉住时鼠标移开自动贴边收起）'}
+            aria-label={drawerState.pinned ? '取消钉住抽屉' : '钉住抽屉'}
             onclick={() => void togglePinned()}
           >
             <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
@@ -665,54 +721,30 @@
           <button
             type="button"
             class="tool-btn"
-            class:is-active={activePopover === 'skins'}
-            title="皮肤与贴纸工坊"
-            onclick={() => {
-              activePopover = activePopover === 'skins' ? 'none' : 'skins';
-            }}
-          >
-            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
-              <path d={ICONS.palette} />
-            </svg>
-          </button>
-
-          <button
-            type="button"
-            class="tool-btn"
-            class:is-active={viewMode === 'archive'}
-            title={viewMode === 'archive' ? '返回主清单' : '历史归档与搜索'}
-            onclick={() => {
-              activePopover = 'none';
-              viewMode = viewMode === 'archive' ? 'list' : 'archive';
-            }}
-          >
-            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-              <path d={ICONS.archive} />
-            </svg>
-          </button>
-
-          <button
-            type="button"
-            class="tool-btn"
-            class:is-active={activePopover === 'settings'}
-            title="偏好设置"
-            onclick={() => {
-              activePopover = activePopover === 'settings' ? 'none' : 'settings';
-            }}
-          >
-            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-              <path d={ICONS.settings} />
-            </svg>
-          </button>
-
-          <button
-            type="button"
-            class="tool-btn"
             title="贴边收起"
+            aria-label="贴边收起"
             onclick={() => void collapseNow()}
           >
             <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
               <path d={drawerState.dockSide === 'right' ? ICONS.collapseRight : ICONS.collapseLeft} />
+            </svg>
+          </button>
+
+          <button
+            bind:this={moreBtnEl}
+            type="button"
+            class="tool-btn"
+            class:is-active={activePopover === 'more'}
+            title="更多"
+            aria-label="更多"
+            aria-haspopup="menu"
+            aria-expanded={activePopover === 'more'}
+            onclick={() => {
+              activePopover = activePopover === 'more' ? 'none' : 'more';
+            }}
+          >
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true">
+              <path d={ICONS.more} />
             </svg>
           </button>
         </div>
@@ -817,7 +849,7 @@
         </div>
 
         {#if activePopover === 'new-group'}
-          <div class="new-group-bar">
+          <div class="new-group-bar" transition:slide={{ duration: motionDuration(160), easing: cubicOut }}>
             <input
               type="text"
               class="new-group-input"
@@ -857,10 +889,24 @@
           </div>
         {/if}
 
-        <!-- Zero-Friction Quick Input -->
+        <!-- Quiet Zero-Friction Quick Input -->
         <div class="quick-compose">
           {#if resolvedSkin === 'cyber-neon'}
             <span class="compose-prefix" aria-hidden="true">&gt;_</span>
+          {:else}
+            <svg
+              class="compose-plus"
+              viewBox="0 0 16 16"
+              width="13"
+              height="13"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linecap="round"
+              aria-hidden="true"
+            >
+              <path d={ICONS.plus} />
+            </svg>
           {/if}
           <input
             bind:this={quickInputEl}
@@ -868,8 +914,8 @@
             class="quick-input"
             bind:value={quickInput}
             placeholder={selectedGroupId && groupMap.get(selectedGroupId)
-              ? `记到「${groupMap.get(selectedGroupId)?.name}」，回车即存…`
-              : '记一条备忘，回车即存（也可直接拖入文字）…'}
+              ? `记到「${groupMap.get(selectedGroupId)?.name}」`
+              : '记一条，回车保存'}
             oncompositionstart={() => {
               isComposingInput = true;
             }}
@@ -897,27 +943,49 @@
               <div class="empty-sub">在上方输入后回车，或直接把文字 / 链接拖进抽屉</div>
             </div>
           {:else}
-            {#each activeNotes as note (note.id)}
-              <TodoItem
-                {note}
-                group={note.groupId ? groupMap.get(note.groupId) : undefined}
-                {groups}
-                skinId={resolvedSkin}
-                expanded={expandedNoteId === note.id}
-                onexpand={(id) => {
-                  expandedNoteId = id;
+            {#each activeNotes as note, idx (note.id)}
+              <div
+                class="todo-card"
+                class:is-done={note.isDone}
+                class:is-expanded={expandedNoteId === note.id}
+                class:is-cascading={cascadeAnimating}
+                style={cascadeAnimating ? `--cascade-delay:${Math.min(idx, 4) * 30}ms` : undefined}
+                animate:flip={{ duration: motionDuration(200), easing: cubicOut }}
+                in:slide={{ duration: motionDuration(180), easing: cubicOut }}
+                out:slide={{
+                  duration: motionDuration(180),
+                  delay: completingNoteId === note.id ? motionDuration(160) : 0,
+                  easing: cubicOut
                 }}
-                ontoggle={(n) => void handleToggleDone(n)}
-                onupdate={handleUpdateNote}
-                ontearoff={(n) => void handleTearOffNote(n)}
-                onpinmenubar={(n) => void handlePinMenubar(n)}
-                onpintop={(n) => void handlePinTop(n)}
-                ondelete={(n) => void handleDeleteNote(n)}
-              />
+              >
+                <TodoItem
+                  {note}
+                  group={note.groupId ? groupMap.get(note.groupId) : undefined}
+                  {groups}
+                  skinId={resolvedSkin}
+                  expanded={expandedNoteId === note.id}
+                  onexpand={(id) => {
+                    expandedNoteId = id;
+                  }}
+                  ontoggle={(n) => void handleToggleDone(n)}
+                  onupdate={handleUpdateNote}
+                  ontearoff={(n) => void handleTearOffNote(n)}
+                  onpinmenubar={(n) => void handlePinMenubar(n)}
+                  onpintop={(n) => void handlePinTop(n)}
+                  ondelete={(n) => void handleDeleteNote(n)}
+                />
+              </div>
             {/each}
 
             {#if doneNotes.length > 0}
-              <section class="done-section">
+              <section
+                class="done-section"
+                in:fade={{
+                  duration: motionDuration(180),
+                  delay: completingNoteId ? motionDuration(280) : 0
+                }}
+                out:fade={{ duration: motionDuration(140) }}
+              >
                 <button
                   type="button"
                   class="done-toggle-btn"
@@ -932,25 +1000,45 @@
                 </button>
 
                 {#if !doneCollapsed}
-                  <div class="done-items">
-                    {#each doneNotes as note (note.id)}
-                      <TodoItem
-                        {note}
-                        group={note.groupId ? groupMap.get(note.groupId) : undefined}
-                        {groups}
-                        skinId={resolvedSkin}
-                        expanded={expandedNoteId === note.id}
-                        onexpand={(id) => {
-                          expandedNoteId = id;
+                  <div
+                    class="done-items"
+                    transition:slide={{ duration: motionDuration(180), easing: cubicOut }}
+                  >
+                    {#each doneNotes as note, idx (note.id)}
+                      <div
+                        class="todo-card"
+                        class:is-done={note.isDone}
+                        class:is-expanded={expandedNoteId === note.id}
+                        class:is-cascading={cascadeAnimating}
+                        style={cascadeAnimating
+                          ? `--cascade-delay:${Math.min(activeNotes.length + idx, 4) * 30}ms`
+                          : undefined}
+                        animate:flip={{ duration: motionDuration(200), easing: cubicOut }}
+                        in:slide={{
+                          duration: motionDuration(180),
+                          delay: completingNoteId === note.id ? motionDuration(300) : 0,
+                          easing: cubicOut
                         }}
-                        ontoggle={(n) => void handleToggleDone(n)}
-                        onupdate={handleUpdateNote}
-                        ontearoff={(n) => void handleTearOffNote(n)}
-                        onpinmenubar={(n) => void handlePinMenubar(n)}
-                        onpintop={(n) => void handlePinTop(n)}
-                        onarchive={(n) => void handleArchiveNote(n)}
-                        ondelete={(n) => void handleDeleteNote(n)}
-                      />
+                        out:slide={{ duration: motionDuration(160), easing: cubicOut }}
+                      >
+                        <TodoItem
+                          {note}
+                          group={note.groupId ? groupMap.get(note.groupId) : undefined}
+                          {groups}
+                          skinId={resolvedSkin}
+                          expanded={expandedNoteId === note.id}
+                          onexpand={(id) => {
+                            expandedNoteId = id;
+                          }}
+                          ontoggle={(n) => void handleToggleDone(n)}
+                          onupdate={handleUpdateNote}
+                          ontearoff={(n) => void handleTearOffNote(n)}
+                          onpinmenubar={(n) => void handlePinMenubar(n)}
+                          onpintop={(n) => void handlePinTop(n)}
+                          onarchive={(n) => void handleArchiveNote(n)}
+                          ondelete={(n) => void handleDeleteNote(n)}
+                        />
+                      </div>
                     {/each}
                   </div>
                 {/if}
@@ -959,16 +1047,16 @@
           {/if}
         </main>
 
-        <!-- Cozy Minimal Footer -->
-        <footer class="drawer-footer">
+        <!-- Minimal Footer (auto-collapses when empty) -->
+        <footer
+          class="drawer-footer"
+          class:is-quiet={!hasFooterQuote}
+          class:is-empty={!hasFooterContent}
+        >
           {#if resolvedSkin === 'creamy-puppy'}
             <span class="footer-quote">{currentQuote}</span>
           {:else if resolvedSkin === 'cyber-neon'}
             <span class="footer-quote">LOCAL://WAL · READY [{totalActiveCount}]</span>
-          {:else}
-            <span class="footer-quote">
-              {drawerState.pinned ? '已钉住 · 点击图钉恢复贴边自动收起' : '鼠标移开自动贴边收起'}
-            </span>
           {/if}
           {#if runtimeKind === 'browser'}
             <button
@@ -984,6 +1072,76 @@
             </button>
           {/if}
         </footer>
+      {/if}
+
+      <!-- More Menu Popover -->
+      {#if activePopover === 'more'}
+        <div
+          bind:this={moreMenuEl}
+          class="more-menu"
+          role="menu"
+          aria-label="更多操作"
+          transition:fade={{ duration: motionDuration(140) }}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            class="more-menu-item"
+            onclick={() => {
+              activePopover = 'none';
+              void toggleDockSide();
+            }}
+          >
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d={drawerState.dockSide === 'right' ? ICONS.dockLeft : ICONS.dockRight} />
+            </svg>
+            <span>{drawerState.dockSide === 'right' ? '切换到左侧吸附' : '切换到右侧吸附'}</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            class="more-menu-item"
+            onclick={() => {
+              activePopover = 'skins';
+            }}
+          >
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d={ICONS.palette} />
+            </svg>
+            <span>皮肤与贴纸</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            class="more-menu-item"
+            class:is-active={viewMode === 'archive'}
+            onclick={() => {
+              activePopover = 'none';
+              viewMode = viewMode === 'archive' ? 'list' : 'archive';
+            }}
+          >
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d={ICONS.archive} />
+            </svg>
+            <span>{viewMode === 'archive' ? '返回主清单' : '历史归档与搜索'}</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            class="more-menu-item"
+            onclick={() => {
+              activePopover = 'settings';
+            }}
+          >
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d={ICONS.settings} />
+            </svg>
+            <span>偏好设置</span>
+          </button>
+        </div>
       {/if}
 
       <!-- Skin Gallery Popover -->
@@ -1020,7 +1178,12 @@
 
       <!-- 2-Second Undo Toast -->
       {#if toast}
-        <div class="toast-bar" role="status" aria-live="polite">
+        <div
+          class="toast-bar"
+          role="status"
+          aria-live="polite"
+          transition:fade={{ duration: motionDuration(150) }}
+        >
           <span class="toast-text">{toast.message}</span>
           {#if toast.undoLabel && toast.onUndo}
             <button
@@ -1085,7 +1248,8 @@
     align-items: center;
     justify-content: center;
     outline: none;
-    transition: width 140ms ease, box-shadow 140ms ease;
+    transition: width 150ms cubic-bezier(0.22, 1, 0.36, 1),
+      box-shadow 150ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .edge-handle-strip.is-right {
@@ -1127,13 +1291,15 @@
     border-color: var(--accent);
   }
 
+  /* Header & Hero */
   .drawer-header {
     position: relative;
     z-index: 3;
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     justify-content: space-between;
-    padding: 10px 10px 8px 12px;
+    gap: 8px;
+    padding: 12px 10px 6px 14px;
     cursor: grab;
     flex-shrink: 0;
   }
@@ -1142,43 +1308,58 @@
     cursor: grabbing;
   }
 
-  .header-brand {
+  .drawer-hero {
     display: flex;
-    align-items: center;
-    gap: 5px;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 3px;
     min-width: 0;
   }
 
-  .drag-grip {
+  .hero-main {
+    display: flex;
+    align-items: baseline;
+    gap: 5px;
+    min-height: 26px;
+  }
+
+  .hero-count {
+    font-family: var(--font-display, var(--font-sans));
+    font-size: 22px;
+    font-weight: var(--hero-weight, 300);
+    color: var(--hero-color, var(--text-primary));
+    font-variant-numeric: tabular-nums;
+    line-height: 1.15;
+    letter-spacing: -0.02em;
+  }
+
+  .hero-label {
+    font-size: 12px;
+    font-weight: 400;
+    color: var(--text-secondary);
+    line-height: 1.2;
+  }
+
+  .hero-label.is-all-done {
+    font-family: var(--font-display, var(--font-sans));
+    font-size: 18px;
+    font-weight: var(--hero-weight, 300);
+    color: var(--hero-color, var(--text-primary));
+    line-height: 1.35;
+  }
+
+  .hero-date {
+    font-size: 11px;
     color: var(--text-muted);
-    opacity: 0.72;
-  }
-
-  .brand-name {
-    font-size: 13.5px;
-    font-weight: 700;
-    letter-spacing: -0.01em;
-    color: var(--text-primary);
-  }
-
-  .count-pill {
-    font-size: 10px;
-    font-weight: 600;
-    padding: 0 5px;
-    min-width: 17px;
-    height: 16px;
-    border-radius: 999px;
-    background: var(--accent-soft);
-    color: var(--accent);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
+    line-height: 1.35;
+    letter-spacing: 0.01em;
   }
 
   .header-tools {
     display: flex;
     align-items: center;
     gap: 2px;
+    flex-shrink: 0;
   }
 
   .tool-btn {
@@ -1193,7 +1374,8 @@
     align-items: center;
     justify-content: center;
     cursor: pointer;
-    transition: background-color 120ms ease, color 120ms ease;
+    transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+      color 150ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .tool-btn:hover {
@@ -1203,6 +1385,66 @@
 
   .tool-btn.is-active {
     background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  /* More Menu Popover */
+  .more-menu {
+    position: absolute;
+    top: 42px;
+    right: 10px;
+    min-width: 168px;
+    z-index: 32;
+    background: var(--bg-popover);
+    -webkit-backdrop-filter: blur(24px);
+    backdrop-filter: blur(24px);
+    border: 1px solid var(--border-subtle);
+    border-radius: 12px;
+    box-shadow: var(--shadow-popover);
+    padding: 5px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .more-menu-item {
+    width: 100%;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 12px;
+    padding: 7px 9px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    text-align: left;
+    transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+      color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .more-menu-item svg {
+    color: var(--text-secondary);
+    flex-shrink: 0;
+    transition: color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .more-menu-item:hover {
+    background: var(--bg-chip);
+  }
+
+  .more-menu-item:hover svg {
+    color: var(--text-primary);
+  }
+
+  .more-menu-item.is-active {
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 500;
+  }
+
+  .more-menu-item.is-active svg {
     color: var(--accent);
   }
 
@@ -1233,12 +1475,19 @@
     color: var(--text-secondary);
     font-size: 11.5px;
     flex-shrink: 0;
-    transition: background-color 120ms ease, border-color 120ms ease;
+    transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+      color 150ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .group-chip {
     padding: 3px 9px;
     cursor: pointer;
+  }
+
+  .group-chip:hover,
+  .group-chip-wrap:hover {
+    color: var(--text-primary);
   }
 
   .group-chip.is-active,
@@ -1291,6 +1540,8 @@
     align-items: center;
     justify-content: center;
     cursor: pointer;
+    transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+      color 150ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .group-op-btn:hover {
@@ -1315,6 +1566,8 @@
     justify-content: center;
     cursor: pointer;
     flex-shrink: 0;
+    transition: border-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+      color 150ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .group-add-btn:hover,
@@ -1347,6 +1600,11 @@
     font-size: 12px;
     padding: 4px 7px;
     outline: none;
+    transition: box-shadow 150ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .new-group-input:focus {
+    box-shadow: var(--focus-ring, 0 0 0 3px var(--accent-soft));
   }
 
   .color-dot-picker {
@@ -1362,6 +1620,8 @@
     border: 2px solid transparent;
     padding: 0;
     cursor: pointer;
+    transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-color 150ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .color-dot-opt.is-picked {
@@ -1377,38 +1637,65 @@
     font-size: 11px;
     padding: 4px 9px;
     cursor: pointer;
+    transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
-  /* Quick Input */
+  .new-group-confirm:hover {
+    opacity: 0.9;
+  }
+
+  /* Quiet Quick Input */
   .quick-compose {
     position: relative;
     z-index: 2;
-    margin: 2px 12px 8px;
-    padding: 0 8px 0 10px;
+    margin: 2px 12px 6px;
+    padding: 0 8px 0 9px;
     border-radius: var(--radius-input);
-    background: var(--bg-input);
-    border: 1px solid var(--border-subtle);
+    background: var(--input-bg-idle, transparent);
+    border: 1px solid var(--input-border-idle, transparent);
     display: flex;
     align-items: center;
     gap: 6px;
     flex-shrink: 0;
-    transition: border-color 140ms ease;
+    transition: background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      box-shadow 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .quick-compose:hover {
+    background: var(--row-bg-hover, var(--bg-chip, rgba(15, 23, 42, 0.045)));
   }
 
   .quick-compose:focus-within {
-    border-color: var(--accent);
+    background: var(--bg-input);
+    border-color: var(--border-subtle);
+    box-shadow: var(--focus-ring, 0 0 0 3px var(--accent-soft));
+  }
+
+  .compose-plus {
+    color: var(--text-muted);
+    opacity: 0.72;
+    flex-shrink: 0;
+    transition: color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .quick-compose:focus-within .compose-plus {
+    color: var(--accent);
+    opacity: 0.95;
   }
 
   .compose-prefix {
     font-size: 11.5px;
     font-weight: 700;
     color: var(--accent);
+    flex-shrink: 0;
   }
 
   .quick-input {
     flex: 1;
     min-width: 0;
-    height: 34px;
+    height: 32px;
     border: 0;
     background: transparent;
     color: var(--text-primary);
@@ -1432,18 +1719,86 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
-  /* Todo List */
+  .quick-submit-btn:hover {
+    opacity: 0.9;
+  }
+
+  /* Todo List & De-carded Row Styles */
   .todo-list {
     position: relative;
     z-index: 2;
     flex: 1;
     min-height: 0;
-    padding: 0 12px 12px;
+    padding: 4px 12px 12px;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: var(--row-gap, 0px);
+  }
+
+  .todo-card {
+    position: relative;
+    background: var(--row-bg, transparent);
+    border: 1px var(--row-border-style, solid) var(--row-border, transparent);
+    border-radius: var(--row-radius, 8px);
+    padding: var(--row-padding, 7px 8px);
+    box-shadow: var(--row-shadow, none);
+    transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+      box-shadow 150ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .todo-card:hover {
+    background: var(--row-bg-hover, var(--bg-chip, rgba(15, 23, 42, 0.045)));
+  }
+
+  .todo-card.is-done {
+    opacity: 0.78;
+  }
+
+  .todo-card.is-expanded {
+    background: var(--row-bg-hover, var(--bg-chip, rgba(15, 23, 42, 0.045)));
+    border-color: var(--border-subtle);
+    box-shadow: var(--focus-ring, 0 0 0 3px var(--accent-soft));
+  }
+
+  /* Hairline row divider on ::after only (::before reserved for skins) */
+  .todo-card + :global(.todo-card::after) {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: 8px;
+    right: 8px;
+    height: 1px;
+    background: var(--row-divider, var(--border-subtle, rgba(15, 23, 42, 0.07)));
+    pointer-events: none;
+    transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .todo-card + .todo-card:hover::after,
+  .todo-card:hover + .todo-card::after,
+  .todo-card + .todo-card:focus-within::after,
+  .todo-card:focus-within + .todo-card::after,
+  .todo-card + .todo-card.is-expanded::after,
+  .todo-card.is-expanded + .todo-card::after {
+    opacity: 0;
+  }
+
+  .todo-card.is-cascading {
+    animation: zm-row-cascade 160ms cubic-bezier(0.22, 1, 0.36, 1) var(--cascade-delay, 0ms) 1 both;
+  }
+
+  @keyframes zm-row-cascade {
+    from {
+      opacity: 0;
+      transform: translate3d(0, 6px, 0);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0);
+    }
   }
 
   .empty-state {
@@ -1468,10 +1823,10 @@
   }
 
   .done-section {
-    margin-top: 6px;
+    margin-top: 10px;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 4px;
   }
 
   .done-toggle-btn {
@@ -1485,6 +1840,7 @@
     align-items: center;
     gap: 4px;
     cursor: pointer;
+    transition: color 150ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .done-toggle-btn:hover {
@@ -1494,7 +1850,7 @@
   .done-items {
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: var(--row-gap, 0px);
   }
 
   /* Footer */
@@ -1510,6 +1866,21 @@
     flex-shrink: 0;
   }
 
+  .drawer-footer.is-quiet {
+    border-top-color: transparent;
+    padding: 2px 12px 6px;
+  }
+
+  .drawer-footer.is-quiet .preview-collapse-btn {
+    margin-left: 0;
+  }
+
+  .drawer-footer.is-empty {
+    border-top-color: transparent;
+    padding: 0;
+    height: 4px;
+  }
+
   .footer-quote {
     font-size: 11px;
     color: var(--text-muted);
@@ -1519,14 +1890,25 @@
   }
 
   .preview-collapse-btn {
-    border: 1px solid var(--border-subtle);
-    border-radius: 999px;
-    background: var(--bg-chip);
-    color: var(--text-secondary);
+    margin-left: auto;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-muted);
+    opacity: 0.6;
     font-size: 10px;
-    padding: 2px 7px;
+    padding: 2px 6px;
     cursor: pointer;
     flex-shrink: 0;
+    transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1),
+      background-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+      color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .preview-collapse-btn:hover {
+    opacity: 1;
+    background: var(--bg-chip);
+    color: var(--text-secondary);
   }
 
   /* Drop Overlay */
@@ -1552,7 +1934,7 @@
     position: absolute;
     left: 12px;
     right: 12px;
-    bottom: 36px;
+    bottom: 32px;
     z-index: 35;
     padding: 7px 11px;
     border-radius: 10px;
@@ -1583,5 +1965,38 @@
     padding: 3px 8px;
     cursor: pointer;
     flex-shrink: 0;
+    transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .toast-undo-btn:hover {
+    opacity: 0.85;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .todo-card.is-cascading {
+      animation: none;
+    }
+
+    .edge-handle-strip,
+    .tool-btn,
+    .more-menu-item,
+    .more-menu-item svg,
+    .group-chip,
+    .group-chip-wrap,
+    .group-op-btn,
+    .group-add-btn,
+    .new-group-input,
+    .color-dot-opt,
+    .new-group-confirm,
+    .quick-compose,
+    .compose-plus,
+    .quick-submit-btn,
+    .todo-card,
+    .todo-card + :global(.todo-card::after),
+    .done-toggle-btn,
+    .preview-collapse-btn,
+    .toast-undo-btn {
+      transition-duration: 0ms;
+    }
   }
 </style>
