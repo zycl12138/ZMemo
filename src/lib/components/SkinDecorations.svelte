@@ -107,16 +107,18 @@
 
   .washi-tape-wrap {
     position: absolute;
-    top: -7px;
+    top: -5px;
     left: 50%;
-    transform: translateX(-50%) rotate(-3deg);
+    transform: translateX(-50%) rotate(-1.5deg);
     pointer-events: none;
-    z-index: 5;
-    filter: drop-shadow(0 2px 3px rgba(206, 118, 145, 0.16));
+    z-index: 4;
+    opacity: 0.92;
+    filter: drop-shadow(0 1px 2px rgba(206, 118, 145, 0.16));
   }
 
   .washi-tape-wrap.is-compact {
-    transform: translateX(-50%) rotate(-2.5deg) scale(0.84);
+    top: -5px;
+    transform: translateX(-50%) rotate(-1.2deg) scale(0.8);
   }
 
   .craft-fold-corner {
@@ -140,18 +142,19 @@
 
   .cloud-cat-corner {
     position: absolute;
-    right: 6px;
-    bottom: 2px;
+    right: 10px;
+    bottom: 36px;
     pointer-events: none;
-    z-index: 2;
-    opacity: 0.92;
+    z-index: 1;
+    opacity: 0.9;
   }
 
   .cloud-cat-corner.is-compact {
-    transform: scale(0.76);
+    transform: scale(0.74);
     transform-origin: bottom right;
-    right: 2px;
-    bottom: 0;
+    right: 4px;
+    bottom: 2px;
+    opacity: 0.78;
   }
 
   :global(.cloud-cat-zzz) {
@@ -160,6 +163,13 @@
 
   :global(.cloud-cat-zzz-sm) {
     animation: zm-cat-zzz 3.2s ease-in-out 0.6s infinite;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    :global(.cloud-cat-zzz),
+    :global(.cloud-cat-zzz-sm) {
+      animation: none;
+    }
   }
 
   .custom-sticker-badge {

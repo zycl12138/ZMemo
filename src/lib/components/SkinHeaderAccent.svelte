@@ -37,7 +37,12 @@
     {@html CREAMY_PUPPY_SVG}
   </div>
 {:else if skinId === 'pixel-pet'}
-  <div class="pixel-stage" class:is-compact={compact} aria-hidden="true">
+  <div
+    class="pixel-stage"
+    class:is-compact={compact}
+    class:is-clear={allDone}
+    aria-hidden="true"
+  >
     <div class="pixel-clouds">
       <span class="pixel-cloud-item">{@html PIXEL_CLOUD_SVG}</span>
       <span class="pixel-cloud-item pixel-cloud-b">{@html PIXEL_CLOUD_SVG}</span>
@@ -79,37 +84,39 @@
   .puppy-peek-bar {
     position: relative;
     display: flex;
-    justify-content: center;
+    justify-content: flex-end;
     align-items: flex-end;
-    height: 46px;
-    margin-top: 2px;
-    margin-bottom: 4px;
+    height: 30px;
+    margin-top: -16px;
+    margin-bottom: 0;
+    padding: 0 14px 0 0;
     pointer-events: none;
     z-index: 2;
     flex-shrink: 0;
   }
 
   .puppy-peek-bar.is-compact {
-    height: 38px;
-    margin-top: 0;
-    margin-bottom: 4px;
+    height: 26px;
+    margin-top: -4px;
+    margin-bottom: 0;
+    padding: 0 10px 0 0;
   }
 
   .puppy-peek-bar.is-compact :global(.mascot-puppy-svg) {
-    height: 36px;
+    height: 28px;
     width: auto;
   }
 
   :global(.puppy-tail) {
-    transform-origin: 85px 33px;
+    transform-origin: 65px 32px;
   }
 
   :global(.puppy-ear-l) {
-    transform-origin: 35px 25px;
+    transform-origin: 31.5px 21px;
   }
 
   :global(.puppy-ear-r) {
-    transform-origin: 73px 25px;
+    transform-origin: 60.5px 21px;
   }
 
   :global(.puppy-heart) {
@@ -134,35 +141,64 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 4px 12px 6px;
-    border-bottom: 1.5px dashed rgba(74, 93, 87, 0.24);
+    min-height: 34px;
+    padding: 4px 10px 5px;
+    margin: 0 2px;
+    background: rgba(255, 255, 255, 0.28);
+    border-bottom: 1.5px dashed rgba(74, 93, 87, 0.28);
     overflow: hidden;
     z-index: 2;
+    flex-shrink: 0;
   }
 
   .pixel-stage.is-compact {
-    padding: 3px 10px 4px;
+    min-height: 28px;
+    padding: 3px 8px 4px;
   }
 
+  /* Strictly confined to right-side sky zone so clouds never collide with hearts */
   .pixel-clouds {
     position: absolute;
-    inset: 0;
+    top: 0;
+    right: 10px;
+    bottom: 0;
+    left: 132px;
     pointer-events: none;
-    opacity: 0.72;
+    overflow: hidden;
+    z-index: 1;
+    opacity: 0.86;
+  }
+
+  .pixel-stage.is-clear .pixel-clouds {
+    right: 74px;
+  }
+
+  .pixel-stage.is-compact .pixel-clouds {
+    left: 112px;
+    right: 8px;
+  }
+
+  .pixel-stage.is-compact.is-clear .pixel-clouds {
+    right: 66px;
   }
 
   .pixel-cloud-item {
     position: absolute;
-    top: 3px;
-    left: 14%;
+    top: 4px;
+    left: 6px;
     animation: zm-cloud-drift 10s ease-in-out infinite;
   }
 
   .pixel-cloud-b {
-    top: 8px;
-    left: 64%;
-    transform: scale(0.75);
+    top: 15px;
+    left: 56%;
+    transform: scale(0.76);
+    transform-origin: left top;
     animation: zm-cloud-drift 14s ease-in-out 1.5s infinite;
+  }
+
+  .pixel-stage.is-compact .pixel-cloud-b {
+    display: none;
   }
 
   .pixel-hud {
@@ -174,10 +210,20 @@
     gap: 8px;
   }
 
+  .pixel-stage.is-compact .pixel-hud {
+    gap: 6px;
+  }
+
   .pixel-pet-avatar {
     display: flex;
     align-items: center;
     justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .pixel-stage.is-compact .pixel-pet-avatar :global(.pixel-pet-svg) {
+    width: 20px;
+    height: 20px;
   }
 
   .pixel-pet-avatar.is-happy {
@@ -188,10 +234,20 @@
     display: flex;
     align-items: center;
     gap: 3px;
+    padding: 3px 6px;
+    border-radius: 3px;
+    background: rgba(255, 255, 255, 0.56);
+    border: 1px solid rgba(74, 93, 87, 0.24);
+    flex-shrink: 0;
+  }
+
+  .pixel-stage.is-compact .pixel-hearts {
+    padding: 2px 5px;
+    gap: 2px;
   }
 
   .pixel-heart-icon {
-    fill: rgba(74, 93, 87, 0.2);
+    fill: rgba(74, 93, 87, 0.22);
     transition: fill 160ms ease, transform 160ms ease;
   }
 
@@ -205,9 +261,26 @@
     font-weight: 700;
     letter-spacing: 0.06em;
     padding: 1px 6px;
-    border-radius: 4px;
+    border-radius: 3px;
     background: #ffd6e5;
-    color: #4a5d57;
-    border: 1px solid #4a5d57;
+    color: #364742;
+    border: 1.5px solid #4a5d57;
+    box-shadow: 1px 1px 0 rgba(74, 93, 87, 0.28);
+    flex-shrink: 0;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .puppy-peek-bar.is-celebrating :global(.puppy-tail),
+    .puppy-peek-bar.is-celebrating :global(.puppy-ear-l),
+    .puppy-peek-bar.is-celebrating :global(.puppy-ear-r),
+    .pixel-cloud-item,
+    .pixel-pet-avatar.is-happy {
+      animation: none;
+    }
+
+    .puppy-peek-bar.is-celebrating :global(.puppy-heart) {
+      animation: none;
+      opacity: 1;
+    }
   }
 </style>
