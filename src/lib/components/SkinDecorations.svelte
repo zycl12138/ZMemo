@@ -20,6 +20,7 @@
 <!-- Aurora Glass drifting mesh & mouse spotlight -->
 {#if skinId === 'aurora-glass'}
   <div class="aurora-layer" aria-hidden="true">
+    <div class="aurora-veil"></div>
     <div class="aurora-orb aurora-orb-a"></div>
     <div class="aurora-orb aurora-orb-b"></div>
     <div class="aurora-spotlight"></div>
@@ -68,29 +69,53 @@
     z-index: 0;
   }
 
+  .aurora-veil {
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(
+      130deg,
+      rgba(45, 212, 191, 0.14) 0%,
+      rgba(56, 189, 248, 0.08) 38%,
+      rgba(139, 92, 246, 0.13) 74%,
+      rgba(236, 72, 153, 0.06) 100%
+    );
+  }
+
   .aurora-orb {
     position: absolute;
     border-radius: 50%;
-    filter: blur(42px);
-    opacity: 0.34;
+    filter: blur(34px);
+    opacity: 0.62;
     will-change: transform;
   }
 
   .aurora-orb-a {
-    width: 240px;
-    height: 240px;
-    top: -60px;
-    left: -50px;
-    background: radial-gradient(circle, #2dd4bf 0%, #6366f1 55%, transparent 75%);
+    width: 260px;
+    height: 210px;
+    top: -42px;
+    left: -26px;
+    background: radial-gradient(
+      ellipse at 45% 45%,
+      rgba(45, 212, 191, 0.85) 0%,
+      rgba(56, 189, 248, 0.48) 44%,
+      rgba(99, 102, 241, 0.22) 70%,
+      transparent 84%
+    );
     animation: zm-aurora-drift-a 16s ease-in-out infinite;
   }
 
   .aurora-orb-b {
-    width: 260px;
-    height: 260px;
-    bottom: -80px;
-    right: -60px;
-    background: radial-gradient(circle, #a855f7 0%, #ec4899 52%, transparent 75%);
+    width: 270px;
+    height: 230px;
+    top: 30%;
+    right: -54px;
+    background: radial-gradient(
+      ellipse at 50% 50%,
+      rgba(167, 139, 250, 0.78) 0%,
+      rgba(192, 132, 252, 0.42) 45%,
+      rgba(236, 72, 153, 0.2) 70%,
+      transparent 84%
+    );
     animation: zm-aurora-drift-b 20s ease-in-out infinite;
   }
 
@@ -99,10 +124,17 @@
     inset: 0;
     background: radial-gradient(
       180px circle at var(--mx, 50%) var(--my, 28%),
-      rgba(165, 243, 252, 0.16),
+      rgba(165, 243, 252, 0.18),
       transparent 72%
     );
-    opacity: 0.85;
+    opacity: 0.9;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .aurora-orb-a,
+    .aurora-orb-b {
+      animation: none;
+    }
   }
 
   .washi-tape-wrap {
@@ -123,16 +155,16 @@
     position: absolute;
     right: 0;
     bottom: 0;
-    width: 26px;
-    height: 26px;
+    width: 22px;
+    height: 22px;
     pointer-events: none;
-    z-index: 3;
+    z-index: 0;
     background: linear-gradient(
       135deg,
       rgba(220, 198, 162, 0.96) 0%,
       rgba(195, 167, 126, 0.96) 49%,
-      rgba(90, 64, 38, 0.14) 50%,
-      rgba(90, 64, 38, 0.04) 100%
+      rgba(90, 64, 38, 0.16) 50%,
+      rgba(90, 64, 38, 0.05) 100%
     );
     border-top-left-radius: 4px;
     box-shadow: -2px -2px 5px rgba(74, 52, 30, 0.14);
