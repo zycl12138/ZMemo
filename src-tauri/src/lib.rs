@@ -39,7 +39,7 @@ pub fn run() {
             }
 
             if let Some(drawer_win) = app.get_webview_window(DRAWER_LABEL) {
-                platform::apply_window_effects(&drawer_win, true, false);
+                platform::apply_window_effects(&drawer_win, true, false, &settings.skin_id);
                 let side = DockSide::parse(&settings.dock_side).unwrap_or(DockSide::Right);
                 let _ = drawer::snap_drawer_window(&drawer_win, side, false);
                 let _ = drawer_win.set_content_protected(settings.content_protected);

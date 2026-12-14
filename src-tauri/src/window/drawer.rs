@@ -104,27 +104,15 @@ fn read_current_window_rect(window: &WebviewWindow) -> Option<WindowRect> {
 }
 
 #[cfg(target_os = "macos")]
-fn set_drawer_vibrancy_enabled(window: &WebviewWindow, enabled: bool) {
-    let win = window.clone();
-    let _ = window.run_on_main_thread(move || {
-        let _ = window_vibrancy::clear_vibrancy(&win);
-        if enabled {
-            if let Err(err) = window_vibrancy::apply_vibrancy(
-                &win,
-                window_vibrancy::NSVisualEffectMaterial::HudWindow,
-                None,
-                Some(16.0),
-            ) {
-                eprintln!("[ZMemo][macOS] apply_vibrancy skipped: {err}");
-            }
-        }
-    });
+fn set_drawer_vibrancy_enabled(window: &WebviewWindow, enabled: bool, skin_id: &str) {
+    let effective = if enabled { Some(skin_id) } else { None };
+    crate::platform::apply_skin_vibrancy(window, effective);
 }
 
 #[cfg(target_os = "windows")]
-fn set_drawer_vibrancy_enabled(window: &WebviewWindow, enabled: bool) {
+fn set_drawer_vibrancy_enabled(window: &WebviewWindow, enabled: bool, skin_id: &str) {
     if enabled {
-        crate::platform::apply_window_effects(window, true, false);
+        crate::platform::apply_window_effects(window, true, false, skin_id);
     } else {
         let _ = window_vibrancy::clear_mica(window);
         let _ = window_vibrancy::clear_acrylic(window);
@@ -132,7 +120,7 @@ fn set_drawer_vibrancy_enabled(window: &WebviewWindow, enabled: bool) {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn set_drawer_vibrancy_enabled(_window: &WebviewWindow, _enabled: bool) {}
+fn set_drawer_vibrancy_enabled(_window: &WebviewWindow, _enabled: bool, _skin_id: &str) {}
 
 pub fn snap_drawer_window(
     window: &WebviewWindow,
@@ -217,10 +205,15 @@ pub fn drawer_expand(app: &AppHandle) -> Result<DrawerStateDto, String> {
         guard.clone()
     };
 
+    let skin_id = state
+        .repo
+        .get_settings()
+        .map(|s| s.skin_id)
+        .unwrap_or_else(|_| "auto".to_string());
     let side = DockSide::parse(&snapshot.dock_side).unwrap_or(DockSide::Right);
     if let Some(window) = app.get_webview_window(DRAWER_LABEL) {
         let _ = snap_drawer_window_mode(&window, side, DrawerSizeMode::Expanded);
-        set_drawer_vibrancy_enabled(&window, true);
+        set_drawer_vibrancy_enabled(&window, true, &skin_id);
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
@@ -245,7 +238,7 @@ pub fn drawer_collapse(app: &AppHandle) -> Result<DrawerStateDto, String> {
 
     let side = DockSide::parse(&snapshot.dock_side).unwrap_or(DockSide::Right);
     if let Some(window) = app.get_webview_window(DRAWER_LABEL) {
-        set_drawer_vibrancy_enabled(&window, false);
+        set_drawer_vibrancy_enabled(&window, false, "");
         let _ = snap_drawer_window_mode(&window, side, DrawerSizeMode::Collapsed);
         let _ = window.show();
     }
@@ -274,7 +267,7 @@ pub fn drawer_set_peek(app: &AppHandle, peeking: bool) -> Result<(), String> {
         DrawerSizeMode::Collapsed
     };
     if let Some(window) = app.get_webview_window(DRAWER_LABEL) {
-        set_drawer_vibrancy_enabled(&window, false);
+        set_drawer_vibrancy_enabled(&window, false, "");
         let _ = snap_drawer_window_mode(&window, side, mode);
     }
 

@@ -19,6 +19,10 @@ pub fn update_settings(
     let previous = state.repo.get_settings()?;
     let updated = state.repo.update_settings(input)?;
 
+    if updated.skin_id != previous.skin_id {
+        platform::sync_skin_vibrancy_all(&app, &updated.skin_id);
+    }
+
     if updated.content_protected != previous.content_protected {
         platform::apply_content_protection_all(&app, updated.content_protected);
     }

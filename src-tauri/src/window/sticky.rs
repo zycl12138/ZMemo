@@ -136,6 +136,17 @@ pub fn set_sticky_skin(
 ) -> Result<StickyWindowDto, String> {
     let state = app.state::<AppState>();
     let updated = state.repo.set_sticky_skin(id, skin_id)?;
+
+    let label = sticky_label(id);
+    if let Some(win) = app.get_webview_window(&label) {
+        let effective_skin = updated
+            .skin_id
+            .clone()
+            .or_else(|| state.repo.get_settings().ok().map(|s| s.skin_id))
+            .unwrap_or_else(|| "auto".to_string());
+        platform::apply_skin_vibrancy(&win, Some(&effective_skin));
+    }
+
     let _ = app.emit(
         EVENT_NOTES_CHANGED,
         NotesChangedPayload {
@@ -179,7 +190,15 @@ fn spawn_sticky_webview(app: &AppHandle, dto: &StickyWindowDto) -> Result<Webvie
         .build()
         .map_err(|e| format!("failed to spawn sticky window '{label}': {e}"))?;
 
-    platform::apply_window_effects(&win, dto.always_on_top, true);
+    let effective_skin = dto
+        .skin_id
+        .clone()
+        .or_else(|| {
+            app.try_state::<AppState>()
+                .and_then(|s| s.repo.get_settings().ok().map(|cfg| cfg.skin_id))
+        })
+        .unwrap_or_else(|| "auto".to_string());
+    platform::apply_window_effects(&win, dto.always_on_top, true, &effective_skin);
 
     if let Some(state) = app.try_state::<AppState>() {
         if let Ok(settings) = state.repo.get_settings() {
