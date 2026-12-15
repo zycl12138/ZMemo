@@ -1461,13 +1461,13 @@
     transition: transform 75ms ease-out;
   }
 
-  /* Organic awake breathing & periodic natural blink (paused automatically on html[data-sleeping="true"]) */
+  /* Organic awake breathing & periodic natural blink (finite settle cycles so idle WebKit CPU drops to 0.0%) */
   .pet-svg.is-breathing .pet-body-group {
-    animation: zm-pet-breathe 3.4s ease-in-out infinite;
+    animation: zm-pet-breathe 3.2s ease-in-out 2;
   }
 
   .pet-svg.is-blinking .pet-blink-wrap {
-    animation: zm-pet-blink 4.8s ease-in-out infinite;
+    animation: zm-pet-blink 4.2s ease-in-out 2;
   }
 
   /* Walking gait animations */

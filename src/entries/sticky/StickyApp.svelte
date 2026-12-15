@@ -1035,7 +1035,7 @@
   }
 
   .sticky-viewport.is-compose-viewport {
-    padding-top: 28px;
+    padding: 28px 6px 8px;
     align-items: stretch;
     justify-content: stretch;
   }
@@ -1089,6 +1089,7 @@
   .sticky-card.is-compose-card {
     justify-content: space-between;
     padding-bottom: 2px;
+    box-shadow: 0 6px 16px rgba(0, 0, 0, 0.22), inset 0 1px 0 var(--border-shell);
   }
 
   .sticky-toolbar {
@@ -1122,9 +1123,10 @@
   .compose-groups {
     display: flex;
     align-items: center;
-    gap: 5px;
+    gap: 6px;
+    padding: 4px 4px 4px 2px;
     min-width: 0;
-    overflow: hidden;
+    overflow: visible;
   }
 
   .compose-dot-btn {

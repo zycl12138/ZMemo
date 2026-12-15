@@ -628,13 +628,14 @@ pub fn apply_window_effects(
     });
 }
 
-/// Configure the standalone desktop pet window as a transparent, shadowless floating overlay
-/// across all Spaces and fullscreen apps.
-pub fn configure_desktop_pet_window(window: &WebviewWindow) {
+/// Configure a transparent, shadowless floating window across all Spaces and fullscreen apps
+/// (used by the standalone desktop pet and the peeking-edge pinned compose capsule so top
+/// transparent regions stay genuinely transparent without a full-window `NSVisualEffectView`).
+pub fn configure_transparent_floating_window(window: &WebviewWindow, always_on_top: bool) {
     let win = window.clone();
     let _ = window.run_on_main_thread(move || {
         let _ = clear_vibrancy(&win);
-        configure_ns_window(&win, true);
+        configure_ns_window(&win, always_on_top);
         let Ok(raw_ptr) = win.ns_window() else {
             return;
         };
@@ -648,6 +649,12 @@ pub fn configure_desktop_pet_window(window: &WebviewWindow) {
             ns_window.setOpaque(false);
         }
     });
+}
+
+/// Configure the standalone desktop pet window as a transparent, shadowless floating overlay
+/// across all Spaces and fullscreen apps.
+pub fn configure_desktop_pet_window(window: &WebviewWindow) {
+    configure_transparent_floating_window(window, true);
 }
 
 pub fn set_window_floating_level(window: &WebviewWindow, always_on_top: bool) {

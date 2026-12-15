@@ -1819,11 +1819,11 @@
     transform: scaleX(-1);
   }
 
-  /* Pinned Quick Compose Capsule top-edge perch */
+  /* Pinned Quick Compose Capsule top-edge perch (clear of left dots & right toolbar) */
   .pet-compose-stage {
     position: absolute;
-    top: -28px;
-    right: 16px;
+    top: -27px;
+    right: 102px;
     z-index: 8;
     width: 42px;
     height: 36px;

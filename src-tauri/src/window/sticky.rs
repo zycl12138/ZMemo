@@ -189,13 +189,15 @@ pub fn set_sticky_skin(
     let updated = state.repo.set_sticky_skin(id, skin_id)?;
 
     let label = sticky_label(id);
-    if let Some(win) = app.get_webview_window(&label) {
-        let effective_skin = updated
-            .skin_id
-            .clone()
-            .or_else(|| state.repo.get_settings().ok().map(|s| s.skin_id))
-            .unwrap_or_else(|| "auto".to_string());
-        platform::apply_skin_vibrancy(&win, Some(&effective_skin));
+    if updated.target_type != "compose" {
+        if let Some(win) = app.get_webview_window(&label) {
+            let effective_skin = updated
+                .skin_id
+                .clone()
+                .or_else(|| state.repo.get_settings().ok().map(|s| s.skin_id))
+                .unwrap_or_else(|| "auto".to_string());
+            platform::apply_skin_vibrancy(&win, Some(&effective_skin));
+        }
     }
 
     let _ = app.emit(
@@ -231,7 +233,8 @@ fn spawn_sticky_webview(app: &AppHandle, dto: &StickyWindowDto) -> Result<Webvie
     let init_w = dto.width.max(min_w);
     let init_h = dto.height.max(min_h);
 
-    let win = WebviewWindowBuilder::new(app, &label, url)
+    let is_compose = dto.target_type == "compose";
+    let mut builder = WebviewWindowBuilder::new(app, &label, url)
         .title("ZMemo Sticky")
         .inner_size(init_w, init_h)
         .min_inner_size(min_w, min_h)
@@ -240,19 +243,28 @@ fn spawn_sticky_webview(app: &AppHandle, dto: &StickyWindowDto) -> Result<Webvie
         .decorations(false)
         .always_on_top(dto.always_on_top)
         .resizable(true)
-        .skip_taskbar(true)
+        .skip_taskbar(true);
+    if is_compose {
+        builder = builder.shadow(false);
+    }
+    let win = builder
         .build()
         .map_err(|e| format!("failed to spawn sticky window '{label}': {e}"))?;
 
-    let effective_skin = dto
-        .skin_id
-        .clone()
-        .or_else(|| {
-            app.try_state::<AppState>()
-                .and_then(|s| s.repo.get_settings().ok().map(|cfg| cfg.skin_id))
-        })
-        .unwrap_or_else(|| "auto".to_string());
-    platform::apply_window_effects(&win, dto.always_on_top, true, &effective_skin);
+    if is_compose {
+        // Keep the top 28px perch genuinely transparent so the peeking pet floats above the capsule
+        platform::configure_transparent_floating_window(&win, dto.always_on_top);
+    } else {
+        let effective_skin = dto
+            .skin_id
+            .clone()
+            .or_else(|| {
+                app.try_state::<AppState>()
+                    .and_then(|s| s.repo.get_settings().ok().map(|cfg| cfg.skin_id))
+            })
+            .unwrap_or_else(|| "auto".to_string());
+        platform::apply_window_effects(&win, dto.always_on_top, true, &effective_skin);
+    }
 
     if let Some(state) = app.try_state::<AppState>() {
         if let Ok(settings) = state.repo.get_settings() {

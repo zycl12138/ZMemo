@@ -33,8 +33,12 @@ pub fn apply_window_effects(window: &WebviewWindow, is_sticky: bool) {
     }
 }
 
-pub fn configure_desktop_pet_window(window: &WebviewWindow) {
+pub fn configure_transparent_floating_window(window: &WebviewWindow) {
     configure_anti_win_d(window);
+}
+
+pub fn configure_desktop_pet_window(window: &WebviewWindow) {
+    configure_transparent_floating_window(window);
 }
 
 /// Atomically move and resize a window in logical coordinates by scaling to physical pixels.

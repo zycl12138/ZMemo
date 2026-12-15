@@ -51,6 +51,24 @@ pub fn apply_window_effects(
     }
 }
 
+pub fn configure_transparent_floating_window(window: &WebviewWindow, always_on_top: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        macos::configure_transparent_floating_window(window, always_on_top);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = always_on_top;
+        windows::configure_transparent_floating_window(window);
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (window, always_on_top);
+    }
+}
+
 pub fn configure_desktop_pet_window(window: &WebviewWindow) {
     #[cfg(target_os = "macos")]
     {
@@ -97,7 +115,7 @@ pub fn sync_skin_vibrancy_all(app: &AppHandle, global_skin_id: &str) {
         if let Some(state) = app.try_state::<AppState>() {
             if let Ok(stickies) = state.repo.list_open_sticky_windows() {
                 for sticky in stickies {
-                    if sticky.skin_id.is_none() {
+                    if sticky.skin_id.is_none() && sticky.target_type != "compose" {
                         let label = format!("sticky-{}", sticky.id);
                         if let Some(win) = app.get_webview_window(&label) {
                             macos::apply_vibrancy_for_skin(&win, Some(global_skin_id));
