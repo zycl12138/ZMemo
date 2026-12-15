@@ -1075,6 +1075,8 @@
   .pet-mover.is-mischief .pet-actor {
     transform: scale(0.84);
     transform-origin: left bottom;
+    pointer-events: none;
+    cursor: default;
   }
 
   .pet-actor {
