@@ -1,10 +1,14 @@
 import {
+  EVENT_DESKTOP_PET_STATE,
   EVENT_DRAWER_STATE,
   EVENT_NOTES_CHANGED,
+  EVENT_PET_SIGNAL,
   EVENT_SETTINGS_CHANGED,
   type AppSettingsDto,
   type CreateGroupInput,
   type CreateNoteInput,
+  type DesktopPetAction,
+  type DesktopPetStateDto,
   type DockSide,
   type DrawerStateDto,
   type ExportFormat,
@@ -13,7 +17,10 @@ import {
   type NoteDto,
   type OpenStickyInput,
   type PetId,
+  type PetMode,
+  type PetSignalKind,
   type PlatformKind,
+  type StickyTargetType,
   type StickyWindowDto,
   type SyncStatusDto,
   type UnlistenFn,
@@ -36,6 +43,23 @@ interface MockStore {
 const STORAGE_KEY = 'zmemo.preview.store.v1';
 const CHANNEL_NAME = 'zmemo-preview-bus';
 const VALID_PET_IDS: ReadonlySet<PetId> = new Set<PetId>(['auto', 'none', 'puppy', 'cat', 'pixel']);
+const VALID_PET_MODES: ReadonlySet<PetMode> = new Set<PetMode>(['in-window', 'desktop']);
+
+let mockDesktopPet: DesktopPetStateDto = {
+  x: 320,
+  y: 420,
+  facing: 'right',
+  surface: 'floor',
+  pose: 'sit',
+  anim: 'none',
+  chasingCursor: false,
+  sleeping: false,
+  bubbleText: null,
+  ballActive: false,
+  ballX: 78,
+  ballY: 118
+};
+let mockPetActionTimer: ReturnType<typeof setTimeout> | null = null;
 
 type EventHandler = (payload: unknown) => void;
 const listeners = new Map<string, Set<EventHandler>>();
@@ -59,6 +83,26 @@ function normalizePetId(raw: unknown): PetId {
     return raw as PetId;
   }
   return 'auto';
+}
+
+function normalizePetMode(raw: unknown): PetMode {
+  if (typeof raw === 'string' && VALID_PET_MODES.has(raw as PetMode)) {
+    return raw as PetMode;
+  }
+  return 'in-window';
+}
+
+function defaultStickySize(targetType: StickyTargetType): { width: number; height: number } {
+  switch (targetType) {
+    case 'group':
+      return { width: 292, height: 348 };
+    case 'list':
+      return { width: 300, height: 380 };
+    case 'compose':
+      return { width: 336, height: 112 };
+    default:
+      return { width: 280, height: 300 };
+  }
 }
 
 function detectPlatform(): PlatformKind {
@@ -211,7 +255,8 @@ function createSeedStore(): MockStore {
       customStickerLabel: null,
       onboardingDone: true,
       petId: 'auto',
-      petInteractive: true
+      petInteractive: true,
+      petMode: 'in-window'
     },
     drawer: {
       collapsed: false,
@@ -240,7 +285,8 @@ function readStore(): MockStore {
             petInteractive:
               typeof parsed.settings.petInteractive === 'boolean'
                 ? parsed.settings.petInteractive
-                : true
+                : true,
+            petMode: normalizePetMode((parsed.settings as Partial<AppSettingsDto>).petMode)
           };
           storeCache = parsed;
           return storeCache;
@@ -606,6 +652,11 @@ export async function mockDrawerSetDockSide(side: DockSide): Promise<DrawerState
   return { ...store.drawer };
 }
 
+export async function mockDrawerDragEnd(): Promise<DrawerStateDto> {
+  const store = readStore();
+  return { ...store.drawer };
+}
+
 export async function mockListStickyWindows(): Promise<StickyWindowDto[]> {
   const store = readStore();
   return store.stickies.filter((s) => s.isOpen).map((s) => ({ ...s }));
@@ -623,6 +674,7 @@ export async function mockOpenStickyWindow(input: OpenStickyInput): Promise<Stic
     (s) => s.targetType === input.targetType && s.targetId === input.targetId && s.isOpen
   );
   if (!sticky) {
+    const size = defaultStickySize(input.targetType);
     sticky = {
       id: makeId('stk'),
       targetType: input.targetType,
@@ -630,8 +682,8 @@ export async function mockOpenStickyWindow(input: OpenStickyInput): Promise<Stic
       skinId: input.skinId ?? null,
       x: 120 + store.stickies.length * 24,
       y: 120 + store.stickies.length * 24,
-      width: 280,
-      height: 300,
+      width: size.width,
+      height: size.height,
       alwaysOnTop: true,
       isOpen: true
     };
@@ -639,10 +691,12 @@ export async function mockOpenStickyWindow(input: OpenStickyInput): Promise<Stic
     persistStore(store);
   }
   if (typeof window !== 'undefined') {
+    const popupW = Math.max(280, sticky.width + 20);
+    const popupH = Math.max(150, sticky.height + 36);
     window.open(
       `/sticky.html?id=${encodeURIComponent(sticky.id)}`,
       `zmemo-sticky-${sticky.id}`,
-      'width=300,height=340,menubar=no,toolbar=no,location=no,status=no'
+      `width=${popupW},height=${popupH},menubar=no,toolbar=no,location=no,status=no`
     );
   }
   return { ...sticky };
@@ -706,6 +760,13 @@ export async function mockUpdateSettings(input: Partial<AppSettingsDto>): Promis
     }
     next.petId = trimmed as PetId;
   }
+  if (input.petMode !== undefined) {
+    const trimmedMode = String(input.petMode).trim();
+    if (!VALID_PET_MODES.has(trimmedMode as PetMode)) {
+      throw new Error(`invalid petMode: ${trimmedMode}`);
+    }
+    next.petMode = trimmedMode as PetMode;
+  }
   if (input.onboardingDone !== undefined) {
     urlOnboardingOverride = false;
   }
@@ -733,4 +794,243 @@ export async function mockGetSyncStatus(): Promise<SyncStatusDto> {
     pendingCount,
     lastSyncCursor: null
   };
+}
+
+function scheduleMockPetReset(delayMs: number): void {
+  if (mockPetActionTimer) {
+    clearTimeout(mockPetActionTimer);
+    mockPetActionTimer = null;
+  }
+  mockPetActionTimer = setTimeout(() => {
+    mockPetActionTimer = null;
+    if (mockDesktopPet.surface === 'drag') return;
+    mockDesktopPet = {
+      ...mockDesktopPet,
+      surface:
+        mockDesktopPet.surface === 'climb-left' || mockDesktopPet.surface === 'climb-right'
+          ? mockDesktopPet.surface
+          : 'floor',
+      pose:
+        mockDesktopPet.surface === 'climb-left' || mockDesktopPet.surface === 'climb-right'
+          ? 'climb'
+          : 'sit',
+      anim: 'none',
+      bubbleText: null,
+      ballActive: false
+    };
+    emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+  }, delayMs);
+}
+
+export async function mockEmitPetSignal(signal: PetSignalKind, count?: number): Promise<void> {
+  emitEvent(EVENT_PET_SIGNAL, count !== undefined ? { signal, count } : { signal });
+  if (signal === 'typing') {
+    mockDesktopPet = {
+      ...mockDesktopPet,
+      sleeping: false,
+      pose: 'sit',
+      anim: 'type'
+    };
+    emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+    scheduleMockPetReset(420);
+  } else if (signal === 'note-completed' || signal === 'all-done' || signal === 'celebrate') {
+    mockDesktopPet = {
+      ...mockDesktopPet,
+      sleeping: false,
+      pose: 'happy',
+      anim: signal === 'all-done' ? 'celebrate' : 'hop',
+      bubbleText: signal === 'all-done' ? '全部搞定！今天的你闪闪发光' : null
+    };
+    emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+    scheduleMockPetReset(1800);
+  } else if (signal === 'note-added') {
+    mockDesktopPet = {
+      ...mockDesktopPet,
+      sleeping: false,
+      pose: 'stand',
+      anim: 'perk'
+    };
+    emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+    scheduleMockPetReset(950);
+  } else if (signal === 'overdue' && (count ?? 0) > 0) {
+    mockDesktopPet = {
+      ...mockDesktopPet,
+      sleeping: false,
+      pose: 'worried',
+      anim: 'worried-shake',
+      bubbleText: '有事过期啦'
+    };
+    emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+  }
+}
+
+export async function mockGetDesktopPetState(): Promise<DesktopPetStateDto> {
+  return { ...mockDesktopPet };
+}
+
+export async function mockPetDragStart(
+  _anchorX: number,
+  _anchorY: number
+): Promise<DesktopPetStateDto> {
+  if (mockPetActionTimer) {
+    clearTimeout(mockPetActionTimer);
+    mockPetActionTimer = null;
+  }
+  mockDesktopPet = {
+    ...mockDesktopPet,
+    sleeping: false,
+    surface: 'drag',
+    pose: 'dangle',
+    anim: 'dangle',
+    bubbleText: null,
+    ballActive: false
+  };
+  emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+  return { ...mockDesktopPet };
+}
+
+export async function mockPetDragMove(): Promise<void> {
+  // Browser preview keeps pet inside its 156x156 preview frame
+}
+
+export async function mockPetDragEnd(): Promise<DesktopPetStateDto> {
+  mockDesktopPet = {
+    ...mockDesktopPet,
+    surface: 'air',
+    pose: 'fall',
+    anim: 'none'
+  };
+  emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+  setTimeout(() => {
+    mockDesktopPet = {
+      ...mockDesktopPet,
+      surface: 'floor',
+      pose: 'sit',
+      anim: 'land'
+    };
+    emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+    scheduleMockPetReset(360);
+  }, 220);
+  return { ...mockDesktopPet };
+}
+
+export async function mockPetSetChaseCursor(enabled: boolean): Promise<DesktopPetStateDto> {
+  mockDesktopPet = {
+    ...mockDesktopPet,
+    sleeping: false,
+    chasingCursor: enabled,
+    surface: 'floor',
+    pose: enabled ? 'walk' : 'sit',
+    anim: enabled ? 'walk' : 'none',
+    bubbleText: enabled ? '来抓你啦！' : null
+  };
+  emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+  if (!enabled) {
+    scheduleMockPetReset(300);
+  }
+  return { ...mockDesktopPet };
+}
+
+export async function mockPetTriggerAction(
+  action: DesktopPetAction
+): Promise<DesktopPetStateDto> {
+  if (action === 'return-to-window') {
+    await mockUpdateSettings({ petMode: 'in-window' });
+    mockDesktopPet = {
+      ...mockDesktopPet,
+      sleeping: true,
+      pose: 'sit',
+      anim: 'none',
+      bubbleText: null
+    };
+    emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+    return { ...mockDesktopPet };
+  }
+
+  switch (action) {
+    case 'petted':
+      mockDesktopPet = {
+        ...mockDesktopPet,
+        sleeping: false,
+        pose: 'petted',
+        anim: 'petted',
+        bubbleText: '呼噜呼噜～好舒服'
+      };
+      emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+      scheduleMockPetReset(1800);
+      break;
+    case 'click':
+      mockDesktopPet = {
+        ...mockDesktopPet,
+        sleeping: false,
+        pose: 'happy',
+        anim: 'hop',
+        bubbleText: '今天也要加油呀～'
+      };
+      emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+      scheduleMockPetReset(2000);
+      break;
+    case 'ball':
+      mockDesktopPet = {
+        ...mockDesktopPet,
+        sleeping: false,
+        surface: 'floor',
+        pose: 'walk',
+        anim: 'walk',
+        ballActive: true,
+        ballX: mockDesktopPet.facing === 'right' ? 124 : 32,
+        ballY: 126,
+        bubbleText: '接住毛球！'
+      };
+      emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+      scheduleMockPetReset(2200);
+      break;
+    case 'climb-nearest': {
+      const nextSide = mockDesktopPet.surface === 'climb-right' ? 'climb-left' : 'climb-right';
+      mockDesktopPet = {
+        ...mockDesktopPet,
+        sleeping: false,
+        chasingCursor: false,
+        surface: nextSide,
+        facing: nextSide === 'climb-left' ? 'left' : 'right',
+        pose: 'climb',
+        anim: 'climb',
+        bubbleText: '爬上去看看～'
+      };
+      emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+      scheduleMockPetReset(2400);
+      break;
+    }
+    case 'wander':
+      mockDesktopPet = {
+        ...mockDesktopPet,
+        sleeping: false,
+        surface: 'floor',
+        pose: 'walk',
+        anim: 'walk',
+        facing: mockDesktopPet.facing === 'right' ? 'left' : 'right',
+        bubbleText: null
+      };
+      emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+      scheduleMockPetReset(1600);
+      break;
+    case 'sit':
+      mockDesktopPet = {
+        ...mockDesktopPet,
+        sleeping: false,
+        chasingCursor: false,
+        surface: 'floor',
+        pose: 'sit',
+        anim: 'none',
+        bubbleText: null,
+        ballActive: false
+      };
+      emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+      break;
+  }
+  return { ...mockDesktopPet };
+}
+
+export async function mockPetSetClickThrough(_enabled: boolean): Promise<void> {
+  // No-op in browser preview
 }

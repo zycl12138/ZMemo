@@ -14,6 +14,7 @@
     EMPTY_STATE_TEXT,
     LATE_NIGHT_LINE,
     OVERDUE_SIGN_TEXT,
+    PETTED_LINES,
     WARM_LINES,
     pickRandomLine
   } from './lines';
@@ -35,17 +36,22 @@
 
   let { petId, skinId, context, interactive, sleeping }: Props = $props();
 
-  const PET_WIDTH = 52;
   const MISCHIEF_COOLDOWN_MS = 20_000;
   const MISCHIEF_CHANCE = 0.3;
   const IDLE_WANDER_MIN_MS = 45_000;
   const IDLE_WANDER_RANGE_MS = 45_000;
   const IDLE_SLEEP_MS = 180_000;
-  const EYE_TRACK_RADIUS = 80;
+  const EYE_TRACK_RADIUS = 84;
+  const TEASE_COOLDOWN_MS = 2200;
+  const STROKE_TRIGGER_PX = 24;
+  const GRAVITY_PX_S2 = 1520;
 
   let instanceId = `pet-${Math.random().toString(36).slice(2, 10)}`;
 
   const species = $derived(resolvePetSpecies(petId, skinId));
+  const petWidth = $derived(context === 'drawer' ? 52 : 42);
+  const petHeight = $derived(context === 'drawer' ? 45 : 36);
+  const isStageContext = $derived(context === 'drawer' || context === 'sticky');
 
   let docHidden = $state(typeof document !== 'undefined' ? document.hidden : false);
   const effectiveSleeping = $derived(sleeping || docHidden);
@@ -68,6 +74,18 @@
   let showPatPuff = $state(false);
   let overdueCount = $state(0);
 
+  // Shimeji drag, dangle & throw physics state
+  let isDragging = $state(false);
+  let isAirborne = $state(false);
+  let dangleTilt = $state(0);
+
+  // Bouncing wool ball state
+  let ballActive = $state(false);
+  let ballX = $state(120);
+  let ballBottom = $state(30);
+  let ballRot = $state(0);
+
+  // Speech bubble & hearts
   let bubbleText = $state('');
   let bubbleKey = $state(0);
   let heartsKey = $state(0);
@@ -76,8 +94,9 @@
 
   let stageEl = $state<HTMLDivElement | null>(null);
   let actorEl = $state<HTMLButtonElement | null>(null);
+  let stageWidth = $state(348);
 
-  // Non-reactive bookkeeping
+  // Non-reactive timers & rAF handles
   const trackedTimers = new Set<ReturnType<typeof setTimeout>>();
   let wanderTimer: ReturnType<typeof setTimeout> | null = null;
   let sleepTimer: ReturnType<typeof setTimeout> | null = null;
@@ -86,17 +105,45 @@
   let bubbleTimer: ReturnType<typeof setTimeout> | null = null;
   let heartTimer: ReturnType<typeof setTimeout> | null = null;
   let mischiefTimer: ReturnType<typeof setTimeout> | null = null;
+  let typingTimer: ReturnType<typeof setTimeout> | null = null;
+  let pettedTimer: ReturnType<typeof setTimeout> | null = null;
+  let clickDisambigTimer: ReturnType<typeof setTimeout> | null = null;
 
+  let physicsRaf: number | null = null;
+  let ballRaf: number | null = null;
+
+  // Interaction bookkeeping
   let lastActivityAt = Date.now();
   let lastMouseActivityAt = 0;
   let lastMischiefAt = -MISCHIEF_COOLDOWN_MS;
-  let lastStickyHoverAt = 0;
+  let lastTeaseAt = 0;
+  let lastPettedQuoteAt = 0;
   let lastWarmLineIdx = -1;
+  let lastPettedLineIdx = -1;
   let lastAllDoneLineIdx = -1;
-  let lastClickReaction = -1;
+  let clickCombo = 0;
+  let lastClickAt = 0;
   let yawnedThisOpen = false;
-  let returnHomeX = 244;
-  let stageWidth = $state(348);
+  let stickyInitialized = false;
+
+  // Pointer drag tracking
+  let pointerDownActive = false;
+  let pointerIdActive = -1;
+  let dragStartClientX = 0;
+  let dragStartClientY = 0;
+  let dragStartPetX = 0;
+  let dragStartPetBottom = 0;
+  let didDragThisPointer = false;
+  let dragSamples: Array<{ x: number; bottom: number; t: number }> = [];
+
+  // Head-stroke petting tracking
+  let strokeLastX: number | null = null;
+  let strokeDir: -1 | 0 | 1 = 0;
+  let strokeSegDist = 0;
+  let strokeTotalDist = 0;
+  let strokeReversals = 0;
+  let strokeWindowStart = 0;
+  let isBeingPetted = false;
 
   function prefersReducedMotion(): boolean {
     if (typeof window === 'undefined' || !window.matchMedia) return false;
@@ -123,7 +170,22 @@
     return null;
   }
 
+  function stopPhysicsLoops(): void {
+    if (physicsRaf !== null) {
+      cancelAnimationFrame(physicsRaf);
+      physicsRaf = null;
+    }
+    if (ballRaf !== null) {
+      cancelAnimationFrame(ballRaf);
+      ballRaf = null;
+    }
+    isAirborne = false;
+    ballActive = false;
+    dangleTilt = 0;
+  }
+
   function clearAllTimers(): void {
+    stopPhysicsLoops();
     trackedTimers.forEach((id) => clearTimeout(id));
     trackedTimers.clear();
     wanderTimer = null;
@@ -133,6 +195,9 @@
     bubbleTimer = null;
     heartTimer = null;
     mischiefTimer = null;
+    typingTimer = null;
+    pettedTimer = null;
+    clickDisambigTimer = null;
     activeTimerCount = 0;
   }
 
@@ -142,9 +207,15 @@
   }
 
   function measurePromenade(): { width: number; height: number; floorBottom: number } {
-    const width = stageEl?.clientWidth || 348;
-    const height = stageEl?.clientHeight || 580;
+    const defaultW = context === 'sticky' ? 280 : 348;
+    const defaultH = context === 'sticky' ? 300 : 580;
+    const width = stageEl?.clientWidth || defaultW;
+    const height = stageEl?.clientHeight || defaultH;
     stageWidth = width;
+    if (context === 'sticky') {
+      const floorBottom = skinId === 'pixel-pet' ? 8 : 4;
+      return { width, height, floorBottom };
+    }
     const footer = stageEl?.parentElement?.querySelector('.drawer-footer') as HTMLElement | null;
     const footerH = footer ? footer.offsetHeight : 24;
     const bezelOffset = skinId === 'pixel-pet' ? 8 : 2;
@@ -153,9 +224,15 @@
   }
 
   function clampPromenadeX(x: number, width: number): number {
-    const minX = skinId === 'pixel-pet' ? 14 : 10;
-    const maxX = Math.max(minX, width - PET_WIDTH - (skinId === 'pixel-pet' ? 14 : 10));
-    return Math.max(minX, Math.min(maxX, Math.round(x)));
+    const padLeft = skinId === 'pixel-pet' ? 14 : 8;
+    const padRight =
+      context === 'sticky' && skinId === 'craft-paper'
+        ? 22
+        : skinId === 'pixel-pet'
+          ? 14
+          : 8;
+    const maxX = Math.max(padLeft, width - petWidth - padRight);
+    return Math.max(padLeft, Math.min(maxX, Math.round(x)));
   }
 
   function showSpeechBubble(text: string, durationMs = 3400): void {
@@ -183,6 +260,7 @@
     moveDurationMs = 0;
     lookingUp = false;
     showPatPuff = false;
+    isBeingPetted = false;
     if (overdueCount > 0 && interactive && context === 'drawer') {
       pose = 'worried';
     } else {
@@ -240,12 +318,12 @@
     if (context !== 'drawer' || !interactive || effectiveSleeping || !species || hiddenByEmpty) return;
     clearAllTimers();
 
-    if (mischiefActive) {
-      const { floorBottom } = measurePromenade();
-      mischiefActive = false;
-      petBottom = floorBottom;
-      petX = returnHomeX;
-    }
+    const { width, floorBottom } = measurePromenade();
+    mischiefActive = false;
+    isDragging = false;
+    isBeingPetted = false;
+    petBottom = floorBottom;
+    petX = clampPromenadeX(petX, width);
 
     petAsleep = true;
     pose = 'sleep';
@@ -258,36 +336,21 @@
     bubbleText = '';
   }
 
-  function startIdleWander(): void {
-    if (
-      context !== 'drawer' ||
-      !interactive ||
-      effectiveSleeping ||
-      petAsleep ||
-      mischiefActive ||
-      anim !== 'none' ||
-      overdueCount > 0
-    ) {
+  function walkToX(targetRawX: number, speedPxPerSec = 78, onArrived?: () => void): void {
+    const { width, floorBottom } = measurePromenade();
+    const targetX = clampPromenadeX(targetRawX, width);
+    const dist = Math.abs(targetX - petX);
+    if (dist < 4) {
+      petBottom = floorBottom;
+      onArrived?.();
       return;
     }
-
-    const { width, floorBottom } = measurePromenade();
-    const minX = skinId === 'pixel-pet' ? 16 : 14;
-    const maxX = Math.max(minX + 10, width - PET_WIDTH - (skinId === 'pixel-pet' ? 16 : 14));
-    let targetX = minX + Math.random() * (maxX - minX);
-    if (Math.abs(targetX - petX) < 42) {
-      targetX = petX > (minX + maxX) / 2 ? minX + 18 : maxX - 18;
-    }
-    targetX = clampPromenadeX(targetX, width);
-
-    const dist = Math.abs(targetX - petX);
     const duration = prefersReducedMotion()
       ? 0
-      : Math.max(1100, Math.min(2800, Math.round(dist * 14)));
-
+      : Math.max(320, Math.min(2600, Math.round((dist / speedPxPerSec) * 1000)));
     facing = targetX >= petX ? 'right' : 'left';
     petBottom = floorBottom;
-    walkCycles = Math.max(3, Math.min(9, Math.ceil(duration / 320)));
+    walkCycles = Math.max(2, Math.min(9, Math.ceil(duration / 310)));
     pose = 'walk';
     anim = 'walk';
     moveDurationMs = duration;
@@ -296,8 +359,41 @@
     actionTimer = cancelTimer(actionTimer);
     actionTimer = scheduleTimer(() => {
       actionTimer = null;
+      if (onArrived) {
+        onArrived();
+      } else {
+        settleToRestPose();
+      }
+    }, Math.max(50, duration + 35));
+  }
+
+  function startIdleWander(): void {
+    if (
+      context !== 'drawer' ||
+      !interactive ||
+      effectiveSleeping ||
+      petAsleep ||
+      mischiefActive ||
+      isDragging ||
+      isAirborne ||
+      ballActive ||
+      isBeingPetted ||
+      anim !== 'none' ||
+      overdueCount > 0
+    ) {
+      return;
+    }
+
+    const { width } = measurePromenade();
+    const minX = skinId === 'pixel-pet' ? 16 : 14;
+    const maxX = Math.max(minX + 10, width - petWidth - (skinId === 'pixel-pet' ? 16 : 14));
+    let targetX = minX + Math.random() * (maxX - minX);
+    if (Math.abs(targetX - petX) < 42) {
+      targetX = petX > (minX + maxX) / 2 ? minX + 18 : maxX - 18;
+    }
+
+    walkToX(targetX, 72, () => {
       settleToRestPose();
-      // Schedule next wander if still well before 3-min sleep threshold
       const remainingToSleep = IDLE_SLEEP_MS - (Date.now() - lastActivityAt);
       if (!effectiveSleeping && interactive && !petAsleep && remainingToSleep > 50_000) {
         const nextDelay = Math.round(IDLE_WANDER_MIN_MS + Math.random() * IDLE_WANDER_RANGE_MS);
@@ -309,22 +405,25 @@
           }, nextDelay);
         }
       }
-    }, Math.max(80, duration + 40));
+    });
   }
 
   function runDrawerOpenedWalkIn(): void {
     const { width, floorBottom } = measurePromenade();
     const side = getDockSide();
-    const startX = side === 'right' ? width - 10 : -PET_WIDTH + 10;
+    const startX = side === 'right' ? width - 10 : -petWidth + 10;
     const restX =
       side === 'right'
-        ? clampPromenadeX(width - PET_WIDTH - 52, width)
+        ? clampPromenadeX(width - petWidth - 52, width)
         : clampPromenadeX(48, width);
 
+    stopPhysicsLoops();
     actionTimer = cancelTimer(actionTimer);
     stepTimer = cancelTimer(stepTimer);
     mischiefTimer = cancelTimer(mischiefTimer);
     mischiefActive = false;
+    isDragging = false;
+    isBeingPetted = false;
     showPatPuff = false;
     petAsleep = false;
     petBottom = floorBottom;
@@ -338,7 +437,6 @@
       return;
     }
 
-    // Teleport to docked edge first, then walk onto the promenade
     moveDurationMs = 0;
     petX = startX;
     walkCycles = 5;
@@ -347,14 +445,14 @@
 
     stepTimer = scheduleTimer(() => {
       stepTimer = null;
-      moveDurationMs = 1350;
+      moveDurationMs = 1320;
       petX = restX;
 
       actionTimer = scheduleTimer(() => {
         actionTimer = null;
         settleToRestPose();
         maybeLateNightYawn();
-      }, 1380);
+      }, 1350);
     }, 30);
   }
 
@@ -372,10 +470,50 @@
     }, 1150);
   }
 
+  function triggerTypingReaction(): void {
+    if (
+      !interactive ||
+      effectiveSleeping ||
+      isDragging ||
+      isAirborne ||
+      ballActive ||
+      isBeingPetted ||
+      anim === 'celebrate' ||
+      anim === 'hop'
+    ) {
+      return;
+    }
+    if (context === 'drawer') {
+      markUserActivity();
+    } else {
+      wakeIfAsleep();
+    }
+    pose = 'sit';
+    anim = 'type';
+    typingTimer = cancelTimer(typingTimer);
+    typingTimer = scheduleTimer(() => {
+      typingTimer = null;
+      if (anim === 'type') {
+        settleToRestPose();
+      }
+    }, 380);
+  }
+
   function triggerNoteAddedReaction(): void {
-    if (!interactive || effectiveSleeping || mischiefActive) return;
+    if (!interactive || effectiveSleeping || isDragging || isAirborne) return;
     wakeIfAsleep();
+    typingTimer = cancelTimer(typingTimer);
     actionTimer = cancelTimer(actionTimer);
+    if (context === 'compose') {
+      pose = 'happy';
+      anim = 'hop';
+      triggerHearts();
+      actionTimer = scheduleTimer(() => {
+        actionTimer = null;
+        settleToRestPose();
+      }, 760);
+      return;
+    }
     pose = 'stand';
     anim = 'perk';
     lookingUp = true;
@@ -387,51 +525,40 @@
       eyeX = 0;
       eyeY = 0;
       settleToRestPose();
-    }, 1100);
+    }, 1050);
   }
 
   function triggerNoteCompletedReaction(): void {
     if (effectiveSleeping) return;
     triggerHearts();
-    if (!interactive) return;
+    if (!interactive || isDragging || isAirborne) return;
 
     wakeIfAsleep();
-    if (mischiefActive) {
-      mischiefTimer = cancelTimer(mischiefTimer);
-      stepTimer = cancelTimer(stepTimer);
-      const { floorBottom } = measurePromenade();
-      mischiefActive = false;
-      showPatPuff = false;
-      moveDurationMs = prefersReducedMotion() ? 0 : 220;
-      petBottom = floorBottom;
-      petX = returnHomeX;
-    }
+    typingTimer = cancelTimer(typingTimer);
+    mischiefTimer = cancelTimer(mischiefTimer);
+    mischiefActive = false;
+    showPatPuff = false;
     actionTimer = cancelTimer(actionTimer);
     pose = 'happy';
     anim = 'hop';
     actionTimer = scheduleTimer(() => {
       actionTimer = null;
       settleToRestPose();
-    }, 950);
+    }, 920);
   }
 
   function triggerAllDoneCelebration(): void {
     if (effectiveSleeping) return;
     overdueCount = 0;
     triggerHearts();
-    if (!interactive) return;
+    if (!interactive || isDragging || isAirborne) return;
 
     wakeIfAsleep();
+    typingTimer = cancelTimer(typingTimer);
     mischiefTimer = cancelTimer(mischiefTimer);
     stepTimer = cancelTimer(stepTimer);
-    if (mischiefActive) {
-      const { floorBottom } = measurePromenade();
-      mischiefActive = false;
-      showPatPuff = false;
-      moveDurationMs = prefersReducedMotion() ? 0 : 220;
-      petBottom = floorBottom;
-      petX = returnHomeX;
-    }
+    mischiefActive = false;
+    showPatPuff = false;
 
     actionTimer = cancelTimer(actionTimer);
     pose = 'happy';
@@ -446,12 +573,17 @@
     }, 1150);
   }
 
-  function triggerRowHoverMischief(top: number, left: number, height: number): void {
+  // Grounded promenade trot + upward glance/paw wave (always respects gravity!)
+  function triggerRowHoverMischief(_top: number, left: number, _height: number): void {
     if (
       context !== 'drawer' ||
       !interactive ||
       effectiveSleeping ||
       mischiefActive ||
+      isDragging ||
+      isAirborne ||
+      ballActive ||
+      isBeingPetted ||
       anim !== 'none'
     ) {
       return;
@@ -464,58 +596,31 @@
     lastMischiefAt = now;
     wakeIfAsleep();
 
-    const { width, height: stageH, floorBottom } = measurePromenade();
-    returnHomeX = clampPromenadeX(petX, width);
-
-    // Position pet right beside the left edge of the row's checkbox so the raised paw playfully taps it
-    const targetX = Math.max(0, Math.min(width - PET_WIDTH - 12, Math.round(left - 14)));
-    const rowMidY = top + Math.min(height, 36) * 0.5;
-    const rawBottom = Math.round(stageH - (rowMidY + 15));
-    const targetBottom = Math.max(floorBottom + 6, Math.min(stageH - 96, rawBottom));
-
-    const dashMs = prefersReducedMotion() ? 0 : 280;
-
-    actionTimer = cancelTimer(actionTimer);
-    stepTimer = cancelTimer(stepTimer);
-    mischiefTimer = cancelTimer(mischiefTimer);
+    const { width } = measurePromenade();
+    const targetX = clampPromenadeX(left + 8, width);
 
     mischiefActive = true;
     showPatPuff = false;
-    facing = 'right';
-    walkCycles = 2;
-    pose = 'walk';
-    anim = 'walk';
-    moveDurationMs = dashMs;
-    petX = targetX;
-    petBottom = targetBottom;
+    mischiefTimer = cancelTimer(mischiefTimer);
 
-    // Arrive beside checkbox and playfully pat with paw (pure visual, never clicks!)
-    stepTimer = scheduleTimer(() => {
-      stepTimer = null;
+    walkToX(targetX, 115, () => {
       pose = 'stand';
       anim = 'pat';
+      lookingUp = true;
+      eyeX = 0;
+      eyeY = -1.9;
       showPatPuff = true;
-    }, Math.max(16, dashMs));
 
-    // After 1.2s, walk right back down to the promenade
-    mischiefTimer = scheduleTimer(() => {
-      mischiefTimer = null;
-      showPatPuff = false;
-      const returnMs = prefersReducedMotion() ? 0 : 320;
-      facing = returnHomeX < petX ? 'left' : 'right';
-      walkCycles = 2;
-      pose = 'walk';
-      anim = 'walk';
-      moveDurationMs = returnMs;
-      petX = returnHomeX;
-      petBottom = floorBottom;
-
-      actionTimer = scheduleTimer(() => {
-        actionTimer = null;
+      mischiefTimer = scheduleTimer(() => {
+        mischiefTimer = null;
+        showPatPuff = false;
         mischiefActive = false;
+        lookingUp = false;
+        eyeX = 0;
+        eyeY = 0;
         settleToRestPose();
-      }, Math.max(20, returnMs + 20));
-    }, 1200);
+      }, 1050);
+    });
   }
 
   function handleOverdueEvent(count: number): void {
@@ -538,7 +643,7 @@
     if (!interactive || effectiveSleeping) return;
 
     wakeIfAsleep();
-    if (mischiefActive || anim === 'walk') return;
+    if (mischiefActive || isDragging || isAirborne || ballActive || anim === 'walk') return;
     if (prevCount === 0 || pose !== 'worried') {
       actionTimer = cancelTimer(actionTimer);
       pose = 'worried';
@@ -553,59 +658,516 @@
     }
   }
 
-  function triggerClickReaction(): void {
-    if (!interactive || effectiveSleeping || mischiefActive) return;
+  // Progressive single-click affection: 1st wag & tilt -> 2nd bouncy hop -> 3rd shy hearts + warm quote
+  function runProgressiveSingleClick(): void {
+    if (!interactive || effectiveSleeping || isDragging || isAirborne) return;
     if (context === 'drawer') {
       markUserActivity();
+    } else {
+      wakeIfAsleep();
     }
 
-    // Choose randomly among wag (0), roll (1), warm quote (2), avoiding immediate repeat
-    let choice = Math.floor(Math.random() * 3);
-    if (choice === lastClickReaction) {
-      choice = (choice + 1) % 3;
+    const now = Date.now();
+    if (now - lastClickAt > 4500) {
+      clickCombo = 0;
     }
-    lastClickReaction = choice;
+    lastClickAt = now;
+    const step = clickCombo % 3;
+    clickCombo = (clickCombo + 1) % 3;
 
     actionTimer = cancelTimer(actionTimer);
+    typingTimer = cancelTimer(typingTimer);
+    pettedTimer = cancelTimer(pettedTimer);
+    isBeingPetted = false;
 
-    if (choice === 0) {
-      pose = context === 'sticky' ? 'sit' : 'stand';
-      anim = 'wag';
+    if (step === 0) {
+      pose = context === 'compose' ? 'sit' : 'stand';
+      anim = 'tilt';
       actionTimer = scheduleTimer(() => {
         actionTimer = null;
         settleToRestPose();
-      }, 950);
-    } else if (choice === 1) {
+      }, 820);
+    } else if (step === 1) {
       pose = 'happy';
-      anim = 'roll';
+      anim = 'hop';
       actionTimer = scheduleTimer(() => {
         actionTimer = null;
         settleToRestPose();
-      }, 950);
+      }, 880);
     } else {
       pose = 'happy';
-      anim = 'nod';
+      anim = 'shy';
+      triggerHearts();
       const picked = pickRandomLine(WARM_LINES, lastWarmLineIdx);
       lastWarmLineIdx = picked.index;
       showSpeechBubble(picked.text, 3600);
       actionTimer = scheduleTimer(() => {
         actionTimer = null;
         settleToRestPose();
-      }, 900);
+      }, 950);
     }
   }
 
-  function handleStickyHover(): void {
-    if (context !== 'sticky' || !interactive || effectiveSleeping) return;
-    const now = Date.now();
-    if (now - lastStickyHoverAt < 2200 || anim !== 'none') return;
-    lastStickyHoverAt = now;
-    anim = 'wag';
+  // Double-click bouncing wool ball chase (vscode-pets style, 0% idle CPU after settle)
+  function tossWoolBall(): void {
+    if (!interactive || effectiveSleeping || isDragging || isAirborne) return;
+    if (context === 'drawer') {
+      markUserActivity();
+    } else {
+      wakeIfAsleep();
+    }
+
+    if (!isStageContext || prefersReducedMotion()) {
+      pose = 'happy';
+      anim = 'celebrate';
+      triggerHearts();
+      actionTimer = cancelTimer(actionTimer);
+      actionTimer = scheduleTimer(() => {
+        actionTimer = null;
+        settleToRestPose();
+      }, 950);
+      return;
+    }
+
+    stopPhysicsLoops();
     actionTimer = cancelTimer(actionTimer);
-    actionTimer = scheduleTimer(() => {
-      actionTimer = null;
-      anim = 'none';
-    }, 800);
+    stepTimer = cancelTimer(stepTimer);
+    mischiefTimer = cancelTimer(mischiefTimer);
+    typingTimer = cancelTimer(typingTimer);
+    pettedTimer = cancelTimer(pettedTimer);
+    mischiefActive = false;
+    isBeingPetted = false;
+
+    const { width, floorBottom } = measurePromenade();
+    const minBallX = 12;
+    const maxBallX = Math.max(minBallX + 40, width - 26);
+
+    // Throw away from current pet corner so pet gets a lively chase
+    const throwRight = petX < width * 0.48;
+    let bx = Math.max(minBallX, Math.min(maxBallX, petX + (throwRight ? petWidth - 4 : 4)));
+    let by = floorBottom + 16;
+    let bvx = (throwRight ? 1 : -1) * (175 + Math.random() * 85);
+    let bvy = 235 + Math.random() * 75;
+    let bRot = 0;
+
+    ballActive = true;
+    ballX = Math.round(bx);
+    ballBottom = Math.round(by);
+    ballRot = 0;
+
+    let petPosX = petX;
+    let battedOnce = false;
+    let settledFrames = 0;
+    let prevTs = performance.now();
+
+    moveDurationMs = 0;
+    pose = 'walk';
+    anim = 'walk';
+    walkCycles = 12;
+    facing = throwRight ? 'right' : 'left';
+
+    const tick = (ts: number): void => {
+      if (effectiveSleeping || isDragging || !ballActive) {
+        ballRaf = null;
+        ballActive = false;
+        return;
+      }
+
+      const dt = Math.min(0.036, Math.max(0.004, (ts - prevTs) / 1000));
+      prevTs = ts;
+
+      // Update yarn ball physics
+      bvy -= 920 * dt;
+      bx += bvx * dt;
+      by += bvy * dt;
+
+      if (bx < minBallX) {
+        bx = minBallX;
+        bvx = Math.abs(bvx) * 0.72;
+      } else if (bx > maxBallX) {
+        bx = maxBallX;
+        bvx = -Math.abs(bvx) * 0.72;
+      }
+
+      if (by <= floorBottom + 2) {
+        by = floorBottom + 2;
+        if (Math.abs(bvy) > 55) {
+          bvy = Math.abs(bvy) * 0.56;
+          bvx *= 0.88;
+        } else {
+          bvy = 0;
+          bvx *= Math.pow(0.24, dt);
+        }
+      }
+
+      bRot += bvx * dt * 4.2;
+      ballX = Math.round(bx);
+      ballBottom = Math.round(by);
+      ballRot = Math.round(bRot);
+
+      // Pet chases ball smoothly along promenade
+      const petCenterX = petPosX + petWidth * 0.5;
+      const dx = bx + 7 - petCenterX;
+      const dist = Math.abs(dx);
+      if (dist > 14) {
+        facing = dx >= 0 ? 'right' : 'left';
+        const step = Math.sign(dx) * Math.min(dist, 148 * dt);
+        petPosX = clampPromenadeX(petPosX + step, width);
+        petX = Math.round(petPosX);
+        petBottom = floorBottom;
+      } else if (!battedOnce && by <= floorBottom + 20) {
+        // Playful bat once!
+        battedOnce = true;
+        const batDir = bx > width * 0.5 ? -1 : 1;
+        bvx = batDir * 155;
+        bvy = 160;
+        facing = batDir > 0 ? 'right' : 'left';
+        pose = 'stand';
+        anim = 'pat';
+        showPatPuff = true;
+        stepTimer = cancelTimer(stepTimer);
+        stepTimer = scheduleTimer(() => {
+          stepTimer = null;
+          showPatPuff = false;
+          if (ballActive) {
+            pose = 'walk';
+            anim = 'walk';
+          }
+        }, 320);
+      }
+
+      if (battedOnce && Math.abs(bvx) < 16 && by <= floorBottom + 3 && dist <= 26) {
+        settledFrames += 1;
+      } else {
+        settledFrames = 0;
+      }
+
+      if (settledFrames > 14) {
+        ballRaf = null;
+        ballActive = false;
+        pose = 'happy';
+        anim = 'hop';
+        triggerHearts();
+        actionTimer = cancelTimer(actionTimer);
+        actionTimer = scheduleTimer(() => {
+          actionTimer = null;
+          settleToRestPose();
+        }, 720);
+        return;
+      }
+
+      ballRaf = requestAnimationFrame(tick);
+    };
+
+    ballRaf = requestAnimationFrame(tick);
+  }
+
+  function handleActorClick(): void {
+    if (!interactive || effectiveSleeping || didDragThisPointer) {
+      didDragThisPointer = false;
+      return;
+    }
+
+    if (clickDisambigTimer !== null) {
+      clickDisambigTimer = cancelTimer(clickDisambigTimer);
+      tossWoolBall();
+      return;
+    }
+
+    clickDisambigTimer = scheduleTimer(() => {
+      clickDisambigTimer = null;
+      runProgressiveSingleClick();
+    }, 195);
+  }
+
+  // Shimeji in-window pointer drag + dangle + throw parabolic physics
+  function handleActorPointerDown(event: PointerEvent): void {
+    if (event.button !== 0 || !interactive || effectiveSleeping || !isStageContext) return;
+    if (context === 'drawer') {
+      markUserActivity();
+    } else {
+      wakeIfAsleep();
+    }
+
+    pointerDownActive = true;
+    pointerIdActive = event.pointerId;
+    didDragThisPointer = false;
+    dragStartClientX = event.clientX;
+    dragStartClientY = event.clientY;
+    dragStartPetX = petX;
+    dragStartPetBottom = petBottom;
+    dragSamples = [{ x: petX, bottom: petBottom, t: performance.now() }];
+
+    try {
+      actorEl?.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore pointer capture errors on synthetic events
+    }
+  }
+
+  function handleActorPointerMove(event: PointerEvent): void {
+    if (!interactive || effectiveSleeping) return;
+
+    // 1. Active drag -> lift & dangle with horizontal velocity tilt
+    if (pointerDownActive && event.pointerId === pointerIdActive && isStageContext) {
+      const dx = event.clientX - dragStartClientX;
+      const dy = event.clientY - dragStartClientY;
+
+      if (!isDragging && Math.hypot(dx, dy) > 5) {
+        isDragging = true;
+        didDragThisPointer = true;
+        clickDisambigTimer = cancelTimer(clickDisambigTimer);
+        stopPhysicsLoops();
+        actionTimer = cancelTimer(actionTimer);
+        stepTimer = cancelTimer(stepTimer);
+        mischiefTimer = cancelTimer(mischiefTimer);
+        typingTimer = cancelTimer(typingTimer);
+        pettedTimer = cancelTimer(pettedTimer);
+        mischiefActive = false;
+        isBeingPetted = false;
+        showPatPuff = false;
+        moveDurationMs = 0;
+        pose = 'dangle';
+        anim = 'dangle';
+      }
+
+      if (isDragging) {
+        const { width, height, floorBottom } = measurePromenade();
+        const maxBottom = Math.max(floorBottom + 20, height - petHeight - 8);
+        const nextX = clampPromenadeX(dragStartPetX + dx, width);
+        const nextBottom = Math.max(floorBottom, Math.min(maxBottom, Math.round(dragStartPetBottom - dy)));
+
+        const now = performance.now();
+        dragSamples.push({ x: nextX, bottom: nextBottom, t: now });
+        const cutoff = now - 90;
+        while (dragSamples.length > 2 && dragSamples[0].t < cutoff) {
+          dragSamples.shift();
+        }
+
+        const first = dragSamples[0];
+        const dt = Math.max(0.016, (now - first.t) / 1000);
+        const vx = (nextX - first.x) / dt;
+
+        dangleTilt = Math.max(-26, Math.min(26, Number((-vx * 0.042).toFixed(1))));
+        if (Math.abs(vx) > 95) {
+          facing = vx > 0 ? 'right' : 'left';
+        }
+
+        petX = nextX;
+        petBottom = nextBottom;
+      }
+      return;
+    }
+
+    // 2. VPet / vscode-pets Head-Stroke Petting (hover back-and-forth without button down)
+    if (
+      event.buttons === 0 &&
+      !isDragging &&
+      !isAirborne &&
+      !ballActive &&
+      !mischiefActive &&
+      anim !== 'walk' &&
+      anim !== 'celebrate'
+    ) {
+      const now = performance.now();
+      if (now - strokeWindowStart > 950 || strokeLastX === null) {
+        strokeWindowStart = now;
+        strokeLastX = event.clientX;
+        strokeDir = 0;
+        strokeSegDist = 0;
+        strokeTotalDist = 0;
+        strokeReversals = 0;
+        return;
+      }
+
+      const delta = event.clientX - strokeLastX;
+      strokeLastX = event.clientX;
+      if (Math.abs(delta) < 1.2) return;
+
+      const curDir: -1 | 1 = delta > 0 ? 1 : -1;
+      if (strokeDir !== 0 && curDir !== strokeDir && strokeSegDist >= 7) {
+        strokeReversals += 1;
+        strokeSegDist = 0;
+      }
+      strokeDir = curDir;
+      strokeSegDist += Math.abs(delta);
+      strokeTotalDist += Math.abs(delta);
+
+      if ((strokeReversals >= 1 && strokeTotalDist >= STROKE_TRIGGER_PX) || isBeingPetted) {
+        activateHeadStrokePetting();
+      }
+    }
+  }
+
+  function activateHeadStrokePetting(): void {
+    if (context === 'drawer') {
+      markUserActivity();
+    } else {
+      wakeIfAsleep();
+    }
+
+    const wasAlreadyPetted = isBeingPetted;
+    isBeingPetted = true;
+    actionTimer = cancelTimer(actionTimer);
+    typingTimer = cancelTimer(typingTimer);
+    pose = 'petted';
+    anim = 'petted';
+
+    if (!wasAlreadyPetted) {
+      triggerHearts();
+      const now = Date.now();
+      if (now - lastPettedQuoteAt > 4800) {
+        lastPettedQuoteAt = now;
+        const picked = pickRandomLine(PETTED_LINES, lastPettedLineIdx);
+        lastPettedLineIdx = picked.index;
+        showSpeechBubble(picked.text, 2800);
+      }
+    }
+
+    pettedTimer = cancelTimer(pettedTimer);
+    pettedTimer = scheduleTimer(() => {
+      pettedTimer = null;
+      isBeingPetted = false;
+      strokeLastX = null;
+      strokeTotalDist = 0;
+      strokeReversals = 0;
+      if (pose === 'petted') {
+        settleToRestPose();
+      }
+    }, 680);
+  }
+
+  function handleActorPointerLeave(): void {
+    strokeLastX = null;
+    strokeDir = 0;
+    strokeSegDist = 0;
+    strokeTotalDist = 0;
+    strokeReversals = 0;
+  }
+
+  function launchThrowPhysics(vxInit: number, vyInit: number): void {
+    const { width, height, floorBottom } = measurePromenade();
+    const minX = skinId === 'pixel-pet' ? 14 : 8;
+    const maxX = Math.max(minX, width - petWidth - (skinId === 'pixel-pet' ? 14 : 8));
+    const maxBottom = Math.max(floorBottom + 16, height - petHeight - 8);
+
+    if (prefersReducedMotion()) {
+      petBottom = floorBottom;
+      petX = clampPromenadeX(petX, width);
+      isAirborne = false;
+      settleToRestPose();
+      return;
+    }
+
+    let x = petX;
+    let bottom = petBottom;
+    let vx = Math.max(-680, Math.min(680, vxInit));
+    let vy = Math.max(-220, Math.min(540, vyInit));
+    let prevTs = performance.now();
+
+    isAirborne = true;
+    moveDurationMs = 0;
+    pose = 'fall';
+    anim = 'none';
+
+    const tick = (ts: number): void => {
+      if (effectiveSleeping || isDragging) {
+        physicsRaf = null;
+        isAirborne = false;
+        return;
+      }
+
+      const dt = Math.min(0.036, Math.max(0.004, (ts - prevTs) / 1000));
+      prevTs = ts;
+
+      vy -= GRAVITY_PX_S2 * dt;
+      x += vx * dt;
+      bottom += vy * dt;
+
+      // Side wall bounce
+      if (x < minX) {
+        x = minX;
+        vx = Math.abs(vx) * 0.62;
+        facing = 'right';
+      } else if (x > maxX) {
+        x = maxX;
+        vx = -Math.abs(vx) * 0.62;
+        facing = 'left';
+      }
+
+      // Ceiling clamp
+      if (bottom > maxBottom) {
+        bottom = maxBottom;
+        vy = -Math.abs(vy) * 0.35;
+      }
+
+      // Floor landing -> immediately stop rAF (0% idle CPU) and play squash-and-stretch land!
+      if (bottom <= floorBottom) {
+        physicsRaf = null;
+        isAirborne = false;
+        petX = Math.round(x);
+        petBottom = floorBottom;
+        pose = 'sit';
+        anim = 'land';
+        actionTimer = cancelTimer(actionTimer);
+        actionTimer = scheduleTimer(() => {
+          actionTimer = null;
+          settleToRestPose();
+        }, 340);
+        return;
+      }
+
+      petX = Math.round(x);
+      petBottom = Math.round(bottom);
+      physicsRaf = requestAnimationFrame(tick);
+    };
+
+    physicsRaf = requestAnimationFrame(tick);
+  }
+
+  function handleActorPointerUp(event: PointerEvent): void {
+    if (!pointerDownActive || event.pointerId !== pointerIdActive) return;
+    pointerDownActive = false;
+    pointerIdActive = -1;
+
+    try {
+      actorEl?.releasePointerCapture(event.pointerId);
+    } catch {
+      // Ignore release errors
+    }
+
+    if (!isDragging) return;
+    isDragging = false;
+    dangleTilt = 0;
+
+    // Compute release velocity over recent ~80ms window
+    const now = performance.now();
+    const first = dragSamples[0];
+    const last = dragSamples[dragSamples.length - 1];
+    let vx = 0;
+    let vy = 0;
+    if (first && last && last.t - first.t >= 12) {
+      const dt = (last.t - first.t) / 1000;
+      if (now - last.t < 90) {
+        vx = (last.x - first.x) / dt;
+        vy = (last.bottom - first.bottom) / dt;
+      }
+    }
+    dragSamples = [];
+
+    const { floorBottom } = measurePromenade();
+    if (petBottom <= floorBottom + 2 && Math.abs(vx) < 40 && vy <= 20) {
+      petBottom = floorBottom;
+      pose = 'sit';
+      anim = 'land';
+      actionTimer = cancelTimer(actionTimer);
+      actionTimer = scheduleTimer(() => {
+        actionTimer = null;
+        settleToRestPose();
+      }, 340);
+    } else {
+      launchThrowPhysics(vx, vy);
+    }
   }
 
   function handlePetEvent(evt: PetEvent): void {
@@ -618,9 +1180,18 @@
 
     if (effectiveSleeping) return;
 
-    if (context === 'sticky') {
-      if (evt.type === 'note-completed' || evt.type === 'all-done') {
+    if (evt.type === 'typing') {
+      triggerTypingReaction();
+      return;
+    }
+
+    if (context === 'sticky' || context === 'compose') {
+      if (evt.type === 'note-added') {
+        triggerNoteAddedReaction();
+      } else if (evt.type === 'note-completed') {
         triggerNoteCompletedReaction();
+      } else if (evt.type === 'all-done') {
+        triggerAllDoneCelebration();
       }
       return;
     }
@@ -669,12 +1240,12 @@
     }
   }
 
-  // Register active pet presence before paint so SkinHeaderAccent / SkinDecorations deduplicate without flicker
+  // Register active pet presence before paint so SkinHeaderAccent / SkinDecorations deduplicate cleanly
   $effect.pre(() => {
     const curContext = context;
     const curSpecies = species;
     untrack(() => {
-      if (curContext === 'drawer' || curContext === 'sticky') {
+      if (curContext === 'drawer' || curContext === 'sticky' || curContext === 'compose') {
         setPetInstanceActive(instanceId, curSpecies);
         setEmptyPetActive(instanceId, false);
       } else if (curContext === 'empty') {
@@ -684,7 +1255,7 @@
     });
   });
 
-  // Clean up active/empty registry entries only when this component unmounts
+  // Clean up registry entries on unmount
   $effect.pre(() => {
     return () => {
       untrack(() => {
@@ -694,7 +1265,7 @@
     };
   });
 
-  // Track document visibility so background tabs immediately clear all timers
+  // Track document visibility so background tabs immediately clear all timers & rAF loops
   $effect(() => {
     if (typeof document === 'undefined' || context === 'empty') return;
     const onVisibility = (): void => {
@@ -725,6 +1296,9 @@
     untrack(() => {
       if (!curSpecies || curSleeping || curHiddenByEmpty) {
         clearAllTimers();
+        isDragging = false;
+        isBeingPetted = false;
+        pointerDownActive = false;
         anim = 'none';
         moveDurationMs = 0;
         eyeX = 0;
@@ -733,14 +1307,16 @@
         showHearts = false;
         showPatPuff = false;
         bubbleText = '';
-        if (mischiefActive) {
-          mischiefActive = false;
-          petX = returnHomeX;
-        }
+        mischiefActive = false;
         if (curSleeping) {
           yawnedThisOpen = false;
         }
-        if (context === 'sticky') {
+        if (isStageContext && stageEl) {
+          const { width, floorBottom } = measurePromenade();
+          petBottom = floorBottom;
+          petX = clampPromenadeX(petX, width);
+        }
+        if (context === 'sticky' || context === 'compose') {
           pose = 'sit';
         }
         return;
@@ -748,7 +1324,7 @@
 
       if (context === 'drawer') {
         const { width, floorBottom } = measurePromenade();
-        if (!mischiefActive) {
+        if (!isDragging && !isAirborne) {
           petBottom = floorBottom;
           petX = clampPromenadeX(petX, width);
         }
@@ -757,6 +1333,8 @@
           clearAllTimers();
           petAsleep = false;
           mischiefActive = false;
+          isDragging = false;
+          isBeingPetted = false;
           pose = 'sit';
           anim = 'none';
           moveDurationMs = 0;
@@ -770,32 +1348,47 @@
           return;
         }
 
-        // Active drawer: ensure idle schedule is running
         lastActivityAt = Date.now();
         scheduleIdleCycle();
       } else if (context === 'sticky') {
-        pose = 'sit';
+        const { width, floorBottom } = measurePromenade();
+        if (!stickyInitialized) {
+          stickyInitialized = true;
+          petX = clampPromenadeX(width - petWidth - (curSkin === 'craft-paper' ? 22 : 8), width);
+        } else {
+          petX = clampPromenadeX(petX, width);
+        }
+        if (!isDragging && !isAirborne) {
+          petBottom = floorBottom;
+        }
         if (!curInteractive) {
           clearAllTimers();
+          pose = 'sit';
+          anim = 'none';
+          bubbleText = '';
+        }
+      } else if (context === 'compose') {
+        if (!curInteractive) {
+          clearAllTimers();
+          pose = 'sit';
           anim = 'none';
           bubbleText = '';
         }
       }
     });
 
-    // Reference curSkin so floor offset updates on skin switches (e.g. pixel-pet bezel)
     void curSkin;
   });
 
-  // Drawer shell listeners: 80px eye tracking (mousemove) & idle activity reset (only when awake!)
+  // Shell listeners: eye tracking + Oneko promenade cursor tease & trot (only when awake!)
   $effect(() => {
-    if (context !== 'drawer' || !species || effectiveSleeping || hiddenByEmpty || !stageEl) return;
+    if (!isStageContext || !species || effectiveSleeping || hiddenByEmpty || !stageEl) return;
     const shell = stageEl.parentElement;
     if (!shell) return;
 
     const handleMouseMove = (event: MouseEvent): void => {
       const now = Date.now();
-      if (interactive && now - lastMouseActivityAt > 2000) {
+      if (context === 'drawer' && interactive && now - lastMouseActivityAt > 2000) {
         lastMouseActivityAt = now;
         markUserActivity();
       }
@@ -803,12 +1396,45 @@
       if (
         !interactive ||
         petAsleep ||
-        lookingUp ||
+        isDragging ||
+        isAirborne ||
+        isBeingPetted ||
         prefersReducedMotion() ||
-        !actorEl ||
-        pose === 'happy' ||
-        pose === 'sleep'
+        !actorEl
       ) {
+        return;
+      }
+
+      const shellRect = shell.getBoundingClientRect();
+      const distFromBottom = shellRect.bottom - event.clientY;
+      const localX = event.clientX - shellRect.left;
+
+      // Oneko cursor tease & trot along bottom promenade (never blocks todo items above!)
+      if (
+        context === 'drawer' &&
+        !ballActive &&
+        !mischiefActive &&
+        anim === 'none' &&
+        overdueCount === 0 &&
+        distFromBottom >= 4 &&
+        distFromBottom <= 78 &&
+        now - lastTeaseAt >= TEASE_COOLDOWN_MS
+      ) {
+        const petCenterX = petX + petWidth * 0.5;
+        const hDist = localX - petCenterX;
+        if (Math.abs(hDist) >= 42 && Math.abs(hDist) <= 220) {
+          lastTeaseAt = now;
+          const sitOffset = hDist > 0 ? -(petWidth + 8) : 10;
+          const targetX = clampPromenadeX(localX + sitOffset, shellRect.width);
+          walkToX(targetX, 118, () => {
+            facing = localX >= targetX + petWidth * 0.5 ? 'right' : 'left';
+            settleToRestPose();
+          });
+          return;
+        }
+      }
+
+      if (lookingUp || pose === 'happy' || pose === 'sleep' || pose === 'petted') {
         return;
       }
 
@@ -823,7 +1449,6 @@
         const ratio = Math.min(1, dist / EYE_TRACK_RADIUS);
         const rawX = (dx / dist) * 1.8 * Math.max(0.35, ratio);
         const rawY = (dy / dist) * 1.4 * Math.max(0.35, ratio);
-        // Compensate horizontal flip when facing left so eyes still look toward the real cursor
         eyeX = Number((facing === 'left' ? -rawX : rawX).toFixed(2));
         eyeY = Number(rawY.toFixed(2));
       } else if (eyeX !== 0 || eyeY !== 0) {
@@ -840,7 +1465,7 @@
     };
 
     const handleInteract = (): void => {
-      if (interactive) {
+      if (context === 'drawer' && interactive) {
         markUserActivity();
       }
     };
@@ -866,15 +1491,11 @@
   });
 
   const bubbleAlign = $derived.by(() => {
-    if (context === 'sticky') return 'right';
-    if (petX < 88) return 'left';
-    if (petX > stageWidth - 136) return 'right';
+    if (context === 'compose') return 'right';
+    if (petX < 84) return 'left';
+    if (petX > stageWidth - 130) return 'right';
     return 'center';
   });
-
-  const stickyOffsetClass = $derived(
-    skinId === 'craft-paper' ? 'is-craft-offset' : skinId === 'pixel-pet' ? 'is-pixel-offset' : ''
-  );
 </script>
 
 {#if species}
@@ -886,15 +1507,16 @@
       data-ctx="empty"
       data-active-timers="0"
     >
-      <PetSprite {species} pose="sit" mode="empty" />
+      <PetSprite {species} pose="sit" mode="empty" sleeping={effectiveSleeping} />
       <p class="pet-empty-caption">{EMPTY_STATE_TEXT}</p>
     </div>
-  {:else if context === 'sticky'}
+  {:else if context === 'compose'}
+    <!-- Dedicated peeking-edge perch on top of pinned quick-compose capsule -->
     <div
-      class={`pet-sticky-stage ${stickyOffsetClass}`}
+      class="pet-compose-stage"
       data-pet={petId}
       data-species={species}
-      data-ctx="sticky"
+      data-ctx="compose"
       data-pose={pose}
       data-anim={anim}
       data-sleeping={effectiveSleeping ? 'true' : 'false'}
@@ -902,7 +1524,7 @@
     >
       {#if bubbleText}
         {#key bubbleKey}
-          <div class="pet-bubble is-align-right is-sticky-bubble" role="status" aria-live="polite">
+          <div class="pet-bubble is-compose-bubble" role="status" aria-live="polite">
             {bubbleText}
           </div>
         {/key}
@@ -910,7 +1532,7 @@
 
       {#if showHearts}
         {#key heartsKey}
-          <div class="pet-hearts" aria-hidden="true">
+          <div class="pet-hearts is-compose-hearts" aria-hidden="true">
             <svg class="pet-heart-item is-h1" viewBox="0 0 14 12" width="11" height="10">
               <path
                 d="M7 11.2 C7 11.2 1 7.6 1 3.8 C1 1.8 2.6 0.5 4.4 0.5 C5.6 0.5 6.5 1.1 7 2.1 C7.5 1.1 8.4 0.5 9.6 0.5 C11.4 0.5 13 1.8 13 3.8 C13 7.6 7 11.2 7 11.2 Z"
@@ -928,37 +1550,58 @@
       {/if}
 
       <button
+        bind:this={actorEl}
         type="button"
-        class="pet-actor is-sticky-actor"
+        class="pet-actor is-compose-actor"
         class:is-noninteractive={!interactive}
         class:is-anim-hop={anim === 'hop'}
-        class:is-anim-roll={anim === 'roll'}
+        class:is-anim-celebrate={anim === 'celebrate'}
+        class:is-anim-tilt={anim === 'tilt'}
+        class:is-anim-shy={anim === 'shy'}
         class:is-anim-nod={anim === 'nod'}
-        aria-label="桌面伙伴"
+        aria-label="桌面伙伴，点击或摸头互动"
         tabindex={interactive ? 0 : -1}
-        onmouseenter={handleStickyHover}
-        onclick={triggerClickReaction}
+        onpointermove={handleActorPointerMove}
+        onpointerleave={handleActorPointerLeave}
+        onclick={handleActorClick}
       >
-        <PetSprite {species} {pose} {anim} compact={true} />
+        <PetSprite {species} {pose} {anim} compact={true} sleeping={effectiveSleeping} />
       </button>
     </div>
   {:else if !hiddenByEmpty}
-    <!-- context === 'drawer' -->
+    <!-- Full interactive promenade stage for both 'drawer' and 'sticky' -->
     <div
       bind:this={stageEl}
       class="pet-drawer-stage"
+      class:is-sticky-stage={context === 'sticky'}
       data-pet={petId}
       data-species={species}
-      data-ctx="drawer"
+      data-ctx={context}
       data-pose={pose}
       data-anim={anim}
       data-sleeping={effectiveSleeping ? 'true' : 'false'}
       data-interactive={interactive ? 'true' : 'false'}
       data-active-timers={activeTimerCount}
     >
+      {#if ballActive}
+        <div
+          class="pet-wool-ball"
+          style={`transform:translate3d(${ballX}px, ${-ballBottom}px, 0) rotate(${ballRot}deg);`}
+          aria-hidden="true"
+        >
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none">
+            <circle cx="8" cy="8" r="6.5" fill="var(--accent, #ee8a9b)" stroke="rgba(0,0,0,0.22)" stroke-width="1" />
+            <path d="M3.2 5.4 Q8 3.6 12.8 6.4" stroke="rgba(255,255,255,0.68)" stroke-width="1.2" stroke-linecap="round" />
+            <path d="M2.8 9.2 Q8 7.5 13 10.2" stroke="rgba(255,255,255,0.55)" stroke-width="1.1" stroke-linecap="round" />
+            <path d="M5.5 2.5 Q8.8 7.5 5.2 13.4" stroke="rgba(255,255,255,0.48)" stroke-width="1.1" stroke-linecap="round" />
+          </svg>
+        </div>
+      {/if}
+
       <div
         class="pet-mover"
-        class:is-mischief={mischiefActive}
+        class:is-sticky-mover={context === 'sticky'}
+        class:is-dragging={isDragging}
         style={`transform:translate3d(${petX}px, ${-petBottom}px, 0);transition-duration:${moveDurationMs}ms;`}
       >
         <!-- Speech bubble (outside flipped container so text stays readable) -->
@@ -966,6 +1609,7 @@
           {#key bubbleKey}
             <div
               class="pet-bubble"
+              class:is-sticky-bubble={context === 'sticky'}
               class:is-align-left={bubbleAlign === 'left'}
               class:is-align-center={bubbleAlign === 'center'}
               class:is-align-right={bubbleAlign === 'right'}
@@ -998,7 +1642,7 @@
           </div>
         {/if}
 
-        <!-- Completion floating hearts -->
+        <!-- Floating hearts -->
         {#if showHearts}
           {#key heartsKey}
             <div class="pet-hearts" aria-hidden="true">
@@ -1018,7 +1662,7 @@
           {/key}
         {/if}
 
-        <!-- Mischief paw-pat sparkle indicator -->
+        <!-- Playful paw-pat sparkle indicator -->
         {#if showPatPuff}
           <span class="pet-pat-puff" aria-hidden="true">✦</span>
         {/if}
@@ -1027,18 +1671,41 @@
           bind:this={actorEl}
           type="button"
           class="pet-actor"
-          class:is-noninteractive={!interactive || mischiefActive}
+          class:is-sticky-actor={context === 'sticky'}
+          class:is-noninteractive={!interactive}
+          class:is-dragging={isDragging}
           class:is-anim-hop={anim === 'hop'}
           class:is-anim-celebrate={anim === 'celebrate'}
-          class:is-anim-roll={anim === 'roll'}
+          class:is-anim-tilt={anim === 'tilt'}
+          class:is-anim-shy={anim === 'shy'}
+          class:is-anim-land={anim === 'land'}
           class:is-anim-nod={anim === 'nod'}
           class:is-anim-yawn={anim === 'yawn'}
-          aria-label="桌面伙伴，点击互动"
+          aria-label="桌面伙伴，单击互动、双击丢毛球、拖动拎起、摸头撒娇"
           tabindex={interactive ? 0 : -1}
-          onclick={triggerClickReaction}
+          onpointerdown={handleActorPointerDown}
+          onpointermove={handleActorPointerMove}
+          onpointerup={handleActorPointerUp}
+          onpointercancel={handleActorPointerUp}
+          onpointerleave={handleActorPointerLeave}
+          onclick={handleActorClick}
         >
-          <span class="pet-flip" class:is-facing-left={facing === 'left'}>
-            <PetSprite {species} {pose} {anim} {eyeX} {eyeY} {walkCycles} />
+          <span
+            class="pet-tilt-wrap"
+            style={isDragging ? `transform:rotate(${dangleTilt}deg);` : undefined}
+          >
+            <span class="pet-flip" class:is-facing-left={facing === 'left'}>
+              <PetSprite
+                {species}
+                {pose}
+                {anim}
+                compact={context === 'sticky'}
+                {eyeX}
+                {eyeY}
+                {walkCycles}
+                sleeping={effectiveSleeping}
+              />
+            </span>
           </span>
         </button>
       </div>
@@ -1047,13 +1714,28 @@
 {/if}
 
 <style>
-  /* Drawer full-overlay stage: strictly pointer-events: none outside pet body, below popovers (z-index 29) */
+  /* Full-overlay promenade stage: strictly pointer-events: none outside pet body, below popovers */
   .pet-drawer-stage {
     position: absolute;
     inset: 0;
     z-index: 12;
     pointer-events: none;
     overflow: hidden;
+  }
+
+  .pet-drawer-stage.is-sticky-stage {
+    z-index: 6;
+  }
+
+  .pet-wool-ball {
+    position: absolute;
+    left: 0;
+    bottom: 0;
+    width: 14px;
+    height: 14px;
+    pointer-events: none;
+    will-change: transform;
+    filter: drop-shadow(0 2px 3px rgba(0, 0, 0, 0.22));
   }
 
   .pet-mover {
@@ -1065,18 +1747,17 @@
     pointer-events: none;
     will-change: transform;
     transition-property: transform;
-    transition-timing-function: cubic-bezier(0.25, 0.8, 0.35, 1);
+    transition-timing-function: cubic-bezier(0.25, 0.85, 0.35, 1);
   }
 
-  .pet-mover.is-mischief {
-    z-index: 14;
+  .pet-mover.is-sticky-mover {
+    width: 42px;
+    height: 36px;
   }
 
-  .pet-mover.is-mischief .pet-actor {
-    transform: scale(0.84);
-    transform-origin: left bottom;
-    pointer-events: none;
-    cursor: default;
+  .pet-mover.is-dragging {
+    z-index: 16;
+    transition-duration: 0ms !important;
   }
 
   .pet-actor {
@@ -1090,10 +1771,20 @@
     margin: 0;
     border: 0;
     background: transparent;
-    cursor: pointer;
+    cursor: grab;
     pointer-events: auto;
+    touch-action: none;
     outline: none;
     -webkit-tap-highlight-color: transparent;
+  }
+
+  .pet-actor.is-dragging {
+    cursor: grabbing;
+  }
+
+  .pet-actor.is-sticky-actor {
+    width: 42px;
+    height: 36px;
   }
 
   .pet-actor.is-noninteractive {
@@ -1106,40 +1797,43 @@
     box-shadow: 0 0 0 2px var(--accent);
   }
 
+  .pet-tilt-wrap {
+    display: inline-flex;
+    align-items: flex-end;
+    justify-content: center;
+    transform-origin: center top;
+    transition: transform 95ms ease-out;
+  }
+
+  /* Organic squash-and-stretch spring flip instead of robotic snap */
   .pet-flip {
     display: inline-flex;
     align-items: flex-end;
     justify-content: center;
     transform-origin: center bottom;
+    transform: scaleX(1);
+    transition: transform 240ms cubic-bezier(0.34, 1.56, 0.64, 1);
   }
 
   .pet-flip.is-facing-left {
     transform: scaleX(-1);
   }
 
-  /* Sticky note corner stage (z-index 6, below skin picker 25 & never blocks toolbar/content) */
-  .pet-sticky-stage {
+  /* Pinned Quick Compose Capsule top-edge perch */
+  .pet-compose-stage {
     position: absolute;
-    right: 6px;
-    bottom: 4px;
-    z-index: 6;
+    top: -28px;
+    right: 16px;
+    z-index: 8;
     width: 42px;
     height: 36px;
     pointer-events: none;
   }
 
-  .pet-sticky-stage.is-craft-offset {
-    right: 22px;
-  }
-
-  .pet-sticky-stage.is-pixel-offset {
-    right: 10px;
-    bottom: 8px;
-  }
-
-  .pet-actor.is-sticky-actor {
+  .pet-actor.is-compose-actor {
     width: 42px;
     height: 36px;
+    cursor: pointer;
   }
 
   /* Empty state static illustration */
@@ -1161,7 +1855,7 @@
     text-align: center;
   }
 
-  /* Speech Bubble (theme-token driven -> legible on all 9 skins) */
+  /* Speech Bubble */
   .pet-bubble {
     position: absolute;
     bottom: calc(100% + 6px);
@@ -1188,6 +1882,17 @@
     padding: 4px 8px;
   }
 
+  .pet-bubble.is-compose-bubble {
+    bottom: auto;
+    top: 2px;
+    right: calc(100% + 6px);
+    left: auto;
+    max-width: 196px;
+    font-size: 10.5px;
+    padding: 3px 8px;
+    white-space: nowrap;
+  }
+
   .pet-bubble.is-align-left,
   .pet-overdue-sign.is-align-left {
     left: 0;
@@ -1206,7 +1911,7 @@
     left: auto;
   }
 
-  /* Overdue Mini Signboard ("有事过期啦") */
+  /* Overdue Mini Signboard */
   .pet-overdue-sign {
     position: absolute;
     bottom: calc(100% + 7px);
@@ -1253,7 +1958,7 @@
     background: var(--danger);
   }
 
-  /* Sleeping Zzz (FINITE 3 cycles -> completely static once asleep) */
+  /* Sleeping Zzz (FINITE 3 cycles) */
   .pet-zzz {
     position: absolute;
     top: -12px;
@@ -1289,7 +1994,7 @@
     animation-delay: 480ms;
   }
 
-  /* Floating completion hearts (FINITE 1 iteration) */
+  /* Floating hearts (FINITE 1 iteration) */
   .pet-hearts {
     position: absolute;
     top: -12px;
@@ -1298,6 +2003,10 @@
     height: 22px;
     margin-left: -15px;
     pointer-events: none;
+  }
+
+  .pet-hearts.is-compose-hearts {
+    top: -6px;
   }
 
   .pet-heart-item {
@@ -1316,11 +2025,11 @@
     animation: zm-pet-heart-rise-b 900ms ease-out 140ms 1 forwards;
   }
 
-  /* Playful paw pat puff (FINITE 2 iterations) */
+  /* Playful paw pat puff */
   .pet-pat-puff {
     position: absolute;
     right: -8px;
-    top: 22px;
+    top: 20px;
     font-size: 12px;
     line-height: 1;
     color: var(--accent);
@@ -1328,17 +2037,28 @@
     animation: zm-pet-puff 420ms ease-out 2 forwards;
   }
 
-  /* Actor body animations — ALL strictly FINITE */
+  /* Organic squash-and-stretch actor animations (no robotic 360-degree spins!) */
   .pet-actor.is-anim-hop {
-    animation: zm-pet-hop 460ms cubic-bezier(0.22, 1, 0.36, 1) 2;
+    animation: zm-pet-hop 440ms cubic-bezier(0.34, 1.56, 0.64, 1) 2;
   }
 
   .pet-actor.is-anim-celebrate {
-    animation: zm-pet-celebrate 980ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+    animation: zm-pet-celebrate 960ms cubic-bezier(0.34, 1.56, 0.64, 1) 1;
   }
 
-  .pet-actor.is-anim-roll {
-    animation: zm-pet-roll 900ms cubic-bezier(0.32, 0.9, 0.35, 1) 1;
+  .pet-actor.is-anim-tilt {
+    transform-origin: center bottom;
+    animation: zm-pet-tilt 760ms cubic-bezier(0.34, 1.56, 0.64, 1) 1;
+  }
+
+  .pet-actor.is-anim-shy {
+    transform-origin: center bottom;
+    animation: zm-pet-shy 860ms cubic-bezier(0.34, 1.56, 0.64, 1) 1;
+  }
+
+  .pet-actor.is-anim-land {
+    transform-origin: center bottom;
+    animation: zm-pet-land 340ms cubic-bezier(0.34, 1.56, 0.64, 1) 1;
   }
 
   .pet-actor.is-anim-nod {
@@ -1346,6 +2066,7 @@
   }
 
   .pet-actor.is-anim-yawn {
+    transform-origin: center bottom;
     animation: zm-pet-yawn 1100ms ease-in-out 1;
   }
 
@@ -1426,46 +2147,78 @@
       transform: translate3d(0, 0, 0) scale(1, 1);
     }
     20% {
-      transform: translate3d(0, 1px, 0) scale(1.06, 0.94);
+      transform: translate3d(0, 1.5px, 0) scale(1.1, 0.9);
     }
     52% {
-      transform: translate3d(0, -10px, 0) scale(0.96, 1.05);
+      transform: translate3d(0, -11px, 0) scale(0.94, 1.08);
     }
     82% {
-      transform: translate3d(0, 1px, 0) scale(1.04, 0.96);
+      transform: translate3d(0, 1px, 0) scale(1.06, 0.94);
     }
   }
 
   @keyframes zm-pet-celebrate {
     0% {
-      transform: translate3d(0, 0, 0) rotate(0deg) scale(1);
+      transform: translate3d(0, 0, 0) rotate(0deg) scale(1, 1);
     }
-    25% {
-      transform: translate3d(0, -11px, 0) rotate(-14deg) scale(1.05);
+    18% {
+      transform: translate3d(0, 2px, 0) rotate(-4deg) scale(1.12, 0.88);
     }
-    55% {
-      transform: translate3d(0, -14px, 0) rotate(360deg) scale(1.08);
+    42% {
+      transform: translate3d(0, -14px, 0) rotate(-10deg) scale(0.94, 1.08);
     }
-    82% {
-      transform: translate3d(0, 1px, 0) rotate(360deg) scale(1.04, 0.95);
+    64% {
+      transform: translate3d(0, -9px, 0) rotate(10deg) scale(1.03, 1.02);
+    }
+    84% {
+      transform: translate3d(0, 1.5px, 0) rotate(-2deg) scale(1.08, 0.92);
     }
     100% {
-      transform: translate3d(0, 0, 0) rotate(360deg) scale(1);
+      transform: translate3d(0, 0, 0) rotate(0deg) scale(1, 1);
     }
   }
 
-  @keyframes zm-pet-roll {
-    0% {
-      transform: translate3d(0, 0, 0) rotate(0deg);
+  @keyframes zm-pet-tilt {
+    0%,
+    100% {
+      transform: rotate(0deg) scale(1, 1);
     }
-    30% {
-      transform: translate3d(-4px, -2px, 0) rotate(-150deg);
+    28% {
+      transform: rotate(-10deg) scale(1.04, 0.97);
     }
     68% {
-      transform: translate3d(5px, -1px, 0) rotate(-360deg);
+      transform: rotate(7deg) scale(1.02, 0.99);
+    }
+  }
+
+  @keyframes zm-pet-shy {
+    0%,
+    100% {
+      transform: translate3d(0, 0, 0) rotate(0deg) scale(1, 1);
+    }
+    24% {
+      transform: translate3d(-2px, 1px, 0) rotate(-6deg) scale(1.06, 0.94);
+    }
+    52% {
+      transform: translate3d(2px, -3px, 0) rotate(6deg) scale(0.98, 1.04);
+    }
+    76% {
+      transform: translate3d(-1px, 1px, 0) rotate(-3deg) scale(1.04, 0.96);
+    }
+  }
+
+  @keyframes zm-pet-land {
+    0% {
+      transform: scale(0.92, 1.1);
+    }
+    36% {
+      transform: scale(1.18, 0.82);
+    }
+    72% {
+      transform: scale(0.96, 1.05);
     }
     100% {
-      transform: translate3d(0, 0, 0) rotate(-360deg);
+      transform: scale(1, 1);
     }
   }
 
@@ -1493,7 +2246,9 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .pet-mover {
+    .pet-mover,
+    .pet-flip,
+    .pet-tilt-wrap {
       transition-duration: 0ms !important;
     }
 
@@ -1504,7 +2259,9 @@
     .pet-pat-puff,
     .pet-actor.is-anim-hop,
     .pet-actor.is-anim-celebrate,
-    .pet-actor.is-anim-roll,
+    .pet-actor.is-anim-tilt,
+    .pet-actor.is-anim-shy,
+    .pet-actor.is-anim-land,
     .pet-actor.is-anim-nod,
     .pet-actor.is-anim-yawn {
       animation: none !important;

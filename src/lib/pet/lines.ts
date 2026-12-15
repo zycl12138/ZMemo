@@ -17,6 +17,14 @@ export const WARM_LINES: readonly string[] = [
   '有我在角落守着，重要的小事不会丢'
 ];
 
+export const PETTED_LINES: readonly string[] = [
+  '呼噜呼噜～好舒服呀',
+  '再摸摸头嘛，好开心',
+  '耳朵都要被摸化啦～',
+  '被你摸摸就充满干劲了！',
+  '最喜欢待在你身边啦'
+];
+
 export const ALL_DONE_LINES: readonly string[] = [
   '全部搞定！今天的你闪闪发光',
   '清单清零啦！你真的超级厉害',

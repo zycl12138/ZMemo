@@ -1,8 +1,9 @@
 export type PlatformKind = 'macos' | 'windows' | 'linux';
 export type DockSide = 'left' | 'right';
-export type StickyTargetType = 'note' | 'group';
+export type StickyTargetType = 'note' | 'group' | 'list' | 'compose';
 export type ExportFormat = 'markdown' | 'json';
 export type PetId = 'auto' | 'none' | 'puppy' | 'cat' | 'pixel';
+export type PetMode = 'in-window' | 'desktop';
 
 export interface GroupDto {
   id: string;
@@ -62,7 +63,10 @@ export interface AppSettingsDto {
   onboardingDone: boolean;
   petId: PetId;
   petInteractive: boolean;
+  petMode: PetMode;
 }
+
+export type UpdateSettingsInput = Partial<AppSettingsDto>;
 
 export interface DrawerStateDto {
   collapsed: boolean;
@@ -123,9 +127,82 @@ export interface StickySleepEvent {
   sleeping: boolean;
 }
 
+export interface NativeHoverEvent {
+  inside: boolean;
+  localY: number | null;
+  windowHeight: number | null;
+}
+
+export interface DockProximityEvent {
+  side: 'left' | 'right';
+  strength: number;
+  snapped: boolean;
+}
+
+export type PetSurfaceKind =
+  | 'floor'
+  | 'window-top'
+  | 'climb-left'
+  | 'climb-right'
+  | 'air'
+  | 'drag';
+
+export type DesktopPetPose =
+  | 'sit'
+  | 'stand'
+  | 'walk'
+  | 'sleep'
+  | 'happy'
+  | 'worried'
+  | 'dangle'
+  | 'climb'
+  | 'fall'
+  | 'petted';
+
+export interface DesktopPetStateDto {
+  x: number;
+  y: number;
+  facing: 'left' | 'right';
+  surface: PetSurfaceKind;
+  pose: DesktopPetPose;
+  anim: string;
+  chasingCursor: boolean;
+  sleeping: boolean;
+  bubbleText: string | null;
+  ballActive: boolean;
+  ballX: number;
+  ballY: number;
+}
+
+export type PetSignalKind =
+  | 'note-added'
+  | 'note-completed'
+  | 'all-done'
+  | 'typing'
+  | 'overdue'
+  | 'celebrate';
+
+export interface PetSignalEvent {
+  signal: PetSignalKind;
+  count?: number;
+}
+
+export type DesktopPetAction =
+  | 'petted'
+  | 'click'
+  | 'ball'
+  | 'wander'
+  | 'sit'
+  | 'climb-nearest'
+  | 'return-to-window';
+
 export const EVENT_NOTES_CHANGED = 'zmemo://notes-changed' as const;
 export const EVENT_DRAWER_STATE = 'zmemo://drawer-state' as const;
 export const EVENT_SETTINGS_CHANGED = 'zmemo://settings-changed' as const;
 export const EVENT_STICKY_SLEEP = 'zmemo://sticky-sleep' as const;
+export const EVENT_NATIVE_HOVER = 'zmemo://native-hover' as const;
+export const EVENT_DOCK_PROXIMITY = 'zmemo://dock-proximity' as const;
+export const EVENT_DESKTOP_PET_STATE = 'zmemo://desktop-pet-state' as const;
+export const EVENT_PET_SIGNAL = 'zmemo://pet-signal' as const;
 
 export type UnlistenFn = () => void;

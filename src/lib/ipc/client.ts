@@ -8,11 +8,14 @@ import {
   mockDeleteGroup,
   mockDeleteNote,
   mockDrawerCollapse,
+  mockDrawerDragEnd,
   mockDrawerExpand,
   mockDrawerSetDockSide,
   mockDrawerSetPeek,
   mockDrawerSetPinned,
+  mockEmitPetSignal,
   mockExportNotes,
+  mockGetDesktopPetState,
   mockGetDrawerState,
   mockGetSettings,
   mockGetStickyWindow,
@@ -22,6 +25,12 @@ import {
   mockListStickyWindows,
   mockListen,
   mockOpenStickyWindow,
+  mockPetDragEnd,
+  mockPetDragMove,
+  mockPetDragStart,
+  mockPetSetChaseCursor,
+  mockPetSetClickThrough,
+  mockPetTriggerAction,
   mockPinNoteToMenubar,
   mockRestoreNote,
   mockRunAutoArchive,
@@ -33,26 +42,37 @@ import {
   mockUpdateSettings
 } from './mock';
 import {
+  EVENT_DESKTOP_PET_STATE,
+  EVENT_DOCK_PROXIMITY,
   EVENT_DRAWER_STATE,
+  EVENT_NATIVE_HOVER,
   EVENT_NOTES_CHANGED,
+  EVENT_PET_SIGNAL,
   EVENT_SETTINGS_CHANGED,
   EVENT_STICKY_SLEEP,
   type AppSettingsDto,
   type CreateGroupInput,
   type CreateNoteInput,
+  type DesktopPetAction,
+  type DesktopPetStateDto,
+  type DockProximityEvent,
   type DockSide,
   type DrawerStateDto,
   type ExportFormat,
   type GroupDto,
   type ListNotesQuery,
+  type NativeHoverEvent,
   type NoteDto,
   type NotesChangedEvent,
   type OpenStickyInput,
+  type PetSignalEvent,
+  type PetSignalKind,
   type StickySleepEvent,
   type StickyWindowDto,
   type SyncStatusDto,
   type UnlistenFn,
-  type UpdateNoteInput
+  type UpdateNoteInput,
+  type UpdateSettingsInput
 } from './types';
 
 export function isTauriRuntime(): boolean {
@@ -68,6 +88,9 @@ export function getCurrentWindowLabel(): string {
     }
   }
   if (typeof window !== 'undefined') {
+    if (window.location.pathname.endsWith('pet.html')) {
+      return 'desktop-pet';
+    }
     const params = new URLSearchParams(window.location.search);
     const id = params.get('id');
     if (id) return `sticky-${id}`;
@@ -189,24 +212,28 @@ export async function drawerDragStart(): Promise<void> {
   return invoke<void>('drawer_drag_start');
 }
 
-export async function drawerDragEnd(): Promise<void> {
-  if (!isTauriRuntime()) return;
-  return invoke<void>('drawer_drag_end');
+export async function drawerDragEnd(): Promise<DrawerStateDto> {
+  if (!isTauriRuntime()) return mockDrawerDragEnd();
+  return invoke<DrawerStateDto>('drawer_drag_end');
 }
 
 /**
- * Initiates native OS window drag with Win10 Acrylic stutter prevention hooks.
+ * Initiates native OS window drag with Win10 Acrylic stutter prevention & magnetic cross-screen snap.
  */
-export async function startWindowDrag(): Promise<void> {
-  if (!isTauriRuntime()) return;
+export async function startWindowDrag(): Promise<DrawerStateDto | null> {
+  if (!isTauriRuntime()) return mockDrawerDragEnd();
+  let dragError: unknown = null;
   try {
     await drawerDragStart();
     await getCurrentWindow().startDragging();
-  } finally {
-    await drawerDragEnd().catch(() => {
-      // Best-effort drag cleanup
-    });
+  } catch (err) {
+    dragError = err;
   }
+  const nextState = await drawerDragEnd().catch(() => null);
+  if (dragError && !nextState) {
+    throw dragError;
+  }
+  return nextState;
 }
 
 /**
@@ -263,7 +290,7 @@ export async function getSettings(): Promise<AppSettingsDto> {
   return invoke<AppSettingsDto>('get_settings');
 }
 
-export async function updateSettings(input: Partial<AppSettingsDto>): Promise<AppSettingsDto> {
+export async function updateSettings(input: UpdateSettingsInput): Promise<AppSettingsDto> {
   if (!isTauriRuntime()) return mockUpdateSettings(input);
   return invoke<AppSettingsDto>('update_settings', { input });
 }
@@ -271,6 +298,50 @@ export async function updateSettings(input: Partial<AppSettingsDto>): Promise<Ap
 export async function getSyncStatus(): Promise<SyncStatusDto> {
   if (!isTauriRuntime()) return mockGetSyncStatus();
   return invoke<SyncStatusDto>('get_sync_status');
+}
+
+// ============================================================
+// Cross-Window Pet Signals & Full-Desktop Shimeji Pet Control
+// ============================================================
+
+export async function emitPetSignal(signal: PetSignalKind, count?: number): Promise<void> {
+  if (!isTauriRuntime()) return mockEmitPetSignal(signal, count);
+  return invoke<void>('emit_pet_signal', count !== undefined ? { signal, count } : { signal });
+}
+
+export async function getDesktopPetState(): Promise<DesktopPetStateDto> {
+  if (!isTauriRuntime()) return mockGetDesktopPetState();
+  return invoke<DesktopPetStateDto>('get_desktop_pet_state');
+}
+
+export async function petDragStart(anchorX: number, anchorY: number): Promise<DesktopPetStateDto> {
+  if (!isTauriRuntime()) return mockPetDragStart(anchorX, anchorY);
+  return invoke<DesktopPetStateDto>('pet_drag_start', { anchorX, anchorY });
+}
+
+export async function petDragMove(): Promise<void> {
+  if (!isTauriRuntime()) return mockPetDragMove();
+  return invoke<void>('pet_drag_move');
+}
+
+export async function petDragEnd(): Promise<DesktopPetStateDto> {
+  if (!isTauriRuntime()) return mockPetDragEnd();
+  return invoke<DesktopPetStateDto>('pet_drag_end');
+}
+
+export async function petSetChaseCursor(enabled: boolean): Promise<DesktopPetStateDto> {
+  if (!isTauriRuntime()) return mockPetSetChaseCursor(enabled);
+  return invoke<DesktopPetStateDto>('pet_set_chase_cursor', { enabled });
+}
+
+export async function petTriggerAction(action: DesktopPetAction): Promise<DesktopPetStateDto> {
+  if (!isTauriRuntime()) return mockPetTriggerAction(action);
+  return invoke<DesktopPetStateDto>('pet_trigger_action', { action });
+}
+
+export async function petSetClickThrough(enabled: boolean): Promise<void> {
+  if (!isTauriRuntime()) return mockPetSetClickThrough(enabled);
+  return invoke<void>('pet_set_click_through', { enabled });
 }
 
 // ============================================================
@@ -303,4 +374,32 @@ export async function onStickySleep(
 ): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return mockListen<StickySleepEvent>(EVENT_STICKY_SLEEP, handler);
   return listen<StickySleepEvent>(EVENT_STICKY_SLEEP, (event) => handler(event.payload));
+}
+
+export async function onNativeHover(
+  handler: (payload: NativeHoverEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return mockListen<NativeHoverEvent>(EVENT_NATIVE_HOVER, handler);
+  return listen<NativeHoverEvent>(EVENT_NATIVE_HOVER, (event) => handler(event.payload));
+}
+
+export async function onDockProximity(
+  handler: (payload: DockProximityEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return mockListen<DockProximityEvent>(EVENT_DOCK_PROXIMITY, handler);
+  return listen<DockProximityEvent>(EVENT_DOCK_PROXIMITY, (event) => handler(event.payload));
+}
+
+export async function onDesktopPetState(
+  handler: (payload: DesktopPetStateDto) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return mockListen<DesktopPetStateDto>(EVENT_DESKTOP_PET_STATE, handler);
+  return listen<DesktopPetStateDto>(EVENT_DESKTOP_PET_STATE, (event) => handler(event.payload));
+}
+
+export async function onPetSignal(
+  handler: (payload: PetSignalEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return mockListen<PetSignalEvent>(EVENT_PET_SIGNAL, handler);
+  return listen<PetSignalEvent>(EVENT_PET_SIGNAL, (event) => handler(event.payload));
 }

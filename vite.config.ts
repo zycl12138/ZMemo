@@ -23,7 +23,8 @@ export default defineConfig({
     rollupOptions: {
       input: {
         drawer: resolve(rootDir, 'index.html'),
-        sticky: resolve(rootDir, 'sticky.html')
+        sticky: resolve(rootDir, 'sticky.html'),
+        pet: resolve(rootDir, 'pet.html')
       }
     }
   }
