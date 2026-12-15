@@ -158,6 +158,12 @@ export async function drawerExpand(): Promise<DrawerStateDto> {
   return invoke<DrawerStateDto>('drawer_expand');
 }
 
+/** Fade out the native blur ahead of the collapse animation (no-op in browser preview). */
+export async function drawerPrepareCollapse(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>('drawer_prepare_collapse');
+}
+
 export async function drawerCollapse(): Promise<DrawerStateDto> {
   if (!isTauriRuntime()) return mockDrawerCollapse();
   return invoke<DrawerStateDto>('drawer_collapse');

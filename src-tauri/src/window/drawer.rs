@@ -109,6 +109,14 @@ fn set_drawer_vibrancy_enabled(window: &WebviewWindow, enabled: bool, skin_id: &
     crate::platform::apply_skin_vibrancy(window, effective);
 }
 
+/// Vibrancy for a collapsed -> expanded transition (macOS fades it in behind the reveal animation).
+fn reveal_drawer_vibrancy(window: &WebviewWindow, skin_id: &str) {
+    #[cfg(target_os = "macos")]
+    crate::platform::macos::reveal_vibrancy_for_skin(window, skin_id);
+    #[cfg(not(target_os = "macos"))]
+    set_drawer_vibrancy_enabled(window, true, skin_id);
+}
+
 #[cfg(target_os = "windows")]
 fn set_drawer_vibrancy_enabled(window: &WebviewWindow, enabled: bool, skin_id: &str) {
     if enabled {
@@ -195,14 +203,15 @@ pub fn get_drawer_state(app: &AppHandle) -> Result<DrawerStateDto, String> {
 pub fn drawer_expand(app: &AppHandle) -> Result<DrawerStateDto, String> {
     DRAWER_PEEKING.store(false, Ordering::SeqCst);
     let state = app.state::<AppState>();
-    let snapshot = {
+    let (snapshot, was_collapsed) = {
         let mut guard = state
             .drawer_state
             .lock()
             .map_err(|e| format!("drawer_state lock poisoned: {e}"))?;
+        let was_collapsed = guard.collapsed;
         guard.collapsed = false;
         guard.sleeping = false;
-        guard.clone()
+        (guard.clone(), was_collapsed)
     };
 
     let skin_id = state
@@ -213,7 +222,11 @@ pub fn drawer_expand(app: &AppHandle) -> Result<DrawerStateDto, String> {
     let side = DockSide::parse(&snapshot.dock_side).unwrap_or(DockSide::Right);
     if let Some(window) = app.get_webview_window(DRAWER_LABEL) {
         let _ = snap_drawer_window_mode(&window, side, DrawerSizeMode::Expanded);
-        set_drawer_vibrancy_enabled(&window, true, &skin_id);
+        if was_collapsed {
+            reveal_drawer_vibrancy(&window, &skin_id);
+        } else {
+            set_drawer_vibrancy_enabled(&window, true, &skin_id);
+        }
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
@@ -221,6 +234,16 @@ pub fn drawer_expand(app: &AppHandle) -> Result<DrawerStateDto, String> {
 
     let _ = app.emit(EVENT_DRAWER_STATE, &snapshot);
     Ok(snapshot)
+}
+
+/// Called when the webview starts its collapse animation, before `drawer_collapse` resizes the window.
+pub fn drawer_prepare_collapse(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    if let Some(window) = app.get_webview_window(DRAWER_LABEL) {
+        crate::platform::macos::fade_out_vibrancy(&window);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = app;
 }
 
 pub fn drawer_collapse(app: &AppHandle) -> Result<DrawerStateDto, String> {

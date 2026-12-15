@@ -15,6 +15,11 @@ pub fn drawer_expand(app: AppHandle) -> Result<DrawerStateDto, String> {
 }
 
 #[tauri::command]
+pub fn drawer_prepare_collapse(app: AppHandle) {
+    drawer::drawer_prepare_collapse(&app);
+}
+
+#[tauri::command]
 pub fn drawer_collapse(app: AppHandle) -> Result<DrawerStateDto, String> {
     drawer::drawer_collapse(&app)
 }

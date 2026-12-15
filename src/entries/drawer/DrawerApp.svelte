@@ -12,6 +12,7 @@
     deleteNote,
     drawerCollapse,
     drawerExpand,
+    drawerPrepareCollapse,
     drawerSetDockSide,
     drawerSetPeek,
     drawerSetPinned,
@@ -217,6 +218,8 @@
 
   // Droplet peek & expand/collapse transition state
   let isPeeking = $state(false);
+  // Blank the strip before the native window grows, so its last frame can't flash at the top-left
+  let stripHidden = $state(false);
   let dropletY = $state(PEEK_CENTER_Y);
   let expandPhase = $state<'idle' | 'expanding' | 'collapsing'>('idle');
   let expandOriginY = $state(290);
@@ -636,8 +639,25 @@
     stripPopping = false;
     winBlurred = false;
 
-    const state = await drawerExpand();
-    drawerState = state;
+    stripHidden = true;
+    try {
+      await waitForPaint();
+      drawerState = await drawerExpand();
+    } finally {
+      stripHidden = false;
+    }
+  }
+
+  function waitForPaint(): Promise<void> {
+    return new Promise((resolve) => {
+      const fallback = setTimeout(resolve, 60);
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => {
+          clearTimeout(fallback);
+          resolve();
+        })
+      );
+    });
   }
 
   function handleStripEnter(event: MouseEvent): void {
@@ -773,6 +793,7 @@
     activePopover = 'none';
     collapsingFromFrontend = true;
     expandPhase = 'collapsing';
+    void drawerPrepareCollapse();
 
     const animMs = prefersReducedMotion() ? REDUCED_MOTION_MS : COLLAPSE_ANIM_MS;
     if (collapseAnimTimer) clearTimeout(collapseAnimTimer);
@@ -1058,6 +1079,7 @@
       class:is-right={drawerState.dockSide === 'right'}
       class:is-peeking={isPeeking}
       class:is-popping={stripPopping}
+      class:is-hidden={stripHidden}
       aria-label="展开 ZMemo 抽屉"
       onmouseenter={handleStripEnter}
       onmousemove={handleStripMove}
@@ -1773,6 +1795,10 @@
 
   .edge-handle-strip.is-popping {
     animation: zm-strip-pop 120ms cubic-bezier(0.22, 1, 0.36, 1) 1 both;
+  }
+
+  .edge-handle-strip.is-hidden {
+    visibility: hidden;
   }
 
   .droplet-svg {
