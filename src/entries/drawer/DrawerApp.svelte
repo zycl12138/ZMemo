@@ -69,8 +69,8 @@
 
   const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'] as const;
   const PEEK_CENTER_Y = 90;
-  const PEEK_MIN_Y = 28;
-  const PEEK_MAX_Y = 152;
+  const PEEK_MIN_Y = 44;
+  const PEEK_MAX_Y = 136;
   const EXPAND_ANIM_MS = 260;
   const COLLAPSE_ANIM_MS = 180;
   const REDUCED_MOTION_MS = 120;
@@ -92,8 +92,8 @@
   function buildDropletPath(side: 'left' | 'right', rawCy: number): string {
     const cy = Math.max(PEEK_MIN_Y, Math.min(PEEK_MAX_Y, rawCy));
     const r = 12.2;
-    const topY = Math.max(24, cy - 30);
-    const botY = Math.min(156, cy + 30);
+    const topY = Math.max(25, cy - 30);
+    const botY = Math.min(155, cy + 30);
     // Smooth concave meniscus joining the 6px strip tangent to the ~250deg water drop bulb
     const joinAngle = 0.72; // radians (~41deg from horizontal toward the strip)
     const joinDx = r * Math.cos(joinAngle);
