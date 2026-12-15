@@ -1,23 +1,33 @@
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-#[cfg(target_os = "macos")]
-use tauri::LogicalPosition;
-#[cfg(not(target_os = "macos"))]
-use tauri::PhysicalPosition;
-use tauri::{AppHandle, Emitter, LogicalSize, Manager, Monitor, Position, Size, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, Monitor, WebviewWindow};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
-use crate::db::{DrawerStateDto, UpdateSettingsInput};
+use crate::db::{DockProximityPayload, DrawerStateDto, UpdateSettingsInput};
+use crate::platform;
 use crate::state::AppState;
 use crate::window::geometry::{
-    compute_drawer_rect_for_mode, DockSide, DrawerSizeMode, MonitorRect, WindowRect,
+    compute_dock_proximity, compute_drawer_rect_for_mode, compute_drawer_rect_on_monitor,
+    resolve_cursor_expand_dock, resolve_drag_drop_dock, DockSide, DrawerSizeMode, MonitorRect,
+    ResolvedDrawerPlacement, WindowRect, DOCK_PROXIMITY_THRESHOLD,
 };
 
 pub const DRAWER_LABEL: &str = "drawer";
 pub const EVENT_DRAWER_STATE: &str = "zmemo://drawer-state";
 pub const EVENT_SETTINGS_CHANGED: &str = "zmemo://settings-changed";
+pub const EVENT_DOCK_PROXIMITY: &str = "zmemo://dock-proximity";
+
+const DRAG_SNAP_ANIMATION_SECS: f64 = 0.18;
+const HAPTIC_ENTER_DISTANCE: f64 = 28.0;
+const HAPTIC_EXIT_DISTANCE: f64 = 34.0;
+const PROXIMITY_EMIT_INTERVAL: Duration = Duration::from_millis(16);
 
 static DRAWER_PEEKING: AtomicBool = AtomicBool::new(false);
+static DRAWER_DRAGGING: AtomicBool = AtomicBool::new(false);
+static LAST_HAPTIC_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LAST_PROXIMITY_STATE: Mutex<Option<(DockSide, i32, Instant)>> = Mutex::new(None);
 
 pub fn collect_monitors(window: &WebviewWindow) -> Vec<MonitorRect> {
     let primary_pos = window
@@ -79,11 +89,19 @@ fn monitor_to_rect(monitor: &Monitor, primary_sig: Option<(i32, i32, u32, u32)>)
     }
 }
 
-fn read_current_window_rect(window: &WebviewWindow) -> Option<WindowRect> {
-    let pos = window.outer_position().ok()?;
-    let size = window.outer_size().ok()?;
+pub fn read_current_window_rect(window: &WebviewWindow) -> Option<WindowRect> {
     #[cfg(target_os = "macos")]
     {
+        if let Some((x, y, width, height)) = platform::read_window_frame_logical(window) {
+            return Some(WindowRect {
+                x,
+                y,
+                width,
+                height,
+            });
+        }
+        let pos = window.outer_position().ok()?;
+        let size = window.outer_size().ok()?;
         let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
         Some(WindowRect {
             x: pos.x as f64 / scale,
@@ -94,6 +112,8 @@ fn read_current_window_rect(window: &WebviewWindow) -> Option<WindowRect> {
     }
     #[cfg(not(target_os = "macos"))]
     {
+        let pos = window.outer_position().ok()?;
+        let size = window.outer_size().ok()?;
         Some(WindowRect {
             x: pos.x as f64,
             y: pos.y as f64,
@@ -106,13 +126,13 @@ fn read_current_window_rect(window: &WebviewWindow) -> Option<WindowRect> {
 #[cfg(target_os = "macos")]
 fn set_drawer_vibrancy_enabled(window: &WebviewWindow, enabled: bool, skin_id: &str) {
     let effective = if enabled { Some(skin_id) } else { None };
-    crate::platform::apply_skin_vibrancy(window, effective);
+    platform::apply_skin_vibrancy(window, effective);
 }
 
 /// Vibrancy for a collapsed -> expanded transition (macOS fades it in behind the reveal animation).
 fn reveal_drawer_vibrancy(window: &WebviewWindow, skin_id: &str) {
     #[cfg(target_os = "macos")]
-    crate::platform::macos::reveal_vibrancy_for_skin(window, skin_id);
+    platform::macos::reveal_vibrancy_for_skin(window, skin_id);
     #[cfg(not(target_os = "macos"))]
     set_drawer_vibrancy_enabled(window, true, skin_id);
 }
@@ -120,7 +140,7 @@ fn reveal_drawer_vibrancy(window: &WebviewWindow, skin_id: &str) {
 #[cfg(target_os = "windows")]
 fn set_drawer_vibrancy_enabled(window: &WebviewWindow, enabled: bool, skin_id: &str) {
     if enabled {
-        crate::platform::apply_window_effects(window, true, false, skin_id);
+        platform::apply_window_effects(window, true, false, skin_id);
     } else {
         let _ = window_vibrancy::clear_mica(window);
         let _ = window_vibrancy::clear_acrylic(window);
@@ -153,42 +173,38 @@ pub fn snap_drawer_window_mode(
     let Some(placement) = compute_drawer_rect_for_mode(&monitors, side, mode, current_rect) else {
         return Ok(());
     };
+    apply_drawer_placement(window, placement, None)
+}
 
-    let target_size = Size::Logical(LogicalSize::new(
-        placement.logical_width,
-        placement.logical_height,
-    ));
+fn apply_drawer_placement(
+    window: &WebviewWindow,
+    placement: ResolvedDrawerPlacement,
+    animate_secs: Option<f64>,
+) -> Result<(), String> {
     #[cfg(target_os = "macos")]
-    let target_pos = Position::Logical(LogicalPosition::new(
-        placement.physical_x as f64,
-        placement.physical_y as f64,
-    ));
-    #[cfg(not(target_os = "macos"))]
-    let target_pos = Position::Physical(PhysicalPosition::new(
-        placement.physical_x,
-        placement.physical_y,
-    ));
-
-    if mode == DrawerSizeMode::Collapsed {
-        // Shrink first so macOS/Windows doesn't clamp position using expanded/peek width
-        window
-            .set_size(target_size)
-            .map_err(|e| format!("failed to resize drawer for collapse: {e}"))?;
-        window
-            .set_position(target_pos)
-            .map_err(|e| format!("failed to position collapsed drawer: {e}"))?;
-    } else {
-        // Reposition before growing, then re-snap for pixel-exact alignment
-        let _ = window.set_position(target_pos);
-        window
-            .set_size(target_size)
-            .map_err(|e| format!("failed to resize drawer for expand/peek: {e}"))?;
-        window
-            .set_position(target_pos)
-            .map_err(|e| format!("failed to position expanded/peek drawer: {e}"))?;
+    {
+        platform::set_window_frame_logical(
+            window,
+            placement.physical_x as f64,
+            placement.physical_y as f64,
+            placement.logical_width,
+            placement.logical_height,
+            animate_secs,
+        )
     }
 
-    Ok(())
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = animate_secs;
+        platform::set_window_frame_desktop(
+            window,
+            placement.physical_x as f64,
+            placement.physical_y as f64,
+            placement.physical_width as f64,
+            placement.physical_height as f64,
+            None,
+        )
+    }
 }
 
 pub fn get_drawer_state(app: &AppHandle) -> Result<DrawerStateDto, String> {
@@ -200,6 +216,7 @@ pub fn get_drawer_state(app: &AppHandle) -> Result<DrawerStateDto, String> {
     Ok(guard.clone())
 }
 
+/// Expand the drawer on its current monitor (used when hovering the collapsed edge strip).
 pub fn drawer_expand(app: &AppHandle) -> Result<DrawerStateDto, String> {
     DRAWER_PEEKING.store(false, Ordering::SeqCst);
     let state = app.state::<AppState>();
@@ -236,11 +253,95 @@ pub fn drawer_expand(app: &AppHandle) -> Result<DrawerStateDto, String> {
     Ok(snapshot)
 }
 
+/// Strategy A: expand the drawer onto the monitor currently containing the OS cursor
+/// (used by global hotkey and tray toggle/click when expanding from collapsed).
+pub fn drawer_expand_at_cursor(app: &AppHandle) -> Result<DrawerStateDto, String> {
+    let Some(cursor) = platform::get_cursor_logical_position() else {
+        return drawer_expand(app);
+    };
+    let Some(window) = app.get_webview_window(DRAWER_LABEL) else {
+        return drawer_expand(app);
+    };
+    let monitors = collect_monitors(&window);
+    if monitors.is_empty() {
+        return drawer_expand(app);
+    }
+
+    DRAWER_PEEKING.store(false, Ordering::SeqCst);
+    let state = app.state::<AppState>();
+
+    let (previous_side, was_collapsed) = {
+        let guard = state
+            .drawer_state
+            .lock()
+            .map_err(|e| format!("drawer_state lock poisoned: {e}"))?;
+        (
+            DockSide::parse(&guard.dock_side).unwrap_or(DockSide::Right),
+            guard.collapsed,
+        )
+    };
+
+    let (target_idx, resolved_side) =
+        match resolve_cursor_expand_dock(&monitors, cursor, previous_side) {
+            Some(pair) => pair,
+            None => return drawer_expand(app),
+        };
+
+    let snapshot = {
+        let mut guard = state
+            .drawer_state
+            .lock()
+            .map_err(|e| format!("drawer_state lock poisoned: {e}"))?;
+        guard.dock_side = resolved_side.as_str().to_string();
+        guard.collapsed = false;
+        guard.sleeping = false;
+        guard.clone()
+    };
+
+    if resolved_side != previous_side {
+        if let Ok(updated_settings) = state.repo.update_settings(UpdateSettingsInput {
+            dock_side: Some(resolved_side.as_str().to_string()),
+            ..Default::default()
+        }) {
+            let _ = app.emit(EVENT_SETTINGS_CHANGED, &updated_settings);
+        }
+    }
+
+    let skin_id = state
+        .repo
+        .get_settings()
+        .map(|s| s.skin_id)
+        .unwrap_or_else(|_| "auto".to_string());
+
+    let current_rect = read_current_window_rect(&window);
+    if let Some(placement) = compute_drawer_rect_on_monitor(
+        &monitors,
+        target_idx,
+        resolved_side,
+        DrawerSizeMode::Expanded,
+        current_rect,
+    ) {
+        let _ = apply_drawer_placement(&window, placement, None);
+    }
+
+    if was_collapsed {
+        reveal_drawer_vibrancy(&window, &skin_id);
+    } else {
+        set_drawer_vibrancy_enabled(&window, true, &skin_id);
+    }
+    let _ = window.show();
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+
+    let _ = app.emit(EVENT_DRAWER_STATE, &snapshot);
+    Ok(snapshot)
+}
+
 /// Called when the webview starts its collapse animation, before `drawer_collapse` resizes the window.
 pub fn drawer_prepare_collapse(app: &AppHandle) {
     #[cfg(target_os = "macos")]
     if let Some(window) = app.get_webview_window(DRAWER_LABEL) {
-        crate::platform::macos::fade_out_vibrancy(&window);
+        platform::macos::fade_out_vibrancy(&window);
     }
     #[cfg(not(target_os = "macos"))]
     let _ = app;
@@ -300,7 +401,7 @@ pub fn drawer_set_peek(app: &AppHandle, peeking: bool) -> Result<(), String> {
 pub fn toggle_drawer(app: &AppHandle) -> Result<DrawerStateDto, String> {
     let current = get_drawer_state(app)?;
     if current.collapsed {
-        drawer_expand(app)
+        drawer_expand_at_cursor(app)
     } else {
         drawer_collapse(app)
     }
@@ -346,6 +447,160 @@ pub fn drawer_set_dock_side(app: &AppHandle, side_str: &str) -> Result<DrawerSta
         let _ = snap_drawer_window(&window, side, snapshot.collapsed);
     }
 
+    let _ = app.emit(EVENT_DRAWER_STATE, &snapshot);
+    Ok(snapshot)
+}
+
+pub fn drawer_drag_start(app: &AppHandle) -> Result<(), String> {
+    DRAWER_DRAGGING.store(true, Ordering::SeqCst);
+    LAST_HAPTIC_ACTIVE.store(false, Ordering::SeqCst);
+    if let Ok(mut guard) = LAST_PROXIMITY_STATE.lock() {
+        *guard = None;
+    }
+    if let Some(window) = app.get_webview_window(DRAWER_LABEL) {
+        platform::on_drawer_drag_start(&window);
+    }
+    Ok(())
+}
+
+/// Called on `"drawer"` `WindowEvent::Moved`. Active only while dragging (0% idle cost).
+pub fn on_drawer_moved(app: &AppHandle) {
+    if !DRAWER_DRAGGING.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(window) = app.get_webview_window(DRAWER_LABEL) else {
+        return;
+    };
+    let Some(rect) = read_current_window_rect(&window) else {
+        return;
+    };
+    let monitors = collect_monitors(&window);
+    let Some(prox) = compute_dock_proximity(&monitors, rect, DOCK_PROXIMITY_THRESHOLD) else {
+        return;
+    };
+
+    if prox.distance <= HAPTIC_ENTER_DISTANCE {
+        if !LAST_HAPTIC_ACTIVE.swap(true, Ordering::SeqCst) {
+            platform::trigger_alignment_haptic();
+        }
+    } else if prox.distance > HAPTIC_EXIT_DISTANCE {
+        LAST_HAPTIC_ACTIVE.store(false, Ordering::SeqCst);
+    }
+
+    let quantized = (prox.strength * 50.0).round() as i32; // 0.02 granularity
+    let now = Instant::now();
+    let should_emit = match LAST_PROXIMITY_STATE.lock() {
+        Ok(mut guard) => {
+            let emit = match *guard {
+                None => true,
+                Some((prev_side, prev_q, prev_t)) => {
+                    if prev_side != prox.side {
+                        true
+                    } else if (prev_q == 0) != (quantized == 0) {
+                        true
+                    } else {
+                        prev_q != quantized && now.duration_since(prev_t) >= PROXIMITY_EMIT_INTERVAL
+                    }
+                }
+            };
+            if emit {
+                *guard = Some((prox.side, quantized, now));
+            }
+            emit
+        }
+        Err(_) => true,
+    };
+
+    if should_emit {
+        let _ = app.emit(
+            EVENT_DOCK_PROXIMITY,
+            DockProximityPayload {
+                side: prox.side.as_str().to_string(),
+                strength: prox.strength,
+                snapped: false,
+            },
+        );
+    }
+}
+
+/// Complete drawer drag: detect current monitor, choose that monitor's safe outer edge (never
+/// teleporting back to a previous monitor), persist `dock_side`, animate atomic snap, and
+/// broadcast proximity, settings, and drawer state events.
+pub fn drawer_drag_end(app: &AppHandle) -> Result<DrawerStateDto, String> {
+    DRAWER_DRAGGING.store(false, Ordering::SeqCst);
+    LAST_HAPTIC_ACTIVE.store(false, Ordering::SeqCst);
+    if let Ok(mut guard) = LAST_PROXIMITY_STATE.lock() {
+        *guard = None;
+    }
+
+    let state = app.state::<AppState>();
+    let (previous_side, collapsed) = {
+        let guard = state
+            .drawer_state
+            .lock()
+            .map_err(|e| format!("drawer_state lock poisoned: {e}"))?;
+        (
+            DockSide::parse(&guard.dock_side).unwrap_or(DockSide::Right),
+            guard.collapsed,
+        )
+    };
+
+    let mut resolved_side = previous_side;
+    let mut resolved_placement: Option<ResolvedDrawerPlacement> = None;
+
+    if let Some(window) = app.get_webview_window(DRAWER_LABEL) {
+        platform::on_drawer_drag_end(&window);
+        let monitors = collect_monitors(&window);
+        if let Some(current_rect) = read_current_window_rect(&window) {
+            let mode = if collapsed {
+                DrawerSizeMode::Collapsed
+            } else {
+                DrawerSizeMode::Expanded
+            };
+            if let Some((target_idx, side)) =
+                resolve_drag_drop_dock(&monitors, current_rect, previous_side)
+            {
+                resolved_side = side;
+                resolved_placement = compute_drawer_rect_on_monitor(
+                    &monitors,
+                    target_idx,
+                    side,
+                    mode,
+                    Some(current_rect),
+                );
+            }
+        }
+        if let Some(placement) = resolved_placement {
+            let _ = apply_drawer_placement(&window, placement, Some(DRAG_SNAP_ANIMATION_SECS));
+        } else {
+            let _ = snap_drawer_window(&window, resolved_side, collapsed);
+        }
+    }
+
+    let snapshot = {
+        let mut guard = state
+            .drawer_state
+            .lock()
+            .map_err(|e| format!("drawer_state lock poisoned: {e}"))?;
+        guard.dock_side = resolved_side.as_str().to_string();
+        guard.clone()
+    };
+
+    if let Ok(updated_settings) = state.repo.update_settings(UpdateSettingsInput {
+        dock_side: Some(resolved_side.as_str().to_string()),
+        ..Default::default()
+    }) {
+        let _ = app.emit(EVENT_SETTINGS_CHANGED, &updated_settings);
+    }
+
+    let _ = app.emit(
+        EVENT_DOCK_PROXIMITY,
+        DockProximityPayload {
+            side: resolved_side.as_str().to_string(),
+            strength: 1.0,
+            snapped: true,
+        },
+    );
     let _ = app.emit(EVENT_DRAWER_STATE, &snapshot);
     Ok(snapshot)
 }

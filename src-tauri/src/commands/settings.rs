@@ -4,6 +4,7 @@ use crate::db::{AppSettingsDto, SyncStatusDto, UpdateSettingsInput};
 use crate::platform;
 use crate::state::AppState;
 use crate::window::drawer::{self, EVENT_SETTINGS_CHANGED};
+use crate::window::pet;
 
 #[tauri::command]
 pub fn get_settings(state: State<'_, AppState>) -> Result<AppSettingsDto, String> {
@@ -39,6 +40,10 @@ pub fn update_settings(
         if let Err(err) = drawer::apply_global_shortcut(&app, &updated.global_shortcut) {
             eprintln!("[ZMemo] warning: failed to update global shortcut: {err}");
         }
+    }
+
+    if updated.pet_mode != previous.pet_mode || updated.pet_id != previous.pet_id {
+        pet::sync_desktop_pet_window(&app);
     }
 
     let _ = app.emit(EVENT_SETTINGS_CHANGED, &updated);

@@ -37,6 +37,8 @@ pub fn now_ms() -> i64 {
 }
 
 pub const VALID_PET_IDS: &[&str] = &["auto", "none", "puppy", "cat", "pixel"];
+pub const VALID_PET_MODES: &[&str] = &["in-window", "desktop"];
+pub const VALID_STICKY_TARGET_TYPES: &[&str] = &["note", "group", "list", "compose"];
 
 pub fn is_valid_skin_id(skin_id: &str) -> bool {
     VALID_SKIN_IDS.contains(&skin_id)
@@ -44,6 +46,14 @@ pub fn is_valid_skin_id(skin_id: &str) -> bool {
 
 pub fn is_valid_pet_id(pet_id: &str) -> bool {
     VALID_PET_IDS.contains(&pet_id)
+}
+
+pub fn is_valid_pet_mode(pet_mode: &str) -> bool {
+    VALID_PET_MODES.contains(&pet_mode)
+}
+
+pub fn is_valid_sticky_target_type(target_type: &str) -> bool {
+    VALID_STICKY_TARGET_TYPES.contains(&target_type)
 }
 
 fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -135,6 +145,8 @@ pub struct AppSettingsDto {
     pub pet_id: String,
     #[serde(default = "default_true")]
     pub pet_interactive: bool,
+    #[serde(default = "default_pet_mode")]
+    pub pet_mode: String,
 }
 
 fn default_skin_id() -> String {
@@ -173,6 +185,10 @@ fn default_pet_id() -> String {
     "auto".to_string()
 }
 
+fn default_pet_mode() -> String {
+    "in-window".to_string()
+}
+
 impl Default for AppSettingsDto {
     fn default() -> Self {
         Self {
@@ -191,6 +207,7 @@ impl Default for AppSettingsDto {
             onboarding_done: true,
             pet_id: default_pet_id(),
             pet_interactive: true,
+            pet_mode: default_pet_mode(),
         }
     }
 }
@@ -307,6 +324,8 @@ pub struct UpdateSettingsInput {
     pub pet_id: Option<String>,
     #[serde(default)]
     pub pet_interactive: Option<bool>,
+    #[serde(default)]
+    pub pet_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -320,6 +339,47 @@ pub struct NotesChangedPayload {
 pub struct StickySleepPayload {
     pub label: String,
     pub sleeping: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeHoverPayload {
+    pub inside: bool,
+    pub local_y: Option<f64>,
+    pub window_height: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DockProximityPayload {
+    pub side: String,
+    pub strength: f64,
+    pub snapped: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopPetStateDto {
+    pub x: f64,
+    pub y: f64,
+    pub facing: String,
+    pub surface: String,
+    pub pose: String,
+    pub anim: String,
+    pub chasing_cursor: bool,
+    pub sleeping: bool,
+    pub bubble_text: Option<String>,
+    pub ball_active: bool,
+    pub ball_x: f64,
+    pub ball_y: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PetSignalPayload {
+    pub signal: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub count: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

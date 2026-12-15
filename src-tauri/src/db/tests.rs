@@ -510,4 +510,193 @@ fn onboarding_and_pet_settings_fresh_install_and_legacy_compat() {
         .expect("read invalid petId settings");
     assert_eq!(fallback_pet.pet_id, "auto");
     assert!(!fallback_pet.pet_interactive);
+    assert_eq!(fallback_pet.pet_mode, "in-window");
+}
+
+#[test]
+fn pet_mode_setting_persistence_validation_and_legacy_fallback() {
+    let repo = NoteRepository::open_in_memory().expect("in-memory repo");
+    let defaults = repo.get_settings().expect("defaults");
+    assert_eq!(defaults.pet_mode, "in-window");
+
+    // Toggle to desktop mode via camelCase JSON matching Tauri frontend payload
+    let to_desktop: UpdateSettingsInput =
+        serde_json::from_str(r#"{"petMode": "desktop"}"#).expect("deserialize petMode");
+    let updated = repo
+        .update_settings(to_desktop)
+        .expect("update pet_mode to desktop");
+    assert_eq!(updated.pet_mode, "desktop");
+    assert_eq!(repo.get_settings().expect("reload").pet_mode, "desktop");
+
+    // Toggle back to in-window mode
+    let back = repo
+        .update_settings(UpdateSettingsInput {
+            pet_mode: Some("in-window".to_string()),
+            ..Default::default()
+        })
+        .expect("update pet_mode back");
+    assert_eq!(back.pet_mode, "in-window");
+
+    // Invalid petMode rejected on write
+    assert!(repo
+        .update_settings(UpdateSettingsInput {
+            pet_mode: Some("floating-3d".to_string()),
+            ..Default::default()
+        })
+        .is_err());
+
+    // Invalid persisted petMode gracefully falls back to in-window on read
+    repo.set_meta(META_APP_SETTINGS_JSON, r#"{"petMode": "invalid-mode"}"#)
+        .expect("seed invalid petMode");
+    assert_eq!(repo.get_settings().expect("fallback").pet_mode, "in-window");
+}
+
+#[test]
+fn legacy_v1_sticky_windows_table_upgrades_losslessly_for_list_and_compose() {
+    let temp_dir = std::env::temp_dir().join(format!("zmemo_v1_sticky_{}", Ulid::new()));
+    let db_path = temp_dir.join("zmemo.db");
+    std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+
+    let existing_id = Ulid::new().to_string();
+    let existing_note_id = Ulid::new().to_string();
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("create legacy v1 sqlite");
+        conn.execute_batch(
+            "
+            CREATE TABLE sticky_windows (
+                id TEXT PRIMARY KEY,
+                target_type TEXT NOT NULL CHECK (target_type IN ('note', 'group')),
+                target_id TEXT NOT NULL,
+                skin_id TEXT,
+                x REAL NOT NULL,
+                y REAL NOT NULL,
+                width REAL NOT NULL,
+                height REAL NOT NULL,
+                always_on_top INTEGER NOT NULL DEFAULT 1,
+                is_open INTEGER NOT NULL DEFAULT 1,
+                updated_at INTEGER NOT NULL
+            );
+            ",
+        )
+        .expect("create v1 sticky_windows");
+        conn.execute(
+            "INSERT INTO sticky_windows
+                (id, target_type, target_id, skin_id, x, y, width, height, always_on_top, is_open, updated_at)
+             VALUES (?1, 'note', ?2, NULL, 120.0, 140.0, 280.0, 300.0, 1, 1, 1000)",
+            rusqlite::params![existing_id, existing_note_id],
+        )
+        .expect("insert v1 note sticky");
+    }
+
+    // Opening with V2 NoteRepository seamlessly widens CHECK constraint and keeps existing row
+    let repo = NoteRepository::open(&db_path).expect("open upgraded db");
+    let preserved = repo
+        .get_sticky_window(&existing_id)
+        .expect("query preserved")
+        .expect("existing row preserved");
+    assert_eq!(preserved.target_type, "note");
+    assert_eq!(preserved.target_id, existing_note_id);
+
+    // Now 'list' and 'compose' stickies persist without constraint errors
+    let list_sticky = StickyWindowDto {
+        id: Ulid::new().to_string(),
+        target_type: "list".to_string(),
+        target_id: "all".to_string(),
+        skin_id: None,
+        x: 200.0,
+        y: 160.0,
+        width: 300.0,
+        height: 380.0,
+        always_on_top: true,
+        is_open: true,
+    };
+    let compose_sticky = StickyWindowDto {
+        id: Ulid::new().to_string(),
+        target_type: "compose".to_string(),
+        target_id: "quick".to_string(),
+        skin_id: Some("aurora-glass".to_string()),
+        x: 320.0,
+        y: 200.0,
+        width: 336.0,
+        height: 112.0,
+        always_on_top: true,
+        is_open: true,
+    };
+    repo.upsert_sticky_window(&list_sticky)
+        .expect("upsert list sticky");
+    repo.upsert_sticky_window(&compose_sticky)
+        .expect("upsert compose sticky");
+
+    assert_eq!(repo.list_sticky_windows().expect("all stickies").len(), 3);
+    assert!(repo
+        .find_sticky_by_target("compose", "quick")
+        .expect("find compose")
+        .is_some());
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn v2_event_payloads_serialize_in_exact_contract_camel_case() {
+    use crate::db::{
+        DesktopPetStateDto, DockProximityPayload, NativeHoverPayload, PetSignalPayload,
+    };
+
+    let hover = serde_json::to_value(NativeHoverPayload {
+        inside: true,
+        local_y: Some(42.5),
+        window_height: Some(136.0),
+    })
+    .unwrap();
+    assert_eq!(hover["inside"], true);
+    assert_eq!(hover["localY"], 42.5);
+    assert_eq!(hover["windowHeight"], 136.0);
+
+    let hover_exit = serde_json::to_value(NativeHoverPayload {
+        inside: false,
+        local_y: None,
+        window_height: None,
+    })
+    .unwrap();
+    assert!(hover_exit["localY"].is_null());
+    assert!(hover_exit["windowHeight"].is_null());
+
+    let prox = serde_json::to_value(DockProximityPayload {
+        side: "left".to_string(),
+        strength: 0.5,
+        snapped: false,
+    })
+    .unwrap();
+    assert_eq!(prox["side"], "left");
+    assert_eq!(prox["strength"], 0.5);
+    assert_eq!(prox["snapped"], false);
+
+    let pet = serde_json::to_value(DesktopPetStateDto {
+        x: 100.0,
+        y: 200.0,
+        facing: "right".to_string(),
+        surface: "window-top".to_string(),
+        pose: "sit".to_string(),
+        anim: "land".to_string(),
+        chasing_cursor: false,
+        sleeping: false,
+        bubble_text: None,
+        ball_active: false,
+        ball_x: 78.0,
+        ball_y: 120.0,
+    })
+    .unwrap();
+    assert_eq!(pet["chasingCursor"], false);
+    assert!(pet["bubbleText"].is_null());
+    assert_eq!(pet["ballActive"], false);
+    assert_eq!(pet["ballX"], 78.0);
+    assert_eq!(pet["ballY"], 120.0);
+
+    let sig = serde_json::to_value(PetSignalPayload {
+        signal: "overdue".to_string(),
+        count: Some(3),
+    })
+    .unwrap();
+    assert_eq!(sig["signal"], "overdue");
+    assert_eq!(sig["count"], 3);
 }

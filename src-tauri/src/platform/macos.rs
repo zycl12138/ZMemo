@@ -1,12 +1,33 @@
-#[cfg(target_os = "macos")]
-use objc2::{class, msg_send, runtime::AnyObject};
-#[cfg(target_os = "macos")]
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::time::{Duration, Instant};
+
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{class, define_class, msg_send, AnyThread, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSFloatingWindowLevel, NSNormalWindowLevel, NSWindow, NSWindowCollectionBehavior,
+    NSAnimationContext, NSEvent, NSFloatingWindowLevel, NSHapticFeedbackManager,
+    NSHapticFeedbackPattern, NSHapticFeedbackPerformanceTime, NSHapticFeedbackPerformer,
+    NSNormalWindowLevel, NSScreen, NSTrackingArea, NSTrackingAreaOptions, NSWindow,
+    NSWindowCollectionBehavior,
 };
-use std::time::Duration;
-use tauri::WebviewWindow;
+use objc2_core_foundation::{CFDictionary, CFNumber, CFNumberType, CFString, CGRect};
+use objc2_core_graphics::{
+    kCGNullWindowID, kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer, kCGWindowOwnerPID,
+    CGDisplayBounds, CGMainDisplayID, CGRectMakeWithDictionaryRepresentation,
+    CGWindowListCopyWindowInfo, CGWindowListOption,
+};
+use objc2_foundation::{MainThreadMarker, NSObject, NSPoint, NSRect, NSSize};
+use objc2_quartz_core::{kCAMediaTimingFunctionEaseOut, CAMediaTimingFunction};
+use tauri::{AppHandle, Emitter, WebviewWindow};
 use window_vibrancy::{apply_vibrancy, clear_vibrancy, NSVisualEffectMaterial};
+
+use crate::db::NativeHoverPayload;
+use crate::platform::ExternalWindowRect;
+
+const EVENT_NATIVE_HOVER: &str = "zmemo://native-hover";
+const HOVER_MOVE_THROTTLE: Duration = Duration::from_millis(16);
+const HOVER_MOVE_MIN_DELTA: f64 = 1.5;
 
 /// Resolve the macOS NSVisualEffectView corner radius for a skin.
 /// Returns `None` for opaque skins (whose CSS paints the full rounded card with 6px–20px radius),
@@ -21,6 +42,478 @@ pub fn vibrancy_corner_radius_for_skin(skin_id: &str) -> Option<f64> {
         _ => Some(14.0),
     }
 }
+
+/// Primary screen height in logical points (defines AppKit bottom-left <-> top-left Y flip axis).
+/// Safe to call from any thread.
+fn primary_screen_height_logical(mtm: Option<MainThreadMarker>) -> f64 {
+    if let Some(mtm) = mtm {
+        let screens = NSScreen::screens(mtm);
+        if let Some(primary) = screens.firstObject() {
+            let h = primary.frame().size.height;
+            if h > 0.0 {
+                return h;
+            }
+        }
+    }
+    let bounds = CGDisplayBounds(CGMainDisplayID());
+    if bounds.size.height > 0.0 {
+        bounds.size.height
+    } else {
+        1080.0
+    }
+}
+
+/// Convert top-left logical `(x, y, width, height)` to AppKit bottom-left `NSRect`.
+pub(crate) fn top_left_to_appkit_rect(
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    primary_screen_height: f64,
+) -> NSRect {
+    NSRect::new(
+        NSPoint::new(x, primary_screen_height - y - height),
+        NSSize::new(width.max(1.0), height.max(1.0)),
+    )
+}
+
+/// Convert AppKit bottom-left `NSRect` to top-left logical `(x, y, width, height)`.
+pub(crate) fn appkit_rect_to_top_left(
+    rect: NSRect,
+    primary_screen_height: f64,
+) -> (f64, f64, f64, f64) {
+    (
+        rect.origin.x,
+        primary_screen_height - rect.origin.y - rect.size.height,
+        rect.size.width,
+        rect.size.height,
+    )
+}
+
+/// Atomically move and resize an `NSWindow` in unified logical top-left coordinates.
+/// Eliminates mixed-DPI double-jump and flicker; optionally eases smoothly over `animate_secs`.
+pub fn set_window_frame_logical(
+    window: &WebviewWindow,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    animate_secs: Option<f64>,
+) -> Result<(), String> {
+    if let Some(mtm) = MainThreadMarker::new() {
+        set_window_frame_logical_on_main(window, mtm, x, y, width, height, animate_secs);
+        return Ok(());
+    }
+    let win = window.clone();
+    window
+        .run_on_main_thread(move || {
+            if let Some(mtm) = MainThreadMarker::new() {
+                set_window_frame_logical_on_main(&win, mtm, x, y, width, height, animate_secs);
+            }
+        })
+        .map_err(|e| format!("failed to dispatch atomic frame update on main thread: {e}"))
+}
+
+fn set_window_frame_logical_on_main(
+    window: &WebviewWindow,
+    mtm: MainThreadMarker,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    animate_secs: Option<f64>,
+) {
+    let Ok(raw_ptr) = window.ns_window() else {
+        return;
+    };
+    if raw_ptr.is_null() {
+        return;
+    }
+
+    let primary_h = primary_screen_height_logical(Some(mtm));
+    let ns_rect = top_left_to_appkit_rect(x, y, width, height, primary_h);
+
+    // SAFETY: `raw_ptr` is a valid, live `NSWindow *` managed by Tauri/tao, and `mtm`
+    // proves we are executing on the macOS main thread.
+    unsafe {
+        let ns_window = &*(raw_ptr as *const NSWindow);
+        if let Some(secs) = animate_secs.filter(|s| *s > 0.001) {
+            NSAnimationContext::beginGrouping();
+            let context = NSAnimationContext::currentContext();
+            context.setDuration(secs);
+            let timing = CAMediaTimingFunction::functionWithName(kCAMediaTimingFunctionEaseOut);
+            context.setTimingFunction(Some(&timing));
+            let animator: *mut AnyObject = msg_send![ns_window, animator];
+            if !animator.is_null() {
+                let _: () = msg_send![animator, setFrame: ns_rect, display: true];
+            } else {
+                ns_window.setFrame_display_animate(ns_rect, true, true);
+            }
+            NSAnimationContext::endGrouping();
+        } else {
+            ns_window.setFrame_display_animate(ns_rect, true, false);
+        }
+    }
+}
+
+/// Read exact `NSWindow::frame()` directly on the main thread in top-left logical coordinates,
+/// avoiding stale `scale_factor` division across mixed-DPI displays.
+pub fn read_window_frame_logical(window: &WebviewWindow) -> Option<(f64, f64, f64, f64)> {
+    if let Some(mtm) = MainThreadMarker::new() {
+        return read_window_frame_logical_on_main(window, mtm);
+    }
+
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let win = window.clone();
+    if window
+        .run_on_main_thread(move || {
+            let result = MainThreadMarker::new()
+                .and_then(|mtm| read_window_frame_logical_on_main(&win, mtm));
+            let _ = tx.send(result);
+        })
+        .is_err()
+    {
+        return None;
+    }
+    rx.recv_timeout(Duration::from_millis(250)).ok().flatten()
+}
+
+fn read_window_frame_logical_on_main(
+    window: &WebviewWindow,
+    mtm: MainThreadMarker,
+) -> Option<(f64, f64, f64, f64)> {
+    let raw_ptr = window.ns_window().ok()?;
+    if raw_ptr.is_null() {
+        return None;
+    }
+    let primary_h = primary_screen_height_logical(Some(mtm));
+    // SAFETY: `raw_ptr` is a valid, live `NSWindow *` on the macOS main thread.
+    let frame = unsafe {
+        let ns_window = &*(raw_ptr as *const NSWindow);
+        ns_window.frame()
+    };
+    Some(appkit_rect_to_top_left(frame, primary_h))
+}
+
+/// Read global OS cursor position in unified top-left logical points using public `NSEvent::mouseLocation()`.
+/// Requires zero macOS privacy permissions and is safe from any thread.
+pub fn get_cursor_logical_position() -> Option<(f64, f64)> {
+    let primary_h = primary_screen_height_logical(MainThreadMarker::new());
+    let loc = NSEvent::mouseLocation();
+    if !loc.x.is_finite() || !loc.y.is_finite() {
+        return None;
+    }
+    Some((loc.x, primary_h - loc.y))
+}
+
+/// Perform a subtle native trackpad alignment haptic pulse on the main thread.
+pub fn trigger_alignment_haptic() {
+    if MainThreadMarker::new().is_some() {
+        let performer = NSHapticFeedbackManager::defaultPerformer();
+        performer.performFeedbackPattern_performanceTime(
+            NSHapticFeedbackPattern::Alignment,
+            NSHapticFeedbackPerformanceTime::Now,
+        );
+    }
+}
+
+/// Discover all visible third-party top-level application windows using public CoreGraphics
+/// `CGWindowListCopyWindowInfo` (`kCGWindowBounds` requires zero Screen Recording or Accessibility permissions).
+pub fn list_visible_external_windows() -> Vec<ExternalWindowRect> {
+    let options =
+        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+    let Some(array) = CGWindowListCopyWindowInfo(options, kCGNullWindowID) else {
+        return Vec::new();
+    };
+
+    let self_pid = std::process::id() as i64;
+    let count = array.count();
+    let mut windows = Vec::new();
+
+    for idx in 0..count {
+        // SAFETY: `array` came from `CGWindowListCopyWindowInfo`, whose elements are `CFDictionary`
+        // entries containing standard `kCGWindow*` keys.
+        unsafe {
+            let entry_ptr = array.value_at_index(idx);
+            if entry_ptr.is_null() {
+                continue;
+            }
+            let dict = &*(entry_ptr as *const CFDictionary);
+
+            let Some(layer) = cf_dict_i64(dict, kCGWindowLayer) else {
+                continue;
+            };
+            if layer != 0 {
+                continue;
+            }
+
+            let Some(owner_pid) = cf_dict_i64(dict, kCGWindowOwnerPID) else {
+                continue;
+            };
+            if owner_pid == self_pid || owner_pid <= 0 {
+                continue;
+            }
+
+            let alpha = cf_dict_f64(dict, kCGWindowAlpha).unwrap_or(1.0);
+            if alpha <= 0.1 {
+                continue;
+            }
+
+            let bounds_ptr = dict.value((kCGWindowBounds as *const CFString).cast());
+            if bounds_ptr.is_null() {
+                continue;
+            }
+            let bounds_dict = &*(bounds_ptr as *const CFDictionary);
+            let mut rect = CGRect::ZERO;
+            if !CGRectMakeWithDictionaryRepresentation(Some(bounds_dict), &mut rect) {
+                continue;
+            }
+
+            if !rect.origin.x.is_finite()
+                || !rect.origin.y.is_finite()
+                || !rect.size.width.is_finite()
+                || !rect.size.height.is_finite()
+            {
+                continue;
+            }
+
+            if rect.size.width >= 180.0 && rect.size.height >= 100.0 {
+                windows.push(ExternalWindowRect {
+                    x: rect.origin.x,
+                    y: rect.origin.y,
+                    width: rect.size.width,
+                    height: rect.size.height,
+                });
+            }
+        }
+    }
+
+    windows
+}
+
+unsafe fn cf_dict_i64(dict: &CFDictionary, key: &'static CFString) -> Option<i64> {
+    let ptr = dict.value((key as *const CFString).cast());
+    if ptr.is_null() {
+        return None;
+    }
+    let num = &*(ptr as *const CFNumber);
+    let mut val: i64 = 0;
+    if num.value(CFNumberType::SInt64Type, (&mut val as *mut i64).cast::<c_void>()) {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+unsafe fn cf_dict_f64(dict: &CFDictionary, key: &'static CFString) -> Option<f64> {
+    let ptr = dict.value((key as *const CFString).cast());
+    if ptr.is_null() {
+        return None;
+    }
+    let num = &*(ptr as *const CFNumber);
+    let mut val: f64 = 0.0;
+    if num.value(CFNumberType::Float64Type, (&mut val as *mut f64).cast::<c_void>()) {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+// ============================================================================
+// Zero-Click Background Hover Tracking (`NSTrackingArea` on drawer contentView)
+// ============================================================================
+
+struct HoverTrackerState {
+    inside: bool,
+    last_local_y: f64,
+    last_emit: Option<Instant>,
+}
+
+struct HoverTrackerIvars {
+    app: AppHandle,
+    window: WebviewWindow,
+    state: RefCell<HoverTrackerState>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = HoverTrackerIvars]
+    struct ZMemoDrawerHoverTracker;
+
+    impl ZMemoDrawerHoverTracker {
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, event: Option<&NSEvent>) {
+            self.handle_pointer_inside(event, true);
+        }
+
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, event: Option<&NSEvent>) {
+            self.handle_pointer_inside(event, false);
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: Option<&NSEvent>) {
+            self.handle_pointer_exited();
+        }
+    }
+);
+
+impl ZMemoDrawerHoverTracker {
+    fn new(mtm: MainThreadMarker, app: AppHandle, window: WebviewWindow) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(HoverTrackerIvars {
+            app,
+            window,
+            state: RefCell::new(HoverTrackerState {
+                inside: false,
+                last_local_y: -1.0,
+                last_emit: None,
+            }),
+        });
+        // SAFETY: Standard designated `init` on `NSObject` superclass after ivar initialization.
+        unsafe { msg_send![super(this), init] }
+    }
+
+    fn handle_pointer_inside(&self, event: Option<&NSEvent>, force_enter: bool) {
+        let Some(event) = event else {
+            return;
+        };
+        let ivars = self.ivars();
+        let Ok(raw_ptr) = ivars.window.ns_window() else {
+            return;
+        };
+        if raw_ptr.is_null() {
+            return;
+        }
+
+        // SAFETY: Always invoked by AppKit on the main thread for a live drawer `NSWindow`.
+        let window_height = unsafe {
+            let ns_window = &*(raw_ptr as *const NSWindow);
+            ns_window.frame().size.height.max(1.0)
+        };
+        let loc = event.locationInWindow();
+        let local_y = (window_height - loc.y).clamp(0.0, window_height);
+
+        let now = Instant::now();
+        let should_emit = {
+            let mut st = ivars.state.borrow_mut();
+            let was_inside = st.inside;
+            let moved_enough = (local_y - st.last_local_y).abs() >= HOVER_MOVE_MIN_DELTA;
+            let throttled_ok = st
+                .last_emit
+                .map(|t| now.duration_since(t) >= HOVER_MOVE_THROTTLE)
+                .unwrap_or(true);
+
+            if force_enter || !was_inside || (moved_enough && throttled_ok) {
+                st.inside = true;
+                st.last_local_y = local_y;
+                st.last_emit = Some(now);
+                true
+            } else {
+                false
+            }
+        };
+
+        if should_emit {
+            let _ = ivars.app.emit(
+                EVENT_NATIVE_HOVER,
+                NativeHoverPayload {
+                    inside: true,
+                    local_y: Some(local_y),
+                    window_height: Some(window_height),
+                },
+            );
+        }
+    }
+
+    fn handle_pointer_exited(&self) {
+        let ivars = self.ivars();
+        {
+            let mut st = ivars.state.borrow_mut();
+            st.inside = false;
+            st.last_local_y = -1.0;
+            st.last_emit = Some(Instant::now());
+        }
+        let _ = ivars.app.emit(
+            EVENT_NATIVE_HOVER,
+            NativeHoverPayload {
+                inside: false,
+                local_y: None,
+                window_height: None,
+            },
+        );
+    }
+}
+
+thread_local! {
+    /// Retains the drawer's `NSTrackingArea` owner and area on the main thread for app lifetime
+    /// (AppKit `NSTrackingArea` holds an unretained reference to its owner).
+    static DRAWER_HOVER_TRACKING: RefCell<Option<(Retained<ZMemoDrawerHoverTracker>, Retained<NSTrackingArea>)>> =
+        const { RefCell::new(None) };
+}
+
+/// Attach a background-active `NSTrackingArea` to the drawer's `contentView` so hover and cursor Y
+/// fire reliably even when ZMemo is completely unfocused in the background.
+pub fn install_drawer_hover_tracking(app: &AppHandle, window: &WebviewWindow) {
+    let app_handle = app.clone();
+    let win = window.clone();
+    let install = move || {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let Ok(raw_ptr) = win.ns_window() else {
+            return;
+        };
+        if raw_ptr.is_null() {
+            return;
+        }
+
+        // SAFETY: Executing on the macOS main thread with a live Tauri-owned `NSWindow *`.
+        unsafe {
+            let ns_window = &*(raw_ptr as *const NSWindow);
+            ns_window.setAcceptsMouseMovedEvents(true);
+            let Some(content_view) = ns_window.contentView() else {
+                return;
+            };
+
+            // Remove any previously installed tracking area before attaching a fresh one
+            DRAWER_HOVER_TRACKING.with(|slot| {
+                if let Some((_old_owner, old_area)) = slot.borrow_mut().take() {
+                    content_view.removeTrackingArea(&old_area);
+                }
+            });
+
+            let tracker = ZMemoDrawerHoverTracker::new(mtm, app_handle.clone(), win.clone());
+            let options = NSTrackingAreaOptions::ActiveAlways
+                | NSTrackingAreaOptions::MouseEnteredAndExited
+                | NSTrackingAreaOptions::MouseMoved
+                | NSTrackingAreaOptions::InVisibleRect;
+            let owner_ref: &AnyObject = &tracker;
+            let area = NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                content_view.bounds(),
+                options,
+                Some(owner_ref),
+                None,
+            );
+            content_view.addTrackingArea(&area);
+
+            DRAWER_HOVER_TRACKING.with(|slot| {
+                *slot.borrow_mut() = Some((tracker, area));
+            });
+        }
+    };
+
+    if MainThreadMarker::new().is_some() {
+        install();
+    } else {
+        let _ = window.run_on_main_thread(install);
+    }
+}
+
+// ============================================================================
+// Vibrancy & Window Level Configuration
+// ============================================================================
 
 /// Apply or clear macOS frosted vibrancy matched to the active skin (or `None` to clear).
 /// Dispatched onto the macOS main thread to keep AppKit calls safe from any command thread.
@@ -135,6 +628,28 @@ pub fn apply_window_effects(
     });
 }
 
+/// Configure the standalone desktop pet window as a transparent, shadowless floating overlay
+/// across all Spaces and fullscreen apps.
+pub fn configure_desktop_pet_window(window: &WebviewWindow) {
+    let win = window.clone();
+    let _ = window.run_on_main_thread(move || {
+        let _ = clear_vibrancy(&win);
+        configure_ns_window(&win, true);
+        let Ok(raw_ptr) = win.ns_window() else {
+            return;
+        };
+        if raw_ptr.is_null() {
+            return;
+        }
+        // SAFETY: `raw_ptr` is a live `NSWindow *` on the macOS main thread.
+        unsafe {
+            let ns_window = &*(raw_ptr as *const NSWindow);
+            ns_window.setHasShadow(false);
+            ns_window.setOpaque(false);
+        }
+    });
+}
+
 pub fn set_window_floating_level(window: &WebviewWindow, always_on_top: bool) {
     let win = window.clone();
     let _ = window.run_on_main_thread(move || {
@@ -169,7 +684,7 @@ fn configure_ns_window(window: &WebviewWindow, always_on_top: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::vibrancy_corner_radius_for_skin;
+    use super::*;
 
     #[test]
     fn vibrancy_radius_matches_translucent_skins_and_disables_opaque_skins() {
@@ -183,5 +698,19 @@ mod tests {
         assert_eq!(vibrancy_corner_radius_for_skin("pixel-pet"), None);
         assert_eq!(vibrancy_corner_radius_for_skin("cloud-cat"), None);
         assert_eq!(vibrancy_corner_radius_for_skin("craft-paper"), None);
+    }
+
+    #[test]
+    fn appkit_rect_conversion_round_trips_on_mixed_monitors() {
+        let primary_h = 1107.0;
+        // Window on secondary monitor to the left (negative X)
+        let ns_rect = top_left_to_appkit_rect(-2560.0, 200.0, 348.0, 580.0, primary_h);
+        assert_eq!(ns_rect.origin.x, -2560.0);
+        assert_eq!(ns_rect.origin.y, 1107.0 - 200.0 - 580.0);
+        assert_eq!(ns_rect.size.width, 348.0);
+        assert_eq!(ns_rect.size.height, 580.0);
+
+        let (x, y, w, h) = appkit_rect_to_top_left(ns_rect, primary_h);
+        assert_eq!((x, y, w, h), (-2560.0, 200.0, 348.0, 580.0));
     }
 }

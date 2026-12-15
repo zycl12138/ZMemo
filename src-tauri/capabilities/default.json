@@ -1,12 +1,13 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capabilities for ZMemo drawer and torn-off sticky windows",
-  "windows": ["drawer", "sticky-*"],
+  "description": "Default capabilities for ZMemo drawer, torn-off sticky windows, and desktop pet",
+  "windows": ["drawer", "sticky-*", "desktop-pet"],
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging",
     "core:window:allow-set-content-protected",
+    "core:window:allow-set-ignore-cursor-events",
     "core:window:allow-show",
     "core:window:allow-hide",
     "core:window:allow-set-focus",

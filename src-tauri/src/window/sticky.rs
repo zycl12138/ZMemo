@@ -1,15 +1,17 @@
-use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+};
 use ulid::Ulid;
 
 use crate::db::{
-    is_valid_skin_id, NotesChangedPayload, OpenStickyWindowInput, StickySleepPayload,
-    StickyWindowDto,
+    is_valid_skin_id, is_valid_sticky_target_type, NotesChangedPayload, OpenStickyWindowInput,
+    StickySleepPayload, StickyWindowDto,
 };
 use crate::platform;
 use crate::state::AppState;
-use crate::window::drawer::{collect_monitors, DRAWER_LABEL};
+use crate::window::drawer::{collect_monitors, read_current_window_rect, DRAWER_LABEL};
 use crate::window::geometry::{
-    compute_sticky_initial_position, STICKY_DEFAULT_HEIGHT, STICKY_DEFAULT_WIDTH,
+    clamp_window_to_monitors, compute_sticky_initial_position_near_drawer, sticky_size_spec,
 };
 
 pub const EVENT_STICKY_SLEEP: &str = "zmemo://sticky-sleep";
@@ -24,9 +26,9 @@ pub fn open_sticky_window(
     input: OpenStickyWindowInput,
 ) -> Result<StickyWindowDto, String> {
     let target_type = input.target_type.trim().to_lowercase();
-    if target_type != "note" && target_type != "group" {
+    if !is_valid_sticky_target_type(&target_type) {
         return Err(format!(
-            "invalid sticky targetType '{}': expected 'note' or 'group'",
+            "invalid sticky targetType '{}': expected 'note', 'group', 'list', or 'compose'",
             input.target_type
         ));
     }
@@ -45,7 +47,15 @@ pub fn open_sticky_window(
         }
     }
 
+    let (default_w, default_h, min_w, min_h) = sticky_size_spec(&target_type);
     let state = app.state::<AppState>();
+
+    let drawer_win = app.get_webview_window(DRAWER_LABEL);
+    let monitors = drawer_win
+        .as_ref()
+        .map(collect_monitors)
+        .unwrap_or_default();
+    let drawer_rect = drawer_win.as_ref().and_then(read_current_window_rect);
 
     // Reuse existing record for the same (targetType, targetId)
     if let Some(mut existing) = state.repo.find_sticky_by_target(&target_type, &target_id)? {
@@ -54,6 +64,19 @@ pub fn open_sticky_window(
         if let Some(ref sid) = requested_skin {
             existing.skin_id = Some(sid.clone());
         }
+        let (cx, cy, cw, ch) = clamp_window_to_monitors(
+            &monitors,
+            existing.x,
+            existing.y,
+            existing.width,
+            existing.height,
+            min_w,
+            min_h,
+        );
+        existing.x = cx;
+        existing.y = cy;
+        existing.width = cw;
+        existing.height = ch;
         existing.is_open = true;
         let persisted = state.repo.upsert_sticky_window(&existing)?;
 
@@ -73,11 +96,13 @@ pub fn open_sticky_window(
         .list_open_sticky_windows()
         .map(|list| list.len())
         .unwrap_or(0);
-    let monitors = app
-        .get_webview_window(DRAWER_LABEL)
-        .map(|w| collect_monitors(&w))
-        .unwrap_or_default();
-    let (x, y) = compute_sticky_initial_position(&monitors, open_count);
+    let (x, y) = compute_sticky_initial_position_near_drawer(
+        &monitors,
+        drawer_rect,
+        default_w,
+        default_h,
+        open_count,
+    );
 
     let dto = StickyWindowDto {
         id: Ulid::new().to_string(),
@@ -86,8 +111,8 @@ pub fn open_sticky_window(
         skin_id: requested_skin,
         x,
         y,
-        width: STICKY_DEFAULT_WIDTH,
-        height: STICKY_DEFAULT_HEIGHT,
+        width: default_w,
+        height: default_h,
         always_on_top: true,
         is_open: true,
     };
@@ -104,10 +129,36 @@ pub fn restore_open_stickies(app: &AppHandle) {
     let Ok(open_stickies) = state.repo.list_open_sticky_windows() else {
         return;
     };
+    let monitors = app
+        .get_webview_window(DRAWER_LABEL)
+        .map(|w| collect_monitors(&w))
+        .unwrap_or_default();
 
-    for sticky in open_stickies {
+    for mut sticky in open_stickies {
         let label = sticky_label(&sticky.id);
         if app.get_webview_window(&label).is_none() {
+            let (_, _, min_w, min_h) = sticky_size_spec(&sticky.target_type);
+            let (cx, cy, cw, ch) = clamp_window_to_monitors(
+                &monitors,
+                sticky.x,
+                sticky.y,
+                sticky.width,
+                sticky.height,
+                min_w,
+                min_h,
+            );
+            if (cx - sticky.x).abs() > 0.5
+                || (cy - sticky.y).abs() > 0.5
+                || (cw - sticky.width).abs() > 0.5
+                || (ch - sticky.height).abs() > 0.5
+            {
+                sticky.x = cx;
+                sticky.y = cy;
+                sticky.width = cw;
+                sticky.height = ch;
+                let _ = state.repo.update_sticky_bounds(&sticky.id, cx, cy, cw, ch);
+            }
+
             if let Err(err) = spawn_sticky_webview(app, &sticky) {
                 eprintln!("[ZMemo] failed to restore sticky '{}': {err}", sticky.id);
                 let _ = state.repo.set_sticky_open(&sticky.id, false);
@@ -176,11 +227,14 @@ pub fn set_sticky_always_on_top(
 fn spawn_sticky_webview(app: &AppHandle, dto: &StickyWindowDto) -> Result<WebviewWindow, String> {
     let label = sticky_label(&dto.id);
     let url = WebviewUrl::App(format!("sticky.html?id={}", dto.id).into());
+    let (_, _, min_w, min_h) = sticky_size_spec(&dto.target_type);
+    let init_w = dto.width.max(min_w);
+    let init_h = dto.height.max(min_h);
 
     let win = WebviewWindowBuilder::new(app, &label, url)
         .title("ZMemo Sticky")
-        .inner_size(dto.width.max(220.0), dto.height.max(200.0))
-        .min_inner_size(220.0, 200.0)
+        .inner_size(init_w, init_h)
+        .min_inner_size(min_w, min_h)
         .position(dto.x, dto.y)
         .transparent(true)
         .decorations(false)
@@ -213,7 +267,7 @@ fn spawn_sticky_webview(app: &AppHandle, dto: &StickyWindowDto) -> Result<Webvie
 
     win.on_window_event(move |event| match event {
         WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
-            persist_window_bounds(&app_handle, &win_for_events, &sticky_id);
+            persist_window_bounds(&app_handle, &win_for_events, &sticky_id, min_w, min_h);
         }
         WindowEvent::Focused(focused) => {
             let _ = app_handle.emit(
@@ -235,19 +289,31 @@ fn spawn_sticky_webview(app: &AppHandle, dto: &StickyWindowDto) -> Result<Webvie
     Ok(win)
 }
 
-fn persist_window_bounds(app: &AppHandle, win: &WebviewWindow, sticky_id: &str) {
-    let scale = win.scale_factor().unwrap_or(1.0).max(0.5);
-    let Ok(pos) = win.outer_position() else {
-        return;
-    };
-    let Ok(size) = win.inner_size() else {
-        return;
-    };
-
-    let logical_x = pos.x as f64 / scale;
-    let logical_y = pos.y as f64 / scale;
-    let logical_w = (size.width as f64 / scale).max(220.0);
-    let logical_h = (size.height as f64 / scale).max(200.0);
+fn persist_window_bounds(
+    app: &AppHandle,
+    win: &WebviewWindow,
+    sticky_id: &str,
+    min_w: f64,
+    min_h: f64,
+) {
+    let (logical_x, logical_y, logical_w, logical_h) =
+        if let Some((x, y, w, h)) = platform::read_window_frame_logical(win) {
+            (x, y, w.max(min_w), h.max(min_h))
+        } else {
+            let scale = win.scale_factor().unwrap_or(1.0).max(0.5);
+            let Ok(pos) = win.outer_position() else {
+                return;
+            };
+            let Ok(size) = win.inner_size() else {
+                return;
+            };
+            (
+                pos.x as f64 / scale,
+                pos.y as f64 / scale,
+                (size.width as f64 / scale).max(min_w),
+                (size.height as f64 / scale).max(min_h),
+            )
+        };
 
     if let Some(state) = app.try_state::<AppState>() {
         let _ = state
