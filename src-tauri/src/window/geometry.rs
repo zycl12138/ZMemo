@@ -1136,4 +1136,92 @@ mod tests {
         assert_eq!(cw, 300.0);
         assert_eq!(ch, 380.0);
     }
+
+    #[test]
+    fn external_monitor_drop_collapse_peek_expand_round_trip_never_returns_to_primary() {
+        // Exact user dual-monitor topology: primary Retina on right, taller 2K external on left
+        let right_retina = MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1710.0,
+            height: 1107.0,
+            work_x: 0.0,
+            work_y: 34.0,
+            work_width: 1710.0,
+            work_height: 1073.0,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let left_external = MonitorRect::simple(-2560.0, -333.0, 2560.0, 1440.0, false);
+        let dual = vec![right_retina, left_external];
+
+        // User drags drawer from right_retina across seam onto left_external near top-left
+        let dropped = WindowRect {
+            x: -2420.0,
+            y: -120.0,
+            width: DRAWER_EXPANDED_WIDTH,
+            height: DRAWER_EXPANDED_HEIGHT,
+        };
+        let (mon_idx, side) =
+            resolve_drag_drop_dock(&dual, dropped, DockSide::Right).expect("resolved drop");
+        assert_eq!(mon_idx, 1);
+        assert_eq!(side, DockSide::Left);
+
+        let snapped = compute_drawer_rect_on_monitor(
+            &dual,
+            mon_idx,
+            side,
+            DrawerSizeMode::Expanded,
+            Some(dropped),
+        )
+        .expect("snapped expanded");
+        assert_eq!(snapped.monitor_index, 1);
+        assert_eq!(snapped.physical_x, -2560);
+        assert!(snapped.physical_y >= -333 && snapped.physical_y <= 1107 - 580);
+
+        let snapped_rect = WindowRect {
+            x: snapped.physical_x as f64,
+            y: snapped.physical_y as f64,
+            width: snapped.logical_width,
+            height: snapped.logical_height,
+        };
+
+        // Collapsing, peeking, and expanding again must all stay flush on left_external (-2560)
+        let collapsed = compute_drawer_rect_for_mode(
+            &dual,
+            side,
+            DrawerSizeMode::Collapsed,
+            Some(snapped_rect),
+        )
+        .expect("collapsed");
+        assert_eq!(collapsed.monitor_index, 1);
+        assert_eq!(collapsed.physical_x, -2560);
+        assert_eq!(collapsed.logical_width, DRAWER_COLLAPSED_WIDTH);
+
+        let collapsed_rect = WindowRect {
+            x: collapsed.physical_x as f64,
+            y: collapsed.physical_y as f64,
+            width: collapsed.logical_width,
+            height: collapsed.logical_height,
+        };
+        let peek = compute_drawer_rect_for_mode(
+            &dual,
+            side,
+            DrawerSizeMode::Peek,
+            Some(collapsed_rect),
+        )
+        .expect("peek");
+        assert_eq!(peek.monitor_index, 1);
+        assert_eq!(peek.physical_x, -2560);
+
+        let re_expanded = compute_drawer_rect_for_mode(
+            &dual,
+            side,
+            DrawerSizeMode::Expanded,
+            Some(collapsed_rect),
+        )
+        .expect("re-expanded");
+        assert_eq!(re_expanded.monitor_index, 1);
+        assert_eq!(re_expanded.physical_x, -2560);
+    }
 }

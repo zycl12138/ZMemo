@@ -11,7 +11,8 @@ use crate::state::AppState;
 use crate::window::geometry::{
     compute_dock_proximity, compute_drawer_rect_for_mode, compute_drawer_rect_on_monitor,
     resolve_cursor_expand_dock, resolve_drag_drop_dock, DockSide, DrawerSizeMode, MonitorRect,
-    ResolvedDrawerPlacement, WindowRect, DOCK_PROXIMITY_THRESHOLD,
+    ResolvedDrawerPlacement, WindowRect, DOCK_PROXIMITY_THRESHOLD, DRAWER_EXPANDED_HEIGHT,
+    DRAWER_EXPANDED_WIDTH,
 };
 
 pub const DRAWER_LABEL: &str = "drawer";
@@ -28,6 +29,11 @@ static DRAWER_PEEKING: AtomicBool = AtomicBool::new(false);
 static DRAWER_DRAGGING: AtomicBool = AtomicBool::new(false);
 static LAST_HAPTIC_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LAST_PROXIMITY_STATE: Mutex<Option<(DockSide, i32, Instant)>> = Mutex::new(None);
+static DRAG_ANCHOR: Mutex<(f64, f64)> = Mutex::new((DRAWER_EXPANDED_WIDTH * 0.5, 24.0));
+
+pub fn is_drawer_dragging() -> bool {
+    DRAWER_DRAGGING.load(Ordering::Relaxed)
+}
 
 pub fn collect_monitors(window: &WebviewWindow) -> Vec<MonitorRect> {
     let primary_pos = window
@@ -339,6 +345,9 @@ pub fn drawer_expand_at_cursor(app: &AppHandle) -> Result<DrawerStateDto, String
 
 /// Called when the webview starts its collapse animation, before `drawer_collapse` resizes the window.
 pub fn drawer_prepare_collapse(app: &AppHandle) {
+    if DRAWER_DRAGGING.load(Ordering::Relaxed) {
+        return;
+    }
     #[cfg(target_os = "macos")]
     if let Some(window) = app.get_webview_window(DRAWER_LABEL) {
         platform::macos::fade_out_vibrancy(&window);
@@ -348,6 +357,10 @@ pub fn drawer_prepare_collapse(app: &AppHandle) {
 }
 
 pub fn drawer_collapse(app: &AppHandle) -> Result<DrawerStateDto, String> {
+    // Hard guard: never allow auto-collapse to fire while the user is actively dragging the drawer.
+    if DRAWER_DRAGGING.load(Ordering::Relaxed) {
+        return get_drawer_state(app);
+    }
     DRAWER_PEEKING.store(false, Ordering::SeqCst);
     let state = app.state::<AppState>();
     let snapshot = {
@@ -451,15 +464,120 @@ pub fn drawer_set_dock_side(app: &AppHandle, side_str: &str) -> Result<DrawerSta
     Ok(snapshot)
 }
 
-pub fn drawer_drag_start(app: &AppHandle) -> Result<(), String> {
+pub fn clamp_drag_anchor(anchor_x: f64, anchor_y: f64) -> (f64, f64) {
+    (
+        if anchor_x.is_finite() {
+            anchor_x.clamp(0.0, DRAWER_EXPANDED_WIDTH)
+        } else {
+            DRAWER_EXPANDED_WIDTH * 0.5
+        },
+        if anchor_y.is_finite() {
+            anchor_y.clamp(0.0, DRAWER_EXPANDED_HEIGHT)
+        } else {
+            24.0
+        },
+    )
+}
+
+pub fn drawer_drag_start(
+    app: &AppHandle,
+    anchor_x: Option<f64>,
+    anchor_y: Option<f64>,
+) -> Result<(), String> {
     DRAWER_DRAGGING.store(true, Ordering::SeqCst);
     LAST_HAPTIC_ACTIVE.store(false, Ordering::SeqCst);
     if let Ok(mut guard) = LAST_PROXIMITY_STATE.lock() {
         *guard = None;
     }
+
+    let resolved_anchor = match (anchor_x, anchor_y) {
+        (Some(ax), Some(ay)) => clamp_drag_anchor(ax, ay),
+        _ => {
+            if let (Some(window), Some((cx, cy))) = (
+                app.get_webview_window(DRAWER_LABEL),
+                platform::get_cursor_logical_position(),
+            ) {
+                if let Some(rect) = read_current_window_rect(&window) {
+                    #[cfg(target_os = "macos")]
+                    let scale = 1.0;
+                    #[cfg(not(target_os = "macos"))]
+                    let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+                    clamp_drag_anchor((cx - rect.x) / scale, (cy - rect.y) / scale)
+                } else {
+                    (DRAWER_EXPANDED_WIDTH * 0.5, 24.0)
+                }
+            } else {
+                (DRAWER_EXPANDED_WIDTH * 0.5, 24.0)
+            }
+        }
+    };
+    if let Ok(mut guard) = DRAG_ANCHOR.lock() {
+        *guard = resolved_anchor;
+    }
+
     if let Some(window) = app.get_webview_window(DRAWER_LABEL) {
         platform::on_drawer_drag_start(&window);
     }
+    Ok(())
+}
+
+/// Move the drawer 1:1 with the OS cursor across monitors and mixed DPIs while pointer-captured.
+/// Replaces macOS's non-blocking `performWindowDragWithEvent:` which broke cross-screen drag and
+/// raced with `drawer_drag_end`.
+pub fn drawer_drag_move(app: &AppHandle) -> Result<(), String> {
+    if !DRAWER_DRAGGING.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let Some((cursor_x, cursor_y)) = platform::get_cursor_logical_position() else {
+        return Ok(());
+    };
+    let Some(window) = app.get_webview_window(DRAWER_LABEL) else {
+        return Ok(());
+    };
+
+    let (anchor_x, anchor_y) = DRAG_ANCHOR
+        .lock()
+        .map(|g| *g)
+        .unwrap_or((DRAWER_EXPANDED_WIDTH * 0.5, 24.0));
+
+    #[cfg(target_os = "macos")]
+    let rect = {
+        let new_x = cursor_x - anchor_x;
+        let new_y = cursor_y - anchor_y;
+        let _ = platform::set_window_frame_logical(
+            &window,
+            new_x,
+            new_y,
+            DRAWER_EXPANDED_WIDTH,
+            DRAWER_EXPANDED_HEIGHT,
+            None,
+        );
+        WindowRect {
+            x: new_x,
+            y: new_y,
+            width: DRAWER_EXPANDED_WIDTH,
+            height: DRAWER_EXPANDED_HEIGHT,
+        }
+    };
+
+    #[cfg(not(target_os = "macos"))]
+    let rect = {
+        let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+        let phys_w = DRAWER_EXPANDED_WIDTH * scale;
+        let phys_h = DRAWER_EXPANDED_HEIGHT * scale;
+        let new_x = cursor_x - anchor_x * scale;
+        let new_y = cursor_y - anchor_y * scale;
+        let _ = platform::set_window_frame_desktop(&window, new_x, new_y, phys_w, phys_h, None);
+        WindowRect {
+            x: new_x,
+            y: new_y,
+            width: phys_w,
+            height: phys_h,
+        }
+    };
+
+    let monitors = collect_monitors(&window);
+    emit_dock_proximity_for_rect(app, &monitors, rect);
     Ok(())
 }
 
@@ -475,7 +593,11 @@ pub fn on_drawer_moved(app: &AppHandle) {
         return;
     };
     let monitors = collect_monitors(&window);
-    let Some(prox) = compute_dock_proximity(&monitors, rect, DOCK_PROXIMITY_THRESHOLD) else {
+    emit_dock_proximity_for_rect(app, &monitors, rect);
+}
+
+fn emit_dock_proximity_for_rect(app: &AppHandle, monitors: &[MonitorRect], rect: WindowRect) {
+    let Some(prox) = compute_dock_proximity(monitors, rect, DOCK_PROXIMITY_THRESHOLD) else {
         return;
     };
 
@@ -527,7 +649,9 @@ pub fn on_drawer_moved(app: &AppHandle) {
 /// teleporting back to a previous monitor), persist `dock_side`, animate atomic snap, and
 /// broadcast proximity, settings, and drawer state events.
 pub fn drawer_drag_end(app: &AppHandle) -> Result<DrawerStateDto, String> {
-    DRAWER_DRAGGING.store(false, Ordering::SeqCst);
+    if !DRAWER_DRAGGING.swap(false, Ordering::SeqCst) {
+        return get_drawer_state(app);
+    }
     LAST_HAPTIC_ACTIVE.store(false, Ordering::SeqCst);
     if let Ok(mut guard) = LAST_PROXIMITY_STATE.lock() {
         *guard = None;
@@ -653,4 +777,19 @@ pub fn apply_global_shortcut(app: &AppHandle, shortcut_str: &str) -> Result<(), 
         .map_err(|e| format!("failed to register global shortcut '{trimmed}': {e}"))?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drag_anchor_clamps_invalid_and_out_of_bounds_values() {
+        assert_eq!(clamp_drag_anchor(-20.0, 999.0), (0.0, DRAWER_EXPANDED_HEIGHT));
+        assert_eq!(
+            clamp_drag_anchor(f64::NAN, f64::INFINITY),
+            (DRAWER_EXPANDED_WIDTH * 0.5, 24.0)
+        );
+        assert_eq!(clamp_drag_anchor(120.0, 28.0), (120.0, 28.0));
+    }
 }

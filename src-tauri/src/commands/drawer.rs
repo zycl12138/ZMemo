@@ -39,8 +39,17 @@ pub fn drawer_set_dock_side(app: AppHandle, side: String) -> Result<DrawerStateD
 }
 
 #[tauri::command]
-pub fn drawer_drag_start(app: AppHandle) -> Result<(), String> {
-    drawer::drawer_drag_start(&app)
+pub fn drawer_drag_start(
+    app: AppHandle,
+    anchor_x: Option<f64>,
+    anchor_y: Option<f64>,
+) -> Result<(), String> {
+    drawer::drawer_drag_start(&app, anchor_x, anchor_y)
+}
+
+#[tauri::command]
+pub fn drawer_drag_move(app: AppHandle) -> Result<(), String> {
+    drawer::drawer_drag_move(&app)
 }
 
 #[tauri::command]

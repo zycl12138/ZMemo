@@ -11,6 +11,9 @@
     deleteGroup,
     deleteNote,
     drawerCollapse,
+    drawerDragEnd,
+    drawerDragMove,
+    drawerDragStart,
     drawerExpand,
     drawerPrepareCollapse,
     drawerSetDockSide,
@@ -33,7 +36,6 @@
     restoreNote,
     runAutoArchive,
     setNoteArchived,
-    startWindowDrag,
     toggleNoteDone,
     updateNote,
     updateSettings
@@ -236,8 +238,10 @@
   let dockProxSide = $state<DockSide | null>(null);
   let dockProxStrength = $state(0);
   let dockSnapped = $state(false);
+  let isDraggingDrawer = $state(false);
 
   let shellEl = $state<HTMLDivElement | null>(null);
+  let headerEl = $state<HTMLElement | null>(null);
   let quickComposeEl = $state<HTMLDivElement | null>(null);
   let quickInputEl = $state<HTMLInputElement | null>(null);
   let peekZoneEl = $state<HTMLButtonElement | null>(null);
@@ -257,6 +261,12 @@
   let dockSnapTimer: ReturnType<typeof setTimeout> | null = null;
   let spotlightRaf: number | null = null;
   let dropletRaf: number | null = null;
+  let dragRaf: number | null = null;
+  let dragPointerDown = false;
+  let activeDragPointerId = -1;
+  let dragDownClientX = 0;
+  let dragDownClientY = 0;
+  let dragGraceUntil = 0;
   let pendingDropletY = PEEK_CENTER_Y;
   let toastSeq = 0;
   let wasCollapsed = false;
@@ -276,7 +286,11 @@
   const isSleeping = $derived(
     (drawerState.sleeping && !stripPopping && !isPeeking) ||
       docHidden ||
-      (!drawerState.collapsed && winBlurred && !dockSnapped && dockProxStrength <= 0)
+      (!drawerState.collapsed &&
+        winBlurred &&
+        !dockSnapped &&
+        dockProxStrength <= 0 &&
+        !isDraggingDrawer)
   );
   const groupMap = $derived(new Map(groups.map((g) => [g.id, g])));
   const dropletPath = $derived(buildDropletPath(drawerState.dockSide, dropletY));
@@ -514,6 +528,9 @@
     };
     const handleWindowBlur = (): void => {
       winBlurred = true;
+      if (isDraggingDrawer) {
+        void finishHeaderDrag();
+      }
       if (isPeeking && !nativeHoverInside) {
         leaveStripPeek();
       }
@@ -605,6 +622,7 @@
     if (dockSnapTimer) clearTimeout(dockSnapTimer);
     if (spotlightRaf !== null) cancelAnimationFrame(spotlightRaf);
     if (dropletRaf !== null) cancelAnimationFrame(dropletRaf);
+    if (dragRaf !== null) cancelAnimationFrame(dragRaf);
     hoverTimer = null;
     leaveTimer = null;
     toastTimer = null;
@@ -618,6 +636,7 @@
     dockSnapTimer = null;
     spotlightRaf = null;
     dropletRaf = null;
+    dragRaf = null;
   }
 
   function showToast(
@@ -762,6 +781,9 @@
 
   function handleNativeHover(evt: NativeHoverEvent): void {
     nativeHoverInside = evt.inside;
+    if (isDraggingDrawer) {
+      return;
+    }
     if (drawerState.collapsed) {
       if (evt.inside) {
         const mappedY = mapNativeYToDropletY(evt.localY, evt.windowHeight);
@@ -849,6 +871,8 @@
 
   function handleDrawerLeave(): void {
     if (
+      isDraggingDrawer ||
+      Date.now() < dragGraceUntil ||
       onboardingActive ||
       drawerState.pinned ||
       activePopover !== 'none' ||
@@ -882,27 +906,101 @@
     });
   }
 
-  // Window header drag (ignore interactive button clicks)
-  function handleHeaderMouseDown(event: MouseEvent): void {
+  // Pointer-captured cross-screen window drag (works smoothly across mixed-DPI monitors without
+  // fighting macOS non-blocking `performWindowDragWithEvent:` or triggering premature collapse)
+  function handleHeaderPointerDown(event: PointerEvent): void {
     if (event.button !== 0) return;
     const target = event.target as HTMLElement | null;
     if (target?.closest('button, input, select, textarea')) return;
-    void startWindowDrag()
-      .then((nextState) => {
-        if (nextState) {
-          drawerState = nextState;
-        }
-        if (!dockSnapped) {
-          dockProxStrength = 0;
-          dockProxSide = null;
-        }
-      })
-      .catch(() => {
-        if (!dockSnapped) {
-          dockProxStrength = 0;
-          dockProxSide = null;
-        }
+
+    dragPointerDown = true;
+    activeDragPointerId = event.pointerId;
+    dragDownClientX = event.clientX;
+    dragDownClientY = event.clientY;
+    if (leaveTimer) {
+      clearTimeout(leaveTimer);
+      leaveTimer = null;
+    }
+
+    try {
+      headerEl?.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore synthetic pointer capture failures
+    }
+  }
+
+  function handleHeaderPointerMove(event: PointerEvent): void {
+    if (!dragPointerDown || event.pointerId !== activeDragPointerId) return;
+
+    if (!isDraggingDrawer) {
+      const dist = Math.hypot(event.clientX - dragDownClientX, event.clientY - dragDownClientY);
+      if (dist < 4) return;
+      isDraggingDrawer = true;
+      if (leaveTimer) {
+        clearTimeout(leaveTimer);
+        leaveTimer = null;
+      }
+      const ax = Math.round(dragDownClientX);
+      const ay = Math.round(dragDownClientY);
+      void drawerDragStart(ax, ay)
+        .then(() => {
+          if (isDraggingDrawer) {
+            void drawerDragMove().catch(() => {});
+          }
+        })
+        .catch(() => {});
+      return;
+    }
+
+    if (dragRaf === null) {
+      dragRaf = requestAnimationFrame(() => {
+        dragRaf = null;
+        if (!isDraggingDrawer) return;
+        void drawerDragMove().catch(() => {});
       });
+    }
+  }
+
+  async function finishHeaderDrag(event?: PointerEvent): Promise<void> {
+    if (event && event.pointerId !== activeDragPointerId) return;
+    const pointerId = activeDragPointerId;
+    dragPointerDown = false;
+    activeDragPointerId = -1;
+
+    if (pointerId >= 0) {
+      try {
+        headerEl?.releasePointerCapture(pointerId);
+      } catch {
+        // Ignore release failures
+      }
+    }
+
+    if (dragRaf !== null) {
+      cancelAnimationFrame(dragRaf);
+      dragRaf = null;
+    }
+
+    if (!isDraggingDrawer) return;
+    isDraggingDrawer = false;
+    dragGraceUntil = Date.now() + 900;
+    if (leaveTimer) {
+      clearTimeout(leaveTimer);
+      leaveTimer = null;
+    }
+
+    try {
+      const nextState = await drawerDragEnd();
+      if (nextState) {
+        drawerState = nextState;
+      }
+    } catch {
+      // Ignore transient drag-end errors
+    } finally {
+      if (!dockSnapped) {
+        dockProxStrength = 0;
+        dockProxSide = null;
+      }
+    }
   }
 
   async function toggleDockSide(): Promise<void> {
@@ -915,7 +1013,7 @@
   }
 
   async function collapseWithAnimation(): Promise<void> {
-    if (drawerState.collapsed || expandPhase === 'collapsing') return;
+    if (drawerState.collapsed || expandPhase === 'collapsing' || isDraggingDrawer) return;
     if (leaveTimer) {
       clearTimeout(leaveTimer);
       leaveTimer = null;
@@ -1327,7 +1425,15 @@
 
       <!-- Hero Header & Collapsed 3-Button Toolbar -->
       <!-- svelte-ignore a11y_no_static_element_interactions -->
-      <header class="drawer-header" onmousedown={handleHeaderMouseDown}>
+      <header
+        bind:this={headerEl}
+        class="drawer-header"
+        class:is-dragging={isDraggingDrawer}
+        onpointerdown={handleHeaderPointerDown}
+        onpointermove={handleHeaderPointerMove}
+        onpointerup={(e) => void finishHeaderDrag(e)}
+        onpointercancel={(e) => void finishHeaderDrag(e)}
+      >
         <div class="drawer-hero" title="拖动调整位置">
           <div class="hero-main">
             {#if heroActiveCount > 0}
@@ -2230,9 +2336,11 @@
     gap: 8px;
     padding: 12px 10px 6px 14px;
     cursor: grab;
+    touch-action: none;
     flex-shrink: 0;
   }
 
+  .drawer-header.is-dragging,
   .drawer-header:active {
     cursor: grabbing;
   }

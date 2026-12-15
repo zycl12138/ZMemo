@@ -207,9 +207,17 @@ export async function drawerSetDockSide(side: DockSide): Promise<DrawerStateDto>
   return invoke<DrawerStateDto>('drawer_set_dock_side', { side });
 }
 
-export async function drawerDragStart(): Promise<void> {
+export async function drawerDragStart(anchorX?: number, anchorY?: number): Promise<void> {
   if (!isTauriRuntime()) return;
-  return invoke<void>('drawer_drag_start');
+  const args: Record<string, number> = {};
+  if (typeof anchorX === 'number' && Number.isFinite(anchorX)) args.anchorX = anchorX;
+  if (typeof anchorY === 'number' && Number.isFinite(anchorY)) args.anchorY = anchorY;
+  return invoke<void>('drawer_drag_start', args);
+}
+
+export async function drawerDragMove(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>('drawer_drag_move');
 }
 
 export async function drawerDragEnd(): Promise<DrawerStateDto> {
@@ -218,22 +226,13 @@ export async function drawerDragEnd(): Promise<DrawerStateDto> {
 }
 
 /**
- * Initiates native OS window drag with Win10 Acrylic stutter prevention & magnetic cross-screen snap.
+ * Legacy helper retained for API compatibility; DrawerApp now drives pointer-captured cross-screen
+ * dragging via `drawerDragStart` -> `drawerDragMove` -> `drawerDragEnd`.
  */
 export async function startWindowDrag(): Promise<DrawerStateDto | null> {
   if (!isTauriRuntime()) return mockDrawerDragEnd();
-  let dragError: unknown = null;
-  try {
-    await drawerDragStart();
-    await getCurrentWindow().startDragging();
-  } catch (err) {
-    dragError = err;
-  }
-  const nextState = await drawerDragEnd().catch(() => null);
-  if (dragError && !nextState) {
-    throw dragError;
-  }
-  return nextState;
+  await drawerDragStart();
+  return drawerDragEnd().catch(() => null);
 }
 
 /**

@@ -291,17 +291,6 @@ html[data-skin="macos-native"] .todo-card + .todo-card::after,
   }
 }
 
-/* Docked-edge flat 0px corners on macOS Native drawer (html only) */
-html[data-skin="macos-native"][data-dock-side="right"] .drawer-shell {
-  border-radius: 14px 0 0 14px;
-  border-right-width: 0;
-}
-
-html[data-skin="macos-native"][data-dock-side="left"] .drawer-shell {
-  border-radius: 0 14px 14px 0;
-  border-left-width: 0;
-}
-
 /* ==========================================================================
    2. Windows Native (微软原生流光 Fluent 2 Mica / Acrylic)
    ========================================================================== */
@@ -1982,22 +1971,19 @@ html[data-skin] [data-skin-preview="cyber-neon"] .todo-title-text.is-done {
 
 /* ==========================================================================
    Magnetic Edge-Snap Proximity & Fusion Settle Pulse (Safari 15 Safe)
+   Keep all 4 drawer corners symmetrically rounded at all times.
    ========================================================================== */
 
 .drawer-shell.is-dock-prox-left,
 html[data-skin][data-dock-side] .drawer-shell.is-dock-prox-left {
-  border-top-left-radius: calc(var(--radius-shell, 14px) * (1 - var(--dock-prox-strength, 0)));
-  border-bottom-left-radius: calc(var(--radius-shell, 14px) * (1 - var(--dock-prox-strength, 0)));
-  transform: translate3d(calc(var(--dock-prox-strength, 0) * -2.5px), 0, 0);
-  transition: border-radius 90ms ease-out, transform 90ms ease-out;
+  transform: translate3d(calc(var(--dock-prox-strength, 0) * -3px), 0, 0);
+  transition: transform 90ms ease-out;
 }
 
 .drawer-shell.is-dock-prox-right,
 html[data-skin][data-dock-side] .drawer-shell.is-dock-prox-right {
-  border-top-right-radius: calc(var(--radius-shell, 14px) * (1 - var(--dock-prox-strength, 0)));
-  border-bottom-right-radius: calc(var(--radius-shell, 14px) * (1 - var(--dock-prox-strength, 0)));
-  transform: translate3d(calc(var(--dock-prox-strength, 0) * 2.5px), 0, 0);
-  transition: border-radius 90ms ease-out, transform 90ms ease-out;
+  transform: translate3d(calc(var(--dock-prox-strength, 0) * 3px), 0, 0);
+  transition: transform 90ms ease-out;
 }
 
 .drawer-shell.is-dock-snapped.is-dock-prox-left {

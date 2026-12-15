@@ -375,6 +375,9 @@ impl ZMemoDrawerHoverTracker {
     }
 
     fn handle_pointer_inside(&self, event: Option<&NSEvent>, force_enter: bool) {
+        if crate::window::drawer::is_drawer_dragging() {
+            return;
+        }
         let Some(event) = event else {
             return;
         };
@@ -427,6 +430,9 @@ impl ZMemoDrawerHoverTracker {
     }
 
     fn handle_pointer_exited(&self) {
+        if crate::window::drawer::is_drawer_dragging() {
+            return;
+        }
         let ivars = self.ivars();
         {
             let mut st = ivars.state.borrow_mut();

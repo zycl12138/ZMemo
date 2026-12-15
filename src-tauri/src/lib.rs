@@ -94,6 +94,7 @@ pub fn run() {
             commands::drawer::drawer_set_pinned,
             commands::drawer::drawer_set_dock_side,
             commands::drawer::drawer_drag_start,
+            commands::drawer::drawer_drag_move,
             commands::drawer::drawer_drag_end,
             // Torn-off sticky windows
             commands::sticky::list_sticky_windows,
