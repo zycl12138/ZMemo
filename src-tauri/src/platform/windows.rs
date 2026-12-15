@@ -1,12 +1,20 @@
+use std::ffi::c_void;
+use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tauri::WebviewWindow;
 use window_vibrancy::{apply_acrylic, apply_mica, clear_acrylic};
-use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
+use windows_sys::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, SWP_FRAMECHANGED,
+    EnumWindows, GetCursorPos, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_TOOLWINDOW,
 };
+
+use crate::platform::ExternalWindowRect;
 
 const WIN10_ACRYLIC_TINT: (u8, u8, u8, u8) = (24, 24, 28, 180);
 
@@ -25,6 +33,143 @@ pub fn apply_window_effects(window: &WebviewWindow, is_sticky: bool) {
     }
 }
 
+pub fn configure_desktop_pet_window(window: &WebviewWindow) {
+    configure_anti_win_d(window);
+}
+
+/// Atomically move and resize a window in logical coordinates by scaling to physical pixels.
+pub fn set_window_frame_logical(
+    window: &WebviewWindow,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    _animate_secs: Option<f64>,
+) -> Result<(), String> {
+    let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+    set_window_frame_physical(window, x * scale, y * scale, width * scale, height * scale)
+}
+
+/// Atomically move and resize a window in virtual desktop physical coordinates via `SetWindowPos`.
+pub fn set_window_frame_physical(
+    window: &WebviewWindow,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    let raw_hwnd = window
+        .hwnd()
+        .map_err(|e| format!("failed to read window HWND: {e}"))?;
+    let hwnd = raw_hwnd.0 as HWND;
+    if hwnd.is_null() {
+        return Err("window HWND is null".to_string());
+    }
+
+    let ok = unsafe {
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            x.round() as i32,
+            y.round() as i32,
+            width.round().max(1.0) as i32,
+            height.round().max(1.0) as i32,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
+    if ok == 0 {
+        Err("SetWindowPos failed".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+/// Read global OS cursor position in virtual desktop coordinates via `GetCursorPos`.
+pub fn get_cursor_logical_position() -> Option<(f64, f64)> {
+    let mut pt = POINT { x: 0, y: 0 };
+    let ok = unsafe { GetCursorPos(&mut pt) };
+    if ok != 0 {
+        Some((pt.x as f64, pt.y as f64))
+    } else {
+        None
+    }
+}
+
+struct EnumWindowsContext {
+    self_pid: u32,
+    windows: Vec<ExternalWindowRect>,
+}
+
+unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &mut *(lparam as *mut EnumWindowsContext);
+
+    if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+        return 1;
+    }
+
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    if pid == 0 || pid == ctx.self_pid {
+        return 1;
+    }
+
+    // Skip cloaked UWP / virtual-desktop background windows
+    let mut cloaked: u32 = 0;
+    let hr_cloak = DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED as u32,
+        (&mut cloaked as *mut u32).cast::<c_void>(),
+        size_of::<u32>() as u32,
+    );
+    if hr_cloak == 0 && cloaked != 0 {
+        return 1;
+    }
+
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let hr_bounds = DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+        (&mut rect as *mut RECT).cast::<c_void>(),
+        size_of::<RECT>() as u32,
+    );
+    if hr_bounds != 0 && GetWindowRect(hwnd, &mut rect) == 0 {
+        return 1;
+    }
+
+    let width = (rect.right - rect.left) as f64;
+    let height = (rect.bottom - rect.top) as f64;
+    if width >= 180.0 && height >= 100.0 {
+        ctx.windows.push(ExternalWindowRect {
+            x: rect.left as f64,
+            y: rect.top as f64,
+            width,
+            height,
+        });
+    }
+
+    1
+}
+
+/// Enumerate visible, non-minimized, non-cloaked third-party windows in Z-order.
+pub fn list_visible_external_windows() -> Vec<ExternalWindowRect> {
+    let mut ctx = EnumWindowsContext {
+        self_pid: std::process::id(),
+        windows: Vec::new(),
+    };
+    unsafe {
+        EnumWindows(
+            Some(enum_windows_proc),
+            (&mut ctx as *mut EnumWindowsContext) as LPARAM,
+        );
+    }
+    ctx.windows
+}
+
 /// Temporarily clear Acrylic on Win10 during window drag to prevent DWM stutter.
 pub fn on_drawer_drag_start(window: &WebviewWindow) {
     if USING_WIN10_ACRYLIC.load(Ordering::Relaxed) {
@@ -39,7 +184,7 @@ pub fn on_drawer_drag_end(window: &WebviewWindow) {
     }
 }
 
-/// Mark torn-off desktop sticky as a Win32 tool window so `Win+D` / Show Desktop
+/// Mark torn-off desktop sticky / pet as a Win32 tool window so `Win+D` / Show Desktop
 /// does not aggressively minimize it alongside standard top-level app windows.
 fn configure_anti_win_d(window: &WebviewWindow) {
     let Ok(raw_hwnd) = window.hwnd() else {

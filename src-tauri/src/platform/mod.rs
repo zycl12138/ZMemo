@@ -8,6 +8,26 @@ use tauri::{AppHandle, Manager, WebviewWindow};
 
 use crate::state::AppState;
 
+/// Visible third-party application window rectangle in unified virtual desktop coordinates
+/// (top-left logical points on macOS; virtual desktop coordinates on Windows).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExternalWindowRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl ExternalWindowRect {
+    pub fn right(&self) -> f64 {
+        self.x + self.width
+    }
+
+    pub fn bottom(&self) -> f64 {
+        self.y + self.height
+    }
+}
+
 pub fn apply_window_effects(
     window: &WebviewWindow,
     always_on_top: bool,
@@ -28,6 +48,23 @@ pub fn apply_window_effects(
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = (window, always_on_top, is_sticky, skin_id);
+    }
+}
+
+pub fn configure_desktop_pet_window(window: &WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    {
+        macos::configure_desktop_pet_window(window);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        windows::configure_desktop_pet_window(window);
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = window;
     }
 }
 
@@ -86,6 +123,162 @@ pub fn set_window_floating_level(window: &WebviewWindow, always_on_top: bool) {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (window, always_on_top);
+    }
+}
+
+/// Atomically move and resize a window in top-left logical coordinates (AppKit logical points
+/// on macOS; scaled physical SetWindowPos on Windows).
+pub fn set_window_frame_logical(
+    window: &WebviewWindow,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    animate_secs: Option<f64>,
+) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::set_window_frame_logical(window, x, y, width, height, animate_secs)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        windows::set_window_frame_logical(window, x, y, width, height, animate_secs)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = animate_secs;
+        window
+            .set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+                width.max(1.0),
+                height.max(1.0),
+            )))
+            .map_err(|e| format!("failed to set window size: {e}"))?;
+        window
+            .set_position(tauri::Position::Logical(tauri::LogicalPosition::new(x, y)))
+            .map_err(|e| format!("failed to set window position: {e}"))?;
+        Ok(())
+    }
+}
+
+/// Atomically move and resize a window in virtual desktop physical coordinates on Windows/Linux,
+/// or logical points on macOS (matching `MonitorRect` coordinate space on every OS).
+pub fn set_window_frame_desktop(
+    window: &WebviewWindow,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    animate_secs: Option<f64>,
+) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::set_window_frame_logical(window, x, y, width, height, animate_secs)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = animate_secs;
+        windows::set_window_frame_physical(window, x, y, width, height)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = animate_secs;
+        window
+            .set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
+                width.round().max(1.0) as u32,
+                height.round().max(1.0) as u32,
+            )))
+            .map_err(|e| format!("failed to set window size: {e}"))?;
+        window
+            .set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+                x.round() as i32,
+                y.round() as i32,
+            )))
+            .map_err(|e| format!("failed to set window position: {e}"))?;
+        Ok(())
+    }
+}
+
+/// Read exact window frame `(x, y, width, height)` in top-left logical coordinates without
+/// stale mixed-DPI scale division.
+pub fn read_window_frame_logical(window: &WebviewWindow) -> Option<(f64, f64, f64, f64)> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::read_window_frame_logical(window)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+        let pos = window.outer_position().ok()?;
+        let size = window.outer_size().ok()?;
+        Some((
+            pos.x as f64 / scale,
+            pos.y as f64 / scale,
+            size.width as f64 / scale,
+            size.height as f64 / scale,
+        ))
+    }
+}
+
+/// Read global OS cursor position in unified virtual desktop coordinates (zero privacy permissions).
+pub fn get_cursor_logical_position() -> Option<(f64, f64)> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::get_cursor_logical_position()
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        windows::get_cursor_logical_position()
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+/// Install background-capable native hover tracking on the drawer window (`NSTrackingArea` on macOS).
+pub fn install_drawer_hover_tracking(app: &AppHandle, window: &WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    {
+        macos::install_drawer_hover_tracking(app, window);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, window);
+    }
+}
+
+/// Trigger native alignment haptic pulse when entering the magnetic dock snap zone.
+pub fn trigger_alignment_haptic() {
+    #[cfg(target_os = "macos")]
+    {
+        macos::trigger_alignment_haptic();
+    }
+}
+
+/// Discover visible third-party application windows (zero privacy permissions) for Shimeji pet
+/// window-top landing and side-edge climbing.
+pub fn list_visible_external_windows() -> Vec<ExternalWindowRect> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::list_visible_external_windows()
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        windows::list_visible_external_windows()
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Vec::new()
     }
 }
 

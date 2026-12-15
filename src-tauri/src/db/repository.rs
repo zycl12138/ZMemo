@@ -8,9 +8,9 @@ use serde_json::json;
 use ulid::Ulid;
 
 use crate::db::models::{
-    current_platform, is_valid_pet_id, is_valid_skin_id, now_ms, AppSettingsDto, CreateGroupInput,
-    CreateNoteInput, GroupDto, ListNotesQuery, NoteDto, StickyWindowDto, TrayBadgeInfo,
-    UpdateNoteInput, UpdateSettingsInput,
+    current_platform, is_valid_pet_id, is_valid_pet_mode, is_valid_skin_id, now_ms, AppSettingsDto,
+    CreateGroupInput, CreateNoteInput, GroupDto, ListNotesQuery, NoteDto, StickyWindowDto,
+    TrayBadgeInfo, UpdateNoteInput, UpdateSettingsInput,
 };
 use crate::db::schema::{
     init_schema, META_APP_SETTINGS_JSON, META_DEVICE_ID, META_LAST_SYNC_CURSOR,
@@ -865,6 +865,12 @@ impl NoteRepository {
         } else {
             settings.pet_id = "auto".to_string();
         }
+        let normalized_pet_mode = settings.pet_mode.trim().to_lowercase();
+        if is_valid_pet_mode(&normalized_pet_mode) {
+            settings.pet_mode = normalized_pet_mode;
+        } else {
+            settings.pet_mode = "in-window".to_string();
+        }
         settings.resolved_platform = current_platform().to_string();
         Ok(settings)
     }
@@ -927,6 +933,13 @@ impl NoteRepository {
         }
         if let Some(v) = input.pet_interactive {
             settings.pet_interactive = v;
+        }
+        if let Some(pet_mode) = input.pet_mode {
+            let trimmed = pet_mode.trim().to_lowercase();
+            if !is_valid_pet_mode(&trimmed) {
+                return Err(format!("invalid petMode: {pet_mode}"));
+            }
+            settings.pet_mode = trimmed;
         }
 
         settings.resolved_platform = current_platform().to_string();

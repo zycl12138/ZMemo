@@ -1,8 +1,7 @@
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
 use crate::db::DrawerStateDto;
-use crate::platform;
-use crate::window::drawer::{self, DRAWER_LABEL};
+use crate::window::drawer;
 
 #[tauri::command]
 pub fn get_drawer_state(app: AppHandle) -> Result<DrawerStateDto, String> {
@@ -41,16 +40,10 @@ pub fn drawer_set_dock_side(app: AppHandle, side: String) -> Result<DrawerStateD
 
 #[tauri::command]
 pub fn drawer_drag_start(app: AppHandle) -> Result<(), String> {
-    if let Some(window) = app.get_webview_window(DRAWER_LABEL) {
-        platform::on_drawer_drag_start(&window);
-    }
-    Ok(())
+    drawer::drawer_drag_start(&app)
 }
 
 #[tauri::command]
-pub fn drawer_drag_end(app: AppHandle) -> Result<(), String> {
-    if let Some(window) = app.get_webview_window(DRAWER_LABEL) {
-        platform::on_drawer_drag_end(&window);
-    }
-    Ok(())
+pub fn drawer_drag_end(app: AppHandle) -> Result<DrawerStateDto, String> {
+    drawer::drawer_drag_end(&app)
 }

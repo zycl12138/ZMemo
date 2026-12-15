@@ -14,6 +14,17 @@ pub enum DrawerSizeMode {
 
 pub const STICKY_DEFAULT_WIDTH: f64 = 280.0;
 pub const STICKY_DEFAULT_HEIGHT: f64 = 300.0;
+pub const DOCK_PROXIMITY_THRESHOLD: f64 = 56.0;
+
+/// Returns `(default_width, default_height, min_width, min_height)` for each sticky target type.
+pub fn sticky_size_spec(target_type: &str) -> (f64, f64, f64, f64) {
+    match target_type.trim().to_lowercase().as_str() {
+        "group" => (292.0, 348.0, 240.0, 220.0),
+        "list" => (300.0, 380.0, 250.0, 240.0),
+        "compose" => (336.0, 112.0, 260.0, 92.0),
+        _ => (280.0, 300.0, 220.0, 200.0),
+    }
+}
 
 /// Tolerance in physical pixels when checking whether another monitor lies past an edge.
 const SEAM_OVERLAP_TOLERANCE: f64 = 24.0;
@@ -39,6 +50,13 @@ impl DockSide {
         match self {
             Self::Left => "left",
             Self::Right => "right",
+        }
+    }
+
+    pub fn opposite(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
         }
     }
 }
@@ -119,6 +137,16 @@ pub struct ResolvedDrawerPlacement {
     pub logical_height: f64,
     pub physical_width: u32,
     pub physical_height: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DockProximityResult {
+    pub monitor_index: usize,
+    pub side: DockSide,
+    /// Distance in logical pixels to the nearest safe outer edge.
+    pub distance: f64,
+    /// Magnetic dock strength in `0.0..=1.0`, growing linearly within `threshold`.
+    pub strength: f64,
 }
 
 pub fn vertical_overlap(a: &MonitorRect, b: &MonitorRect) -> f64 {
@@ -251,6 +279,175 @@ pub fn compute_drawer_rect(
     compute_drawer_rect_for_mode(monitors, side, mode, current_rect)
 }
 
+/// Compute proximity to the nearest safe outer edge while dragging the drawer.
+/// Returns logical distance and linear strength (`0.0` at `>= threshold`, `0.5` at `threshold / 2`, `1.0` at `0`).
+pub fn compute_dock_proximity(
+    monitors: &[MonitorRect],
+    window_rect: WindowRect,
+    threshold: f64,
+) -> Option<DockProximityResult> {
+    let idx = find_preferred_monitor(monitors, Some(window_rect.center()))?;
+    let mon = &monitors[idx];
+    let scale = if mon.scale_factor > 0.0 {
+        mon.scale_factor
+    } else {
+        1.0
+    };
+    let eff_threshold = threshold.max(1.0);
+
+    let mut best: Option<(usize, DockSide, f64)> = None;
+
+    for side in [DockSide::Left, DockSide::Right] {
+        if !is_outer_edge(monitors, idx, side) {
+            continue;
+        }
+        let raw_dist = match side {
+            DockSide::Left => (window_rect.x - mon.work_x).max(0.0),
+            DockSide::Right => {
+                ((mon.work_x + mon.work_width) - (window_rect.x + window_rect.width)).max(0.0)
+            }
+        };
+        let logical_dist = raw_dist / scale;
+        if best.map(|(_, _, d)| logical_dist < d).unwrap_or(true) {
+            best = Some((idx, side, logical_dist));
+        }
+    }
+
+    // Middle monitor in a 3+ horizontal setup: check outer edges of monitors sharing this row.
+    if best.is_none() {
+        for (other_idx, other) in monitors.iter().enumerate() {
+            if other_idx == idx || vertical_overlap(mon, other) < MIN_VERTICAL_OVERLAP {
+                continue;
+            }
+            let other_scale = if other.scale_factor > 0.0 {
+                other.scale_factor
+            } else {
+                1.0
+            };
+            for side in [DockSide::Left, DockSide::Right] {
+                if !is_outer_edge(monitors, other_idx, side) {
+                    continue;
+                }
+                let raw_dist = match side {
+                    DockSide::Left => (window_rect.x - other.work_x).abs(),
+                    DockSide::Right => {
+                        ((other.work_x + other.work_width) - (window_rect.x + window_rect.width))
+                            .abs()
+                    }
+                };
+                let logical_dist = raw_dist / other_scale;
+                if best.map(|(_, _, d)| logical_dist < d).unwrap_or(true) {
+                    best = Some((other_idx, side, logical_dist));
+                }
+            }
+        }
+    }
+
+    let (monitor_index, side, distance) = best?;
+    let strength = if distance >= eff_threshold {
+        0.0
+    } else {
+        (1.0 - distance / eff_threshold).clamp(0.0, 1.0)
+    };
+
+    Some(DockProximityResult {
+        monitor_index,
+        side,
+        distance,
+        strength,
+    })
+}
+
+/// Resolve the final `(monitor_index, side)` when the user finishes dragging the drawer.
+/// Always keeps the drawer on the monitor where it was dropped whenever that monitor has at least
+/// one safe outer edge (e.g., dropping onto the left external monitor docks Left and NEVER
+/// teleports back to the previous monitor).
+pub fn resolve_drag_drop_dock(
+    monitors: &[MonitorRect],
+    current_rect: WindowRect,
+    previous_side: DockSide,
+) -> Option<(usize, DockSide)> {
+    let idx = find_preferred_monitor(monitors, Some(current_rect.center()))?;
+    let mon = &monitors[idx];
+    let left_outer = is_outer_edge(monitors, idx, DockSide::Left);
+    let right_outer = is_outer_edge(monitors, idx, DockSide::Right);
+
+    match (left_outer, right_outer) {
+        (true, false) => Some((idx, DockSide::Left)),
+        (false, true) => Some((idx, DockSide::Right)),
+        (true, true) => {
+            let dist_left = (current_rect.x - mon.work_x).max(0.0);
+            let dist_right =
+                ((mon.work_x + mon.work_width) - (current_rect.x + current_rect.width)).max(0.0);
+            if (dist_left - dist_right).abs() < 1.0 {
+                Some((idx, previous_side))
+            } else if dist_left < dist_right {
+                Some((idx, DockSide::Left))
+            } else {
+                Some((idx, DockSide::Right))
+            }
+        }
+        (false, false) => {
+            // Dropped on a middle monitor with seams on both sides -> snap to closest outer monitor in row.
+            let mut best: Option<(usize, DockSide, f64)> = None;
+            for (other_idx, other) in monitors.iter().enumerate() {
+                if other_idx == idx || vertical_overlap(mon, other) < MIN_VERTICAL_OVERLAP {
+                    continue;
+                }
+                for side in [DockSide::Left, DockSide::Right] {
+                    if !is_outer_edge(monitors, other_idx, side) {
+                        continue;
+                    }
+                    let dist = match side {
+                        DockSide::Left => (current_rect.x - other.work_x).abs(),
+                        DockSide::Right => ((other.work_x + other.work_width)
+                            - (current_rect.x + current_rect.width))
+                            .abs(),
+                    };
+                    let better = match best {
+                        None => true,
+                        Some((_, prev_best_side, prev_dist)) => {
+                            if (dist - prev_dist).abs() < 1.0 {
+                                side == previous_side && prev_best_side != previous_side
+                            } else {
+                                dist < prev_dist
+                            }
+                        }
+                    };
+                    if better {
+                        best = Some((other_idx, side, dist));
+                    }
+                }
+            }
+            if let Some((m, s, _)) = best {
+                Some((m, s))
+            } else {
+                select_dock_monitor(monitors, previous_side, Some(current_rect.center()))
+                    .map(|m| (m, previous_side))
+            }
+        }
+    }
+}
+
+/// Resolve `(monitor_index, side)` for Strategy A (hotkey/tray expand following cursor).
+/// Keeps `preferred_side` if it is a safe outer edge on the cursor's monitor, otherwise switches
+/// to that monitor's safe outer edge so the drawer opens right where the user is working.
+pub fn resolve_cursor_expand_dock(
+    monitors: &[MonitorRect],
+    cursor: (f64, f64),
+    preferred_side: DockSide,
+) -> Option<(usize, DockSide)> {
+    let idx = find_preferred_monitor(monitors, Some(cursor))?;
+    if is_outer_edge(monitors, idx, preferred_side) {
+        return Some((idx, preferred_side));
+    }
+    let alt = preferred_side.opposite();
+    if is_outer_edge(monitors, idx, alt) {
+        return Some((idx, alt));
+    }
+    select_dock_monitor(monitors, preferred_side, Some(cursor)).map(|m| (m, preferred_side))
+}
+
 /// Compute exact flush edge-docked placement for expanded, collapsed, or peek drawer modes.
 pub fn compute_drawer_rect_for_mode(
     monitors: &[MonitorRect],
@@ -259,9 +456,21 @@ pub fn compute_drawer_rect_for_mode(
     current_rect: Option<WindowRect>,
 ) -> Option<ResolvedDrawerPlacement> {
     let current_center = current_rect.map(|r| r.center());
-    let prev_monitor = find_preferred_monitor(monitors, current_center);
     let target_idx = select_dock_monitor(monitors, side, current_center)?;
-    let mon = &monitors[target_idx];
+    compute_drawer_rect_on_monitor(monitors, target_idx, side, mode, current_rect)
+}
+
+/// Compute exact flush edge-docked placement on a specific resolved `target_idx` and `side`.
+pub fn compute_drawer_rect_on_monitor(
+    monitors: &[MonitorRect],
+    target_idx: usize,
+    side: DockSide,
+    mode: DrawerSizeMode,
+    current_rect: Option<WindowRect>,
+) -> Option<ResolvedDrawerPlacement> {
+    let mon = monitors.get(target_idx)?;
+    let current_center = current_rect.map(|r| r.center());
+    let prev_monitor = find_preferred_monitor(monitors, current_center);
     let scale = if mon.scale_factor > 0.0 {
         mon.scale_factor
     } else {
@@ -304,9 +513,28 @@ pub fn compute_drawer_rect_for_mode(
     })
 }
 
-/// Compute cascaded logical initial position for a new torn-off sticky window.
+/// Compute cascaded logical initial position for a new torn-off sticky window (primary fallback).
 pub fn compute_sticky_initial_position(monitors: &[MonitorRect], open_count: usize) -> (f64, f64) {
-    let Some(idx) = find_preferred_monitor(monitors, None) else {
+    compute_sticky_initial_position_near_drawer(
+        monitors,
+        None,
+        STICKY_DEFAULT_WIDTH,
+        STICKY_DEFAULT_HEIGHT,
+        open_count,
+    )
+}
+
+/// Compute cascaded logical initial position for a new sticky window on the drawer's current
+/// monitor, offset cleanly away from the drawer so it never obscures it.
+pub fn compute_sticky_initial_position_near_drawer(
+    monitors: &[MonitorRect],
+    drawer_rect: Option<WindowRect>,
+    width: f64,
+    height: f64,
+    open_count: usize,
+) -> (f64, f64) {
+    let drawer_center = drawer_rect.map(|r| r.center());
+    let Some(idx) = find_preferred_monitor(monitors, drawer_center) else {
         let offset = ((open_count % 6) as f64) * 28.0;
         return (120.0 + offset, 120.0 + offset);
     };
@@ -323,15 +551,117 @@ pub fn compute_sticky_initial_position(monitors: &[MonitorRect], open_count: usi
     let work_h = mon.work_height / scale;
 
     let step = ((open_count % 6) as f64) * 28.0;
-    let base_x = work_x + (work_w - STICKY_DEFAULT_WIDTH - 400.0).max(40.0);
-    let base_y = work_y + ((work_h - STICKY_DEFAULT_HEIGHT) * 0.25).max(40.0);
+    let gap = 24.0;
 
-    let max_x = (work_x + work_w - STICKY_DEFAULT_WIDTH).max(work_x);
-    let max_y = (work_y + work_h - STICKY_DEFAULT_HEIGHT).max(work_y);
+    let (base_x, cascade_dir) = if let Some(d_rect) = drawer_rect {
+        let d_left = d_rect.x / scale;
+        let d_right = (d_rect.x + d_rect.width) / scale;
+        let d_center_x = d_rect.center().0 / scale;
+        let mon_mid_x = work_x + work_w / 2.0;
+
+        if d_center_x < mon_mid_x {
+            // Drawer is on the left side -> spawn to the right of drawer and cascade rightward
+            let clear_left = d_right.max(work_x + DRAWER_EXPANDED_WIDTH);
+            (clear_left + gap, 1.0)
+        } else {
+            // Drawer is on the right side -> spawn to the left of drawer and cascade leftward
+            let clear_right = d_left.min(work_x + work_w - DRAWER_EXPANDED_WIDTH);
+            (clear_right - width - gap, -1.0)
+        }
+    } else {
+        (work_x + (work_w - width - 400.0).max(40.0), 1.0)
+    };
+
+    let base_y = work_y + ((work_h - height) * 0.25).max(36.0);
+    let max_x = (work_x + work_w - width).max(work_x);
+    let max_y = (work_y + work_h - height).max(work_y);
 
     (
-        (base_x + step).clamp(work_x, max_x),
+        (base_x + cascade_dir * step).clamp(work_x, max_x),
         (base_y + step).clamp(work_y, max_y),
+    )
+}
+
+/// Clamp restored or reopened sticky window bounds `(x, y, width, height)` into the current
+/// active monitor work areas so unplugging an external monitor never leaves a window off-screen.
+pub fn clamp_window_to_monitors(
+    monitors: &[MonitorRect],
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    min_width: f64,
+    min_height: f64,
+) -> (f64, f64, f64, f64) {
+    let w = width.max(min_width);
+    let h = height.max(min_height);
+    if monitors.is_empty() {
+        return (x, y, w, h);
+    }
+
+    let logical_work_areas: Vec<(f64, f64, f64, f64, bool)> = monitors
+        .iter()
+        .map(|m| {
+            let scale = if m.scale_factor > 0.0 {
+                m.scale_factor
+            } else {
+                1.0
+            };
+            (
+                m.work_x / scale,
+                m.work_y / scale,
+                m.work_width / scale,
+                m.work_height / scale,
+                m.is_primary,
+            )
+        })
+        .collect();
+
+    // Pick monitor with largest visible intersection area with the saved rect.
+    let mut best_overlap_idx: Option<usize> = None;
+    let mut best_overlap_area = 0.0_f64;
+    for (i, &(wx, wy, ww, wh, _)) in logical_work_areas.iter().enumerate() {
+        let ox = ((x + w).min(wx + ww) - x.max(wx)).max(0.0);
+        let oy = ((y + h).min(wy + wh) - y.max(wy)).max(0.0);
+        let area = ox * oy;
+        if area > best_overlap_area {
+            best_overlap_area = area;
+            best_overlap_idx = Some(i);
+        }
+    }
+
+    // If completely off-screen, pick nearest visible monitor (preferring primary on tie).
+    let target_idx = best_overlap_idx.unwrap_or_else(|| {
+        let cx = x + w / 2.0;
+        let cy = y + h / 2.0;
+        let mut nearest = logical_work_areas
+            .iter()
+            .position(|a| a.4)
+            .unwrap_or(0);
+        let mut best_dist = f64::INFINITY;
+        for (i, &(wx, wy, ww, wh, _)) in logical_work_areas.iter().enumerate() {
+            let mcx = wx + ww / 2.0;
+            let mcy = wy + wh / 2.0;
+            let dist = (cx - mcx) * (cx - mcx) + (cy - mcy) * (cy - mcy);
+            if dist < best_dist {
+                best_dist = dist;
+                nearest = i;
+            }
+        }
+        nearest
+    });
+
+    let (wx, wy, ww, wh, _) = logical_work_areas[target_idx];
+    let clamped_w = w.min(ww.max(min_width));
+    let clamped_h = h.min(wh.max(min_height));
+    let max_x = (wx + ww - clamped_w).max(wx);
+    let max_y = (wy + wh - clamped_h).max(wy);
+
+    (
+        x.clamp(wx, max_x),
+        y.clamp(wy, max_y),
+        clamped_w,
+        clamped_h,
     )
 }
 
@@ -596,5 +926,214 @@ mod tests {
         assert_eq!(peek_left.physical_x, 0);
         // Center Y = 400 + 136 = 536 -> peek top = 536 - 180 = 356
         assert_eq!(peek_left.physical_y, 356);
+    }
+
+    #[test]
+    fn cross_screen_drag_drop_keeps_target_monitor_and_never_teleports_back() {
+        // Left 2K external [-2560, 0] + Right Retina laptop [0, 1710]
+        let left_external = MonitorRect::simple(-2560.0, 0.0, 2560.0, 1440.0, false);
+        let right_retina = MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1710.0,
+            height: 1107.0,
+            work_x: 0.0,
+            work_y: 34.0,
+            work_width: 1710.0,
+            work_height: 1073.0,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let monitors = vec![right_retina, left_external];
+
+        // Previously docked Right on laptop, user drags drawer onto Left external monitor ->
+        // must snap to Left external monitor's Left outer edge, NEVER teleport back to Right laptop!
+        let dropped_on_left = WindowRect {
+            x: -800.0,
+            y: 300.0,
+            width: 348.0,
+            height: 580.0,
+        };
+        let (mon_idx, side) =
+            resolve_drag_drop_dock(&monitors, dropped_on_left, DockSide::Right).expect("drop left");
+        assert_eq!(mon_idx, 1);
+        assert_eq!(side, DockSide::Left);
+
+        // Previously docked Left on external, user drags drawer onto Right laptop ->
+        // must snap to Right laptop's Right outer edge, NEVER teleport back to Left external!
+        let dropped_on_right = WindowRect {
+            x: 400.0,
+            y: 260.0,
+            width: 348.0,
+            height: 580.0,
+        };
+        let (mon_idx_r, side_r) =
+            resolve_drag_drop_dock(&monitors, dropped_on_right, DockSide::Left)
+                .expect("drop right");
+        assert_eq!(mon_idx_r, 0);
+        assert_eq!(side_r, DockSide::Right);
+
+        // Single monitor: drops near left snap left, drops near right snap right
+        let single = vec![MonitorRect::simple(0.0, 0.0, 1920.0, 1080.0, true)];
+        let near_left = WindowRect {
+            x: 120.0,
+            y: 200.0,
+            width: 348.0,
+            height: 580.0,
+        };
+        assert_eq!(
+            resolve_drag_drop_dock(&single, near_left, DockSide::Right),
+            Some((0, DockSide::Left))
+        );
+        let near_right = WindowRect {
+            x: 1450.0,
+            y: 200.0,
+            width: 348.0,
+            height: 580.0,
+        };
+        assert_eq!(
+            resolve_drag_drop_dock(&single, near_right, DockSide::Left),
+            Some((0, DockSide::Right))
+        );
+    }
+
+    #[test]
+    fn cursor_expand_follows_cursor_monitor_and_chooses_safe_outer_edge() {
+        let left_external = MonitorRect::simple(-2560.0, 0.0, 2560.0, 1440.0, false);
+        let right_retina = MonitorRect::simple(0.0, 0.0, 1710.0, 1107.0, true);
+        let monitors = vec![right_retina, left_external];
+
+        // Preferred side is Right, cursor is on Left monitor -> switches to Left outer edge on Left monitor
+        assert_eq!(
+            resolve_cursor_expand_dock(&monitors, (-1200.0, 500.0), DockSide::Right),
+            Some((1, DockSide::Left))
+        );
+        // Cursor is on Right monitor -> stays Right outer edge on Right monitor
+        assert_eq!(
+            resolve_cursor_expand_dock(&monitors, (800.0, 400.0), DockSide::Right),
+            Some((0, DockSide::Right))
+        );
+        // Single monitor keeps user's preferred side
+        let single = vec![MonitorRect::simple(0.0, 0.0, 1920.0, 1080.0, true)];
+        assert_eq!(
+            resolve_cursor_expand_dock(&single, (200.0, 200.0), DockSide::Right),
+            Some((0, DockSide::Right))
+        );
+    }
+
+    #[test]
+    fn dock_proximity_strength_scales_linearly_and_ignores_seams() {
+        let single = vec![MonitorRect::simple(0.0, 0.0, 1920.0, 1080.0, true)];
+
+        // dist > 56 -> strength == 0.0
+        let far = WindowRect {
+            x: 1920.0 - 348.0 - 80.0,
+            y: 200.0,
+            width: 348.0,
+            height: 580.0,
+        };
+        let p_far = compute_dock_proximity(&single, far, 56.0).expect("far");
+        assert_eq!(p_far.side, DockSide::Right);
+        assert_eq!(p_far.strength, 0.0);
+
+        // dist == 28 -> strength == 0.5
+        let half = WindowRect {
+            x: 1920.0 - 348.0 - 28.0,
+            y: 200.0,
+            width: 348.0,
+            height: 580.0,
+        };
+        let p_half = compute_dock_proximity(&single, half, 56.0).expect("half");
+        assert_eq!(p_half.side, DockSide::Right);
+        assert!((p_half.distance - 28.0).abs() < 1e-6);
+        assert!((p_half.strength - 0.5).abs() < 1e-6);
+
+        // dist == 0 -> strength == 1.0
+        let flush_left = WindowRect {
+            x: 0.0,
+            y: 200.0,
+            width: 348.0,
+            height: 580.0,
+        };
+        let p_flush = compute_dock_proximity(&single, flush_left, 56.0).expect("flush");
+        assert_eq!(p_flush.side, DockSide::Left);
+        assert_eq!(p_flush.distance, 0.0);
+        assert_eq!(p_flush.strength, 1.0);
+
+        // Dual monitors: right next to the inter-monitor seam at x = 0 must NOT produce proximity > 0
+        let dual = vec![
+            MonitorRect::simple(-2560.0, 0.0, 2560.0, 1440.0, false),
+            MonitorRect::simple(0.0, 0.0, 1710.0, 1107.0, true),
+        ];
+        let at_seam = WindowRect {
+            x: 2.0,
+            y: 200.0,
+            width: 348.0,
+            height: 580.0,
+        };
+        let p_seam = compute_dock_proximity(&dual, at_seam, 56.0).expect("seam");
+        assert_eq!(p_seam.side, DockSide::Right);
+        assert_eq!(p_seam.strength, 0.0);
+    }
+
+    #[test]
+    fn sticky_sizes_cross_screen_spawning_and_offscreen_clamping() {
+        // Verify exact size specifications from UPGRADE_CONTRACT Section 2
+        assert_eq!(sticky_size_spec("note"), (280.0, 300.0, 220.0, 200.0));
+        assert_eq!(sticky_size_spec("group"), (292.0, 348.0, 240.0, 220.0));
+        assert_eq!(sticky_size_spec("list"), (300.0, 380.0, 250.0, 240.0));
+        assert_eq!(sticky_size_spec("compose"), (336.0, 112.0, 260.0, 92.0));
+
+        let left_external = MonitorRect::simple(-2560.0, 0.0, 2560.0, 1440.0, false);
+        let right_retina = MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1710.0,
+            height: 1107.0,
+            work_x: 0.0,
+            work_y: 34.0,
+            work_width: 1710.0,
+            work_height: 1073.0,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let dual = vec![right_retina, left_external];
+
+        // Drawer is docked Left on external monitor -> new 'compose' sticky spawns on Left external
+        // monitor and does not overlap drawer [ -2560, -2560 + 348 ]
+        let drawer_on_left = WindowRect {
+            x: -2560.0,
+            y: 400.0,
+            width: 348.0,
+            height: 580.0,
+        };
+        let (sx, sy) =
+            compute_sticky_initial_position_near_drawer(&dual, Some(drawer_on_left), 336.0, 112.0, 0);
+        assert!(sx >= -2560.0 + 348.0, "must clear left-docked drawer, got {sx}");
+        assert!(sx + 336.0 <= 0.0, "must remain on left external monitor, got {sx}");
+        assert!(sy >= 0.0 && sy + 112.0 <= 1440.0);
+
+        // Drawer is docked Right on Retina laptop -> new 'list' sticky spawns on Retina laptop
+        // to the left of drawer [ 1710 - 348, 1710 ]
+        let drawer_on_right = WindowRect {
+            x: 1710.0 - 348.0,
+            y: 260.0,
+            width: 348.0,
+            height: 580.0,
+        };
+        let (rx, ry) =
+            compute_sticky_initial_position_near_drawer(&dual, Some(drawer_on_right), 300.0, 380.0, 0);
+        assert!(rx >= 0.0 && rx + 300.0 <= 1710.0 - 348.0, "must clear right drawer, got {rx}");
+        assert!(ry >= 34.0 && ry + 380.0 <= 1107.0);
+
+        // Unplug external monitor -> only right_retina remains; saved sticky from external (-1400, 220)
+        // must clamp cleanly inside remaining laptop work area!
+        let remaining = vec![right_retina];
+        let (cx, cy, cw, ch) =
+            clamp_window_to_monitors(&remaining, -1400.0, 220.0, 300.0, 380.0, 250.0, 240.0);
+        assert!(cx >= 0.0 && cx + cw <= 1710.0, "clamped x={cx} w={cw}");
+        assert!(cy >= 34.0 && cy + ch <= 1107.0, "clamped y={cy} h={ch}");
+        assert_eq!(cw, 300.0);
+        assert_eq!(ch, 380.0);
     }
 }

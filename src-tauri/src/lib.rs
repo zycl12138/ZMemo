@@ -11,6 +11,7 @@ use crate::db::NoteRepository;
 use crate::state::AppState;
 use crate::window::drawer::{self, DRAWER_LABEL};
 use crate::window::geometry::DockSide;
+use crate::window::pet;
 use crate::window::sticky;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -40,16 +41,21 @@ pub fn run() {
 
             if let Some(drawer_win) = app.get_webview_window(DRAWER_LABEL) {
                 platform::apply_window_effects(&drawer_win, true, false, &settings.skin_id);
+                platform::install_drawer_hover_tracking(&handle, &drawer_win);
                 let side = DockSide::parse(&settings.dock_side).unwrap_or(DockSide::Right);
                 let _ = drawer::snap_drawer_window(&drawer_win, side, false);
                 let _ = drawer_win.set_content_protected(settings.content_protected);
 
-                let close_handle = handle.clone();
-                drawer_win.on_window_event(move |event| {
-                    if let WindowEvent::CloseRequested { api, .. } = event {
+                let event_handle = handle.clone();
+                drawer_win.on_window_event(move |event| match event {
+                    WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
-                        let _ = drawer::drawer_collapse(&close_handle);
+                        let _ = drawer::drawer_collapse(&event_handle);
                     }
+                    WindowEvent::Moved(_) => {
+                        drawer::on_drawer_moved(&event_handle);
+                    }
+                    _ => {}
                 });
             }
 
@@ -60,6 +66,7 @@ pub fn run() {
             }
 
             sticky::restore_open_stickies(&handle);
+            pet::sync_desktop_pet_window(&handle);
 
             Ok(())
         })
@@ -95,6 +102,15 @@ pub fn run() {
             commands::sticky::close_sticky_window,
             commands::sticky::set_sticky_skin,
             commands::sticky::set_sticky_always_on_top,
+            // Desktop pet & cross-window companion signals
+            commands::pet::emit_pet_signal,
+            commands::pet::get_desktop_pet_state,
+            commands::pet::pet_drag_start,
+            commands::pet::pet_drag_move,
+            commands::pet::pet_drag_end,
+            commands::pet::pet_set_chase_cursor,
+            commands::pet::pet_trigger_action,
+            commands::pet::pet_set_click_through,
             // Settings & Sync seam
             commands::settings::get_settings,
             commands::settings::update_settings,

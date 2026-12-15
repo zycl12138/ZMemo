@@ -23,10 +23,45 @@ window-vibrancy = "0.8"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSWindow", "NSResponder", "NSApplication", "NSGraphics"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "NSWindow",
+    "NSResponder",
+    "NSApplication",
+    "NSGraphics",
+    "NSScreen",
+    "NSEvent",
+    "NSView",
+    "NSTrackingArea",
+    "NSHapticFeedback",
+    "NSAnimationContext",
+    "objc2-core-foundation",
+    "objc2-quartz-core",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "NSGeometry",
+    "NSObject",
+    "NSArray",
+    "objc2-core-foundation",
+] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "CFArray",
+    "CFBase",
+    "CFCGTypes",
+    "CFDictionary",
+    "CFNumber",
+    "CFString",
+] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+    "CGDirectDisplay",
+    "CGGeometry",
+    "CGWindow",
+] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = [
+    "CAMediaTimingFunction",
+] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 opt-level = "s"

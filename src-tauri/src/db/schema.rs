@@ -67,7 +67,7 @@ pub fn init_schema(conn: &mut Connection) -> Result<(), String> {
 
         CREATE TABLE IF NOT EXISTS sticky_windows (
             id TEXT PRIMARY KEY,
-            target_type TEXT NOT NULL CHECK (target_type IN ('note', 'group')),
+            target_type TEXT NOT NULL CHECK (target_type IN ('note', 'group', 'list', 'compose')),
             target_id TEXT NOT NULL,
             skin_id TEXT,
             x REAL NOT NULL,
@@ -104,6 +104,47 @@ pub fn init_schema(conn: &mut Connection) -> Result<(), String> {
         ",
     )
     .map_err(|e| format!("failed to initialize database schema: {e}"))?;
+
+    // Transparently widen legacy sticky_windows CHECK constraint to allow 'list' and 'compose'
+    // without losing any existing rows.
+    let sticky_table_sql: Option<String> = tx
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sticky_windows'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("failed to inspect sticky_windows DDL: {e}"))?;
+    if let Some(ddl) = sticky_table_sql {
+        if !ddl.contains("'list'") || !ddl.contains("'compose'") {
+            tx.execute_batch(
+                "
+                CREATE TABLE sticky_windows_v2 (
+                    id TEXT PRIMARY KEY,
+                    target_type TEXT NOT NULL CHECK (target_type IN ('note', 'group', 'list', 'compose')),
+                    target_id TEXT NOT NULL,
+                    skin_id TEXT,
+                    x REAL NOT NULL,
+                    y REAL NOT NULL,
+                    width REAL NOT NULL,
+                    height REAL NOT NULL,
+                    always_on_top INTEGER NOT NULL DEFAULT 1,
+                    is_open INTEGER NOT NULL DEFAULT 1,
+                    updated_at INTEGER NOT NULL
+                );
+                INSERT INTO sticky_windows_v2
+                    (id, target_type, target_id, skin_id, x, y, width, height, always_on_top, is_open, updated_at)
+                SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, is_open, updated_at
+                FROM sticky_windows;
+                DROP TABLE sticky_windows;
+                ALTER TABLE sticky_windows_v2 RENAME TO sticky_windows;
+                CREATE INDEX IF NOT EXISTS idx_sticky_target
+                    ON sticky_windows (target_type, target_id);
+                ",
+            )
+            .map_err(|e| format!("failed to upgrade sticky_windows target_type constraint: {e}"))?;
+        }
+    }
 
     // Ensure stable ULID device_id in sync_meta
     let existing_device_id: Option<String> = tx
