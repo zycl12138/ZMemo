@@ -4,6 +4,7 @@ export type PetEvent =
   | { type: 'note-completed'; remaining: number }
   | { type: 'all-done' }
   | { type: 'note-deleted' }
+  | { type: 'typing' }
   | { type: 'row-hover'; top: number; left: number; height: number }
   | { type: 'overdue'; count: number }
   | { type: 'onboarding'; step: number };

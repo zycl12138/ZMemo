@@ -1,22 +1,28 @@
-import type { PetId } from '../ipc/types';
+import type { DesktopPetPose, PetId } from '../ipc/types';
 import type { ConcreteSkinId } from '../skins/types';
 
 export type { PetId };
 export type PetSpecies = 'puppy' | 'cat' | 'pixel';
-export type PetContext = 'drawer' | 'sticky' | 'empty';
-export type PetPose = 'stand' | 'walk' | 'sit' | 'sleep' | 'happy' | 'worried';
+export type PetContext = 'drawer' | 'sticky' | 'compose' | 'empty' | 'desktop';
+export type PetPose = DesktopPetPose;
 export type PetAnim =
   | 'none'
   | 'walk'
   | 'hop'
   | 'celebrate'
   | 'wag'
-  | 'roll'
+  | 'tilt'
+  | 'shy'
   | 'perk'
   | 'pat'
   | 'yawn'
   | 'worried-shake'
-  | 'nod';
+  | 'nod'
+  | 'land'
+  | 'type'
+  | 'petted'
+  | 'dangle'
+  | 'climb';
 
 export interface PetOptionMeta {
   id: PetId;
@@ -63,6 +69,30 @@ export function resolvePetSpecies(
       return 'pixel';
     default:
       return null;
+  }
+}
+
+export function normalizePetAnim(raw: string | null | undefined): PetAnim {
+  switch (raw) {
+    case 'walk':
+    case 'hop':
+    case 'celebrate':
+    case 'wag':
+    case 'tilt':
+    case 'shy':
+    case 'perk':
+    case 'pat':
+    case 'yawn':
+    case 'worried-shake':
+    case 'nod':
+    case 'land':
+    case 'type':
+    case 'petted':
+    case 'dangle':
+    case 'climb':
+      return raw;
+    default:
+      return 'none';
   }
 }
 

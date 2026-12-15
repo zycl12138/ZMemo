@@ -1,7 +1,13 @@
 <script lang="ts">
   import { ICONS } from '../../../lib/components/icons';
   import { exportNotes, runAutoArchive } from '../../../lib/ipc';
-  import type { AppSettingsDto, ExportFormat, PetId, SyncStatusDto } from '../../../lib/ipc/types';
+  import type {
+    AppSettingsDto,
+    ExportFormat,
+    PetId,
+    PetMode,
+    SyncStatusDto
+  } from '../../../lib/ipc/types';
   import { PET_OPTIONS, normalizePetId } from '../../../lib/pet/species';
   import {
     PET_AVATAR_AUTO_SVG,
@@ -45,10 +51,16 @@
   let busy = $state(false);
 
   const currentPetId = $derived<PetId>(normalizePetId(settings.petId));
+  const currentPetMode = $derived<PetMode>(settings.petMode === 'desktop' ? 'desktop' : 'in-window');
 
   async function handleSelectPet(petId: PetId): Promise<void> {
     if (petId === currentPetId) return;
     await onupdatesettings({ petId });
+  }
+
+  async function handleSelectPetMode(petMode: PetMode): Promise<void> {
+    if (petMode === currentPetMode) return;
+    await onupdatesettings({ petMode });
   }
 
   async function handleReplayOnboarding(): Promise<void> {
@@ -169,6 +181,35 @@
       {/each}
     </div>
 
+    <div class="pet-mode-box">
+      <div class="pet-mode-head">栖息模式</div>
+      <div class="pet-mode-segment" role="radiogroup" aria-label="伙伴栖息模式">
+        <button
+          type="button"
+          role="radio"
+          aria-checked={currentPetMode === 'in-window'}
+          class="pet-mode-btn"
+          class:is-selected={currentPetMode === 'in-window'}
+          onclick={() => void handleSelectPetMode('in-window')}
+        >
+          仅窗口内
+        </button>
+        <button
+          type="button"
+          role="radio"
+          aria-checked={currentPetMode === 'desktop'}
+          class="pet-mode-btn"
+          class:is-selected={currentPetMode === 'desktop'}
+          onclick={() => void handleSelectPetMode('desktop')}
+        >
+          全桌面跨屏 (Shimeji 爬窗)
+        </button>
+      </div>
+      <p class="pet-mode-note">
+        全桌面模式可自由跨屏漫步、拎起抛投并爬上其他软件窗口，切回窗口内立即释放内存
+      </p>
+    </div>
+
     <label class="toggle-row">
       <span>伙伴互动</span>
       <input
@@ -260,6 +301,35 @@
   <div class="setting-group">
     <div class="group-heading">交互与隐私</div>
 
+    <div class="pet-mode-box">
+      <div class="pet-mode-head">栖息模式</div>
+      <div class="pet-mode-segment" role="radiogroup" aria-label="伙伴栖息模式">
+        <button
+          type="button"
+          role="radio"
+          aria-checked={currentPetMode === 'in-window'}
+          class="pet-mode-btn"
+          class:is-selected={currentPetMode === 'in-window'}
+          onclick={() => void handleSelectPetMode('in-window')}
+        >
+          仅窗口内
+        </button>
+        <button
+          type="button"
+          role="radio"
+          aria-checked={currentPetMode === 'desktop'}
+          class="pet-mode-btn"
+          class:is-selected={currentPetMode === 'desktop'}
+          onclick={() => void handleSelectPetMode('desktop')}
+        >
+          全桌面跨屏 (Shimeji 爬窗)
+        </button>
+      </div>
+      <p class="pet-mode-note">
+        全桌面模式可自由跨屏漫步、拎起抛投并爬上其他软件窗口，切回窗口内立即释放内存
+      </p>
+    </div>
+
     <label class="toggle-row">
       <span>打勾轻音效（Web Audio）</span>
       <input
@@ -269,6 +339,35 @@
           void onupdatesettings({ soundEnabled: (e.currentTarget as HTMLInputElement).checked })}
       />
     </label>
+
+    <div class="pet-mode-box">
+      <div class="pet-mode-head">栖息模式</div>
+      <div class="pet-mode-segment" role="radiogroup" aria-label="伙伴栖息模式">
+        <button
+          type="button"
+          role="radio"
+          aria-checked={currentPetMode === 'in-window'}
+          class="pet-mode-btn"
+          class:is-selected={currentPetMode === 'in-window'}
+          onclick={() => void handleSelectPetMode('in-window')}
+        >
+          仅窗口内
+        </button>
+        <button
+          type="button"
+          role="radio"
+          aria-checked={currentPetMode === 'desktop'}
+          class="pet-mode-btn"
+          class:is-selected={currentPetMode === 'desktop'}
+          onclick={() => void handleSelectPetMode('desktop')}
+        >
+          全桌面跨屏 (Shimeji 爬窗)
+        </button>
+      </div>
+      <p class="pet-mode-note">
+        全桌面模式可自由跨屏漫步、拎起抛投并爬上其他软件窗口，切回窗口内立即释放内存
+      </p>
+    </div>
 
     <label class="toggle-row">
       <span>在程序坞 / 任务栏显示图标</span>
@@ -283,7 +382,36 @@
     </label>
 
     <div class="privacy-box">
-      <label class="toggle-row">
+      <div class="pet-mode-box">
+      <div class="pet-mode-head">栖息模式</div>
+      <div class="pet-mode-segment" role="radiogroup" aria-label="伙伴栖息模式">
+        <button
+          type="button"
+          role="radio"
+          aria-checked={currentPetMode === 'in-window'}
+          class="pet-mode-btn"
+          class:is-selected={currentPetMode === 'in-window'}
+          onclick={() => void handleSelectPetMode('in-window')}
+        >
+          仅窗口内
+        </button>
+        <button
+          type="button"
+          role="radio"
+          aria-checked={currentPetMode === 'desktop'}
+          class="pet-mode-btn"
+          class:is-selected={currentPetMode === 'desktop'}
+          onclick={() => void handleSelectPetMode('desktop')}
+        >
+          全桌面跨屏 (Shimeji 爬窗)
+        </button>
+      </div>
+      <p class="pet-mode-note">
+        全桌面模式可自由跨屏漫步、拎起抛投并爬上其他软件窗口，切回窗口内立即释放内存
+      </p>
+    </div>
+
+    <label class="toggle-row">
         <span>防录屏 / 共享屏幕隐藏</span>
         <input
           type="checkbox"
@@ -606,6 +734,67 @@
     white-space: nowrap;
   }
 
+  .pet-mode-box {
+    padding: 8px 9px;
+    border-radius: 8px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .pet-mode-head {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-primary);
+  }
+
+  .pet-mode-segment {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 4px;
+    padding: 3px;
+    border-radius: 8px;
+    background: var(--bg-chip);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .pet-mode-btn {
+    border: 1px solid transparent;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.3;
+    padding: 5px 8px;
+    cursor: pointer;
+    text-align: center;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+  }
+
+  .pet-mode-btn:hover {
+    color: var(--text-primary);
+  }
+
+  .pet-mode-btn.is-selected {
+    background: var(--bg-popover);
+    border-color: var(--accent);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .pet-mode-note {
+    margin: 0;
+    font-size: 10.5px;
+    line-height: 1.45;
+    color: var(--text-muted);
+  }
+
   .guide-replay-btn {
     width: 100%;
     border: 1px solid var(--border-subtle);
@@ -626,6 +815,7 @@
 
   @media (prefers-reduced-motion: reduce) {
     .pet-option-card,
+    .pet-mode-btn,
     .guide-replay-btn {
       transition-duration: 0ms;
     }

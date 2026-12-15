@@ -6,6 +6,7 @@
   import {
     closeStickyWindow,
     createNote,
+    emitPetSignal,
     getCurrentWindowLabel,
     getSettings,
     getStickyWindow,
@@ -28,10 +29,11 @@
     StickyWindowDto,
     UnlistenFn
   } from '../../lib/ipc/types';
-  import { SKIN_MANIFESTS, applySkinAttributes, resolveSkinId } from '../../lib/skins/registry';
-  import { playSkinSound } from '../../lib/skins/sound';
   import PetCompanion from '../../lib/pet/PetCompanion.svelte';
   import { emitPet } from '../../lib/pet/bus';
+  import { resolvePetSpecies } from '../../lib/pet/species';
+  import { SKIN_MANIFESTS, applySkinAttributes, resolveSkinId } from '../../lib/skins/registry';
+  import { playSkinSound } from '../../lib/skins/sound';
   import { formatShortDateTime } from '../../lib/utils/format';
 
   const runtimeKind = isTauriRuntime() ? 'tauri' : 'browser';
@@ -40,6 +42,18 @@
       ? new URLSearchParams(window.location.search).get('id') ?? ''
       : '';
   const windowLabel = getCurrentWindowLabel();
+  const PET_TOGGLE_STORAGE_KEY = stickyId ? `zmemo.sticky.pet.${stickyId}` : '';
+
+  function readInitialPetVisible(): boolean {
+    if (typeof window === 'undefined' || !PET_TOGGLE_STORAGE_KEY) return true;
+    try {
+      const saved = window.sessionStorage.getItem(PET_TOGGLE_STORAGE_KEY);
+      if (saved === '0') return false;
+    } catch {
+      // Ignore restricted sessionStorage
+    }
+    return true;
+  }
 
   let sticky = $state<StickyWindowDto | null>(null);
   let settings = $state<AppSettingsDto>({
@@ -57,17 +71,26 @@
     customStickerLabel: null,
     onboardingDone: true,
     petId: 'auto',
-    petInteractive: true
+    petInteractive: true,
+    petMode: 'in-window'
   });
 
   let groups = $state<GroupDto[]>([]);
   let noteItem = $state<NoteDto | null>(null);
-  let groupNotes = $state<NoteDto[]>([]);
+  let listItems = $state<NoteDto[]>([]);
   let loading = $state(true);
   let skinPickerOpen = $state(false);
   let celebrating = $state(false);
   let quickAdd = $state('');
   let isComposing = $state(false);
+
+  // List & Compose specific states
+  let selectedGroupFilterId = $state<string | null>(null);
+  let listFilterInitialized = false;
+  let listDoneCollapsed = $state(false);
+  let composeGroupId = $state<string | null>(null);
+  let composeSavedFlash = $state(false);
+  let petVisible = $state(readInitialPetVisible());
 
   // Local editable drafts for single-note sticky mode
   let draftTitle = $state('');
@@ -80,18 +103,38 @@
   let docHidden = $state(typeof document !== 'undefined' ? document.hidden : false);
 
   let cardEl = $state<HTMLDivElement | null>(null);
+  let composeInputEl = $state<HTMLInputElement | null>(null);
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
   let celebrateTimer: ReturnType<typeof setTimeout> | null = null;
+  let composeFlashTimer: ReturnType<typeof setTimeout> | null = null;
   let spotlightRaf: number | null = null;
+  let lastTypingSignalAt = 0;
 
   const isSleeping = $derived(remoteSleeping || windowBlurred || docHidden);
   const effectiveSkinSetting = $derived(sticky?.skinId ?? settings.skinId);
   const resolvedSkin = $derived(resolveSkinId(effectiveSkinSetting, settings.resolvedPlatform));
+  const isComposeMode = $derived(sticky?.targetType === 'compose');
+  const isListMode = $derived(sticky?.targetType === 'list');
+  const isGroupMode = $derived(sticky?.targetType === 'group');
+
+  const petSpecies = $derived(resolvePetSpecies(settings.petId, resolvedSkin));
+  const canShowWindowPet = $derived(
+    settings.petMode !== 'desktop' && settings.petId !== 'none' && petSpecies !== null
+  );
+  const showWindowPet = $derived(canShowWindowPet && petVisible);
+  const hideSkinMascot = $derived(
+    (settings.petMode === 'desktop' && settings.petId !== 'none') || isComposeMode
+  );
+
+  const groupMap = $derived(new Map(groups.map((g) => [g.id, g])));
 
   const targetGroup = $derived.by(() => {
     if (!sticky) return undefined;
     if (sticky.targetType === 'group') {
       return groups.find((g) => g.id === sticky?.targetId);
+    }
+    if (sticky.targetType === 'list' && selectedGroupFilterId) {
+      return groups.find((g) => g.id === selectedGroupFilterId);
     }
     if (noteItem?.groupId) {
       return groups.find((g) => g.id === noteItem?.groupId);
@@ -99,24 +142,71 @@
     return undefined;
   });
 
+  const filteredListNotes = $derived.by(() => {
+    if (isListMode && selectedGroupFilterId !== null) {
+      return listItems.filter((n) => n.groupId === selectedGroupFilterId);
+    }
+    return listItems;
+  });
+
+  const activeListNotes = $derived.by(() =>
+    filteredListNotes
+      .filter((n) => !n.isDone && !n.isArchived)
+      .sort((a, b) => {
+        if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
+        if (a.sortOrder !== b.sortOrder) return b.sortOrder - a.sortOrder;
+        return b.createdAt - a.createdAt;
+      })
+  );
+
+  const doneListNotes = $derived.by(() =>
+    filteredListNotes
+      .filter((n) => n.isDone && !n.isArchived)
+      .sort((a, b) => (b.doneAt ?? b.updatedAt) - (a.doneAt ?? a.updatedAt))
+  );
+
   const sortedGroupNotes = $derived.by(() =>
-    [...groupNotes].sort((a, b) => {
+    [...listItems].sort((a, b) => {
       if (a.isDone !== b.isDone) return a.isDone ? 1 : -1;
       if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
       return b.updatedAt - a.updatedAt;
     })
   );
 
-  const doneCount = $derived(
-    sticky?.targetType === 'group'
-      ? groupNotes.filter((n) => n.isDone).length
-      : noteItem?.isDone
-        ? 1
-        : 0
+  const doneCount = $derived.by(() => {
+    if (isGroupMode) return listItems.filter((n) => n.isDone).length;
+    if (isListMode) return doneListNotes.length;
+    return noteItem?.isDone ? 1 : 0;
+  });
+
+  const totalCount = $derived.by(() => {
+    if (isGroupMode) return listItems.length;
+    if (isListMode) return activeListNotes.length + doneListNotes.length;
+    return noteItem ? 1 : 0;
+  });
+
+  const selectedComposeGroup = $derived(
+    composeGroupId ? groupMap.get(composeGroupId) ?? null : null
   );
-  const totalCount = $derived(
-    sticky?.targetType === 'group' ? groupNotes.length : noteItem ? 1 : 0
-  );
+
+  function notifyTyping(): void {
+    const now = Date.now();
+    if (now - lastTypingSignalAt < 140) return;
+    lastTypingSignalAt = now;
+    emitPet({ type: 'typing' });
+    void emitPetSignal('typing').catch(() => {});
+  }
+
+  function toggleWindowPet(): void {
+    petVisible = !petVisible;
+    if (typeof window !== 'undefined' && PET_TOGGLE_STORAGE_KEY) {
+      try {
+        window.sessionStorage.setItem(PET_TOGGLE_STORAGE_KEY, petVisible ? '1' : '0');
+      } catch {
+        // Ignore restricted sessionStorage
+      }
+    }
+  }
 
   // Sync skin & zero-CPU sleep attributes onto <html>
   $effect(() => {
@@ -134,7 +224,15 @@
 
   async function refreshContent(): Promise<void> {
     if (!sticky) return;
-    groups = await listGroups();
+    const nextGroups = await listGroups();
+    groups = nextGroups;
+
+    if (selectedGroupFilterId && !nextGroups.some((g) => g.id === selectedGroupFilterId)) {
+      selectedGroupFilterId = null;
+    }
+    if (composeGroupId && !nextGroups.some((g) => g.id === composeGroupId)) {
+      composeGroupId = null;
+    }
 
     if (sticky.targetType === 'note') {
       const all = await listNotes({ includeArchived: true });
@@ -144,12 +242,21 @@
         draftTitle = found.title;
         draftContent = found.content;
       }
-    } else {
-      const items = await listNotes({
+    } else if (sticky.targetType === 'group') {
+      listItems = await listNotes({
         groupId: sticky.targetId,
         includeArchived: false
       });
-      groupNotes = items;
+    } else if (sticky.targetType === 'list') {
+      if (!listFilterInitialized) {
+        listFilterInitialized = true;
+        if (sticky.targetId && sticky.targetId !== 'all') {
+          selectedGroupFilterId = nextGroups.some((g) => g.id === sticky?.targetId)
+            ? sticky.targetId
+            : null;
+        }
+      }
+      listItems = await listNotes({ includeArchived: false });
     }
   }
 
@@ -183,6 +290,9 @@
         sticky = loadedSticky;
         if (loadedSticky) {
           await refreshContent();
+          if (active && loadedSticky.targetType === 'compose') {
+            queueMicrotask(() => composeInputEl?.focus());
+          }
         }
 
         const u1 = await onNotesChanged(() => {
@@ -217,6 +327,7 @@
       unlisteners.forEach((fn) => fn());
       if (saveTimer) clearTimeout(saveTimer);
       if (celebrateTimer) clearTimeout(celebrateTimer);
+      if (composeFlashTimer) clearTimeout(composeFlashTimer);
       if (spotlightRaf !== null) cancelAnimationFrame(spotlightRaf);
     };
   });
@@ -263,6 +374,7 @@
   }
 
   function scheduleSingleNoteSave(): void {
+    notifyTyping();
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
       void flushSingleNoteEdits();
@@ -273,25 +385,59 @@
     const updated = await toggleNoteDone(note.id);
     if (updated.isDone) {
       triggerCelebration();
-      emitPet({ type: 'note-completed', remaining: Math.max(0, totalCount - doneCount - 1) });
       if (settings.soundEnabled) playSkinSound(resolvedSkin, 'check');
     } else if (settings.soundEnabled) {
       playSkinSound(resolvedSkin, 'uncheck');
     }
     await refreshContent();
+    if (updated.isDone) {
+      const remaining = isListMode
+        ? activeListNotes.length
+        : isGroupMode
+          ? listItems.filter((n) => !n.isDone && !n.isArchived).length
+          : 0;
+      emitPet({ type: 'note-completed', remaining });
+      void emitPetSignal('note-completed', remaining).catch(() => {});
+      if ((isListMode || isGroupMode) && remaining === 0 && totalCount > 0) {
+        emitPet({ type: 'all-done' });
+        void emitPetSignal('all-done').catch(() => {});
+      }
+    }
   }
 
-  async function handleQuickAddGroupNote(): Promise<void> {
-    if (!sticky || sticky.targetType !== 'group') return;
+  async function handleQuickAddNote(): Promise<void> {
+    if (!sticky) return;
     const title = quickAdd.trim();
     if (!title) return;
     quickAdd = '';
+
+    const targetGroupId =
+      sticky.targetType === 'group'
+        ? sticky.targetId
+        : sticky.targetType === 'list'
+          ? selectedGroupFilterId
+          : sticky.targetType === 'compose'
+            ? composeGroupId
+            : null;
+
     await createNote({
       title,
-      groupId: sticky.targetId
+      groupId: targetGroupId
     });
     if (settings.soundEnabled) playSkinSound(resolvedSkin, 'create');
-    await refreshContent();
+    emitPet({ type: 'note-added' });
+    void emitPetSignal('note-added').catch(() => {});
+
+    if (sticky.targetType === 'compose') {
+      composeSavedFlash = true;
+      if (composeFlashTimer) clearTimeout(composeFlashTimer);
+      composeFlashTimer = setTimeout(() => {
+        composeFlashTimer = null;
+        composeSavedFlash = false;
+      }, 1350);
+    } else {
+      await refreshContent();
+    }
   }
 
   async function handleSelectSkin(skinId: string | null): Promise<void> {
@@ -315,136 +461,385 @@
   }
 </script>
 
-<div class="sticky-viewport">
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div
-    bind:this={cardEl}
-    class="sticky-card skin-surface"
-    onmousemove={handleCardMouseMove}
-  >
-    <SkinDecorations
-      skinId={resolvedSkin}
-      customStickerDataUrl={settings.customStickerDataUrl}
-      customStickerLabel={settings.customStickerLabel}
-      compact={true}
-    />
+<div class="sticky-viewport" class:is-compose-viewport={isComposeMode}>
+  {#if isComposeMode}
+    <!-- Ultra-Minimal Pinned Quick Compose Capsule with Top Perch Space for Peeking Pet -->
+    <div class="compose-shell-wrap">
+      {#if showWindowPet}
+        <PetCompanion
+          petId={settings.petId}
+          skinId={resolvedSkin}
+          context="compose"
+          interactive={settings.petInteractive}
+          sleeping={isSleeping}
+        />
+      {/if}
 
-    <!-- Hover Mini Toolbar -->
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <header class="sticky-toolbar" onmousedown={handleToolbarMouseDown}>
-      <div class="toolbar-left" title="拖动便签">
-        <svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" class="grip-icon" aria-hidden="true">
-          <path d={ICONS.grip} />
-        </svg>
-        {#if targetGroup}
-          <span class="group-pill">
-            <span class="group-dot" style={`background:${targetGroup.color}`}></span>
-            <span class="group-text">{targetGroup.name}</span>
-          </span>
-        {:else}
-          <span class="sticky-label">便签</span>
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div
+        bind:this={cardEl}
+        class="sticky-card is-compose-card skin-surface"
+        onmousemove={handleCardMouseMove}
+      >
+        <SkinDecorations
+          skinId={resolvedSkin}
+          customStickerDataUrl={null}
+          customStickerLabel={null}
+          compact={true}
+          hideMascot={true}
+        />
+
+        <!-- Compact draggable top micro-bar -->
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
+        <header class="compose-toolbar" onmousedown={handleToolbarMouseDown}>
+          <div class="compose-groups" title="拖动胶囊，点击色点切换写入分组">
+            <svg viewBox="0 0 16 16" width="11" height="11" fill="currentColor" class="grip-icon" aria-hidden="true">
+              <path d={ICONS.grip} />
+            </svg>
+
+            <button
+              type="button"
+              class="compose-dot-btn is-none"
+              class:is-picked={composeGroupId === null}
+              title="无分组（默认）"
+              aria-label="无分组"
+              onclick={() => {
+                composeGroupId = null;
+              }}
+            ></button>
+
+            {#each groups as group (group.id)}
+              <button
+                type="button"
+                class="compose-dot-btn"
+                class:is-picked={composeGroupId === group.id}
+                style={`background:${group.color}`}
+                title={`写入「${group.name}」分组`}
+                aria-label={`选择分组 ${group.name}`}
+                onclick={() => {
+                  composeGroupId = group.id;
+                }}
+              ></button>
+            {/each}
+
+            {#if selectedComposeGroup}
+              <span class="compose-group-tag">{selectedComposeGroup.name}</span>
+            {/if}
+          </div>
+
+          <div class="toolbar-actions is-compose-actions" class:is-visible={skinPickerOpen}>
+            {#if canShowWindowPet}
+              <button
+                type="button"
+                class="mini-tool is-compact-tool"
+                class:is-active={petVisible}
+                title={petVisible ? '隐藏此窗口伙伴' : '显示此窗口伙伴'}
+                aria-label={petVisible ? '隐藏伙伴' : '显示伙伴'}
+                onclick={toggleWindowPet}
+              >
+                <svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor">
+                  <path d={ICONS.paw} />
+                </svg>
+              </button>
+            {/if}
+
+            <button
+              type="button"
+              class="mini-tool is-compact-tool"
+              class:is-active={skinPickerOpen}
+              title="独立切换皮肤"
+              onclick={() => {
+                skinPickerOpen = !skinPickerOpen;
+              }}
+            >
+              <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+                <path d={ICONS.palette} />
+              </svg>
+            </button>
+
+            <button
+              type="button"
+              class="mini-tool is-compact-tool"
+              class:is-active={Boolean(sticky?.alwaysOnTop)}
+              title={sticky?.alwaysOnTop ? '取消窗口置顶' : '窗口置顶'}
+              onclick={() => void handleToggleOnTop()}
+            >
+              <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <path d={ICONS.pin} />
+              </svg>
+            </button>
+
+            <button
+              type="button"
+              class="mini-tool is-compact-tool is-close"
+              title="关闭极速输入框"
+              onclick={() => void handleCloseSticky()}
+            >
+              <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+                <path d={ICONS.close} />
+              </svg>
+            </button>
+          </div>
+        </header>
+
+        <!-- Compact Skin Swatch Strip (fits cleanly inside short 112px compose window!) -->
+        {#if skinPickerOpen && sticky}
+          <div class="compose-skin-strip" role="menu" aria-label="选择皮肤">
+            <button
+              type="button"
+              class="compose-swatch-btn"
+              class:is-selected={sticky.skinId === null}
+              title="跟随全局皮肤"
+              onclick={() => void handleSelectSkin(null)}
+            >
+              <span class="opt-swatch is-auto"></span>
+            </button>
+            {#each SKIN_MANIFESTS as skin (skin.id)}
+              <button
+                type="button"
+                class="compose-swatch-btn"
+                class:is-selected={sticky.skinId === skin.id}
+                title={skin.name}
+                onclick={() => void handleSelectSkin(skin.id)}
+              >
+                <span class="opt-swatch" style={`background:${skin.swatches[1]}`}></span>
+              </button>
+            {/each}
+          </div>
         {/if}
+
+        <!-- Main Quick Input Row -->
+        <div class="compose-input-row">
+          {#if resolvedSkin === 'cyber-neon'}
+            <span class="compose-prefix" aria-hidden="true">&gt;_</span>
+          {:else}
+            <svg
+              class="compose-plus"
+              viewBox="0 0 16 16"
+              width="13"
+              height="13"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.7"
+              stroke-linecap="round"
+              aria-hidden="true"
+            >
+              <path d={ICONS.plus} />
+            </svg>
+          {/if}
+
+          <input
+            bind:this={composeInputEl}
+            type="text"
+            class="compose-quick-input"
+            bind:value={quickAdd}
+            placeholder={selectedComposeGroup
+              ? `速记到「${selectedComposeGroup.name}」，回车直存…`
+              : '随手速记一条，回车直存…'}
+            oncompositionstart={() => {
+              isComposing = true;
+            }}
+            oncompositionend={() => {
+              isComposing = false;
+            }}
+            oninput={notifyTyping}
+            onkeydown={(e) => {
+              if (e.key === 'Enter' && !e.isComposing && !isComposing) {
+                e.preventDefault();
+                void handleQuickAddNote();
+              } else if (e.key === 'Escape') {
+                skinPickerOpen = false;
+              }
+            }}
+          />
+
+          {#if composeSavedFlash}
+            <span class="compose-saved-pill" role="status" aria-live="polite">已记下 ✓</span>
+          {:else if quickAdd.trim()}
+            <button
+              type="button"
+              class="compose-submit-btn"
+              title="保存备忘"
+              onclick={() => void handleQuickAddNote()}
+            >
+              ↵
+            </button>
+          {/if}
+        </div>
       </div>
+    </div>
+  {:else}
+    <!-- Standard Note / Group / Independent List Sticky Card -->
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div
+      bind:this={cardEl}
+      class="sticky-card skin-surface"
+      class:is-list-card={isListMode}
+      onmousemove={handleCardMouseMove}
+    >
+      <SkinDecorations
+        skinId={resolvedSkin}
+        customStickerDataUrl={settings.customStickerDataUrl}
+        customStickerLabel={settings.customStickerLabel}
+        compact={true}
+        hideMascot={hideSkinMascot}
+      />
 
-      <div class="toolbar-actions" class:is-visible={skinPickerOpen}>
-        <button
-          type="button"
-          class="mini-tool"
-          class:is-active={skinPickerOpen}
-          title="独立切换此便签皮肤"
-          onclick={() => {
-            skinPickerOpen = !skinPickerOpen;
-          }}
-        >
-          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
-            <path d={ICONS.palette} />
+      <!-- Hover Mini Toolbar -->
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <header class="sticky-toolbar" onmousedown={handleToolbarMouseDown}>
+        <div class="toolbar-left" title="拖动窗口">
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" class="grip-icon" aria-hidden="true">
+            <path d={ICONS.grip} />
           </svg>
-        </button>
+          {#if targetGroup}
+            <span class="group-pill">
+              <span class="group-dot" style={`background:${targetGroup.color}`}></span>
+              <span class="group-text">{targetGroup.name}</span>
+            </span>
+          {:else if isListMode}
+            <span class="sticky-label">待办清单</span>
+          {:else}
+            <span class="sticky-label">便签</span>
+          {/if}
+        </div>
 
-        <button
-          type="button"
-          class="mini-tool"
-          class:is-active={Boolean(sticky?.alwaysOnTop)}
-          title={sticky?.alwaysOnTop ? '取消窗口置顶' : '窗口置顶'}
-          onclick={() => void handleToggleOnTop()}
-        >
-          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-            <path d={ICONS.pin} />
-          </svg>
-        </button>
+        <div class="toolbar-actions" class:is-visible={skinPickerOpen}>
+          {#if canShowWindowPet}
+            <button
+              type="button"
+              class="mini-tool"
+              class:is-active={petVisible}
+              title={petVisible ? '隐藏此窗口伙伴' : '显示此窗口伙伴'}
+              aria-label={petVisible ? '隐藏伙伴' : '显示伙伴'}
+              onclick={toggleWindowPet}
+            >
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor">
+                <path d={ICONS.paw} />
+              </svg>
+            </button>
+          {/if}
 
-        <button
-          type="button"
-          class="mini-tool is-close"
-          title="收回抽屉"
-          onclick={() => void handleCloseSticky()}
-        >
-          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
-            <path d={ICONS.close} />
-          </svg>
-        </button>
-      </div>
-    </header>
+          <button
+            type="button"
+            class="mini-tool"
+            class:is-active={skinPickerOpen}
+            title="独立切换此便签皮肤"
+            onclick={() => {
+              skinPickerOpen = !skinPickerOpen;
+            }}
+          >
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+              <path d={ICONS.palette} />
+            </svg>
+          </button>
 
-    <SkinHeaderAccent
-      skinId={resolvedSkin}
-      {celebrating}
-      {doneCount}
-      {totalCount}
-      compact={true}
-    />
+          <button
+            type="button"
+            class="mini-tool"
+            class:is-active={Boolean(sticky?.alwaysOnTop)}
+            title={sticky?.alwaysOnTop ? '取消窗口置顶' : '窗口置顶'}
+            onclick={() => void handleToggleOnTop()}
+          >
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d={ICONS.pin} />
+            </svg>
+          </button>
 
-    <!-- Independent Per-Sticky Skin Picker -->
-    {#if skinPickerOpen && sticky}
-      <div class="skin-mini-popover zm-scroll" role="menu" aria-label="选择便签皮肤">
-        <button
-          type="button"
-          class="skin-opt"
-          class:is-selected={sticky.skinId === null}
-          onclick={() => void handleSelectSkin(null)}
-        >
-          <span class="opt-swatch is-auto"></span>
-          <span>跟随全局皮肤</span>
-        </button>
-        {#each SKIN_MANIFESTS as skin (skin.id)}
+          <button
+            type="button"
+            class="mini-tool is-close"
+            title="收回抽屉"
+            onclick={() => void handleCloseSticky()}
+          >
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+              <path d={ICONS.close} />
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <SkinHeaderAccent
+        skinId={resolvedSkin}
+        {celebrating}
+        {doneCount}
+        {totalCount}
+        compact={true}
+        hideMascot={hideSkinMascot}
+      />
+
+      <!-- Independent Per-Sticky Skin Picker -->
+      {#if skinPickerOpen && sticky}
+        <div class="skin-mini-popover zm-scroll" role="menu" aria-label="选择便签皮肤">
           <button
             type="button"
             class="skin-opt"
-            class:is-selected={sticky.skinId === skin.id}
-            onclick={() => void handleSelectSkin(skin.id)}
+            class:is-selected={sticky.skinId === null}
+            onclick={() => void handleSelectSkin(null)}
           >
-            <span class="opt-swatch" style={`background:${skin.swatches[1]}`}></span>
-            <span>{skin.name}</span>
+            <span class="opt-swatch is-auto"></span>
+            <span>跟随全局皮肤</span>
           </button>
-        {/each}
-      </div>
-    {/if}
+          {#each SKIN_MANIFESTS as skin (skin.id)}
+            <button
+              type="button"
+              class="skin-opt"
+              class:is-selected={sticky.skinId === skin.id}
+              onclick={() => void handleSelectSkin(skin.id)}
+            >
+              <span class="opt-swatch" style={`background:${skin.swatches[1]}`}></span>
+              <span>{skin.name}</span>
+            </button>
+          {/each}
+        </div>
+      {/if}
 
-    <!-- Body -->
-    <main class="sticky-body zm-scroll">
-      {#if loading}
-        <div class="sticky-empty">加载便签…</div>
-      {:else if !sticky}
-        <div class="sticky-empty">未找到对应便签（缺少或无效的 ?id 参数）</div>
-      {:else if sticky.targetType === 'note'}
-        {#if !noteItem}
-          <div class="sticky-empty">该备忘已删除</div>
-        {:else}
-          <div class="single-note-wrap">
-            <div class="single-note-head">
-              <TodoCheckbox
-                checked={noteItem.isDone}
-                skinId={resolvedSkin}
-                ontoggle={() => {
-                  if (noteItem) void handleToggle(noteItem);
-                }}
-              />
-              <input
-                type="text"
-                class="single-title-input"
-                class:is-done={noteItem.isDone}
-                bind:value={draftTitle}
-                placeholder="输入标题…"
+      <!-- Body -->
+      <main class="sticky-body zm-scroll">
+        {#if loading}
+          <div class="sticky-empty">加载便签…</div>
+        {:else if !sticky}
+          <div class="sticky-empty">未找到对应便签（缺少或无效的 ?id 参数）</div>
+        {:else if sticky.targetType === 'note'}
+          {#if !noteItem}
+            <div class="sticky-empty">该备忘已删除</div>
+          {:else}
+            <div class="single-note-wrap">
+              <div class="single-note-head">
+                <TodoCheckbox
+                  checked={noteItem.isDone}
+                  skinId={resolvedSkin}
+                  ontoggle={() => {
+                    if (noteItem) void handleToggle(noteItem);
+                  }}
+                />
+                <input
+                  type="text"
+                  class="single-title-input"
+                  class:is-done={noteItem.isDone}
+                  bind:value={draftTitle}
+                  placeholder="输入标题…"
+                  onfocus={() => {
+                    noteEditing = true;
+                  }}
+                  oninput={scheduleSingleNoteSave}
+                  onblur={() => {
+                    noteEditing = false;
+                    void flushSingleNoteEdits();
+                  }}
+                />
+              </div>
+
+              {#if noteItem.remindAt}
+                <div class="single-remind-chip">
+                  提醒：{formatShortDateTime(noteItem.remindAt)}
+                </div>
+              {/if}
+
+              <textarea
+                class="single-content-area zm-scroll"
+                bind:value={draftContent}
+                placeholder="在这里随手记下细节、草稿或链接，自动同步回主抽屉…"
                 onfocus={() => {
                   noteEditing = true;
                 }}
@@ -453,82 +848,181 @@
                   noteEditing = false;
                   void flushSingleNoteEdits();
                 }}
-              />
-            </div>
-
-            {#if noteItem.remindAt}
-              <div class="single-remind-chip">
-                提醒：{formatShortDateTime(noteItem.remindAt)}
-              </div>
-            {/if}
-
-            <textarea
-              class="single-content-area zm-scroll"
-              bind:value={draftContent}
-              placeholder="在这里随手记下细节、草稿或链接，自动同步回主抽屉…"
-              onfocus={() => {
-                noteEditing = true;
-              }}
-              oninput={scheduleSingleNoteSave}
-              onblur={() => {
-                noteEditing = false;
-                void flushSingleNoteEdits();
-              }}
-            ></textarea>
-          </div>
-        {/if}
-      {:else}
-        <!-- Compact Group Checklist Mode -->
-        <div class="group-sticky-wrap">
-          <input
-            type="text"
-            class="group-quick-input"
-            bind:value={quickAdd}
-            placeholder="快速新增一条，回车即存…"
-            oncompositionstart={() => {
-              isComposing = true;
-            }}
-            oncompositionend={() => {
-              isComposing = false;
-            }}
-            onkeydown={(e) => {
-              if (e.key === 'Enter' && !e.isComposing && !isComposing) {
-                e.preventDefault();
-                void handleQuickAddGroupNote();
-              }
-            }}
-          />
-
-          {#if sortedGroupNotes.length === 0}
-            <div class="sticky-empty">此分组暂无条目</div>
-          {:else}
-            <div class="group-checklist">
-              {#each sortedGroupNotes as item (item.id)}
-                <div class="group-row todo-card" class:is-done={item.isDone}>
-                  <TodoCheckbox
-                    checked={item.isDone}
-                    skinId={resolvedSkin}
-                    ontoggle={() => void handleToggle(item)}
-                  />
-                  <span class="todo-title-text group-row-text" class:is-done={item.isDone}>
-                    {item.title}
-                  </span>
-                </div>
-              {/each}
+              ></textarea>
             </div>
           {/if}
-        </div>
-      {/if}
-    </main>
+        {:else if sticky.targetType === 'list'}
+          <!-- Independent Pinned Todo List Mode -->
+          <div class="group-sticky-wrap">
+            <!-- Compact Color-Dot Group Filter Strip -->
+            <div class="list-filter-strip" role="tablist" aria-label="筛选分组">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={selectedGroupFilterId === null}
+                class="list-filter-chip"
+                class:is-active={selectedGroupFilterId === null}
+                onclick={() => {
+                  selectedGroupFilterId = null;
+                }}
+              >
+                全部
+              </button>
+              {#each groups as group (group.id)}
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={selectedGroupFilterId === group.id}
+                  class="list-filter-chip"
+                  class:is-active={selectedGroupFilterId === group.id}
+                  onclick={() => {
+                    selectedGroupFilterId = group.id;
+                  }}
+                >
+                  <span class="group-dot" style={`background:${group.color}`}></span>
+                  <span>{group.name}</span>
+                </button>
+              {/each}
+            </div>
 
-    <PetCompanion
-      petId={settings.petId}
-      skinId={resolvedSkin}
-      context="sticky"
-      interactive={settings.petInteractive}
-      sleeping={isSleeping}
-    />
-  </div>
+            <input
+              type="text"
+              class="group-quick-input"
+              bind:value={quickAdd}
+              placeholder={selectedGroupFilterId && groupMap.get(selectedGroupFilterId)
+                ? `记到「${groupMap.get(selectedGroupFilterId)?.name}」，回车即存…`
+                : '快速新增一条，回车即存…'}
+              oncompositionstart={() => {
+                isComposing = true;
+              }}
+              oncompositionend={() => {
+                isComposing = false;
+              }}
+              oninput={notifyTyping}
+              onkeydown={(e) => {
+                if (e.key === 'Enter' && !e.isComposing && !isComposing) {
+                  e.preventDefault();
+                  void handleQuickAddNote();
+                }
+              }}
+            />
+
+            {#if activeListNotes.length === 0 && doneListNotes.length === 0}
+              <div class="sticky-empty">当前列表暂无条目</div>
+            {:else}
+              <div class="group-checklist">
+                {#each activeListNotes as item (item.id)}
+                  <div class="group-row todo-card">
+                    <TodoCheckbox
+                      checked={item.isDone}
+                      skinId={resolvedSkin}
+                      ontoggle={() => void handleToggle(item)}
+                    />
+                    <div class="list-row-content">
+                      <span class="todo-title-text group-row-text">{item.title}</span>
+                      {#if selectedGroupFilterId === null && item.groupId && groupMap.get(item.groupId)}
+                        <span
+                          class="list-row-dot"
+                          style={`background:${groupMap.get(item.groupId)?.color}`}
+                          title={groupMap.get(item.groupId)?.name}
+                        ></span>
+                      {/if}
+                    </div>
+                  </div>
+                {/each}
+              </div>
+
+              {#if doneListNotes.length > 0}
+                <section class="list-done-section">
+                  <button
+                    type="button"
+                    class="list-done-toggle"
+                    onclick={() => {
+                      listDoneCollapsed = !listDoneCollapsed;
+                    }}
+                  >
+                    <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                      <path d={listDoneCollapsed ? ICONS.chevronRight : ICONS.chevronDown} />
+                    </svg>
+                    <span>已完成 ({doneListNotes.length})</span>
+                  </button>
+
+                  {#if !listDoneCollapsed}
+                    <div class="group-checklist">
+                      {#each doneListNotes as item (item.id)}
+                        <div class="group-row todo-card is-done">
+                          <TodoCheckbox
+                            checked={item.isDone}
+                            skinId={resolvedSkin}
+                            ontoggle={() => void handleToggle(item)}
+                          />
+                          <span class="todo-title-text group-row-text is-done">
+                            {item.title}
+                          </span>
+                        </div>
+                      {/each}
+                    </div>
+                  {/if}
+                </section>
+              {/if}
+            {/if}
+          </div>
+        {:else}
+          <!-- Compact Group Checklist Mode -->
+          <div class="group-sticky-wrap">
+            <input
+              type="text"
+              class="group-quick-input"
+              bind:value={quickAdd}
+              placeholder="快速新增一条，回车即存…"
+              oncompositionstart={() => {
+                isComposing = true;
+              }}
+              oncompositionend={() => {
+                isComposing = false;
+              }}
+              oninput={notifyTyping}
+              onkeydown={(e) => {
+                if (e.key === 'Enter' && !e.isComposing && !isComposing) {
+                  e.preventDefault();
+                  void handleQuickAddNote();
+                }
+              }}
+            />
+
+            {#if sortedGroupNotes.length === 0}
+              <div class="sticky-empty">此分组暂无条目</div>
+            {:else}
+              <div class="group-checklist">
+                {#each sortedGroupNotes as item (item.id)}
+                  <div class="group-row todo-card" class:is-done={item.isDone}>
+                    <TodoCheckbox
+                      checked={item.isDone}
+                      skinId={resolvedSkin}
+                      ontoggle={() => void handleToggle(item)}
+                    />
+                    <span class="todo-title-text group-row-text" class:is-done={item.isDone}>
+                      {item.title}
+                    </span>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          </div>
+        {/if}
+      </main>
+
+      {#if showWindowPet}
+        <PetCompanion
+          petId={settings.petId}
+          skinId={resolvedSkin}
+          context="sticky"
+          interactive={settings.petInteractive}
+          sleeping={isSleeping}
+        />
+      {/if}
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -540,15 +1034,48 @@
     justify-content: stretch;
   }
 
+  .sticky-viewport.is-compose-viewport {
+    padding-top: 28px;
+    align-items: stretch;
+    justify-content: stretch;
+  }
+
   :global(html[data-runtime="browser"]) .sticky-viewport {
     padding: 16px;
     align-items: center;
     justify-content: center;
   }
 
+  :global(html[data-runtime="browser"]) .sticky-viewport.is-compose-viewport {
+    padding: 36px 16px 16px;
+  }
+
   :global(html[data-runtime="browser"]) .sticky-card {
     width: 280px;
     height: 320px;
+  }
+
+  :global(html[data-runtime="browser"]) .sticky-card.is-list-card {
+    width: 300px;
+    height: 380px;
+  }
+
+  :global(html[data-runtime="browser"]) .compose-shell-wrap {
+    width: 336px;
+    height: 84px;
+  }
+
+  :global(html[data-runtime="browser"]) .sticky-card.is-compose-card {
+    width: 100%;
+    height: 100%;
+  }
+
+  .compose-shell-wrap {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
   }
 
   .sticky-card {
@@ -557,6 +1084,11 @@
     display: flex;
     flex-direction: column;
     position: relative;
+  }
+
+  .sticky-card.is-compose-card {
+    justify-content: space-between;
+    padding-bottom: 2px;
   }
 
   .sticky-toolbar {
@@ -570,8 +1102,195 @@
     flex-shrink: 0;
   }
 
-  .sticky-toolbar:active {
+  .sticky-toolbar:active,
+  .compose-toolbar:active {
     cursor: grabbing;
+  }
+
+  .compose-toolbar {
+    position: relative;
+    z-index: 4;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 5px 7px 2px 9px;
+    cursor: grab;
+    flex-shrink: 0;
+  }
+
+  .compose-groups {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .compose-dot-btn {
+    width: 9px;
+    height: 9px;
+    padding: 0;
+    border-radius: 50%;
+    border: 1.5px solid transparent;
+    background: var(--text-muted);
+    cursor: pointer;
+    flex-shrink: 0;
+    opacity: 0.72;
+    transition: transform 130ms ease, opacity 130ms ease, border-color 130ms ease;
+  }
+
+  .compose-dot-btn.is-none {
+    background: transparent;
+    border-color: var(--text-muted);
+  }
+
+  .compose-dot-btn:hover {
+    opacity: 1;
+    transform: scale(1.15);
+  }
+
+  .compose-dot-btn.is-picked {
+    opacity: 1;
+    transform: scale(1.18);
+    box-shadow: 0 0 0 1.5px var(--bg-popover), 0 0 0 2.5px var(--accent);
+  }
+
+  .compose-group-tag {
+    font-size: 10px;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 68px;
+  }
+
+  .compose-skin-strip {
+    position: absolute;
+    top: 25px;
+    right: 7px;
+    z-index: 25;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 6px;
+    border-radius: 999px;
+    background: var(--bg-popover);
+    -webkit-backdrop-filter: blur(22px);
+    backdrop-filter: blur(22px);
+    border: 1px solid var(--border-subtle);
+    box-shadow: var(--shadow-popover);
+  }
+
+  .compose-swatch-btn {
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    border: 1.5px solid transparent;
+    border-radius: 50%;
+    background: transparent;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: border-color 120ms ease, transform 120ms ease;
+  }
+
+  .compose-swatch-btn:hover {
+    transform: scale(1.1);
+  }
+
+  .compose-swatch-btn.is-selected {
+    border-color: var(--accent);
+  }
+
+  .compose-input-row {
+    position: relative;
+    z-index: 3;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 2px 8px 6px;
+    padding: 0 7px 0 8px;
+    height: 36px;
+    border-radius: var(--radius-input);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    transition: border-color 150ms ease, box-shadow 150ms ease;
+  }
+
+  .compose-input-row:focus-within {
+    border-color: var(--accent);
+    box-shadow: var(--focus-ring, 0 0 0 3px var(--accent-soft));
+  }
+
+  .compose-plus {
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .compose-input-row:focus-within .compose-plus {
+    color: var(--accent);
+  }
+
+  .compose-prefix {
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--accent);
+    flex-shrink: 0;
+  }
+
+  .compose-quick-input {
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    border: 0;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 12.5px;
+    outline: none;
+  }
+
+  .compose-quick-input::placeholder {
+    color: var(--text-muted);
+  }
+
+  .compose-submit-btn {
+    border: 0;
+    border-radius: 6px;
+    background: var(--accent);
+    color: var(--accent-contrast);
+    width: 22px;
+    height: 22px;
+    font-size: 11.5px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .compose-saved-pill {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--accent);
+    background: var(--accent-soft);
+    padding: 2px 7px;
+    border-radius: 999px;
+    white-space: nowrap;
+    flex-shrink: 0;
+    animation: zm-compose-saved 200ms cubic-bezier(0.22, 1, 0.36, 1) 1 both;
+  }
+
+  @keyframes zm-compose-saved {
+    from {
+      opacity: 0;
+      transform: scale(0.88);
+    }
+    to {
+      opacity: 1;
+      transform: scale(1);
+    }
   }
 
   .toolbar-left {
@@ -624,6 +1343,10 @@
     transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
+  .toolbar-actions.is-compose-actions {
+    opacity: 0.45;
+  }
+
   .sticky-card:hover .toolbar-actions,
   .sticky-card:focus-within .toolbar-actions,
   .toolbar-actions.is-visible {
@@ -644,6 +1367,12 @@
     cursor: pointer;
     transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
       color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .mini-tool.is-compact-tool {
+    width: 20px;
+    height: 20px;
+    border-radius: 6px;
   }
 
   .mini-tool:hover {
@@ -800,13 +1529,53 @@
     color: var(--text-muted);
   }
 
-  /* Group Checklist Mode */
+  /* Group & Independent List Checklist Mode */
   .group-sticky-wrap {
     flex: 1;
     min-height: 0;
     display: flex;
     flex-direction: column;
     gap: 7px;
+  }
+
+  .list-filter-strip {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    flex-shrink: 0;
+    padding-bottom: 1px;
+  }
+
+  .list-filter-strip::-webkit-scrollbar {
+    display: none;
+  }
+
+  .list-filter-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid transparent;
+    background: var(--bg-chip);
+    color: var(--text-secondary);
+    font-size: 11px;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+  }
+
+  .list-filter-chip:hover {
+    color: var(--text-primary);
+  }
+
+  .list-filter-chip.is-active {
+    background: var(--bg-chip-active);
+    border-color: var(--accent);
+    color: var(--text-primary);
+    font-weight: 500;
   }
 
   .group-quick-input {
@@ -860,6 +1629,47 @@
     background: var(--row-bg-hover, var(--bg-chip, rgba(15, 23, 42, 0.045)));
   }
 
+  .list-row-content {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .list-row-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    opacity: 0.85;
+  }
+
+  .list-done-section {
+    margin-top: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .list-done-toggle {
+    align-self: flex-start;
+    border: 0;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11px;
+    padding: 2px 3px;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    cursor: pointer;
+  }
+
+  .list-done-toggle:hover {
+    color: var(--text-secondary);
+  }
+
   .todo-card + :global(.todo-card::after) {
     content: '';
     position: absolute;
@@ -893,10 +1703,18 @@
     .toolbar-actions,
     .mini-tool,
     .skin-opt,
+    .compose-dot-btn,
+    .compose-swatch-btn,
+    .compose-input-row,
+    .list-filter-chip,
     .group-quick-input,
     .group-row,
     .todo-card + :global(.todo-card::after) {
       transition-duration: 0ms;
+    }
+
+    .compose-saved-pill {
+      animation: none;
     }
   }
 </style>

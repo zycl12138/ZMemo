@@ -1981,10 +1981,81 @@ html[data-skin] [data-skin-preview="cyber-neon"] .todo-title-text.is-done {
 }
 
 /* ==========================================================================
+   Magnetic Edge-Snap Proximity & Fusion Settle Pulse (Safari 15 Safe)
+   ========================================================================== */
+
+.drawer-shell.is-dock-prox-left,
+html[data-skin][data-dock-side] .drawer-shell.is-dock-prox-left {
+  border-top-left-radius: calc(var(--radius-shell, 14px) * (1 - var(--dock-prox-strength, 0)));
+  border-bottom-left-radius: calc(var(--radius-shell, 14px) * (1 - var(--dock-prox-strength, 0)));
+  transform: translate3d(calc(var(--dock-prox-strength, 0) * -2.5px), 0, 0);
+  transition: border-radius 90ms ease-out, transform 90ms ease-out;
+}
+
+.drawer-shell.is-dock-prox-right,
+html[data-skin][data-dock-side] .drawer-shell.is-dock-prox-right {
+  border-top-right-radius: calc(var(--radius-shell, 14px) * (1 - var(--dock-prox-strength, 0)));
+  border-bottom-right-radius: calc(var(--radius-shell, 14px) * (1 - var(--dock-prox-strength, 0)));
+  transform: translate3d(calc(var(--dock-prox-strength, 0) * 2.5px), 0, 0);
+  transition: border-radius 90ms ease-out, transform 90ms ease-out;
+}
+
+.drawer-shell.is-dock-snapped.is-dock-prox-left {
+  transform-origin: left center;
+  animation: zm-dock-snap-left 320ms cubic-bezier(0.22, 1, 0.36, 1) 1 both;
+}
+
+.drawer-shell.is-dock-snapped.is-dock-prox-right {
+  transform-origin: right center;
+  animation: zm-dock-snap-right 320ms cubic-bezier(0.22, 1, 0.36, 1) 1 both;
+}
+
+@keyframes zm-dock-snap-left {
+  0% {
+    transform: translate3d(-2.5px, 0, 0) scaleX(0.982);
+  }
+  42% {
+    transform: translate3d(1px, 0, 0) scaleX(1.012);
+  }
+  76% {
+    transform: translate3d(-0.4px, 0, 0) scaleX(0.997);
+  }
+  100% {
+    transform: translate3d(0, 0, 0) scaleX(1);
+  }
+}
+
+@keyframes zm-dock-snap-right {
+  0% {
+    transform: translate3d(2.5px, 0, 0) scaleX(0.982);
+  }
+  42% {
+    transform: translate3d(-1px, 0, 0) scaleX(1.012);
+  }
+  76% {
+    transform: translate3d(0.4px, 0, 0) scaleX(0.997);
+  }
+  100% {
+    transform: translate3d(0, 0, 0) scaleX(1);
+  }
+}
+
+/* ==========================================================================
    Reduced Motion Accessibility (B1 animations & transitions)
    ========================================================================== */
 
 @media (prefers-reduced-motion: reduce) {
+  .drawer-shell.is-dock-prox-left,
+  .drawer-shell.is-dock-prox-right {
+    transform: none !important;
+    transition: none !important;
+  }
+
+  .drawer-shell.is-dock-snapped.is-dock-prox-left,
+  .drawer-shell.is-dock-snapped.is-dock-prox-right {
+    animation: none !important;
+  }
+
   .todo-title-text.is-done,
   html[data-skin="craft-paper"] .todo-title-text.is-done,
   html[data-skin="cyber-neon"] .todo-title-text.is-done {

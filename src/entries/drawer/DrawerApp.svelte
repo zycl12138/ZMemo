@@ -16,13 +16,16 @@
     drawerSetDockSide,
     drawerSetPeek,
     drawerSetPinned,
+    emitPetSignal,
     getDrawerState,
     getSettings,
     getSyncStatus,
     isTauriRuntime,
     listGroups,
     listNotes,
+    onDockProximity,
     onDrawerState,
+    onNativeHover,
     onNotesChanged,
     onSettingsChanged,
     openStickyWindow,
@@ -37,8 +40,11 @@
   } from '../../lib/ipc';
   import type {
     AppSettingsDto,
+    DockProximityEvent,
+    DockSide,
     DrawerStateDto,
     GroupDto,
+    NativeHoverEvent,
     NoteDto,
     SyncStatusDto,
     UnlistenFn,
@@ -177,7 +183,8 @@
     customStickerLabel: null,
     onboardingDone: true,
     petId: 'auto',
-    petInteractive: true
+    petInteractive: true,
+    petMode: 'in-window'
   });
 
   let syncStatus = $state<SyncStatusDto>({
@@ -225,6 +232,11 @@
   let expandOriginY = $state(290);
   let stripPopping = $state(false);
 
+  // Magnetic edge-snap proximity & fusion state
+  let dockProxSide = $state<DockSide | null>(null);
+  let dockProxStrength = $state(0);
+  let dockSnapped = $state(false);
+
   let shellEl = $state<HTMLDivElement | null>(null);
   let quickComposeEl = $state<HTMLDivElement | null>(null);
   let quickInputEl = $state<HTMLInputElement | null>(null);
@@ -242,6 +254,7 @@
   let collapseAnimTimer: ReturnType<typeof setTimeout> | null = null;
   let stripPopTimer: ReturnType<typeof setTimeout> | null = null;
   let onboardingFinishTimer: ReturnType<typeof setTimeout> | null = null;
+  let dockSnapTimer: ReturnType<typeof setTimeout> | null = null;
   let spotlightRaf: number | null = null;
   let dropletRaf: number | null = null;
   let pendingDropletY = PEEK_CENTER_Y;
@@ -250,14 +263,20 @@
   let prevOnboardingDone = true;
   let expandingFromFrontend = false;
   let collapsingFromFrontend = false;
+  let nativeHoverInside = false;
+  let stripPeekEnteredAt = 0;
+  let lastTypingSignalAt = 0;
+  let lastEmittedOverdueCount = -1;
 
   const runtimeKind = isTauriRuntime() ? 'tauri' : 'browser';
   const resolvedSkin = $derived(resolveSkinId(settings.skinId, settings.resolvedPlatform));
   const onboardingActive = $derived(!settings.onboardingDone);
+  const showInWindowPet = $derived(settings.petMode !== 'desktop');
+  const hideSkinMascot = $derived(settings.petMode === 'desktop' && settings.petId !== 'none');
   const isSleeping = $derived(
     (drawerState.sleeping && !stripPopping && !isPeeking) ||
       docHidden ||
-      (!drawerState.collapsed && winBlurred)
+      (!drawerState.collapsed && winBlurred && !dockSnapped && dockProxStrength <= 0)
   );
   const groupMap = $derived(new Map(groups.map((g) => [g.id, g])));
   const dropletPath = $derived(buildDropletPath(drawerState.dockSide, dropletY));
@@ -328,6 +347,10 @@
       (n) => !n.isArchived && !n.isDone && n.remindAt !== null && n.remindAt < now
     ).length;
     emitPet({ type: 'overdue', count: overdueCount });
+    if (overdueCount !== lastEmittedOverdueCount) {
+      lastEmittedOverdueCount = overdueCount;
+      void emitPetSignal('overdue', overdueCount).catch(() => {});
+    }
   }
 
   function syncSpotlightRect(): void {
@@ -491,8 +514,8 @@
     };
     const handleWindowBlur = (): void => {
       winBlurred = true;
-      if (isPeeking) {
-        handleStripLeave();
+      if (isPeeking && !nativeHoverInside) {
+        leaveStripPeek();
       }
     };
     const handleWindowFocus = (): void => {
@@ -538,12 +561,20 @@
         const u3 = await onSettingsChanged((nextSettings) => {
           settings = nextSettings;
         });
+        const u4 = await onNativeHover((evt) => {
+          handleNativeHover(evt);
+        });
+        const u5 = await onDockProximity((evt) => {
+          handleDockProximity(evt);
+        });
         if (!active) {
           u1();
           u2();
           u3();
+          u4();
+          u5();
         } else {
-          unlisteners.push(u1, u2, u3);
+          unlisteners.push(u1, u2, u3, u4, u5);
         }
       } catch (err) {
         console.error('[ZMemo] drawer init failed:', err);
@@ -571,6 +602,7 @@
     if (collapseAnimTimer) clearTimeout(collapseAnimTimer);
     if (stripPopTimer) clearTimeout(stripPopTimer);
     if (onboardingFinishTimer) clearTimeout(onboardingFinishTimer);
+    if (dockSnapTimer) clearTimeout(dockSnapTimer);
     if (spotlightRaf !== null) cancelAnimationFrame(spotlightRaf);
     if (dropletRaf !== null) cancelAnimationFrame(dropletRaf);
     hoverTimer = null;
@@ -583,6 +615,7 @@
     collapseAnimTimer = null;
     stripPopTimer = null;
     onboardingFinishTimer = null;
+    dockSnapTimer = null;
     spotlightRaf = null;
     dropletRaf = null;
   }
@@ -660,24 +693,36 @@
     });
   }
 
-  function handleStripEnter(event: MouseEvent): void {
+  function mapNativeYToDropletY(localY: number | null, windowHeight: number | null): number {
+    if (prefersReducedMotion() || localY === null || !Number.isFinite(localY)) {
+      return PEEK_CENTER_Y;
+    }
+    const offset =
+      windowHeight !== null && windowHeight > 0
+        ? Math.max(0, (180 - windowHeight) * 0.5)
+        : isPeeking
+          ? 0
+          : 22;
+    return Math.max(PEEK_MIN_Y, Math.min(PEEK_MAX_Y, localY + offset));
+  }
+
+  function enterStripPeek(mappedY: number): void {
+    if (!drawerState.collapsed || stripHidden) return;
+    if (isPeeking) {
+      moveStripPeek(mappedY);
+      return;
+    }
+
     if (hoverTimer) clearTimeout(hoverTimer);
     if (stripPopTimer) {
       clearTimeout(stripPopTimer);
       stripPopTimer = null;
     }
     stripPopping = false;
-
-    if (prefersReducedMotion()) {
-      dropletY = PEEK_CENTER_Y;
-    } else if (peekZoneEl) {
-      const rect = peekZoneEl.getBoundingClientRect();
-      // If entering the 136px resting strip, offset by +22px for 180px peek window height
-      const offset = isPeeking ? 0 : 22;
-      dropletY = Math.max(PEEK_MIN_Y, Math.min(PEEK_MAX_Y, event.clientY - rect.top + offset));
-    } else {
-      dropletY = PEEK_CENTER_Y;
-    }
+    stripPeekEnteredAt = Date.now();
+    dropletY = prefersReducedMotion()
+      ? PEEK_CENTER_Y
+      : Math.max(PEEK_MIN_Y, Math.min(PEEK_MAX_Y, mappedY));
 
     isPeeking = true;
     void drawerSetPeek(true);
@@ -689,10 +734,9 @@
     }, delay);
   }
 
-  function handleStripMove(event: MouseEvent): void {
-    if (!isPeeking || prefersReducedMotion() || !peekZoneEl) return;
-    const rect = peekZoneEl.getBoundingClientRect();
-    pendingDropletY = Math.max(PEEK_MIN_Y, Math.min(PEEK_MAX_Y, event.clientY - rect.top));
+  function moveStripPeek(mappedY: number): void {
+    if (!isPeeking || prefersReducedMotion()) return;
+    pendingDropletY = Math.max(PEEK_MIN_Y, Math.min(PEEK_MAX_Y, mappedY));
     if (dropletRaf !== null) return;
     dropletRaf = requestAnimationFrame(() => {
       dropletRaf = null;
@@ -701,7 +745,7 @@
     });
   }
 
-  function handleStripLeave(): void {
+  function leaveStripPeek(): void {
     if (hoverTimer) {
       clearTimeout(hoverTimer);
       hoverTimer = null;
@@ -714,6 +758,81 @@
       isPeeking = false;
       void drawerSetPeek(false);
     }
+  }
+
+  function handleNativeHover(evt: NativeHoverEvent): void {
+    nativeHoverInside = evt.inside;
+    if (drawerState.collapsed) {
+      if (evt.inside) {
+        const mappedY = mapNativeYToDropletY(evt.localY, evt.windowHeight);
+        enterStripPeek(mappedY);
+      } else {
+        leaveStripPeek();
+      }
+      return;
+    }
+
+    // Expanded drawer native tracking (works cleanly even when unfocused!)
+    if (evt.inside) {
+      handleDrawerEnter();
+    } else {
+      handleDrawerLeave();
+    }
+  }
+
+  function handleDockProximity(evt: DockProximityEvent): void {
+    const strength = Math.max(0, Math.min(1, Number(evt.strength) || 0));
+    if (evt.snapped) {
+      dockProxSide = evt.side;
+      dockProxStrength = 1;
+      dockSnapped = true;
+      if (dockSnapTimer) clearTimeout(dockSnapTimer);
+      dockSnapTimer = setTimeout(() => {
+        dockSnapTimer = null;
+        dockSnapped = false;
+        dockProxStrength = 0;
+        dockProxSide = null;
+      }, 340);
+      return;
+    }
+
+    if (strength > 0.01) {
+      if (dockSnapTimer) {
+        clearTimeout(dockSnapTimer);
+        dockSnapTimer = null;
+      }
+      dockSnapped = false;
+      dockProxSide = evt.side;
+      dockProxStrength = strength;
+    } else if (!dockSnapped) {
+      dockProxStrength = 0;
+      dockProxSide = null;
+    }
+  }
+
+  function handleStripEnter(event: MouseEvent): void {
+    let mappedY = PEEK_CENTER_Y;
+    if (!prefersReducedMotion() && peekZoneEl) {
+      const rect = peekZoneEl.getBoundingClientRect();
+      // If entering the 136px resting strip, offset by +22px for 180px peek window height
+      const offset = isPeeking ? 0 : 22;
+      mappedY = event.clientY - rect.top + offset;
+    }
+    enterStripPeek(mappedY);
+  }
+
+  function handleStripMove(event: MouseEvent): void {
+    if (!isPeeking || prefersReducedMotion() || !peekZoneEl) return;
+    const rect = peekZoneEl.getBoundingClientRect();
+    moveStripPeek(event.clientY - rect.top);
+  }
+
+  function handleStripLeave(): void {
+    // Guard against spurious DOM mouseleave during macOS 6px->36px peek resize while native hover is active
+    if (nativeHoverInside && Date.now() - stripPeekEnteredAt < 140) {
+      return;
+    }
+    leaveStripPeek();
   }
 
   function handleStripClick(): void {
@@ -740,7 +859,7 @@
     ) {
       return;
     }
-    if (leaveTimer) clearTimeout(leaveTimer);
+    if (leaveTimer !== null) return;
     const delay = Math.max(100, settings.leaveCollapseDelayMs);
     leaveTimer = setTimeout(() => {
       leaveTimer = null;
@@ -768,7 +887,22 @@
     if (event.button !== 0) return;
     const target = event.target as HTMLElement | null;
     if (target?.closest('button, input, select, textarea')) return;
-    void startWindowDrag();
+    void startWindowDrag()
+      .then((nextState) => {
+        if (nextState) {
+          drawerState = nextState;
+        }
+        if (!dockSnapped) {
+          dockProxStrength = 0;
+          dockProxSide = null;
+        }
+      })
+      .catch(() => {
+        if (!dockSnapped) {
+          dockProxStrength = 0;
+          dockProxSide = null;
+        }
+      });
   }
 
   async function toggleDockSide(): Promise<void> {
@@ -851,6 +985,14 @@
     });
   }
 
+  function handleQuickInput(): void {
+    const now = Date.now();
+    if (now - lastTypingSignalAt < 140) return;
+    lastTypingSignalAt = now;
+    emitPet({ type: 'typing' });
+    void emitPetSignal('typing').catch(() => {});
+  }
+
   // Quick note creation
   async function submitQuickNote(): Promise<void> {
     const text = quickInput.trim();
@@ -865,6 +1007,7 @@
     }
     await refreshData();
     emitPet({ type: 'note-added' });
+    void emitPetSignal('note-added').catch(() => {});
     if (onboardingActive && onboardingStep === 2) {
       emitPet({ type: 'onboarding', step: 2 });
       onboardingStep = 3;
@@ -923,6 +1066,7 @@
     }
     await refreshData();
     emitPet({ type: 'note-added' });
+    void emitPetSignal('note-added').catch(() => {});
     if (onboardingActive && onboardingStep === 2) {
       emitPet({ type: 'onboarding', step: 2 });
       onboardingStep = 3;
@@ -959,8 +1103,10 @@
     if (updated.isDone) {
       const remaining = notes.filter((n) => !n.isArchived && !n.isDone).length;
       emitPet({ type: 'note-completed', remaining });
+      void emitPetSignal('note-completed', remaining).catch(() => {});
       if (remaining === 0) {
         emitPet({ type: 'all-done' });
+        void emitPetSignal('all-done').catch(() => {});
       }
     }
   }
@@ -978,6 +1124,19 @@
   async function handleTearOffGroup(group: GroupDto): Promise<void> {
     await openStickyWindow({ targetType: 'group', targetId: group.id });
     showToast(`已撕出「${group.name}」分组便签`);
+  }
+
+  async function handlePinCurrentList(): Promise<void> {
+    const targetType = selectedGroupId ? 'group' : 'list';
+    const targetId = selectedGroupId ?? 'all';
+    await openStickyWindow({ targetType, targetId });
+    const groupName = selectedGroupId ? groupMap.get(selectedGroupId)?.name : null;
+    showToast(groupName ? `已将「${groupName}」列表钉在桌面` : '已将当前待办列表钉在桌面');
+  }
+
+  async function handlePinQuickCompose(): Promise<void> {
+    await openStickyWindow({ targetType: 'compose', targetId: 'quick' });
+    showToast('已将极速输入框钉在桌面');
   }
 
   async function handlePinMenubar(note: NoteDto): Promise<void> {
@@ -1138,7 +1297,10 @@
       class:is-collapsing={expandPhase === 'collapsing'}
       class:is-dock-left={drawerState.dockSide === 'left'}
       class:is-dock-right={drawerState.dockSide === 'right'}
-      style={`--droplet-origin-y:${expandOriginY}px`}
+      class:is-dock-prox-left={dockProxSide === 'left' && (dockProxStrength > 0 || dockSnapped)}
+      class:is-dock-prox-right={dockProxSide === 'right' && (dockProxStrength > 0 || dockSnapped)}
+      class:is-dock-snapped={dockSnapped}
+      style={`--droplet-origin-y:${expandOriginY}px;--dock-prox-strength:${dockProxStrength.toFixed(3)};`}
       onmouseenter={handleDrawerEnter}
       onmouseleave={handleDrawerLeave}
       onmousemove={handleShellMouseMove}
@@ -1146,10 +1308,21 @@
       ondragleave={handleShellDragLeave}
       ondrop={handleShellDrop}
     >
+      {#if dockProxSide !== null && (dockProxStrength > 0 || dockSnapped)}
+        <div
+          class="dock-fusion-rim"
+          class:is-left={dockProxSide === 'left'}
+          class:is-right={dockProxSide === 'right'}
+          class:is-snapped={dockSnapped}
+          aria-hidden="true"
+        ></div>
+      {/if}
+
       <SkinDecorations
         skinId={resolvedSkin}
         customStickerDataUrl={settings.customStickerDataUrl}
         customStickerLabel={settings.customStickerLabel}
+        hideMascot={hideSkinMascot}
       />
 
       <!-- Hero Header & Collapsed 3-Button Toolbar -->
@@ -1224,6 +1397,7 @@
         {celebrating}
         doneCount={totalDoneCount}
         totalCount={totalUnarchivedCount}
+        hideMascot={hideSkinMascot}
       />
 
       {#if viewMode === 'archive'}
@@ -1314,6 +1488,18 @@
               <path d={ICONS.plus} />
             </svg>
           </button>
+
+          <button
+            type="button"
+            class="group-pin-list-btn"
+            title="将当前列表钉在桌面"
+            aria-label="将当前列表钉在桌面"
+            onclick={() => void handlePinCurrentList()}
+          >
+            <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d={ICONS.tearOff} />
+            </svg>
+          </button>
         </div>
 
         {#if activePopover === 'new-group'}
@@ -1394,6 +1580,7 @@
             oncompositionend={() => {
               isComposingInput = false;
             }}
+            oninput={handleQuickInput}
             onkeydown={handleQuickKeydown}
           />
           {#if quickInput.trim()}
@@ -1405,19 +1592,32 @@
               ↵
             </button>
           {/if}
+          <button
+            type="button"
+            class="quick-pin-btn"
+            title="将极速输入框钉在桌面"
+            aria-label="将极速输入框钉在桌面"
+            onclick={() => void handlePinQuickCompose()}
+          >
+            <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d={ICONS.pin} />
+            </svg>
+          </button>
         </div>
 
         <!-- Todo List -->
         <main class="todo-list zm-scroll">
           {#if activeNotes.length === 0 && doneNotes.length === 0}
             <div class="empty-state">
-              <PetCompanion
-                petId={settings.petId}
-                skinId={resolvedSkin}
-                context="empty"
-                interactive={settings.petInteractive}
-                sleeping={isSleeping}
-              />
+              {#if showInWindowPet}
+                <PetCompanion
+                  petId={settings.petId}
+                  skinId={resolvedSkin}
+                  context="empty"
+                  interactive={settings.petInteractive}
+                  sleeping={isSleeping}
+                />
+              {/if}
               <div class="empty-title">此刻轻装上阵</div>
               <div class="empty-sub">在上方输入后回车，或直接把文字 / 链接拖进抽屉</div>
             </div>
@@ -1711,14 +1911,16 @@
         </div>
       {/if}
 
-      <!-- Desktop Pet Companion (must remain last child inside .drawer-shell) -->
-      <PetCompanion
-        petId={settings.petId}
-        skinId={resolvedSkin}
-        context="drawer"
-        interactive={settings.petInteractive}
-        sleeping={isSleeping}
-      />
+      <!-- Desktop Pet Companion (must remain last child inside .drawer-shell; hidden in full-desktop mode) -->
+      {#if showInWindowPet}
+        <PetCompanion
+          petId={settings.petId}
+          skinId={resolvedSkin}
+          context="drawer"
+          interactive={settings.petInteractive}
+          sleeping={isSleeping}
+        />
+      {/if}
     </div>
   {/if}
 </div>
@@ -1963,6 +2165,59 @@
 
   .drawer-shell.is-dropping {
     border-color: var(--accent);
+  }
+
+  /* Magnetic Edge-Snap Luminous Fusion Rim & Settle Light Wave */
+  .dock-fusion-rim {
+    position: absolute;
+    top: 6px;
+    bottom: 6px;
+    width: 3px;
+    z-index: 45;
+    border-radius: 999px;
+    background: linear-gradient(
+      180deg,
+      transparent 0%,
+      var(--accent) 24%,
+      var(--accent) 76%,
+      transparent 100%
+    );
+    box-shadow: 0 0 12px var(--edge-strip-glow, var(--accent-soft));
+    opacity: calc(var(--dock-prox-strength, 0) * 0.92);
+    transform: scaleY(calc(0.35 + var(--dock-prox-strength, 0) * 0.65));
+    transform-origin: center center;
+    pointer-events: none;
+    transition: opacity 90ms ease-out, transform 90ms ease-out;
+  }
+
+  .dock-fusion-rim.is-left {
+    left: 0;
+  }
+
+  .dock-fusion-rim.is-right {
+    right: 0;
+  }
+
+  .dock-fusion-rim.is-snapped {
+    animation: zm-dock-rim-wave 320ms cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
+  }
+
+  @keyframes zm-dock-rim-wave {
+    0% {
+      opacity: 1;
+      transform: scaleY(0.55) scaleX(1.35);
+      box-shadow: 0 0 16px var(--edge-strip-glow, var(--accent-soft));
+    }
+    45% {
+      opacity: 0.95;
+      transform: scaleY(1.04) scaleX(1.1);
+      box-shadow: 0 0 20px var(--edge-strip-glow, var(--accent-soft));
+    }
+    100% {
+      opacity: 0;
+      transform: scaleY(1.12) scaleX(0.6);
+      box-shadow: 0 0 4px var(--edge-strip-glow, var(--accent-soft));
+    }
   }
 
   /* Header & Hero */
@@ -2265,6 +2520,30 @@
     color: var(--accent);
   }
 
+  .group-pin-list-btn {
+    width: 23px;
+    height: 23px;
+    padding: 0;
+    border: 1px solid var(--border-subtle);
+    border-radius: 999px;
+    background: var(--bg-chip);
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: border-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+      background-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+      color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .group-pin-list-btn:hover {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
   .new-group-bar {
     position: relative;
     z-index: 2;
@@ -2421,6 +2700,36 @@
 
   .quick-submit-btn:hover {
     opacity: 0.9;
+  }
+
+  .quick-pin-btn {
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-muted);
+    opacity: 0.52;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1),
+      background-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+      color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .quick-compose:hover .quick-pin-btn,
+  .quick-compose:focus-within .quick-pin-btn {
+    opacity: 0.88;
+  }
+
+  .quick-pin-btn:hover {
+    opacity: 1;
+    background: var(--accent-soft);
+    color: var(--accent);
   }
 
   /* Todo List & De-carded Row Styles */
@@ -2671,7 +2980,8 @@
 
   @media (prefers-reduced-motion: reduce) {
     .todo-card.is-cascading,
-    .edge-handle-strip.is-popping {
+    .edge-handle-strip.is-popping,
+    .dock-fusion-rim.is-snapped {
       animation: none;
     }
 
@@ -2693,12 +3003,15 @@
     .group-chip-wrap,
     .group-op-btn,
     .group-add-btn,
+    .group-pin-list-btn,
+    .dock-fusion-rim,
     .new-group-input,
     .color-dot-opt,
     .new-group-confirm,
     .quick-compose,
     .compose-plus,
     .quick-submit-btn,
+    .quick-pin-btn,
     .todo-card,
     .todo-card + :global(.todo-card::after),
     .done-toggle-btn,
