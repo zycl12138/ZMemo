@@ -1542,7 +1542,11 @@
         triggerHearts();
         if (now - lastPettedQuoteAt > 3600) {
           lastPettedQuoteAt = now;
-          if (habitProfile === 'cat') {
+          if (species === 'xiaoman') {
+            const picked = pickRandomLine(XIAOMAN_PETTED_LINES, lastPettedLineIdx);
+            lastPettedLineIdx = picked.index;
+            showSpeechBubble(picked.text, 2800);
+          } else if (habitProfile === 'cat') {
             showSpeechBubble('呼噜呼噜…算你手法不错啦 💖', 2800);
           } else if (habitProfile === 'puppy') {
             showSpeechBubble('汪呜～最喜欢被你摸摸头啦！💖', 2800);
@@ -1550,7 +1554,7 @@
             anim = 'pixel-charge';
             showSpeechBubble('⚡ 电量 +10%，同步率上升！', 2600);
           } else {
-            const picked = pickRandomLine(species === 'xiaoman' ? XIAOMAN_PETTED_LINES : PETTED_LINES, lastPettedLineIdx);
+            const picked = pickRandomLine(PETTED_LINES, lastPettedLineIdx);
             lastPettedLineIdx = picked.index;
             showSpeechBubble(picked.text, 2800);
           }
