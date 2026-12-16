@@ -9,6 +9,7 @@ pub const META_SYNC_PROVIDER: &str = "sync_provider";
 pub const META_APP_SETTINGS_JSON: &str = "app_settings_json";
 pub const META_ONBOARDING_PENDING: &str = "onboarding_pending";
 pub const META_PET_AFFECTION_SCORE: &str = "pet_affection_score";
+pub const META_STICKY_COORDS_V2_MIGRATED: &str = "sticky_coords_v2_migrated";
 const META_INITIAL_SEED_DONE: &str = "initial_seed_done";
 
 const DEFAULT_GROUPS: &[(&str, &str, f64)] = &[
@@ -212,6 +213,13 @@ pub fn init_schema(conn: &mut Connection) -> Result<(), String> {
                 params![META_ONBOARDING_PENDING],
             )
             .map_err(|e| format!("failed to persist onboarding_pending flag: {e}"))?;
+
+            tx.execute(
+                "INSERT INTO sync_meta (key, value) VALUES (?1, '1')
+                 ON CONFLICT(key) DO UPDATE SET value = '1'",
+                params![META_STICKY_COORDS_V2_MIGRATED],
+            )
+            .map_err(|e| format!("failed to persist sticky coords migration flag: {e}"))?;
         }
 
         tx.execute(

@@ -15,7 +15,8 @@ use crate::db::models::{
 };
 use crate::db::schema::{
     init_schema, META_APP_SETTINGS_JSON, META_DEVICE_ID, META_LAST_SYNC_CURSOR,
-    META_ONBOARDING_PENDING, META_PET_AFFECTION_SCORE, META_SYNC_PROVIDER,
+    META_ONBOARDING_PENDING, META_PET_AFFECTION_SCORE, META_STICKY_COORDS_V2_MIGRATED,
+    META_SYNC_PROVIDER,
 };
 
 pub struct NoteRepository {
@@ -877,6 +878,95 @@ impl NoteRepository {
             map_sticky_row,
         )
         .map_err(|e| format!("failed to reload sticky window: {e}"))
+    }
+
+    /// One-time transactional migration of legacy non-macOS sticky `(x, y)` coordinates
+    /// (previously saved as `physical_pos / window_scale_factor`) into unified virtual-desktop
+    /// physical coordinates matching `MonitorRect`.
+    ///
+    /// - Returns `Ok(0)` without writing the migration flag when `monitors` is empty.
+    /// - Returns `Ok(0)` immediately if `META_STICKY_COORDS_V2_MIGRATED` is already set.
+    /// - Updates all matching `sticky_windows` rows and writes `META_STICKY_COORDS_V2_MIGRATED = "1"`
+    ///   atomically in a single SQLite transaction.
+    pub fn migrate_legacy_sticky_coords_if_needed(
+        &self,
+        monitors: &[crate::window::geometry::MonitorRect],
+    ) -> Result<usize, String> {
+        if monitors.is_empty() {
+            return Ok(0);
+        }
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("failed to start sticky coords migration transaction: {e}"))?;
+
+        let already_migrated: Option<String> = tx
+            .query_row(
+                "SELECT value FROM sync_meta WHERE key = ?1",
+                params![META_STICKY_COORDS_V2_MIGRATED],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("failed to read sticky coords migration flag: {e}"))?;
+
+        if already_migrated.is_some() {
+            return Ok(0);
+        }
+
+        let rows: Vec<(String, f64, f64, f64, f64)> = {
+            let mut stmt = tx
+                .prepare("SELECT id, x, y, width, height FROM sticky_windows")
+                .map_err(|e| format!("failed to prepare sticky_windows migration query: {e}"))?;
+            let mapped = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, f64>(1)?,
+                        row.get::<_, f64>(2)?,
+                        row.get::<_, f64>(3)?,
+                        row.get::<_, f64>(4)?,
+                    ))
+                })
+                .map_err(|e| format!("failed to query sticky_windows for migration: {e}"))?;
+
+            let mut list = Vec::new();
+            for item in mapped {
+                list.push(item.map_err(|e| format!("failed to decode sticky_window row: {e}"))?);
+            }
+            list
+        };
+
+        let ts = now_ms();
+        let mut updated_count = 0usize;
+        for (id, old_x, old_y, width, height) in rows {
+            if let Some((new_x, new_y)) =
+                crate::window::geometry::convert_legacy_sticky_coords_to_physical(
+                    monitors, old_x, old_y, width, height,
+                )
+            {
+                if (new_x - old_x).abs() > 0.01 || (new_y - old_y).abs() > 0.01 {
+                    tx.execute(
+                        "UPDATE sticky_windows SET x = ?1, y = ?2, updated_at = ?3 WHERE id = ?4",
+                        params![new_x, new_y, ts, id],
+                    )
+                    .map_err(|e| format!("failed to migrate sticky_window '{id}': {e}"))?;
+                    updated_count += 1;
+                }
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO sync_meta (key, value) VALUES (?1, '1')
+             ON CONFLICT(key) DO UPDATE SET value = '1'",
+            params![META_STICKY_COORDS_V2_MIGRATED],
+        )
+        .map_err(|e| format!("failed to persist sticky coords migration flag: {e}"))?;
+
+        tx.commit()
+            .map_err(|e| format!("failed to commit sticky coords migration transaction: {e}"))?;
+
+        Ok(updated_count)
     }
 
     // ==================== Settings ====================

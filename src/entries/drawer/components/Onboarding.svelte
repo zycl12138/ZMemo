@@ -23,8 +23,10 @@
     feedback: string | null;
     canGoNext: boolean;
     hasTargetNote: boolean;
-    hasPracticeNote: boolean;
-    practiceNoteTitle: string | null;
+    step2AlreadyDone: boolean;
+    hasSampleNote: boolean;
+    sampleNoteTitle: string | null;
+    userNoteTitle: string | null;
     hasPetVisible: boolean;
     petCenterX: number | null;
     onprev: () => void;
@@ -45,8 +47,10 @@
     feedback,
     canGoNext,
     hasTargetNote,
-    hasPracticeNote,
-    practiceNoteTitle,
+    step2AlreadyDone,
+    hasSampleNote,
+    sampleNoteTitle,
+    userNoteTitle,
     hasPetVisible,
     petCenterX,
     onprev,
@@ -118,7 +122,7 @@
   const safeW = $derived(Math.max(280, shellWidth || 348));
   const safeH = $derived(Math.max(360, shellHeight || 580));
   const petCalloutLeft = $derived(
-    petCenterX !== null ? Math.max(48, Math.min(safeW - 48, Math.round(petCenterX))) : null
+    petCenterX !== null ? Math.max(60, Math.min(safeW - 60, Math.round(petCenterX))) : null
   );
 
   const hole = $derived.by(() => {
@@ -317,12 +321,18 @@
         </div>
       {:else if step === 2}
         {#if hasTargetNote}
-          <p class="step-desc">
-            点亮起那条左侧的小圆圈，体验一下顺手划掉待办。
-          </p>
+          {#if step2AlreadyDone}
+            <p class="step-desc">
+              这条待办已经划掉啦！可直接点下方「下一步」，或再点左侧圆圈取消勾选重新体验。
+            </p>
+          {:else}
+            <p class="step-desc">
+              点亮起那条左侧的小圆圈，体验一下顺手划掉待办。
+            </p>
+          {/if}
         {:else}
           <p class="step-desc">
-            列表现在是空的，先生成一条练习待办，再点左侧圆圈划掉它。
+            先生成一条示例待办来练手（不会动你原有的待办），再点左侧圆圈划掉它。
           </p>
           <div class="helper-row">
             <button
@@ -331,7 +341,7 @@
               disabled={creatingPractice}
               onclick={() => void handleCreatePracticeClick()}
             >
-              {creatingPractice ? '生成中…' : '生成一条练习待办'}
+              {creatingPractice ? '生成中…' : '生成一条示例待办'}
             </button>
           </div>
         {/if}
@@ -342,7 +352,7 @@
           </p>
         {:else}
           <p class="step-desc">
-            列表里还没有便签，先生成一条练习便签再试着钉到桌面。
+            先生成一条示例便签来练手（不会动你原有的待办），再试着钉到桌面。
           </p>
           <div class="helper-row">
             <button
@@ -351,7 +361,7 @@
               disabled={creatingPractice}
               onclick={() => void handleCreatePracticeClick()}
             >
-              {creatingPractice ? '生成中…' : '生成一条练习便签'}
+              {creatingPractice ? '生成中…' : '生成一条示例便签'}
             </button>
           </div>
         {/if}
@@ -389,10 +399,10 @@
     <!-- Step Footer Navigation -->
     {#if step === 5}
       <div class="finish-actions">
-        {#if hasPracticeNote}
+        {#if hasSampleNote}
           <div class="practice-choice-note">
-            刚才练习记下了一句{practiceNoteTitle
-              ? `「${practiceNoteTitle.length > 16 ? `${practiceNoteTitle.slice(0, 16)}…` : practiceNoteTitle}」`
+            刚才的示例便签{sampleNoteTitle
+              ? `「${sampleNoteTitle.length > 16 ? `${sampleNoteTitle.slice(0, 16)}…` : sampleNoteTitle}」`
               : ''}：
           </div>
           <button
@@ -401,7 +411,7 @@
             disabled={finishing}
             onclick={() => void handleFinishClick(false)}
           >
-            {finishing ? '处理中…' : '清理练习便签，开始使用'}
+            {finishing ? '处理中…' : '清理示例便签，开始使用'}
           </button>
           <div class="finish-secondary-row">
             <button
@@ -422,6 +432,13 @@
             </button>
           </div>
         {:else}
+          {#if userNoteTitle}
+            <div class="practice-choice-note">
+              刚才记下的「{userNoteTitle.length > 16
+                ? `${userNoteTitle.slice(0, 16)}…`
+                : userNoteTitle}」已保留在清单中。
+            </div>
+          {/if}
           <div class="finish-secondary-row">
             <button
               type="button"
@@ -838,12 +855,16 @@
     right: 14px;
     bottom: 84px;
     z-index: 33;
-    padding: 3px 8px;
+    padding: 3px 9px;
     border-radius: 999px;
     background: var(--accent);
     color: var(--accent-contrast);
     font-size: 10.5px;
     font-weight: 600;
+    line-height: 1.3;
+    white-space: nowrap;
+    width: max-content;
+    max-width: calc(100% - 24px);
     box-shadow: 0 4px 12px rgba(0, 0, 0, 0.24);
     pointer-events: none;
   }

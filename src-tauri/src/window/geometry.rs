@@ -730,6 +730,94 @@ pub fn clamp_window_to_monitors(
     )
 }
 
+/// Convert a legacy non-macOS sticky window position `(old_x, old_y)` (previously persisted as
+/// `physical_pos / window_scale_factor`) into unified `MonitorRect` virtual-desktop physical
+/// coordinates.
+///
+/// Matches `(old_x, old_y, width, height)` against each monitor's legacy logical work area
+/// (`work_* / scale_factor`), then multiplies `(old_x, old_y)` by that monitor's `scale_factor`
+/// and clamps inside its physical work area. If no monitor matches (e.g. an unplugged display or
+/// non-finite coordinates), falls back safely onto the primary monitor's physical work area.
+///
+/// Returns `None` when `monitors` is empty so callers never transform or mark migration complete
+/// without monitor geometry.
+pub fn convert_legacy_sticky_coords_to_physical(
+    monitors: &[MonitorRect],
+    old_x: f64,
+    old_y: f64,
+    width: f64,
+    height: f64,
+) -> Option<(f64, f64)> {
+    if monitors.is_empty() {
+        return None;
+    }
+
+    let w = width.max(1.0);
+    let h = height.max(1.0);
+    let finite_pos = old_x.is_finite() && old_y.is_finite();
+
+    let mut best_match: Option<(usize, f64, bool)> = None;
+    if finite_pos {
+        for (i, m) in monitors.iter().enumerate() {
+            let scale = if m.scale_factor > 0.0 {
+                m.scale_factor
+            } else {
+                1.0
+            };
+            let lwx = m.work_x / scale;
+            let lwy = m.work_y / scale;
+            let lww = m.work_width / scale;
+            let lwh = m.work_height / scale;
+
+            let ox = ((old_x + w).min(lwx + lww) - old_x.max(lwx)).max(0.0);
+            let oy = ((old_y + h).min(lwy + lwh) - old_y.max(lwy)).max(0.0);
+            let area = ox * oy;
+            if area <= 0.0 {
+                continue;
+            }
+            let better = match best_match {
+                None => true,
+                Some((_, prev_area, prev_primary)) => {
+                    area > prev_area + 1e-6
+                        || ((area - prev_area).abs() <= 1e-6 && m.is_primary && !prev_primary)
+                }
+            };
+            if better {
+                best_match = Some((i, area, m.is_primary));
+            }
+        }
+    }
+
+    let target_idx = match best_match {
+        Some((idx, _, _)) => idx,
+        None => monitors.iter().position(|m| m.is_primary).unwrap_or(0),
+    };
+
+    let target = &monitors[target_idx];
+    let scale = if target.scale_factor > 0.0 {
+        target.scale_factor
+    } else {
+        1.0
+    };
+    let phys_w = (w * scale).min(target.work_width.max(1.0));
+    let phys_h = (h * scale).min(target.work_height.max(1.0));
+    let max_x = (target.work_x + target.work_width - phys_w).max(target.work_x);
+    let max_y = (target.work_y + target.work_height - phys_h).max(target.work_y);
+
+    if finite_pos {
+        let raw_x = old_x * scale;
+        let raw_y = old_y * scale;
+        Some((
+            raw_x.clamp(target.work_x, max_x),
+            raw_y.clamp(target.work_y, max_y),
+        ))
+    } else {
+        let safe_x = (target.work_x + 40.0 * scale).clamp(target.work_x, max_x);
+        let safe_y = (target.work_y + 40.0 * scale).clamp(target.work_y, max_y);
+        Some((safe_x, safe_y))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1705,5 +1793,107 @@ mod tests {
         );
         assert!(sx >= 1920.0 && sx + STICKY_DEFAULT_WIDTH * 2.0 <= drawer_ext.x);
         assert!(sy >= 0.0 && sy + STICKY_DEFAULT_HEIGHT * 2.0 <= 2080.0);
+    }
+
+    #[test]
+    fn legacy_sticky_coords_conversion_handles_100_150_mixed_dpi_negative_offscreen_and_empty() {
+        // 1. Empty monitor list -> None (never transform or mark migrated)
+        assert_eq!(
+            convert_legacy_sticky_coords_to_physical(&[], 400.0, 200.0, 280.0, 260.0),
+            None
+        );
+
+        // 2. Single monitor at 100% DPI -> coordinates unchanged
+        let mon_100 = MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+            work_x: 0.0,
+            work_y: 0.0,
+            work_width: 1920.0,
+            work_height: 1040.0,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        assert_eq!(
+            convert_legacy_sticky_coords_to_physical(&[mon_100], 500.0, 240.0, 280.0, 260.0),
+            Some((500.0, 240.0))
+        );
+
+        // 3. Single monitor at 150% DPI -> legacy (physical / 1.5) scales back to exact physical
+        let mon_150 = MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 2880.0,
+            height: 1620.0,
+            work_x: 0.0,
+            work_y: 0.0,
+            work_width: 2880.0,
+            work_height: 1560.0,
+            scale_factor: 1.5,
+            is_primary: true,
+        };
+        assert_eq!(
+            convert_legacy_sticky_coords_to_physical(&[mon_150], 1000.0, 300.0, 280.0, 260.0),
+            Some((1500.0, 450.0))
+        );
+
+        // 4. Mixed-DPI dual monitors: Primary 150% (0..2880) + Right 100% (2880..4800)
+        let right_100 = MonitorRect {
+            x: 2880.0,
+            y: 270.0,
+            width: 1920.0,
+            height: 1080.0,
+            work_x: 2880.0,
+            work_y: 270.0,
+            work_width: 1920.0,
+            work_height: 1040.0,
+            scale_factor: 1.0,
+            is_primary: false,
+        };
+        let mixed = vec![mon_150, right_100];
+        // On 150% primary (physical 1500, 450 -> legacy 1000, 300)
+        assert_eq!(
+            convert_legacy_sticky_coords_to_physical(&mixed, 1000.0, 300.0, 280.0, 260.0),
+            Some((1500.0, 450.0))
+        );
+        // On 100% right secondary (physical 3200, 400 -> legacy 3200, 400)
+        assert_eq!(
+            convert_legacy_sticky_coords_to_physical(&mixed, 3200.0, 400.0, 280.0, 260.0),
+            Some((3200.0, 400.0))
+        );
+
+        // 5. Negative coordinates: Left external at 150% (-2880..0) + Primary at 100% (0..1920)
+        let left_150 = MonitorRect {
+            x: -2880.0,
+            y: 0.0,
+            width: 2880.0,
+            height: 1620.0,
+            work_x: -2880.0,
+            work_y: 0.0,
+            work_width: 2880.0,
+            work_height: 1560.0,
+            scale_factor: 1.5,
+            is_primary: false,
+        };
+        let neg_dual = vec![mon_100, left_150];
+        // Physical (-1800, 300) was saved as (-1200, 200) -> converts back to (-1800, 300)
+        assert_eq!(
+            convert_legacy_sticky_coords_to_physical(&neg_dual, -1200.0, 200.0, 280.0, 260.0),
+            Some((-1800.0, 300.0))
+        );
+
+        // 6. Unplugged external monitor / offscreen legacy coordinate -> lands safely on primary
+        let (fx, fy) = convert_legacy_sticky_coords_to_physical(
+            &[mon_150],
+            -1200.0,
+            200.0,
+            280.0,
+            260.0,
+        )
+        .expect("fallback on primary");
+        assert!(fx >= mon_150.work_x && fx + 280.0 * 1.5 <= mon_150.work_x + mon_150.work_width);
+        assert!(fy >= mon_150.work_y && fy + 260.0 * 1.5 <= mon_150.work_y + mon_150.work_height);
     }
 }

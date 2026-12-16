@@ -247,10 +247,15 @@
   let completingNoteId = $state<string | null>(null);
 
   // Onboarding state (5-step hands-on interactive coach)
+  const ONBOARDING_EXAMPLE_TEXT = '喝杯水，试试 ZMemo';
   let onboardingStep = $state<OnboardingStep>(1);
   let onboardingAwaitingReopen = $state(false);
   let onboardingFeedback = $state<string | null>(null);
-  let onboardingPracticeNoteId = $state<string | null>(null);
+  let onboardingSessionNoteId = $state<string | null>(null);
+  let onboardingSessionNoteIsSample = $state(false);
+  let onboardingSampleInitialTitle = $state<string | null>(null);
+  let onboardingSampleInitialContent = $state('');
+  let onboardingExampleFilledText = $state<string | null>(null);
   let onboardingPracticeStickyId = $state<string | null>(null);
   let onboardingCompletedSteps = $state<Record<number, boolean>>({});
   let onboardingSpotlight = $state<SpotlightRect | null>(null);
@@ -382,22 +387,42 @@
   );
   const hasFooterContent = $derived(hasFooterQuote || runtimeKind === 'browser');
 
-  const onboardingPracticeNote = $derived.by(() => {
-    if (!onboardingPracticeNoteId) return null;
-    return notes.find((n) => n.id === onboardingPracticeNoteId && !n.isArchived) ?? null;
+  const onboardingSessionNote = $derived.by(() => {
+    if (!onboardingSessionNoteId) return null;
+    return notes.find((n) => n.id === onboardingSessionNoteId && !n.isArchived) ?? null;
   });
 
+  // Only an unedited sample note (example button or generated practice) is eligible for auto-cleanup.
+  const onboardingSampleNote = $derived.by(() => {
+    if (!onboardingSessionNoteIsSample || !onboardingSessionNote) return null;
+    if (
+      onboardingSampleInitialTitle !== null &&
+      (onboardingSessionNote.title !== onboardingSampleInitialTitle ||
+        onboardingSessionNote.content !== onboardingSampleInitialContent)
+    ) {
+      return null;
+    }
+    return onboardingSessionNote;
+  });
+
+  const onboardingUserSessionNote = $derived.by(() => {
+    if (!onboardingSessionNote || onboardingSampleNote !== null) return null;
+    return onboardingSessionNote;
+  });
+
+  // Steps 2 & 3 NEVER fall back to existing real user notes — only the session note is targeted.
   const onboardingStep2TargetNote = $derived.by(() => {
     if (!onboardingActive || onboardingStep !== 2) return null;
-    if (onboardingPracticeNote && !onboardingPracticeNote.isDone) {
-      return onboardingPracticeNote;
-    }
-    return activeNotes[0] ?? null;
+    return onboardingSessionNote;
   });
+
+  const onboardingStep2AlreadyDone = $derived(
+    onboardingStep === 2 && Boolean(onboardingStep2TargetNote?.isDone)
+  );
 
   const onboardingStep3TargetNote = $derived.by(() => {
     if (!onboardingActive || onboardingStep !== 3) return null;
-    return onboardingPracticeNote ?? activeNotes[0] ?? doneNotes[0] ?? null;
+    return onboardingSessionNote;
   });
 
   const onboardingHasTargetNote = $derived.by(() => {
@@ -408,6 +433,7 @@
 
   const onboardingCanGoNext = $derived.by(() => {
     if (onboardingStep >= 5) return false;
+    if (onboardingStep === 2 && onboardingStep2AlreadyDone) return true;
     return Boolean(onboardingCompletedSteps[onboardingStep]);
   });
 
@@ -646,7 +672,11 @@
       onboardingStep = 1;
       onboardingAwaitingReopen = false;
       onboardingFeedback = null;
-      onboardingPracticeNoteId = null;
+      onboardingSessionNoteId = null;
+      onboardingSessionNoteIsSample = false;
+      onboardingSampleInitialTitle = null;
+      onboardingSampleInitialContent = '';
+      onboardingExampleFilledText = null;
       onboardingPracticeStickyId = null;
       onboardingCompletedSteps = {};
       activePopover = 'none';
@@ -691,7 +721,11 @@
       expandedNoteId = null;
       expandedNoteDirty = false;
     }
-    if (stepNow === 3 && onboardingStep3TargetNote?.isDone && doneCollapsed) {
+    if (
+      ((stepNow === 2 && onboardingStep2TargetNote?.isDone) ||
+        (stepNow === 3 && onboardingStep3TargetNote?.isDone)) &&
+      doneCollapsed
+    ) {
       doneCollapsed = false;
     }
 
@@ -785,6 +819,20 @@
     groups = nextGroups;
     notes = nextNotes;
     syncStatus = nextSync;
+    // If a sample note's title or content was edited (e.g. inside an open sticky window),
+    // immediately promote it to a user-owned note so onboarding never deletes it or closes its sticky.
+    if (onboardingSessionNoteIsSample && onboardingSessionNoteId) {
+      const liveSample = nextNotes.find((n) => n.id === onboardingSessionNoteId);
+      if (
+        liveSample &&
+        onboardingSampleInitialTitle !== null &&
+        (liveSample.title !== onboardingSampleInitialTitle ||
+          liveSample.content !== onboardingSampleInitialContent)
+      ) {
+        onboardingSessionNoteIsSample = false;
+        onboardingPracticeStickyId = null;
+      }
+    }
     if (selectedGroupId && !nextGroups.some((g) => g.id === selectedGroupId)) {
       selectedGroupId = null;
     }
@@ -1495,7 +1543,8 @@
   }
 
   function handleOnboardingFillExample(): void {
-    quickInput = '喝杯水，试试 ZMemo';
+    quickInput = ONBOARDING_EXAMPLE_TEXT;
+    onboardingExampleFilledText = ONBOARDING_EXAMPLE_TEXT;
     queueMicrotask(() => {
       quickInputEl?.focus();
       quickInputEl?.setSelectionRange(quickInput.length, quickInput.length);
@@ -1508,55 +1557,86 @@
         title: '试试勾选完成并钉到桌面',
         groupId: selectedGroupId
       });
-      onboardingPracticeNoteId = created.id;
+      onboardingSessionNoteId = created.id;
+      onboardingSessionNoteIsSample = true;
+      onboardingSampleInitialTitle = created.title;
+      onboardingSampleInitialContent = created.content;
+      onboardingExampleFilledText = null;
+      onboardingPracticeStickyId = null;
       await refreshData();
       scheduleOnboardingMeasure(true);
     } catch (err) {
-      showToast(formatErrorMessage(err, '生成练习便签失败'));
+      showToast(formatErrorMessage(err, '生成示例便签失败'));
     }
   }
 
   async function cleanupOnboardingPractice(): Promise<{ deletedNoteId: string | null }> {
     let deletedNoteId: string | null = null;
+    const isSample = onboardingSessionNoteIsSample;
+    const sampleId = onboardingSessionNoteId;
+    const expectedTitle = onboardingSampleInitialTitle;
+    const expectedContent = onboardingSampleInitialContent;
     const stickyId = onboardingPracticeStickyId;
-    const practiceId = onboardingPracticeNoteId;
+
+    onboardingSessionNoteId = null;
+    onboardingSessionNoteIsSample = false;
+    onboardingSampleInitialTitle = null;
+    onboardingSampleInitialContent = '';
+    onboardingExampleFilledText = null;
     onboardingPracticeStickyId = null;
-    onboardingPracticeNoteId = null;
+
+    // Never auto-delete a user-written note or a sample note whose title/content was edited by user.
+    if (!isSample) {
+      return { deletedNoteId: null };
+    }
+
+    const liveNote = sampleId ? notes.find((n) => n.id === sampleId && !n.isArchived) : undefined;
+    if (
+      liveNote &&
+      expectedTitle !== null &&
+      (liveNote.title !== expectedTitle || liveNote.content !== expectedContent)
+    ) {
+      return { deletedNoteId: null };
+    }
 
     if (stickyId) {
       await closeStickyWindow(stickyId).catch(() => {});
     }
-    if (practiceId && notes.some((n) => n.id === practiceId && !n.isArchived)) {
-      if (expandedNoteId === practiceId) {
+    if (liveNote && sampleId) {
+      if (expandedNoteId === sampleId) {
         expandedNoteId = null;
         expandedNoteDirty = false;
       }
-      await deleteNote(practiceId).catch(() => {});
-      deletedNoteId = practiceId;
+      await deleteNote(sampleId).catch(() => {});
+      deletedNoteId = sampleId;
       await refreshData().catch(() => {});
     }
     return { deletedNoteId };
   }
 
-  async function handleOnboardingFinish(keepPracticeNote: boolean): Promise<void> {
+  async function handleOnboardingFinish(keepSampleNote: boolean): Promise<void> {
     clearOnboardingTimers();
     onboardingAwaitingReopen = false;
     onboardingFeedback = null;
     activePopover = 'none';
 
     let deletedNoteId: string | null = null;
-    if (!keepPracticeNote) {
+    if (!keepSampleNote && onboardingSessionNoteIsSample) {
       const cleaned = await cleanupOnboardingPractice();
       deletedNoteId = cleaned.deletedNoteId;
     } else {
-      onboardingPracticeNoteId = null;
+      onboardingSessionNoteId = null;
+      onboardingSessionNoteIsSample = false;
+      onboardingSampleInitialTitle = null;
+      onboardingSampleInitialContent = '';
+      onboardingExampleFilledText = null;
       onboardingPracticeStickyId = null;
     }
 
     await handleUpdateSettings({ onboardingDone: true });
     if (deletedNoteId) {
       const idToRestore = deletedNoteId;
-      showToast('已清理练习便签，开始使用吧', {
+      showToast('已清理示例便签，开始使用吧', {
         undoLabel: '恢复',
         onUndo: async () => {
           await restoreNote(idToRestore);
@@ -1575,7 +1655,7 @@
       const { deletedNoteId } = await cleanupOnboardingPractice();
       await handleUpdateSettings({ onboardingDone: true });
       if (deletedNoteId) {
-        showToast('已跳过入门指引（已清理练习便签）', {
+        showToast('已跳过入门指引（已清理示例便签）', {
           undoLabel: '恢复',
           onUndo: async () => {
             await restoreNote(deletedNoteId);
@@ -1596,7 +1676,7 @@
         await handleUpdateSettings({ onboardingDone: true });
         action();
         if (deletedNoteId) {
-          showToast('已清理练习便签', {
+          showToast('已清理示例便签', {
             undoLabel: '恢复',
             onUndo: async () => {
               await restoreNote(deletedNoteId);
@@ -1630,6 +1710,9 @@
   }
 
   function handleQuickInput(): void {
+    if (onboardingExampleFilledText !== null && quickInput !== onboardingExampleFilledText) {
+      onboardingExampleFilledText = null;
+    }
     const now = Date.now();
     if (now - lastTypingSignalAt < 140) return;
     lastTypingSignalAt = now;
@@ -1644,13 +1727,23 @@
     if (!text) return;
     submittingQuickNote = true;
     try {
+      const isUnmodifiedExample =
+        onboardingActive &&
+        onboardingStep === 1 &&
+        onboardingExampleFilledText !== null &&
+        text === onboardingExampleFilledText;
       const created = await createNote({
         title: text,
         groupId: selectedGroupId
       });
       quickInput = '';
+      onboardingExampleFilledText = null;
       if (onboardingActive && onboardingStep === 1) {
-        onboardingPracticeNoteId = created.id;
+        onboardingSessionNoteId = created.id;
+        onboardingSessionNoteIsSample = isUnmodifiedExample;
+        onboardingSampleInitialTitle = isUnmodifiedExample ? created.title : null;
+        onboardingSampleInitialContent = isUnmodifiedExample ? created.content : '';
+        onboardingPracticeStickyId = null;
       }
       if (settings.soundEnabled) {
         playSkinSound(resolvedSkin, 'create');
@@ -1727,7 +1820,12 @@
         groupId: selectedGroupId
       });
       if (onboardingActive && onboardingStep === 1) {
-        onboardingPracticeNoteId = created.id;
+        onboardingSessionNoteId = created.id;
+        onboardingSessionNoteIsSample = false;
+        onboardingSampleInitialTitle = null;
+        onboardingSampleInitialContent = '';
+        onboardingExampleFilledText = null;
+        onboardingPracticeStickyId = null;
       }
       if (settings.soundEnabled) {
         playSkinSound(resolvedSkin, 'create');
@@ -1761,7 +1859,11 @@
     }
     try {
       const updated = await toggleNoteDone(note.id);
-      const isOnboardingCompleteStep = onboardingActive && onboardingStep === 2 && updated.isDone;
+      const isOnboardingCompleteStep =
+        onboardingActive &&
+        onboardingStep === 2 &&
+        onboardingSessionNoteId === note.id &&
+        updated.isDone;
       if (updated.isDone) {
         triggerCelebration();
         if (settings.soundEnabled) playSkinSound(resolvedSkin, 'check');
@@ -1799,15 +1901,25 @@
   }
 
   async function handleUpdateNote(input: UpdateNoteInput): Promise<void> {
-    await updateNote(input);
+    const updated = await updateNote(input);
+    if (
+      onboardingSessionNoteIsSample &&
+      onboardingSessionNoteId === updated.id &&
+      onboardingSampleInitialTitle !== null &&
+      (updated.title !== onboardingSampleInitialTitle ||
+        updated.content !== onboardingSampleInitialContent)
+    ) {
+      onboardingSessionNoteIsSample = false;
+      onboardingPracticeStickyId = null;
+    }
     await refreshData();
   }
 
   async function handleTearOffNote(note: NoteDto): Promise<void> {
     try {
       const sticky = await openStickyWindow({ targetType: 'note', targetId: note.id });
-      if (onboardingActive && onboardingStep === 3) {
-        if (onboardingPracticeNoteId && note.id === onboardingPracticeNoteId) {
+      if (onboardingActive && onboardingStep === 3 && onboardingSessionNoteId === note.id) {
+        if (onboardingSessionNoteIsSample) {
           onboardingPracticeStickyId = sticky.id;
         }
         completeOnboardingStep(3, '已钉到桌面！点便签右上角 × 随时收回', 4, 760);
@@ -2657,8 +2769,10 @@
           feedback={onboardingFeedback}
           canGoNext={onboardingCanGoNext}
           hasTargetNote={onboardingHasTargetNote}
-          hasPracticeNote={onboardingPracticeNote !== null}
-          practiceNoteTitle={onboardingPracticeNote?.title ?? null}
+          step2AlreadyDone={onboardingStep2AlreadyDone}
+          hasSampleNote={onboardingSampleNote !== null}
+          sampleNoteTitle={onboardingSampleNote?.title ?? null}
+          userNoteTitle={onboardingUserSessionNote?.title ?? null}
           hasPetVisible={isDrawerPetHost}
           petCenterX={onboardingPetCenterX}
           onprev={handleOnboardingPrev}
