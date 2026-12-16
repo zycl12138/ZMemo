@@ -12,9 +12,46 @@ use crate::state::AppState;
 use crate::window::drawer::{collect_monitors, read_current_window_rect, DRAWER_LABEL};
 use crate::window::geometry::{
     clamp_window_to_monitors, compute_sticky_initial_position_near_drawer, sticky_size_spec,
+    MonitorRect,
 };
 #[cfg(not(target_os = "macos"))]
 use crate::window::geometry::find_preferred_monitor;
+
+/// One-time migration of legacy non-macOS sticky coordinates before any sticky window is restored
+/// or reopened. Complete no-op on macOS.
+fn ensure_legacy_sticky_coords_migrated(app: &AppHandle, monitors: &[MonitorRect]) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (app, monitors);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        if monitors.is_empty() {
+            return;
+        }
+        let Some(state) = app.try_state::<AppState>() else {
+            return;
+        };
+        match state.repo.migrate_legacy_sticky_coords_if_needed(monitors) {
+            Ok(migrated) if migrated > 0 => {
+                crate::diagnostics::record_log(
+                    "INFO",
+                    "sticky",
+                    format!("migrated {migrated} legacy sticky coordinate(s) to virtual desktop space"),
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                crate::diagnostics::record_log(
+                    "WARN",
+                    "sticky",
+                    format!("legacy sticky coordinate migration skipped: {err}"),
+                );
+            }
+        }
+    }
+}
 
 pub const EVENT_STICKY_SLEEP: &str = "zmemo://sticky-sleep";
 const EVENT_NOTES_CHANGED: &str = "zmemo://notes-changed";
@@ -58,6 +95,8 @@ pub fn open_sticky_window(
         .map(collect_monitors)
         .unwrap_or_default();
     let drawer_rect = drawer_win.as_ref().and_then(read_current_window_rect);
+
+    ensure_legacy_sticky_coords_migrated(app, &monitors);
 
     // Reuse existing record for the same (targetType, targetId)
     if let Some(mut existing) = state.repo.find_sticky_by_target(&target_type, &target_id)? {
@@ -131,13 +170,17 @@ pub fn restore_open_stickies(app: &AppHandle) {
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
-    let Ok(open_stickies) = state.repo.list_open_sticky_windows() else {
-        return;
-    };
     let monitors = app
         .get_webview_window(DRAWER_LABEL)
         .map(|w| collect_monitors(&w))
         .unwrap_or_default();
+
+    // Must run BEFORE reading/restoring any sticky records on non-macOS upgrades.
+    ensure_legacy_sticky_coords_migrated(app, &monitors);
+
+    let Ok(open_stickies) = state.repo.list_open_sticky_windows() else {
+        return;
+    };
 
     for mut sticky in open_stickies {
         let label = sticky_label(&sticky.id);

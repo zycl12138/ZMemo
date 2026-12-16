@@ -881,3 +881,159 @@ fn restore_note_clears_group_if_referenced_group_was_deleted() {
     let restored2 = repo.restore_note(&note2.id).expect("restore note2");
     assert_eq!(restored2.group_id.as_deref(), Some(active_group.id.as_str()));
 }
+
+#[test]
+fn legacy_sticky_coords_migration_is_atomic_idempotent_and_skips_empty_monitors() {
+    use crate::db::schema::META_STICKY_COORDS_V2_MIGRATED;
+    use crate::window::geometry::MonitorRect;
+
+    // 1. Fresh install writes migration flag immediately so new installs never re-scale.
+    let fresh = NoteRepository::open_in_memory().expect("fresh repo");
+    assert_eq!(
+        fresh
+            .get_meta(META_STICKY_COORDS_V2_MIGRATED)
+            .expect("read flag")
+            .as_deref(),
+        Some("1")
+    );
+
+    // 2. Simulate upgraded legacy DB (flag absent) with mixed-DPI + negative + offscreen stickies.
+    fresh
+        .delete_meta(META_STICKY_COORDS_V2_MIGRATED)
+        .expect("simulate legacy db without flag");
+
+    let s_primary_150 = StickyWindowDto {
+        id: Ulid::new().to_string(),
+        target_type: "note".to_string(),
+        target_id: Ulid::new().to_string(),
+        skin_id: None,
+        x: 1000.0, // legacy physical 1500 / 1.5
+        y: 300.0,  // legacy physical 450 / 1.5
+        width: 280.0,
+        height: 260.0,
+        always_on_top: true,
+        is_open: true,
+    };
+    let s_right_100 = StickyWindowDto {
+        id: Ulid::new().to_string(),
+        target_type: "note".to_string(),
+        target_id: Ulid::new().to_string(),
+        skin_id: None,
+        x: 3200.0, // already 100% scale on right monitor
+        y: 400.0,
+        width: 280.0,
+        height: 260.0,
+        always_on_top: true,
+        is_open: true,
+    };
+    let s_left_neg_150 = StickyWindowDto {
+        id: Ulid::new().to_string(),
+        target_type: "list".to_string(),
+        target_id: "all".to_string(),
+        skin_id: None,
+        x: -1200.0, // legacy physical -1800 / 1.5 on left external
+        y: 200.0,   // legacy physical 300 / 1.5
+        width: 300.0,
+        height: 380.0,
+        always_on_top: true,
+        is_open: false, // closed sticky must also migrate!
+    };
+    fresh.upsert_sticky_window(&s_primary_150).expect("seed 1");
+    fresh.upsert_sticky_window(&s_right_100).expect("seed 2");
+    fresh.upsert_sticky_window(&s_left_neg_150).expect("seed 3");
+
+    // 3. Empty monitor list must NOT convert coordinates and must NOT write flag.
+    let migrated_empty = fresh
+        .migrate_legacy_sticky_coords_if_needed(&[])
+        .expect("empty monitors");
+    assert_eq!(migrated_empty, 0);
+    assert_eq!(
+        fresh
+            .get_meta(META_STICKY_COORDS_V2_MIGRATED)
+            .expect("flag still absent"),
+        None
+    );
+    let unchanged = fresh
+        .get_sticky_window(&s_primary_150.id)
+        .expect("read")
+        .expect("exists");
+    assert_eq!((unchanged.x, unchanged.y), (1000.0, 300.0));
+
+    // 4. First real migration converts scaled monitors and writes flag atomically.
+    let monitors = vec![
+        MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 2880.0,
+            height: 1620.0,
+            work_x: 0.0,
+            work_y: 0.0,
+            work_width: 2880.0,
+            work_height: 1560.0,
+            scale_factor: 1.5,
+            is_primary: true,
+        },
+        MonitorRect {
+            x: 2880.0,
+            y: 270.0,
+            width: 1920.0,
+            height: 1080.0,
+            work_x: 2880.0,
+            work_y: 270.0,
+            work_width: 1920.0,
+            work_height: 1040.0,
+            scale_factor: 1.0,
+            is_primary: false,
+        },
+        MonitorRect {
+            x: -2880.0,
+            y: 0.0,
+            width: 2880.0,
+            height: 1620.0,
+            work_x: -2880.0,
+            work_y: 0.0,
+            work_width: 2880.0,
+            work_height: 1560.0,
+            scale_factor: 1.5,
+            is_primary: false,
+        },
+    ];
+    let migrated = fresh
+        .migrate_legacy_sticky_coords_if_needed(&monitors)
+        .expect("migrate");
+    assert_eq!(migrated, 2); // primary_150 + left_neg_150 changed; right_100 already identical
+    assert_eq!(
+        fresh
+            .get_meta(META_STICKY_COORDS_V2_MIGRATED)
+            .expect("flag set")
+            .as_deref(),
+        Some("1")
+    );
+
+    let after_1 = fresh
+        .get_sticky_window(&s_primary_150.id)
+        .expect("read 1")
+        .expect("exists 1");
+    assert_eq!((after_1.x, after_1.y), (1500.0, 450.0));
+    let after_2 = fresh
+        .get_sticky_window(&s_right_100.id)
+        .expect("read 2")
+        .expect("exists 2");
+    assert_eq!((after_2.x, after_2.y), (3200.0, 400.0));
+    let after_3 = fresh
+        .get_sticky_window(&s_left_neg_150.id)
+        .expect("read 3")
+        .expect("exists 3");
+    assert_eq!((after_3.x, after_3.y), (-1800.0, 300.0));
+
+    // 5. Running migration a second time must NEVER double-scale coordinates!
+    let second = fresh
+        .migrate_legacy_sticky_coords_if_needed(&monitors)
+        .expect("second run");
+    assert_eq!(second, 0);
+    let after_1_again = fresh
+        .get_sticky_window(&s_primary_150.id)
+        .expect("read 1 again")
+        .expect("exists 1 again");
+    assert_eq!((after_1_again.x, after_1_again.y), (1500.0, 450.0));
+}
