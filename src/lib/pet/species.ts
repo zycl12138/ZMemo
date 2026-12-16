@@ -3,6 +3,7 @@ import type { ConcreteSkinId } from '../skins/types';
 
 export type { PetId, PetSize };
 export type PetSpecies = 'puppy' | 'cat' | 'pixel';
+export type HabitProfile = 'cat' | 'puppy' | 'pixel';
 export type PetContext = 'drawer' | 'sticky' | 'compose' | 'empty' | 'desktop';
 export type PetPose = DesktopPetPose;
 export type PetAnim =
@@ -26,7 +27,27 @@ export type PetAnim =
   | 'eat'
   | 'pout'
   | 'roll'
-  | 'wave';
+  | 'wave'
+  | 'mantle'
+  | 'pickup'
+  | 'alert'
+  | 'scratch'
+  | 'lick-paw'
+  | 'stretch'
+  | 'knead'
+  | 'loaf'
+  | 'pounce'
+  | 'bat-edge'
+  | 'push-ball'
+  | 'snub'
+  | 'chase-tail'
+  | 'dig'
+  | 'wait-lie'
+  | 'greet'
+  | 'fetch-ball'
+  | 'pixel-beep'
+  | 'pixel-scan'
+  | 'pixel-charge';
 
 export interface PetOptionMeta {
   id: PetId;
@@ -168,8 +189,25 @@ export function resolvePetSpecies(
   }
 }
 
+/**
+ * Map any `petId` + `skinId` to a species habit table.
+ * Future real-photo pet `xiaoman` automatically reuses the `cat` habit table.
+ */
+export function resolveHabitProfile(
+  petId: string | null | undefined,
+  skinId: ConcreteSkinId
+): HabitProfile {
+  const normalized = petId?.trim().toLowerCase() ?? '';
+  if (normalized === 'cat' || normalized === 'xiaoman') return 'cat';
+  if (normalized === 'puppy') return 'puppy';
+  if (normalized === 'pixel') return 'pixel';
+  return resolvePetSpecies(petId, skinId) ?? 'puppy';
+}
+
 export function normalizePetAnim(raw: string | null | undefined): PetAnim {
   switch (raw) {
+    case 'munch':
+      return 'eat';
     case 'walk':
     case 'hop':
     case 'celebrate':
@@ -190,6 +228,26 @@ export function normalizePetAnim(raw: string | null | undefined): PetAnim {
     case 'pout':
     case 'roll':
     case 'wave':
+    case 'mantle':
+    case 'pickup':
+    case 'alert':
+    case 'scratch':
+    case 'lick-paw':
+    case 'stretch':
+    case 'knead':
+    case 'loaf':
+    case 'pounce':
+    case 'bat-edge':
+    case 'push-ball':
+    case 'snub':
+    case 'chase-tail':
+    case 'dig':
+    case 'wait-lie':
+    case 'greet':
+    case 'fetch-ball':
+    case 'pixel-beep':
+    case 'pixel-scan':
+    case 'pixel-charge':
       return raw;
     default:
       return 'none';

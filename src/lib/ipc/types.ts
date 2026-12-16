@@ -189,6 +189,11 @@ export interface DesktopPetStateDto {
   affection: number;
   bubbleKind: PetBubbleKind;
   anchoredZmemoType: ZMemoPerchKind | null;
+  spriteWidth?: number;
+  windowSize?: number;
+  dragTiltDeg?: number;
+  landingImpact?: number;
+  typingPace?: 'normal' | 'fast';
 }
 
 export type PetSignalKind =
@@ -233,7 +238,8 @@ export type DesktopPetAction =
   | 'feed'
   | 'jump-to-zmemo'
   | 'mischief-now'
-  | 'climb-edge';
+  | 'climb-edge'
+  | 'dodge-corner';
 
 export interface DiagnosticsExportDto {
   filePath: string;

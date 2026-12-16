@@ -1,7 +1,18 @@
 <script lang="ts">
   import { untrack } from 'svelte';
-  import { bumpPetAffection, getPetAffection } from '../ipc';
-  import type { InWindowPetTargetDto, InWindowPetTargetKind } from '../ipc/types';
+  import {
+    bumpPetAffection,
+    getPetAffection,
+    getSettings,
+    onSettingsChanged,
+    updateSettings
+  } from '../ipc';
+  import type {
+    InWindowPetTargetDto,
+    InWindowPetTargetKind,
+    PetSize,
+    UnlistenFn
+  } from '../ipc/types';
   import type { ConcreteSkinId } from '../skins/types';
   import PetSprite from './PetSprite.svelte';
   import {
@@ -9,6 +20,7 @@
     setPetInstanceActive
   } from './active.svelte';
   import { onPet, type PetEvent } from './bus';
+  import { getHabitTimeBand, selectInWindowHabit } from './habits';
   import {
     ALL_DONE_LINES,
     CARE_LINES,
@@ -24,7 +36,11 @@
     pickRandomLine
   } from './lines';
   import {
+    PET_SIZE_OPTIONS,
     isLateNight,
+    normalizePetSize,
+    resolveHabitProfile,
+    resolveInWindowPetWidth,
     resolvePetSpecies,
     type PetAnim,
     type PetContext,
@@ -79,9 +95,14 @@
 
   let instanceId = `pet-${Math.random().toString(36).slice(2, 10)}`;
 
+  let petSize = $state<PetSize>('auto');
+  let petMischiefEnabled = $state(true);
+  let typingPace = $state<'normal' | 'fast'>('normal');
+
   const species = $derived(resolvePetSpecies(petId, skinId));
-  const petWidth = $derived(context === 'drawer' ? 52 : 42);
-  const petHeight = $derived(context === 'drawer' ? 45 : 36);
+  const habitProfile = $derived(resolveHabitProfile(petId, skinId));
+  const petWidth = $derived(resolveInWindowPetWidth(context, petSize, petId));
+  const petHeight = $derived(Math.round((petWidth * 52) / 60));
   const isStageContext = $derived(context === 'drawer' || context === 'sticky');
   const otherShuttleTargets = $derived(
     shuttleTargets.filter((t) => t.label !== windowLabel)
@@ -141,6 +162,7 @@
   // Non-reactive timers & rAF handles
   const trackedTimers = new Set<ReturnType<typeof setTimeout>>();
   let wanderTimer: ReturnType<typeof setTimeout> | null = null;
+  let habitTimer: ReturnType<typeof setTimeout> | null = null;
   let needyTimer: ReturnType<typeof setTimeout> | null = null;
   let sleepTimer: ReturnType<typeof setTimeout> | null = null;
   let shuttleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -161,6 +183,13 @@
   // Interaction bookkeeping
   let lastActivityAt = Date.now();
   let lastMouseActivityAt = 0;
+  let lastTypingAt = 0;
+  let typingStamps: number[] = [];
+  let pettedStreak = 0;
+  let lastPettedStreakAt = 0;
+  let pendingReturnGreeting = false;
+  const habitCooldowns = new Map<string, number>();
+  let lastHabitId: string | null = null;
   let lastMischiefAt = -MISCHIEF_COOLDOWN_MS;
   let lastTeaseAt = 0;
   let lastPettedQuoteAt = 0;
@@ -239,6 +268,7 @@
     trackedTimers.forEach((id) => clearTimeout(id));
     trackedTimers.clear();
     wanderTimer = null;
+    habitTimer = null;
     needyTimer = null;
     sleepTimer = null;
     shuttleTimer = null;
@@ -331,6 +361,7 @@
 
   function settleToRestPose(): void {
     anim = 'none';
+    typingPace = 'normal';
     moveDurationMs = 0;
     lookingUp = false;
     showPatPuff = false;
@@ -352,6 +383,7 @@
 
   function scheduleIdleCycle(): void {
     wanderTimer = cancelTimer(wanderTimer);
+    habitTimer = cancelTimer(habitTimer);
     needyTimer = cancelTimer(needyTimer);
     sleepTimer = cancelTimer(sleepTimer);
     shuttleTimer = cancelTimer(shuttleTimer);
@@ -367,6 +399,13 @@
     ) {
       return;
     }
+
+    // Species-specific finite idle habit cycle (drawer, sticky, compose; 0% idle CPU between wakes!)
+    const habitDelay = Math.round(18_000 + Math.random() * 18_000);
+    habitTimer = scheduleTimer(() => {
+      habitTimer = null;
+      runInWindowSpeciesHabit();
+    }, habitDelay);
 
     // Autonomous cross-window shuttle when multiple ZMemo windows are visible (0% idle CPU)
     if (onshuttle && otherShuttleTargets.length > 0) {
@@ -438,6 +477,121 @@
         wanderTimer = null;
         startIdleWander();
       }, wanderDelay);
+    }
+  }
+
+  function runInWindowSpeciesHabit(): void {
+    if (
+      context === 'empty' ||
+      !interactive ||
+      effectiveSleeping ||
+      petAsleep ||
+      menuOpen ||
+      isDragging ||
+      isAirborne ||
+      ballActive ||
+      isBeingPetted ||
+      mischiefActive ||
+      anim !== 'none' ||
+      overdueCount > 0
+    ) {
+      return;
+    }
+
+    const now = Date.now();
+    const userTyping = now - lastTypingAt < 8000;
+    const picked = selectInWindowHabit(
+      {
+        profile: habitProfile,
+        context,
+        idleMs: Math.max(0, now - lastActivityAt),
+        affection,
+        timeBand: getHabitTimeBand(),
+        mischiefEnabled: petMischiefEnabled,
+        userTyping,
+        recentReturn: pendingReturnGreeting
+      },
+      now,
+      habitCooldowns,
+      lastHabitId
+    );
+
+    if (!picked) {
+      // Quietly schedule next species check if still awake
+      if (!effectiveSleeping && interactive && !petAsleep) {
+        habitTimer = cancelTimer(habitTimer);
+        habitTimer = scheduleTimer(() => {
+          habitTimer = null;
+          runInWindowSpeciesHabit();
+        }, 26_000);
+      }
+      return;
+    }
+
+    habitCooldowns.set(picked.id, now);
+    lastHabitId = picked.id;
+    if (picked.requiresRecentReturn) {
+      pendingReturnGreeting = false;
+    }
+
+    const line =
+      picked.lines.length > 0
+        ? picked.lines[Math.floor(Math.random() * picked.lines.length)]
+        : '';
+
+    if (picked.effect === 'toss-ball' && isStageContext) {
+      if (line) showSpeechBubble(line, 2600);
+      tossWoolBall();
+      return;
+    }
+
+    if (picked.effect === 'nap') {
+      pose = 'sit';
+      anim = 'yawn';
+      if (line) showSpeechBubble(line, 2800);
+      actionTimer = cancelTimer(actionTimer);
+      actionTimer = scheduleTimer(() => {
+        actionTimer = null;
+        enterSleepPose();
+      }, 1500);
+      return;
+    }
+
+    pose = picked.pose;
+    anim = picked.anim;
+    if (line) showSpeechBubble(line, Math.max(2400, picked.durationMs + 800));
+    actionTimer = cancelTimer(actionTimer);
+    actionTimer = scheduleTimer(() => {
+      actionTimer = null;
+      if (!petAsleep) {
+        settleToRestPose();
+        if (!effectiveSleeping && interactive) {
+          habitTimer = cancelTimer(habitTimer);
+          habitTimer = scheduleTimer(() => {
+            habitTimer = null;
+            runInWindowSpeciesHabit();
+          }, Math.round(22_000 + Math.random() * 18_000));
+        }
+      }
+    }, picked.durationMs);
+  }
+
+  async function selectInWindowPetSize(nextSize: PetSize): Promise<void> {
+    if (nextSize === petSize) return;
+    petSize = nextSize;
+    try {
+      await updateSettings({ petSize: nextSize });
+    } catch {
+      // Ignore transient errors in preview mode
+    }
+  }
+
+  async function switchToDesktopMode(): Promise<void> {
+    menuOpen = false;
+    try {
+      await updateSettings({ petMode: 'desktop' });
+    } catch {
+      // Ignore transient errors in preview mode
     }
   }
 
@@ -805,6 +959,11 @@
     ) {
       return;
     }
+    const now = Date.now();
+    lastTypingAt = now;
+    typingStamps = typingStamps.filter((t) => now - t <= 1200);
+    typingStamps.push(now);
+    typingPace = typingStamps.length >= 4 ? 'fast' : 'normal';
     if (context === 'drawer') {
       markUserActivity();
     } else {
@@ -818,7 +977,7 @@
       if (anim === 'type') {
         settleToRestPose();
       }
-    }, 380);
+    }, 460);
   }
 
   function triggerNoteAddedReaction(): void {
@@ -895,12 +1054,14 @@
     }, 1150);
   }
 
-  // Grounded promenade trot + upward glance/paw wave (always respects gravity!)
+  // Grounded promenade trot + upward glance/paw wave (always respects gravity & petMischiefEnabled!)
   function triggerRowHoverMischief(_top: number, left: number, _height: number): void {
     if (
       context !== 'drawer' ||
       !interactive ||
+      !petMischiefEnabled ||
       effectiveSleeping ||
+      Date.now() - lastTypingAt < 8000 ||
       mischiefActive ||
       isDragging ||
       isAirborne ||
@@ -1001,19 +1162,46 @@
 
     if (step === 0) {
       addAffection(1);
-      pose = context === 'compose' ? 'sit' : 'stand';
-      anim = 'tilt';
-      actionTimer = scheduleTimer(() => {
-        actionTimer = null;
-        settleToRestPose();
-      }, 820);
+      if (habitProfile === 'cat' && affection < 55 && Math.random() < 0.45) {
+        // Tsundere cat occasionally snubs first poke!
+        pose = 'sit';
+        anim = 'snub';
+        showSpeechBubble('哼，别乱戳本喵啦～', 2400);
+        actionTimer = scheduleTimer(() => {
+          actionTimer = null;
+          settleToRestPose();
+        }, 1050);
+      } else if (habitProfile === 'puppy') {
+        pose = 'happy';
+        anim = 'wag';
+        showSpeechBubble('汪！叫我干嘛呀～', 2200);
+        actionTimer = scheduleTimer(() => {
+          actionTimer = null;
+          settleToRestPose();
+        }, 900);
+      } else if (habitProfile === 'pixel') {
+        pose = 'happy';
+        anim = 'pixel-beep';
+        showSpeechBubble('BEEP♪ 收到指令！', 2200);
+        actionTimer = scheduleTimer(() => {
+          actionTimer = null;
+          settleToRestPose();
+        }, 920);
+      } else {
+        pose = context === 'compose' ? 'sit' : 'stand';
+        anim = 'tilt';
+        actionTimer = scheduleTimer(() => {
+          actionTimer = null;
+          settleToRestPose();
+        }, 820);
+      }
     } else if (step === 1) {
       pose = 'happy';
-      anim = 'hop';
+      anim = habitProfile === 'cat' ? 'stretch' : habitProfile === 'pixel' ? 'pixel-scan' : 'hop';
       actionTimer = scheduleTimer(() => {
         actionTimer = null;
         settleToRestPose();
-      }, 880);
+      }, 1080);
     } else if (step === 2) {
       sayEncouragement();
       triggerHearts();
@@ -1330,14 +1518,38 @@
     anim = 'petted';
 
     if (!wasAlreadyPetted) {
-      addAffection(2);
-      triggerHearts();
       const now = Date.now();
-      if (now - lastPettedQuoteAt > 4200) {
-        lastPettedQuoteAt = now;
-        const picked = pickRandomLine(PETTED_LINES, lastPettedLineIdx);
-        lastPettedLineIdx = picked.index;
-        showSpeechBubble(picked.text, 2800);
+      if (now - lastPettedStreakAt <= 12_000) {
+        pettedStreak += 1;
+      } else {
+        pettedStreak = 1;
+      }
+      lastPettedStreakAt = now;
+
+      if (habitProfile === 'cat' && affection < 45 && pettedStreak === 1) {
+        // Tsundere cat: brief aloof reaction on first stroke, purrs once stroked again!
+        pose = 'sit';
+        anim = 'snub';
+        addAffection(1);
+        showSpeechBubble('勉强让你摸一下下好了…再摸两下才呼噜哦', 2600);
+      } else {
+        addAffection(2);
+        triggerHearts();
+        if (now - lastPettedQuoteAt > 3600) {
+          lastPettedQuoteAt = now;
+          if (habitProfile === 'cat') {
+            showSpeechBubble('呼噜呼噜…算你手法不错啦 💖', 2800);
+          } else if (habitProfile === 'puppy') {
+            showSpeechBubble('汪呜～最喜欢被你摸摸头啦！💖', 2800);
+          } else if (habitProfile === 'pixel') {
+            anim = 'pixel-charge';
+            showSpeechBubble('⚡ 电量 +10%，同步率上升！', 2600);
+          } else {
+            const picked = pickRandomLine(PETTED_LINES, lastPettedLineIdx);
+            lastPettedLineIdx = picked.index;
+            showSpeechBubble(picked.text, 2800);
+          }
+        }
       }
     }
 
@@ -1521,7 +1733,11 @@
 
     // context === 'drawer'
     switch (evt.type) {
-      case 'drawer-opened':
+      case 'drawer-opened': {
+        const absentMs = Date.now() - lastActivityAt;
+        if (absentMs >= 90_000) {
+          pendingReturnGreeting = true;
+        }
         lastActivityAt = Date.now();
         yawnedThisOpen = false;
         if (interactive) {
@@ -1529,6 +1745,7 @@
           scheduleIdleCycle();
         }
         break;
+      }
       case 'note-added':
         markUserActivity();
         triggerNoteAddedReaction();
@@ -1585,19 +1802,37 @@
     };
   });
 
-  // Load persisted affection score from SQLite once on mount
+  // Load persisted affection & live petSize / petMischiefEnabled settings
   $effect(() => {
     if (context === 'empty') return;
     let alive = true;
-    void getPetAffection()
-      .then((score) => {
-        if (alive && Number.isFinite(score)) {
+    let unlistenSettings: UnlistenFn | null = null;
+    void Promise.all([getPetAffection(), getSettings()])
+      .then(([score, cfg]) => {
+        if (!alive) return;
+        if (Number.isFinite(score)) {
           affection = Math.max(0, Math.min(100, Math.round(score)));
+        }
+        petSize = normalizePetSize(cfg.petSize);
+        petMischiefEnabled = cfg.petMischiefEnabled !== false;
+      })
+      .catch(() => {});
+    void onSettingsChanged((cfg) => {
+      if (!alive) return;
+      petSize = normalizePetSize(cfg.petSize);
+      petMischiefEnabled = cfg.petMischiefEnabled !== false;
+    })
+      .then((fn) => {
+        if (!alive) {
+          fn();
+        } else {
+          unlistenSettings = fn;
         }
       })
       .catch(() => {});
     return () => {
       alive = false;
+      unlistenSettings?.();
     };
   });
 
@@ -1654,7 +1889,7 @@
     return onPet(handlePetEvent);
   });
 
-  // React to sleeping, interactive, species, stage mount, shuttle targets, and skin layout changes
+  // React to sleeping, interactive, species, petWidth, stage mount, shuttle targets, and skin layout changes
   $effect(() => {
     const curSpecies = species;
     const curSleeping = effectiveSleeping;
@@ -1662,8 +1897,10 @@
     const curSkin = skinId;
     const curStageEl = stageEl;
     const curTargetCount = otherShuttleTargets.length;
+    const curPetWidth = petWidth;
     void curStageEl;
     void curTargetCount;
+    void curPetWidth;
 
     if (context === 'empty') return;
 
@@ -1895,6 +2132,7 @@
     <div
       class="pet-compose-stage"
       class:is-compose-compact={composeCompact}
+      style={`width:${petWidth}px;height:${petHeight}px;top:${-(petHeight - 9)}px;`}
       data-pet={petId}
       data-species={species}
       data-ctx="compose"
@@ -1997,6 +2235,7 @@
         bind:this={actorEl}
         type="button"
         class="pet-actor is-compose-actor"
+        style={`width:${petWidth}px;height:${petHeight}px;`}
         class:is-noninteractive={!interactive}
         class:is-departing={isShuttleDeparting}
         class:is-anim-hop={anim === 'hop'}
@@ -2011,7 +2250,15 @@
         onclick={handleActorClick}
         oncontextmenu={handleActorContextMenu}
       >
-        <PetSprite {species} {pose} {anim} compact={true} sleeping={effectiveSleeping} />
+        <PetSprite
+          {species}
+          {pose}
+          {anim}
+          size={petWidth}
+          {typingPace}
+          compact={true}
+          sleeping={effectiveSleeping}
+        />
       </button>
     </div>
   {:else}
@@ -2048,7 +2295,7 @@
         class="pet-mover"
         class:is-sticky-mover={context === 'sticky'}
         class:is-dragging={isDragging}
-        style={`transform:translate3d(${petX}px, ${-petBottom}px, 0);transition-duration:${moveDurationMs}ms;`}
+        style={`width:${petWidth}px;height:${petHeight}px;transform:translate3d(${petX}px, ${-petBottom}px, 0);transition-duration:${moveDurationMs}ms;`}
       >
         <!-- Speech bubble or interactive context menu (outside flipped container so text stays readable) -->
         {#if menuOpen}
@@ -2127,6 +2374,34 @@
                 <span class="pet-menu-label">散步巡逻</span>
               </button>
             {/if}
+
+            <div class="pet-menu-size-box" role="group" aria-label="伙伴大小">
+              <span class="pet-menu-size-title">伙伴大小</span>
+              <div class="pet-menu-size-row">
+                {#each PET_SIZE_OPTIONS as opt (opt.id)}
+                  <button
+                    type="button"
+                    class="pet-menu-size-pill"
+                    class:is-active={petSize === opt.id}
+                    title={opt.title}
+                    aria-pressed={petSize === opt.id}
+                    onclick={() => void selectInWindowPetSize(opt.id)}
+                  >
+                    {opt.label}
+                  </button>
+                {/each}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              class="pet-menu-item is-shuttle"
+              role="menuitem"
+              onclick={() => void switchToDesktopMode()}
+            >
+              <span class="pet-menu-icon">🖥️</span>
+              <span class="pet-menu-label">放出来全桌面溜达</span>
+            </button>
 
             <button type="button" class="pet-menu-item" role="menuitem" onclick={toggleManualNap}>
               <span class="pet-menu-icon">{petAsleep ? '☀️' : '💤'}</span>
@@ -2210,6 +2485,7 @@
           bind:this={actorEl}
           type="button"
           class="pet-actor"
+          style={`width:${petWidth}px;height:${petHeight}px;`}
           class:is-sticky-actor={context === 'sticky'}
           class:is-noninteractive={!interactive}
           class:is-dragging={isDragging}
@@ -2240,6 +2516,8 @@
                 {species}
                 {pose}
                 {anim}
+                size={petWidth}
+                {typingPace}
                 compact={context === 'sticky'}
                 {eyeX}
                 {eyeY}
@@ -2560,6 +2838,58 @@
 
   .pet-menu-item.is-shuttle {
     color: var(--accent, #0a84ff);
+    font-weight: 600;
+  }
+
+  .pet-menu-size-box {
+    padding: 4px 5px 5px;
+    margin: 2px 0;
+    border-radius: 7px;
+    background: var(--bg-surface-hover, rgba(0, 0, 0, 0.04));
+    border: 1px solid var(--border-subtle, rgba(0, 0, 0, 0.08));
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .pet-menu-size-title {
+    font-size: 9.5px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    line-height: 1.2;
+  }
+
+  .pet-menu-size-row {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .pet-menu-size-pill {
+    flex: 1;
+    min-width: 0;
+    border: 1px solid var(--border-subtle, rgba(0, 0, 0, 0.1));
+    border-radius: 5px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 9px;
+    font-weight: 500;
+    line-height: 1.2;
+    padding: 3px 2px;
+    text-align: center;
+    cursor: pointer;
+    transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+  }
+
+  .pet-menu-size-pill:hover {
+    background: var(--accent-soft, rgba(10, 132, 255, 0.14));
+    color: var(--accent, #0a84ff);
+  }
+
+  .pet-menu-size-pill.is-active {
+    background: var(--accent, #0a84ff);
+    border-color: var(--accent, #0a84ff);
+    color: #ffffff;
     font-weight: 600;
   }
 

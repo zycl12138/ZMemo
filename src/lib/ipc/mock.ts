@@ -75,9 +75,30 @@ let mockDesktopPet: DesktopPetStateDto = {
   mood: 'cozy',
   affection: 20,
   bubbleKind: 'chat',
-  anchoredZmemoType: null
+  anchoredZmemoType: null,
+  spriteWidth: 68,
+  windowSize: 156,
+  dragTiltDeg: 0,
+  landingImpact: 0,
+  typingPace: 'normal'
 };
 let mockPetActionTimer: ReturnType<typeof setTimeout> | null = null;
+let mockTypingStamps: number[] = [];
+
+function resolveMockPetSpriteWidth(petSize: PetSize | undefined, petId: string | undefined): number {
+  switch (petSize) {
+    case 'small':
+      return 68;
+    case 'medium':
+      return 100;
+    case 'large':
+      return 140;
+    case 'xlarge':
+      return 180;
+    default:
+      return petId?.trim().toLowerCase() === 'xiaoman' ? 140 : 68;
+  }
+}
 
 type EventHandler = (payload: unknown) => void;
 const listeners = new Map<string, Set<EventHandler>>();
@@ -819,6 +840,21 @@ export async function mockUpdateSettings(input: Partial<AppSettingsDto>): Promis
     }
     next.petSize = trimmedSize as PetSize;
   }
+  if (input.petSize !== undefined || input.petId !== undefined) {
+    const prevSize = mockDesktopPet.windowSize ?? 156;
+    const nextSprite = resolveMockPetSpriteWidth(next.petSize, next.petId);
+    const nextWinSize = Math.round(nextSprite + 88);
+    const feetY = mockDesktopPet.y + prevSize;
+    const centerX = mockDesktopPet.x + prevSize * 0.5;
+    mockDesktopPet = {
+      ...mockDesktopPet,
+      spriteWidth: nextSprite,
+      windowSize: nextWinSize,
+      x: centerX - nextWinSize * 0.5,
+      y: feetY - nextWinSize
+    };
+    emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+  }
   if (input.onboardingDone !== undefined) {
     urlOnboardingOverride = false;
   }
@@ -868,7 +904,9 @@ function scheduleMockPetReset(delayMs: number): void {
           : 'sit',
       anim: 'none',
       bubbleText: null,
-      ballActive: false
+      ballActive: false,
+      dragTiltDeg: 0,
+      typingPace: 'normal'
     };
     emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
   }, delayMs);
@@ -877,14 +915,19 @@ function scheduleMockPetReset(delayMs: number): void {
 export async function mockEmitPetSignal(signal: PetSignalKind, count?: number): Promise<void> {
   emitEvent(EVENT_PET_SIGNAL, count !== undefined ? { signal, count } : { signal });
   if (signal === 'typing') {
+    const now = Date.now();
+    mockTypingStamps = mockTypingStamps.filter((t) => now - t <= 1200);
+    mockTypingStamps.push(now);
+    const pace: 'normal' | 'fast' = mockTypingStamps.length >= 4 ? 'fast' : 'normal';
     mockDesktopPet = {
       ...mockDesktopPet,
       sleeping: false,
       pose: 'sit',
-      anim: 'type'
+      anim: 'type',
+      typingPace: pace
     };
     emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
-    scheduleMockPetReset(420);
+    scheduleMockPetReset(480);
   } else if (signal === 'note-completed' || signal === 'all-done' || signal === 'celebrate') {
     mockDesktopPet = {
       ...mockDesktopPet,
@@ -933,7 +976,8 @@ export async function mockPetDragStart(
     sleeping: false,
     surface: 'drag',
     pose: 'dangle',
-    anim: 'dangle',
+    anim: 'pickup',
+    dragTiltDeg: 0,
     bubbleText: null,
     ballActive: false
   };
@@ -958,7 +1002,9 @@ export async function mockPetDragEnd(): Promise<DesktopPetStateDto> {
       ...mockDesktopPet,
       surface: 'floor',
       pose: 'sit',
-      anim: 'land'
+      anim: 'land',
+      dragTiltDeg: 0,
+      landingImpact: 0.45
     };
     emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
     scheduleMockPetReset(360);
@@ -1138,6 +1184,21 @@ export async function mockPetTriggerAction(
       };
       emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
       scheduleMockPetReset(2400);
+      break;
+    case 'dodge-corner':
+      mockDesktopPet = {
+        ...mockDesktopPet,
+        sleeping: false,
+        chasingCursor: false,
+        surface: 'floor',
+        pose: 'walk',
+        anim: 'walk',
+        mood: 'cozy',
+        bubbleText: '好哒，我去角落乖乖待着不挡你～',
+        bubbleKind: 'chat'
+      };
+      emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+      scheduleMockPetReset(1800);
       break;
   }
   return { ...mockDesktopPet };

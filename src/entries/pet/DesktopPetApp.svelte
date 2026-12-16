@@ -21,6 +21,7 @@
     PetId,
     PetMoodKind,
     PetSignalEvent,
+    PetSize,
     UnlistenFn
   } from '../../lib/ipc/types';
   import PetSprite from '../../lib/pet/PetSprite.svelte';
@@ -31,15 +32,18 @@
     getZmemoPerchLabel
   } from '../../lib/pet/lines';
   import {
+    PET_SIZE_OPTIONS,
     normalizePetAnim,
+    normalizePetSize,
     resolvePetSpecies,
+    resolvePetSpriteWidth,
+    resolvePetWindowSize,
     type PetAnim,
     type PetPose,
     type PetSpecies
   } from '../../lib/pet/species';
   import { applySkinAttributes, resolveSkinId } from '../../lib/skins/registry';
 
-  const STAGE_SIZE = 156;
   const STROKE_TRIGGER_PX = 24;
   const SPECIES_CYCLE: readonly PetSpecies[] = ['puppy', 'cat', 'pixel'];
   const HEART_SLOTS = [1, 2, 3, 4, 5] as const;
@@ -76,6 +80,7 @@
     petInteractive: true,
     petMode: 'desktop',
     petMischiefEnabled: true,
+    petSize: 'auto',
     autoCheckUpdates: true
   });
 
@@ -95,7 +100,12 @@
     mood: 'cozy',
     affection: 20,
     bubbleKind: 'chat',
-    anchoredZmemoType: null
+    anchoredZmemoType: null,
+    spriteWidth: 68,
+    windowSize: 156,
+    dragTiltDeg: 0,
+    landingImpact: 0,
+    typingPace: 'normal'
   });
 
   let docHidden = $state(typeof document !== 'undefined' ? document.hidden : false);
@@ -147,11 +157,29 @@
     return resolvePetSpecies(settings.petId, resolvedSkin) ?? 'puppy';
   });
   const speciesLabel = $derived(species ? SPECIES_SHORT_LABELS[species] : '小狗');
+  const currentPetSize = $derived<PetSize>(normalizePetSize(settings.petSize));
+  const spriteWidth = $derived(
+    Math.round(
+      petState.spriteWidth ?? resolvePetSpriteWidth(settings.petSize, settings.petId)
+    )
+  );
+  const stageSize = $derived(
+    Math.round(petState.windowSize ?? resolvePetWindowSize(spriteWidth))
+  );
 
-  const isSleeping = $derived((petState.sleeping && !isDragging && !menuOpen) || docHidden);
-  const isClimbLeft = $derived(petState.surface === 'climb-left');
-  const isClimbRight = $derived(petState.surface === 'climb-right');
-  const isClimbingSurface = $derived(isClimbLeft || isClimbRight);
+  const effectiveDragging = $derived(isDragging || petState.surface === 'drag');
+  const effectiveTilt = $derived(
+    typeof petState.dragTiltDeg === 'number' && Number.isFinite(petState.dragTiltDeg)
+      ? petState.dragTiltDeg
+      : dangleTilt
+  );
+  const isSleeping = $derived((petState.sleeping && !effectiveDragging && !menuOpen) || docHidden);
+  const isClimbingSurface = $derived(
+    petState.surface === 'climb-left' || petState.surface === 'climb-right'
+  );
+  // Wall side inside the pet canvas is determined by which way the pet faces toward the gripped wall!
+  const wallOnLeft = $derived(isClimbingSurface && petState.facing === 'left');
+  const wallOnRight = $derived(isClimbingSurface && petState.facing === 'right');
 
   const safeMood = $derived<PetMoodKind>(petState.mood ?? 'cozy');
   const moodMeta = $derived(getMoodMeta(safeMood));
@@ -168,13 +196,40 @@
   const perchLabel = $derived(getZmemoPerchLabel(petState.anchoredZmemoType));
   const isPerchedOnZmemo = $derived(petState.anchoredZmemoType !== null);
 
+  const effectivePose = $derived.by((): PetPose => {
+    if (effectiveDragging) return 'dangle';
+    if (normalizePetAnim(petState.anim) === 'mantle') return 'climb';
+    if (isClimbingSurface) return 'climb';
+    if (petState.surface === 'air') return 'fall';
+    if (localTypingActive && (petState.pose === 'sit' || petState.pose === 'stand')) {
+      return 'sit';
+    }
+    return petState.pose;
+  });
+
+  const effectiveAnim = $derived.by((): PetAnim => {
+    const backendAnim = normalizePetAnim(petState.anim);
+    if (effectiveDragging) {
+      return backendAnim === 'pickup' ? 'pickup' : 'dangle';
+    }
+    if (backendAnim === 'mantle') return 'mantle';
+    if (isClimbingSurface) return 'climb';
+    if (backendAnim !== 'none') return backendAnim;
+    if (localTypingActive) return 'type';
+    if (localPerkActive) return 'perk';
+    return 'none';
+  });
+
+  const isOnekoAlert = $derived(effectiveAnim === 'alert');
   const showEmoteBadge = $derived(
     !isSleeping &&
       !menuOpen &&
-      !isDragging &&
-      (safeMood === 'needy' || safeMood === 'mischief')
+      !effectiveDragging &&
+      (isOnekoAlert || safeMood === 'needy' || safeMood === 'mischief')
   );
-  const emoteSymbol = $derived(safeMood === 'mischief' ? '!' : '?');
+  const emoteSymbol = $derived(
+    isOnekoAlert || safeMood === 'mischief' ? '!' : '?'
+  );
 
   const showPerchTooltip = $derived(
     isPerchedOnZmemo &&
@@ -182,7 +237,7 @@
       actorHovered &&
       !petState.bubbleText &&
       !menuOpen &&
-      !isDragging &&
+      !effectiveDragging &&
       !isSleeping
   );
 
@@ -193,38 +248,29 @@
     return `${moodMeta.emoji} ${moodMeta.label} · 亲密度 ${safeAffection}（单击互动、双击丢球、拖拽抛投、右键菜单）`;
   });
 
-  const effectivePose = $derived.by((): PetPose => {
-    if (isDragging) return 'dangle';
-    if (isClimbingSurface) return 'climb';
-    if (petState.surface === 'air') return 'fall';
-    if (localTypingActive && (petState.pose === 'sit' || petState.pose === 'stand')) {
-      return 'sit';
-    }
-    return petState.pose;
-  });
-
-  const effectiveAnim = $derived.by((): PetAnim => {
-    if (isDragging) return 'dangle';
-    if (isClimbingSurface) return 'climb';
-    const backendAnim = normalizePetAnim(petState.anim);
-    if (backendAnim !== 'none') return backendAnim;
-    if (localTypingActive) return 'type';
-    if (localPerkActive) return 'perk';
-    return 'none';
-  });
-
   const facingLeft = $derived.by(() => {
-    if (isClimbLeft) return true;
-    if (isClimbRight) return false;
+    if (isClimbingSurface) return wallOnLeft;
     return petState.facing === 'left';
   });
 
+  const landImpactVars = $derived.by(() => {
+    const impact = Math.max(0.15, Math.min(1, Number(petState.landingImpact ?? 0.4)));
+    const sx = (1 + 0.24 * impact).toFixed(3);
+    const sy = (1 - 0.22 * impact).toFixed(3);
+    const rx = (1 - 0.05 * impact).toFixed(3);
+    const ry = (1 + 0.07 * impact).toFixed(3);
+    return `--land-sx:${sx};--land-sy:${sy};--land-rx:${rx};--land-ry:${ry};`;
+  });
+
   const clampedBallX = $derived(
-    Math.max(10, Math.min(STAGE_SIZE - 18, Math.round(petState.ballX)))
+    Math.max(10, Math.min(stageSize - 18, Math.round(petState.ballX)))
   );
   const clampedBallY = $derived(
-    Math.max(10, Math.min(STAGE_SIZE - 18, Math.round(petState.ballY)))
+    Math.max(10, Math.min(stageSize - 18, Math.round(petState.ballY)))
   );
+  const bubbleMaxWidth = $derived(Math.max(142, stageSize - 12));
+  const menuBoxWidth = $derived(Math.min(192, Math.max(144, stageSize - 10)));
+  const menuBoxMaxHeight = $derived(Math.max(144, stageSize - 10));
 
   function clearTransientTimers(): void {
     if (dragRaf !== null) {
@@ -283,21 +329,35 @@
 
   function applyIncomingPetState(nextState: DesktopPetStateDto): void {
     const prevPose = petState.pose;
-    const prevAnim = petState.anim;
+    const prevAnim = normalizePetAnim(petState.anim);
     const prevMood = petState.mood;
+    const nextAnim = normalizePetAnim(nextState.anim);
 
     petState = nextState;
+
+    // Sync local drag flag if Rust auto-released drag when mouse button went up outside WebView
+    if (nextState.surface !== 'drag' && isDragging) {
+      isDragging = false;
+      pointerDownActive = false;
+      pointerIdActive = -1;
+      dangleTilt = 0;
+      if (dragRaf !== null) {
+        cancelAnimationFrame(dragRaf);
+        dragRaf = null;
+      }
+    }
 
     if (nextState.pose === 'petted' && prevPose !== 'petted') {
       triggerHearts();
     }
-    if (nextState.anim === 'eat' && prevAnim !== 'eat') {
+    if (nextAnim === 'eat' && prevAnim !== 'eat') {
       triggerSnackBurst();
       triggerHearts();
     }
     if (
-      (nextState.mood === 'needy' || nextState.mood === 'mischief') &&
-      nextState.mood !== prevMood
+      (nextAnim === 'alert' && prevAnim !== 'alert') ||
+      ((nextState.mood === 'needy' || nextState.mood === 'mischief') &&
+        nextState.mood !== prevMood)
     ) {
       emoteKey += 1;
     }
@@ -407,7 +467,7 @@
   });
 
   function clampAnchor(v: number): number {
-    return Math.max(0, Math.min(STAGE_SIZE, Math.round(v)));
+    return Math.max(0, Math.min(stageSize, Math.round(v)));
   }
 
   function handleActorPointerEnter(): void {
@@ -544,6 +604,23 @@
       .catch(() => {});
   }
 
+  function handleActorPointerCancel(event: PointerEvent): void {
+    if (!pointerDownActive || event.pointerId !== pointerIdActive) return;
+    // Crossing 2x <-> 1x monitors can fire WKWebView `pointercancel` while mouse is still down!
+    // Keep Rust's 60fps drag engine running; it detects actual mouse-up natively via NSEvent/GetAsyncKeyState.
+    pointerDownActive = false;
+    pointerIdActive = -1;
+    try {
+      actorEl?.releasePointerCapture(event.pointerId);
+    } catch {
+      // Ignore capture release errors
+    }
+    if (dragRaf !== null) {
+      cancelAnimationFrame(dragRaf);
+      dragRaf = null;
+    }
+  }
+
   function handleActorPointerLeave(): void {
     actorHovered = false;
     strokeLastX = null;
@@ -605,6 +682,15 @@
     menuOpen = !menuOpen;
   }
 
+  async function selectPetSize(nextSize: PetSize): Promise<void> {
+    if (nextSize === currentPetSize) return;
+    try {
+      settings = await updateSettings({ petSize: nextSize });
+    } catch (err) {
+      console.error('[ZMemo] desktop-pet size update failed:', err);
+    }
+  }
+
   async function runMenuAction(action: MenuActionId): Promise<void> {
     if (action !== 'toggle-mischief') {
       menuOpen = false;
@@ -658,6 +744,7 @@
 <div
   class="desktop-pet-stage"
   class:is-menu-open={menuOpen}
+  style={`width:${stageSize}px;height:${stageSize}px;`}
   data-surface={petState.surface}
   data-pose={effectivePose}
   data-mood={safeMood}
@@ -714,6 +801,7 @@
             class="desktop-bubble is-interactive"
             class:is-note={safeBubbleKind === 'note'}
             class:is-mischief={safeBubbleKind === 'mischief'}
+            style={`max-width:${bubbleMaxWidth}px;`}
             title={safeBubbleKind === 'note' ? '点一下收起小纸条并摸摸头' : '点一下安抚并摸摸头'}
             aria-label={safeBubbleKind === 'note'
               ? `小纸条：${petState.bubbleText}，点击收起并摸摸头`
@@ -730,6 +818,7 @@
             class="desktop-bubble"
             class:is-chat={safeBubbleKind === 'chat'}
             class:is-care={safeBubbleKind === 'care'}
+            style={`max-width:${bubbleMaxWidth}px;`}
             role="status"
             aria-live="polite"
           >
@@ -741,7 +830,7 @@
         {/if}
       {/key}
     {:else if showPerchTooltip}
-      <div class="desktop-perch-tip" role="status">
+      <div class="desktop-perch-tip" style={`max-width:${bubbleMaxWidth}px;`} role="status">
         <span class="perch-tip-dot" aria-hidden="true"></span>
         <span>{perchLabel}</span>
       </div>
@@ -750,9 +839,8 @@
     <!-- Pet Anchor Wrapper -->
     <div
       class="desktop-pet-anchor"
-      class:is-climb-left={isClimbLeft}
-      class:is-climb-right={isClimbRight}
-      class:is-airborne={petState.surface === 'air' || petState.surface === 'drag' || isDragging}
+      class:is-climb-left={wallOnLeft}
+      class:is-climb-right={wallOnRight}
       class:is-perched={isPerchedOnZmemo}
     >
       {#if effectivePose === 'sleep' && !menuOpen}
@@ -764,11 +852,11 @@
       {/if}
 
       {#if showEmoteBadge}
-        {#key `${safeMood}-${emoteKey}`}
+        {#key `${safeMood}-${isOnekoAlert ? 'alert' : 'mood'}-${emoteKey}`}
           <div
             class="desktop-emote"
-            class:is-needy={safeMood === 'needy'}
-            class:is-mischief={safeMood === 'mischief'}
+            class:is-needy={!isOnekoAlert && safeMood === 'needy'}
+            class:is-mischief={isOnekoAlert || safeMood === 'mischief'}
             aria-hidden="true"
           >
             {emoteSymbol}
@@ -821,33 +909,38 @@
         bind:this={actorEl}
         type="button"
         class="desktop-actor"
-        class:is-dragging={isDragging}
+        class:is-dragging={effectiveDragging}
         class:is-perched={isPerchedOnZmemo}
         class:is-anim-hop={effectiveAnim === 'hop'}
         class:is-anim-celebrate={effectiveAnim === 'celebrate'}
         class:is-anim-land={effectiveAnim === 'land'}
         class:is-anim-tilt={effectiveAnim === 'tilt'}
         class:is-anim-shy={effectiveAnim === 'shy'}
+        style={landImpactVars}
         title={actorTitle}
         aria-label="ZMemo 全桌面伙伴，拖拽抛投、单击互动、双击丢毛球、右键打开菜单"
         onpointerenter={handleActorPointerEnter}
         onpointerdown={handleActorPointerDown}
         onpointermove={handleActorPointerMove}
         onpointerup={handleActorPointerUp}
-        onpointercancel={handleActorPointerUp}
+        onpointercancel={handleActorPointerCancel}
         onpointerleave={handleActorPointerLeave}
         onclick={handleActorClick}
       >
         <span
           class="desktop-tilt-wrap"
-          style={isDragging ? `transform:rotate(${dangleTilt}deg);` : undefined}
+          class:is-swinging={effectiveDragging || Math.abs(effectiveTilt) > 0.25}
+          style={effectiveDragging || Math.abs(effectiveTilt) > 0.25
+            ? `transform:rotate(${effectiveTilt.toFixed(1)}deg);`
+            : undefined}
         >
           <span class="desktop-flip" class:is-facing-left={facingLeft}>
             <PetSprite
               {species}
               pose={effectivePose}
               anim={effectiveAnim}
-              size={68}
+              size={spriteWidth}
+              typingPace={petState.typingPace ?? 'normal'}
               sleeping={isSleeping}
             />
           </span>
@@ -855,11 +948,12 @@
       </button>
     </div>
 
-    <!-- Compact Scrollable Right-Click Mini Menu (fits cleanly inside 156x156!) -->
+    <!-- Compact Scrollable Right-Click Mini Menu (scales dynamically with petSize!) -->
     {#if menuOpen}
       <div
         bind:this={menuEl}
         class="pet-mini-menu"
+        style={`width:${menuBoxWidth}px;max-height:${menuBoxMaxHeight}px;`}
         role="menu"
         aria-label="桌面伙伴快捷菜单"
       >
@@ -969,6 +1063,34 @@
               <span class="menu-dot is-edge" aria-hidden="true"></span>
               <span class="menu-label">爬屏边</span>
             </button>
+          </div>
+
+          <button
+            type="button"
+            role="menuitem"
+            class="pet-menu-btn"
+            onclick={() => void runMenuAction('dodge-corner')}
+          >
+            <span class="menu-dot is-dodge" aria-hidden="true"></span>
+            <span class="menu-label">躲到角落不挡路</span>
+          </button>
+
+          <div class="pet-size-section" role="group" aria-label="伙伴大小">
+            <span class="pet-size-title">伙伴大小</span>
+            <div class="pet-size-pills">
+              {#each PET_SIZE_OPTIONS as opt (opt.id)}
+                <button
+                  type="button"
+                  class="pet-size-pill"
+                  class:is-active={currentPetSize === opt.id}
+                  title={opt.title}
+                  aria-pressed={currentPetSize === opt.id}
+                  onclick={() => void selectPetSize(opt.id)}
+                >
+                  {opt.label}
+                </button>
+              {/each}
+            </div>
           </div>
 
           <button
@@ -1257,26 +1379,22 @@
     align-items: flex-end;
     justify-content: center;
     pointer-events: none;
-    transition: left 180ms cubic-bezier(0.22, 1, 0.36, 1),
-      bottom 180ms cubic-bezier(0.22, 1, 0.36, 1),
-      transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
-  }
-
-  .desktop-pet-anchor.is-airborne {
-    bottom: 40px;
+    transition: left 140ms cubic-bezier(0.22, 1, 0.36, 1),
+      bottom 140ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .desktop-pet-anchor.is-climb-right {
     left: auto;
     right: 2px;
-    bottom: 34px;
+    bottom: 24px;
     transform: none;
   }
 
   .desktop-pet-anchor.is-climb-left {
     left: 2px;
     right: auto;
-    bottom: 34px;
+    bottom: 24px;
     transform: none;
   }
 
@@ -1311,6 +1429,10 @@
     justify-content: center;
     transform-origin: center top;
     transition: transform 90ms ease-out;
+  }
+
+  .desktop-tilt-wrap.is-swinging {
+    transition: transform 28ms linear;
   }
 
   .desktop-flip {
@@ -1553,6 +1675,62 @@
 
   .menu-dot.is-edge {
     background: #2dd4bf;
+  }
+
+  .menu-dot.is-dodge {
+    background: #60a5fa;
+  }
+
+  .pet-size-section {
+    padding: 4px 5px 5px;
+    margin: 2px 0;
+    border-radius: 7px;
+    background: var(--bg-menu-header);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .pet-size-title {
+    font-size: 9.5px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    line-height: 1.2;
+  }
+
+  .pet-size-pills {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .pet-size-pill {
+    flex: 1;
+    min-width: 0;
+    border: 1px solid var(--border-subtle);
+    border-radius: 5px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 9px;
+    font-weight: 500;
+    line-height: 1.2;
+    padding: 3px 2px;
+    text-align: center;
+    cursor: pointer;
+    transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+  }
+
+  .pet-size-pill:hover {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .pet-size-pill.is-active {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #ffffff;
+    font-weight: 600;
   }
 
   .menu-dot.is-toggle-dot {
@@ -1988,13 +2166,13 @@
 
   @keyframes zm-dp-land {
     0% {
-      transform: scale(0.92, 1.1);
+      transform: scale(0.94, 1.08);
     }
     36% {
-      transform: scale(1.18, 0.82);
+      transform: scale(var(--land-sx, 1.14), var(--land-sy, 0.86));
     }
     72% {
-      transform: scale(0.96, 1.05);
+      transform: scale(var(--land-rx, 0.97), var(--land-ry, 1.04));
     }
     100% {
       transform: scale(1, 1);

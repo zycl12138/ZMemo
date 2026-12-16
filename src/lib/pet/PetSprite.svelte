@@ -12,6 +12,7 @@
     size?: number;
     sleeping?: boolean;
     walkCycles?: number;
+    typingPace?: 'normal' | 'fast';
   }
 
   let {
@@ -24,7 +25,8 @@
     compact = false,
     size,
     sleeping = false,
-    walkCycles = 8
+    walkCycles = 8,
+    typingPace = 'normal'
   }: Props = $props();
 
   const renderWidth = $derived(size ?? (compact ? 42 : 52));
@@ -36,21 +38,47 @@
   const pxEyeY = $derived(Math.max(-1, Math.min(1, Math.round(eyeY * 0.7))));
   const isWalking = $derived(pose === 'walk' || anim === 'walk');
   const isWagging = $derived(
-    anim === 'wag' || anim === 'celebrate' || anim === 'hop' || anim === 'tilt' || anim === 'shy'
+    anim === 'wag' ||
+      anim === 'celebrate' ||
+      anim === 'hop' ||
+      anim === 'tilt' ||
+      anim === 'shy' ||
+      anim === 'greet' ||
+      anim === 'fetch-ball'
   );
-  const isPerking = $derived(anim === 'perk' || anim === 'tilt');
-  const isPatting = $derived(anim === 'pat');
+  const isPerking = $derived(anim === 'perk' || anim === 'tilt' || anim === 'alert');
+  const isPatting = $derived(anim === 'pat' || anim === 'bat-edge' || anim === 'push-ball');
   const isYawning = $derived(anim === 'yawn');
   const isWorriedShake = $derived(anim === 'worried-shake');
   const isTyping = $derived(anim === 'type');
+  const isTypingFast = $derived(anim === 'type' && typingPace === 'fast');
   const isDangling = $derived(pose === 'dangle' || anim === 'dangle');
+  const isPickup = $derived(anim === 'pickup');
   const isClimbing = $derived(pose === 'climb' || anim === 'climb');
+  const isMantling = $derived(anim === 'mantle');
   const isFalling = $derived(pose === 'fall');
   const isPetted = $derived(pose === 'petted' || anim === 'petted');
   const isEating = $derived(anim === 'eat');
   const isPouting = $derived(anim === 'pout');
   const isRolling = $derived(anim === 'roll');
-  const isWaving = $derived(anim === 'wave');
+  const isWaving = $derived(anim === 'wave' || anim === 'greet');
+  const isAlert = $derived(anim === 'alert');
+  const isScratching = $derived(anim === 'scratch');
+  const isLickingPaw = $derived(anim === 'lick-paw');
+  const isStretching = $derived(anim === 'stretch');
+  const isKneading = $derived(anim === 'knead');
+  const isLoafing = $derived(anim === 'loaf');
+  const isPouncing = $derived(anim === 'pounce');
+  const isBatting = $derived(anim === 'bat-edge' || anim === 'push-ball');
+  const isSnubbing = $derived(anim === 'snub');
+  const isChasingTail = $derived(anim === 'chase-tail');
+  const isDigging = $derived(anim === 'dig');
+  const isWaitLying = $derived(anim === 'wait-lie');
+  const isGreeting = $derived(anim === 'greet');
+  const isFetchingBall = $derived(anim === 'fetch-ball');
+  const isPixelBeep = $derived(anim === 'pixel-beep');
+  const isPixelScan = $derived(anim === 'pixel-scan');
+  const isPixelCharge = $derived(anim === 'pixel-charge');
   const isBreathing = $derived(
     !sleeping &&
       mode === 'normal' &&
@@ -63,11 +91,37 @@
       !isYawning &&
       !isEating &&
       !isRolling &&
+      !isSnubbing &&
       (pose === 'sit' || pose === 'stand' || pose === 'walk')
   );
   const hideShadow = $derived(
     pose === 'dangle' || pose === 'climb' || pose === 'fall'
   );
+
+  const animClassSuffix = $derived.by(() => {
+    const classes: string[] = [];
+    if (isTypingFast) classes.push('is-typing-fast');
+    if (isPickup) classes.push('is-pickup');
+    if (isMantling) classes.push('is-mantling');
+    if (isAlert) classes.push('is-alert');
+    if (isScratching) classes.push('is-scratching');
+    if (isLickingPaw) classes.push('is-lick-paw');
+    if (isStretching) classes.push('is-stretch');
+    if (isKneading) classes.push('is-knead');
+    if (isLoafing) classes.push('is-loaf');
+    if (isPouncing) classes.push('is-pounce');
+    if (isBatting) classes.push('is-bat-edge');
+    if (isSnubbing) classes.push('is-snub');
+    if (isChasingTail) classes.push('is-chase-tail');
+    if (isDigging) classes.push('is-dig');
+    if (isWaitLying) classes.push('is-wait-lie');
+    if (isGreeting) classes.push('is-greet');
+    if (isFetchingBall) classes.push('is-fetch-ball');
+    if (isPixelBeep) classes.push('is-pixel-beep');
+    if (isPixelScan) classes.push('is-pixel-scan');
+    if (isPixelCharge) classes.push('is-pixel-charge');
+    return classes.join(' ');
+  });
 </script>
 
 {#if mode === 'empty'}
@@ -237,7 +291,7 @@
 {:else if species === 'puppy'}
   <!-- Creamy Puppy: 10 distinct poses (stand, walk, sit, sleep, happy, worried, dangle, climb, fall, petted) -->
   <svg
-    class="pet-svg"
+    class={`pet-svg ${animClassSuffix}`}
     class:is-walking={isWalking}
     class:is-wagging={isWagging}
     class:is-perking={isPerking}
@@ -721,7 +775,7 @@
 {:else if species === 'cat'}
   <!-- Cloud Cat: 10 distinct poses -->
   <svg
-    class="pet-svg"
+    class={`pet-svg ${animClassSuffix}`}
     class:is-walking={isWalking}
     class:is-wagging={isWagging}
     class:is-perking={isPerking}
@@ -1171,7 +1225,7 @@
 {:else}
   <!-- Pixel Pet: 10 crisp pixel-art poses -->
   <svg
-    class="pet-svg pet-pixel-svg"
+    class={`pet-svg pet-pixel-svg ${animClassSuffix}`}
     class:is-walking={isWalking}
     class:is-wagging={isWagging}
     class:is-perking={isPerking}
@@ -1607,21 +1661,37 @@
     animation: zm-pet-worried-shake 220ms ease-in-out 3;
   }
 
-  /* BongoCat alternating paw-tap while typing */
+  /* BongoCat alternating paw-tap while typing (finite burst, faster rhythm on rapid typing!) */
   .pet-svg.is-typing .pet-type-paw-l {
-    animation: zm-pet-type-l 220ms ease-in-out infinite;
+    animation: zm-pet-type-l 220ms ease-in-out 6;
   }
 
   .pet-svg.is-typing .pet-type-paw-r {
-    animation: zm-pet-type-r 220ms ease-in-out infinite;
+    animation: zm-pet-type-r 220ms ease-in-out 6;
   }
 
   .pet-svg.is-typing .pet-head {
-    animation: zm-pet-type-bob 220ms ease-in-out infinite;
+    animation: zm-pet-type-bob 220ms ease-in-out 6;
   }
 
   .pet-svg.is-typing .pet-tail {
-    animation: zm-pet-tail-wag 320ms ease-in-out infinite;
+    animation: zm-pet-tail-wag 320ms ease-in-out 5;
+  }
+
+  .pet-svg.is-typing-fast .pet-type-paw-l {
+    animation: zm-pet-type-l 118ms ease-in-out 8;
+  }
+
+  .pet-svg.is-typing-fast .pet-type-paw-r {
+    animation: zm-pet-type-r 118ms ease-in-out 8;
+  }
+
+  .pet-svg.is-typing-fast .pet-head {
+    animation: zm-pet-type-bob 118ms ease-in-out 8;
+  }
+
+  .pet-svg.is-typing-fast .pet-tail {
+    animation: zm-pet-tail-wag 180ms ease-in-out 6;
   }
 
   /* Dangle kicking paws */
@@ -2091,6 +2161,375 @@
     }
   }
 
+  /* V4 Finite Motion Transitions & Species Habit Animations (0% idle CPU, Safari 15 safe) */
+
+  .pet-svg.is-pickup .pet-body-group {
+    animation: zm-pet-pickup 180ms cubic-bezier(0.34, 1.4, 0.64, 1) 1;
+  }
+
+  .pet-svg.is-mantling .pet-body-group {
+    animation: zm-pet-mantle 340ms cubic-bezier(0.25, 0.9, 0.35, 1) 1;
+  }
+
+  .pet-svg.is-alert .pet-body-group {
+    animation: zm-pet-alert-hop 280ms cubic-bezier(0.34, 1.56, 0.64, 1) 1;
+  }
+
+  .pet-svg.is-scratching .pet-body-group {
+    animation: zm-pet-scratch 240ms ease-in-out 4;
+  }
+
+  .pet-svg.is-scratching .pet-ear-l {
+    animation: zm-pet-ear-bounce 240ms ease-in-out 4;
+  }
+
+  /* Cat habits: lick-paw, stretch, knead, loaf, pounce, bat-edge/push-ball, snub */
+  .pet-svg.is-lick-paw .pet-head {
+    animation: zm-pet-lick-head 440ms ease-in-out 4;
+  }
+
+  .pet-svg.is-lick-paw .pet-tap-paw {
+    animation: zm-pet-lick-paw 440ms ease-in-out 4;
+  }
+
+  .pet-svg.is-stretch .pet-body-group {
+    animation: zm-pet-stretch 1500ms cubic-bezier(0.4, 0, 0.2, 1) 1;
+  }
+
+  .pet-svg.is-stretch .pet-tail {
+    animation: zm-pet-tail-wag 450ms ease-in-out 3;
+  }
+
+  .pet-svg.is-knead .pet-body-group {
+    animation: zm-pet-knead-body 480ms ease-in-out 4;
+  }
+
+  .pet-svg.is-knead .pet-tap-paw {
+    animation: zm-pet-paw-tap 240ms ease-in-out 6;
+  }
+
+  .pet-svg.is-loaf .pet-body-group {
+    animation: zm-pet-loaf 2200ms ease-in-out 1;
+  }
+
+  .pet-svg.is-pounce .pet-body-group {
+    animation: zm-pet-pounce 680ms cubic-bezier(0.34, 1.35, 0.64, 1) 1;
+  }
+
+  .pet-svg.is-bat-edge .pet-body-group {
+    animation: zm-pet-bat-body 360ms ease-in-out 3;
+  }
+
+  .pet-svg.is-snub .pet-head {
+    animation: zm-pet-snub-head 950ms ease-in-out 1;
+  }
+
+  .pet-svg.is-snub .pet-tail {
+    animation: zm-pet-tail-wag 360ms ease-in-out 2;
+  }
+
+  /* Puppy habits: chase-tail, dig, wait-lie, greet, fetch-ball */
+  .pet-svg.is-chase-tail .pet-body-group {
+    animation: zm-pet-chase-tail 480ms ease-in-out 3;
+  }
+
+  .pet-svg.is-chase-tail .pet-tail {
+    animation: zm-pet-tail-wag 180ms ease-in-out 6;
+  }
+
+  .pet-svg.is-dig .pet-body-group {
+    animation: zm-pet-dig-body 260ms ease-in-out 5;
+  }
+
+  .pet-svg.is-dig .pet-leg-a,
+  .pet-svg.is-dig .pet-tap-paw {
+    animation: zm-pet-paw-tap 160ms ease-in-out 7;
+  }
+
+  .pet-svg.is-wait-lie .pet-body-group {
+    animation: zm-pet-wait-lie 2200ms ease-in-out 1;
+  }
+
+  .pet-svg.is-wait-lie .pet-tail {
+    animation: zm-pet-tail-wag 420ms ease-in-out 4;
+  }
+
+  .pet-svg.is-greet .pet-body-group {
+    animation: zm-pet-greet-bounce 340ms cubic-bezier(0.34, 1.56, 0.64, 1) 4;
+  }
+
+  .pet-svg.is-fetch-ball .pet-body-group {
+    animation: zm-pet-fetch-sprint 360ms ease-in-out 4;
+  }
+
+  /* Pixel handheld habits: beep, scan, charge */
+  .pet-svg.is-pixel-beep .pet-body-group {
+    animation: zm-pet-pixel-beep 340ms steps(4, end) 3;
+  }
+
+  .pet-svg.is-pixel-scan .pet-body-group {
+    animation: zm-pet-pixel-scan 720ms steps(6, end) 2;
+  }
+
+  .pet-svg.is-pixel-charge .pet-body-group {
+    animation: zm-pet-pixel-charge 520ms steps(4, end) 3;
+  }
+
+  @keyframes zm-pet-pickup {
+    0% {
+      transform: scale(1.08, 0.9);
+    }
+    55% {
+      transform: scale(0.9, 1.14) translate3d(0, -2px, 0);
+    }
+    100% {
+      transform: scale(1, 1);
+    }
+  }
+
+  @keyframes zm-pet-mantle {
+    0% {
+      transform: rotate(-16deg) scale(0.94, 1.06);
+    }
+    48% {
+      transform: rotate(8deg) translate3d(0, -3px, 0) scale(1.06, 0.94);
+    }
+    100% {
+      transform: rotate(0deg) scale(1, 1);
+    }
+  }
+
+  @keyframes zm-pet-alert-hop {
+    0%,
+    100% {
+      transform: translate3d(0, 0, 0) scale(1, 1);
+    }
+    35% {
+      transform: translate3d(0, -5px, 0) scale(0.94, 1.1);
+    }
+    70% {
+      transform: translate3d(0, 1px, 0) scale(1.06, 0.94);
+    }
+  }
+
+  @keyframes zm-pet-scratch {
+    0%,
+    100% {
+      transform: rotate(0deg) translate3d(0, 0, 0);
+    }
+    35% {
+      transform: rotate(-7deg) translate3d(-1px, 0.8px, 0);
+    }
+    70% {
+      transform: rotate(-3deg) translate3d(0.8px, -0.5px, 0);
+    }
+  }
+
+  @keyframes zm-pet-lick-head {
+    0%,
+    100% {
+      transform: translate3d(0, 0, 0) rotate(0deg);
+    }
+    40% {
+      transform: translate3d(1.6px, 2.4px, 0) rotate(11deg);
+    }
+    75% {
+      transform: translate3d(0.6px, 0.8px, 0) rotate(4deg);
+    }
+  }
+
+  @keyframes zm-pet-lick-paw {
+    0%,
+    100% {
+      transform: translate3d(0, 0, 0) rotate(0deg);
+    }
+    45% {
+      transform: translate3d(-1.5px, -6.5px, 0) rotate(-32deg);
+    }
+  }
+
+  @keyframes zm-pet-stretch {
+    0%,
+    100% {
+      transform: scale(1, 1) translate3d(0, 0, 0);
+    }
+    25% {
+      transform: scale(1.16, 0.84) translate3d(0, 2px, 0);
+    }
+    62% {
+      transform: scale(1.2, 0.82) translate3d(1.5px, 2.2px, 0);
+    }
+    85% {
+      transform: scale(0.96, 1.05) translate3d(0, -0.5px, 0);
+    }
+  }
+
+  @keyframes zm-pet-knead-body {
+    0%,
+    100% {
+      transform: translate3d(0, 0, 0) scale(1, 1);
+    }
+    30% {
+      transform: translate3d(-1px, 1.4px, 0) scale(1.06, 0.94);
+    }
+    70% {
+      transform: translate3d(1px, 1.4px, 0) scale(1.05, 0.95);
+    }
+  }
+
+  @keyframes zm-pet-loaf {
+    0%,
+    100% {
+      transform: scale(1, 1) translate3d(0, 0, 0);
+    }
+    18%,
+    82% {
+      transform: scale(1.1, 0.88) translate3d(0, 2px, 0);
+    }
+  }
+
+  @keyframes zm-pet-pounce {
+    0% {
+      transform: scale(1, 1) translate3d(0, 0, 0);
+    }
+    28% {
+      transform: scale(1.14, 0.82) translate3d(-2px, 2.5px, 0);
+    }
+    60% {
+      transform: scale(0.94, 1.1) translate3d(5px, -7px, 0) rotate(8deg);
+    }
+    85% {
+      transform: scale(1.08, 0.92) translate3d(2px, 1px, 0);
+    }
+    100% {
+      transform: scale(1, 1) translate3d(0, 0, 0);
+    }
+  }
+
+  @keyframes zm-pet-bat-body {
+    0%,
+    100% {
+      transform: rotate(0deg) translate3d(0, 0, 0);
+    }
+    40% {
+      transform: rotate(7deg) translate3d(2.5px, -1px, 0);
+    }
+    75% {
+      transform: rotate(-4deg) translate3d(-1px, 0.5px, 0);
+    }
+  }
+
+  @keyframes zm-pet-snub-head {
+    0%,
+    100% {
+      transform: rotate(0deg) translate3d(0, 0, 0);
+    }
+    22%,
+    72% {
+      transform: rotate(-14deg) translate3d(-2px, -1px, 0);
+    }
+  }
+
+  @keyframes zm-pet-chase-tail {
+    0% {
+      transform: scaleX(1) translate3d(0, 0, 0) rotate(0deg);
+    }
+    25% {
+      transform: scaleX(0.6) translate3d(-2px, -2px, 0) rotate(-10deg);
+    }
+    50% {
+      transform: scaleX(-1) translate3d(0, -1px, 0) rotate(8deg);
+    }
+    75% {
+      transform: scaleX(-0.6) translate3d(2px, -2px, 0) rotate(-8deg);
+    }
+    100% {
+      transform: scaleX(1) translate3d(0, 0, 0) rotate(0deg);
+    }
+  }
+
+  @keyframes zm-pet-dig-body {
+    0%,
+    100% {
+      transform: translate3d(0, 0, 0) rotate(0deg);
+    }
+    45% {
+      transform: translate3d(1.5px, 2.2px, 0) rotate(9deg) scale(1.04, 0.95);
+    }
+  }
+
+  @keyframes zm-pet-wait-lie {
+    0%,
+    100% {
+      transform: scale(1, 1) translate3d(0, 0, 0);
+    }
+    16%,
+    84% {
+      transform: scale(1.12, 0.86) translate3d(0, 2.5px, 0);
+    }
+  }
+
+  @keyframes zm-pet-greet-bounce {
+    0%,
+    100% {
+      transform: translate3d(0, 0, 0) scale(1, 1);
+    }
+    35% {
+      transform: translate3d(0, -6.5px, 0) scale(0.95, 1.09) rotate(-4deg);
+    }
+    70% {
+      transform: translate3d(0, 1px, 0) scale(1.07, 0.93) rotate(3deg);
+    }
+  }
+
+  @keyframes zm-pet-fetch-sprint {
+    0%,
+    100% {
+      transform: translate3d(0, 0, 0) rotate(0deg);
+    }
+    40% {
+      transform: translate3d(3px, -4px, 0) rotate(6deg);
+    }
+    75% {
+      transform: translate3d(-2px, 0.5px, 0) rotate(-4deg);
+    }
+  }
+
+  @keyframes zm-pet-pixel-beep {
+    0%,
+    100% {
+      transform: translate3d(0, 0, 0) scale(1, 1);
+    }
+    50% {
+      transform: translate3d(0, -4px, 0) scale(1.06, 0.94);
+    }
+  }
+
+  @keyframes zm-pet-pixel-scan {
+    0%,
+    100% {
+      transform: translate3d(0, 0, 0);
+    }
+    25% {
+      transform: translate3d(-3px, 0, 0);
+    }
+    75% {
+      transform: translate3d(3px, 0, 0);
+    }
+  }
+
+  @keyframes zm-pet-pixel-charge {
+    0%,
+    100% {
+      transform: scale(1, 1);
+      filter: brightness(1);
+    }
+    50% {
+      transform: scale(1.08, 0.92);
+      filter: brightness(1.16);
+    }
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .pet-eyes {
       transition: none;
@@ -2139,7 +2578,39 @@
     .pet-svg.is-waving .pet-wave-paw,
     .pet-svg.is-waving .pet-ear-l,
     .pet-svg.is-waving .pet-ear-r,
-    .pet-svg.is-waving .pet-tail {
+    .pet-svg.is-waving .pet-tail,
+    .pet-svg.is-typing-fast .pet-type-paw-l,
+    .pet-svg.is-typing-fast .pet-type-paw-r,
+    .pet-svg.is-typing-fast .pet-head,
+    .pet-svg.is-typing-fast .pet-tail,
+    .pet-svg.is-pickup .pet-body-group,
+    .pet-svg.is-mantling .pet-body-group,
+    .pet-svg.is-alert .pet-body-group,
+    .pet-svg.is-scratching .pet-body-group,
+    .pet-svg.is-scratching .pet-ear-l,
+    .pet-svg.is-lick-paw .pet-head,
+    .pet-svg.is-lick-paw .pet-tap-paw,
+    .pet-svg.is-stretch .pet-body-group,
+    .pet-svg.is-stretch .pet-tail,
+    .pet-svg.is-knead .pet-body-group,
+    .pet-svg.is-knead .pet-tap-paw,
+    .pet-svg.is-loaf .pet-body-group,
+    .pet-svg.is-pounce .pet-body-group,
+    .pet-svg.is-bat-edge .pet-body-group,
+    .pet-svg.is-snub .pet-head,
+    .pet-svg.is-snub .pet-tail,
+    .pet-svg.is-chase-tail .pet-body-group,
+    .pet-svg.is-chase-tail .pet-tail,
+    .pet-svg.is-dig .pet-body-group,
+    .pet-svg.is-dig .pet-leg-a,
+    .pet-svg.is-dig .pet-tap-paw,
+    .pet-svg.is-wait-lie .pet-body-group,
+    .pet-svg.is-wait-lie .pet-tail,
+    .pet-svg.is-greet .pet-body-group,
+    .pet-svg.is-fetch-ball .pet-body-group,
+    .pet-svg.is-pixel-beep .pet-body-group,
+    .pet-svg.is-pixel-scan .pet-body-group,
+    .pet-svg.is-pixel-charge .pet-body-group {
       animation: none;
     }
   }
