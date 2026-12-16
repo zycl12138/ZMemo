@@ -166,6 +166,7 @@
   let drawerState = $state<DrawerStateDto>({
     collapsed: false,
     pinned: false,
+    docked: true,
     dockSide: 'right',
     sleeping: false
   });
@@ -186,7 +187,8 @@
     onboardingDone: true,
     petId: 'auto',
     petInteractive: true,
-    petMode: 'in-window'
+    petMode: 'in-window',
+    petMischiefEnabled: true
   });
 
   let syncStatus = $state<SyncStatusDto>({

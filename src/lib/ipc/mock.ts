@@ -57,7 +57,11 @@ let mockDesktopPet: DesktopPetStateDto = {
   bubbleText: null,
   ballActive: false,
   ballX: 78,
-  ballY: 118
+  ballY: 118,
+  mood: 'cozy',
+  affection: 20,
+  bubbleKind: 'chat',
+  anchoredZmemoType: null
 };
 let mockPetActionTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -256,11 +260,13 @@ function createSeedStore(): MockStore {
       onboardingDone: true,
       petId: 'auto',
       petInteractive: true,
-      petMode: 'in-window'
+      petMode: 'in-window',
+      petMischiefEnabled: true
     },
     drawer: {
       collapsed: false,
       pinned: true,
+      docked: true,
       dockSide: 'right',
       sleeping: false
     }
@@ -286,7 +292,18 @@ function readStore(): MockStore {
               typeof parsed.settings.petInteractive === 'boolean'
                 ? parsed.settings.petInteractive
                 : true,
-            petMode: normalizePetMode((parsed.settings as Partial<AppSettingsDto>).petMode)
+            petMode: normalizePetMode((parsed.settings as Partial<AppSettingsDto>).petMode),
+            petMischiefEnabled:
+              typeof (parsed.settings as Partial<AppSettingsDto>).petMischiefEnabled === 'boolean'
+                ? Boolean((parsed.settings as Partial<AppSettingsDto>).petMischiefEnabled)
+                : true
+          };
+          parsed.drawer = {
+            ...parsed.drawer,
+            docked:
+              typeof (parsed.drawer as Partial<DrawerStateDto>).docked === 'boolean'
+                ? Boolean((parsed.drawer as Partial<DrawerStateDto>).docked)
+                : true
           };
           storeCache = parsed;
           return storeCache;
@@ -1022,10 +1039,70 @@ export async function mockPetTriggerAction(
         surface: 'floor',
         pose: 'sit',
         anim: 'none',
+        mood: 'cozy',
         bubbleText: null,
+        bubbleKind: 'chat',
+        anchoredZmemoType: null,
         ballActive: false
       };
       emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+      break;
+    case 'feed':
+      mockDesktopPet = {
+        ...mockDesktopPet,
+        sleeping: false,
+        pose: 'happy',
+        anim: 'eat',
+        mood: 'happy',
+        affection: Math.min(100, mockDesktopPet.affection + 4),
+        bubbleText: '啊呜啊呜～小鱼干真香 🍪',
+        bubbleKind: 'chat'
+      };
+      emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+      scheduleMockPetReset(2400);
+      break;
+    case 'jump-to-zmemo':
+      mockDesktopPet = {
+        ...mockDesktopPet,
+        sleeping: false,
+        surface: 'window-top',
+        pose: 'happy',
+        anim: 'hop',
+        mood: 'excited',
+        anchoredZmemoType: 'compose',
+        bubbleText: '蹦上输入框陪你记事啦 ✨',
+        bubbleKind: 'chat'
+      };
+      emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+      scheduleMockPetReset(2400);
+      break;
+    case 'mischief-now':
+      mockDesktopPet = {
+        ...mockDesktopPet,
+        sleeping: false,
+        pose: 'happy',
+        anim: 'pout',
+        mood: 'mischief',
+        bubbleText: '本喵颁布：现在立刻喝一口水！',
+        bubbleKind: 'note'
+      };
+      emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+      scheduleMockPetReset(3200);
+      break;
+    case 'climb-edge':
+      mockDesktopPet = {
+        ...mockDesktopPet,
+        sleeping: false,
+        surface: 'climb-right',
+        facing: 'right',
+        pose: 'climb',
+        anim: 'climb',
+        mood: 'excited',
+        bubbleText: '全屏也挡不住我爬边边看你～',
+        bubbleKind: 'chat'
+      };
+      emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+      scheduleMockPetReset(2400);
       break;
   }
   return { ...mockDesktopPet };

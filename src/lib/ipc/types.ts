@@ -64,6 +64,7 @@ export interface AppSettingsDto {
   petId: PetId;
   petInteractive: boolean;
   petMode: PetMode;
+  petMischiefEnabled: boolean;
 }
 
 export type UpdateSettingsInput = Partial<AppSettingsDto>;
@@ -71,6 +72,7 @@ export type UpdateSettingsInput = Partial<AppSettingsDto>;
 export interface DrawerStateDto {
   collapsed: boolean;
   pinned: boolean;
+  docked: boolean;
   dockSide: DockSide;
   sleeping: boolean;
 }
@@ -159,6 +161,10 @@ export type DesktopPetPose =
   | 'fall'
   | 'petted';
 
+export type PetMoodKind = 'happy' | 'cozy' | 'needy' | 'mischief' | 'sleepy' | 'excited';
+export type PetBubbleKind = 'chat' | 'note' | 'care' | 'mischief';
+export type ZMemoPerchKind = 'compose' | 'list' | 'note' | 'group' | 'drawer';
+
 export interface DesktopPetStateDto {
   x: number;
   y: number;
@@ -172,6 +178,10 @@ export interface DesktopPetStateDto {
   ballActive: boolean;
   ballX: number;
   ballY: number;
+  mood: PetMoodKind;
+  affection: number;
+  bubbleKind: PetBubbleKind;
+  anchoredZmemoType: ZMemoPerchKind | null;
 }
 
 export type PetSignalKind =
@@ -194,7 +204,11 @@ export type DesktopPetAction =
   | 'wander'
   | 'sit'
   | 'climb-nearest'
-  | 'return-to-window';
+  | 'return-to-window'
+  | 'feed'
+  | 'jump-to-zmemo'
+  | 'mischief-now'
+  | 'climb-edge';
 
 export const EVENT_NOTES_CHANGED = 'zmemo://notes-changed' as const;
 export const EVENT_DRAWER_STATE = 'zmemo://drawer-state' as const;

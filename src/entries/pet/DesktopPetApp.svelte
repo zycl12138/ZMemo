@@ -52,7 +52,8 @@
     onboardingDone: true,
     petId: 'auto',
     petInteractive: true,
-    petMode: 'desktop'
+    petMode: 'desktop',
+    petMischiefEnabled: true
   });
 
   let petState = $state<DesktopPetStateDto>({
@@ -67,7 +68,11 @@
     bubbleText: null,
     ballActive: false,
     ballX: 78,
-    ballY: 120
+    ballY: 120,
+    mood: 'cozy',
+    affection: 20,
+    bubbleKind: 'chat',
+    anchoredZmemoType: null
   });
 
   let docHidden = $state(typeof document !== 'undefined' ? document.hidden : false);

@@ -72,7 +72,8 @@
     onboardingDone: true,
     petId: 'auto',
     petInteractive: true,
-    petMode: 'in-window'
+    petMode: 'in-window',
+    petMischiefEnabled: true
   });
 
   let groups = $state<GroupDto[]>([]);
