@@ -8,14 +8,16 @@ use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetCursorPos, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    IsIconic, IsWindowVisible, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW,
+    EnumWindows, GetClassNameW, GetCursorPos, GetLayeredWindowAttributes, GetWindowLongPtrW,
+    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetWindowLongPtrW,
+    SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT,
 };
 
-use crate::platform::ExternalWindowRect;
+use crate::platform::{is_ignored_windows_overlay_class, ExternalWindowRect};
 
 const WIN10_ACRYLIC_TINT: (u8, u8, u8, u8) = (24, 24, 28, 180);
 // Windows 11 DWM attributes (harmlessly ignored on Windows 10).
@@ -156,6 +158,12 @@ pub fn get_cursor_logical_position() -> Option<(f64, f64)> {
     }
 }
 
+/// Query whether the primary mouse button is currently pressed via `GetAsyncKeyState(VK_LBUTTON)`.
+pub fn is_primary_mouse_button_down() -> Option<bool> {
+    let state = unsafe { GetAsyncKeyState(VK_LBUTTON as i32) };
+    Some((state as u16 & 0x8000) != 0)
+}
+
 struct EnumWindowsContext {
     self_pid: u32,
     windows: Vec<ExternalWindowRect>,
@@ -172,6 +180,34 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
     GetWindowThreadProcessId(hwnd, &mut pid);
     if pid == 0 || pid == ctx.self_pid {
         return 1;
+    }
+
+    // Skip click-through overlays, invisible non-activating helper tool windows, and translucent curtains
+    let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+    if (ex_style & WS_EX_TRANSPARENT) != 0 {
+        return 1;
+    }
+    if (ex_style & WS_EX_TOOLWINDOW) != 0 && (ex_style & WS_EX_NOACTIVATE) != 0 {
+        return 1;
+    }
+    if (ex_style & WS_EX_LAYERED) != 0 {
+        let mut alpha: u8 = 255;
+        let mut flags: u32 = 0;
+        if GetLayeredWindowAttributes(hwnd, std::ptr::null_mut(), &mut alpha, &mut flags) != 0
+            && (flags & LWA_ALPHA) != 0
+            && alpha < 215
+        {
+            return 1;
+        }
+    }
+
+    let mut class_buf = [0u16; 128];
+    let class_len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+    if class_len > 0 {
+        let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+        if is_ignored_windows_overlay_class(&class_name) {
+            return 1;
+        }
     }
 
     // Skip cloaked UWP / virtual-desktop background windows
@@ -205,11 +241,12 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
     let width = (rect.right - rect.left) as f64;
     let height = (rect.bottom - rect.top) as f64;
     if width >= 180.0 && height >= 100.0 {
-        ctx.windows.push(ExternalWindowRect::external(
+        ctx.windows.push(ExternalWindowRect::external_with_key(
             rect.left as f64,
             rect.top as f64,
             width,
             height,
+            hwnd as usize as u64,
         ));
     }
 

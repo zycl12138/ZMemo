@@ -23,13 +23,23 @@ pub struct ExternalWindowRect {
 
 impl ExternalWindowRect {
     pub fn external(x: f64, y: f64, width: f64, height: f64) -> Self {
+        Self::external_with_key(x, y, width, height, 0)
+    }
+
+    pub fn external_with_key(
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        window_key: u64,
+    ) -> Self {
         Self {
             x,
             y,
             width,
             height,
             zmemo_type: None,
-            window_key: 0,
+            window_key,
         }
     }
 
@@ -69,6 +79,62 @@ pub fn normalize_zmemo_perch_type(raw: &str) -> Option<&'static str> {
         "drawer" => Some("drawer"),
         _ => None,
     }
+}
+
+/// Filter out macOS system/overlay helper processes whose layer-0 windows are invisible or
+/// non-interactive curtains (preventing phantom climbing in empty space).
+pub fn is_ignored_macos_window_owner(owner: &str) -> bool {
+    let trimmed = owner.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    matches!(
+        trimmed,
+        "Window Server"
+            | "Dock"
+            | "Control Center"
+            | "Notification Center"
+            | "SystemUIServer"
+            | "Spotlight"
+            | "Wallpaper"
+            | "WallpaperAgent"
+            | "WindowManager"
+            | "UniversalControl"
+            | "TextInputMenuAgent"
+            | "TextInputSwitcher"
+            | "OSDUIHelper"
+            | "screencapture"
+            | "screencaptureui"
+            | "ScreenSharingAgent"
+            | "CursorUIViewService"
+            | "AutoFill"
+            | "loginwindow"
+            | "CoreServicesUIAgent"
+    )
+}
+
+/// Filter out Windows desktop shell, taskbar, and invisible system overlay window classes.
+pub fn is_ignored_windows_overlay_class(class_name: &str) -> bool {
+    let trimmed = class_name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    matches!(
+        trimmed,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Shell_CharmWindow"
+            | "Windows.UI.Core.CoreWindow"
+            | "ApplicationFrameInputSinkWindow"
+            | "EdgeUiInputTopWndClass"
+            | "DummyDWMListenerWindow"
+            | "ForegroundStaging"
+            | "MultitaskingViewFrame"
+            | "TaskListThumbnailWnd"
+            | "NotifyIconOverflowWindow"
+    )
 }
 
 pub fn apply_window_effects(
@@ -303,6 +369,25 @@ pub fn get_cursor_logical_position() -> Option<(f64, f64)> {
     }
 }
 
+/// Query whether the primary mouse button is currently pressed globally (zero privacy permissions).
+/// Used by the desktop pet drag loop so cross-DPI drags never get stuck or drop on pointer cancel.
+pub fn is_primary_mouse_button_down() -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::is_primary_mouse_button_down()
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        windows::is_primary_mouse_button_down()
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
 /// Install background-capable native hover tracking on the drawer window (`NSTrackingArea` on macOS).
 pub fn install_drawer_hover_tracking(app: &AppHandle, window: &WebviewWindow) {
     #[cfg(target_os = "macos")]
@@ -389,5 +474,29 @@ pub fn apply_content_protection_all(app: &AppHandle, enabled: bool) {
         if label == "drawer" || label.starts_with("sticky-") {
             let _ = window.set_content_protected(enabled);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlay_window_filters_block_system_curtains_and_keep_real_apps() {
+        assert!(is_ignored_macos_window_owner("Control Center"));
+        assert!(is_ignored_macos_window_owner("Dock"));
+        assert!(is_ignored_macos_window_owner("WallpaperAgent"));
+        assert!(is_ignored_macos_window_owner("WindowManager"));
+        assert!(is_ignored_macos_window_owner("screencaptureui"));
+        assert!(!is_ignored_macos_window_owner("Google Chrome"));
+        assert!(!is_ignored_macos_window_owner("Orca"));
+        assert!(!is_ignored_macos_window_owner("Finder"));
+
+        assert!(is_ignored_windows_overlay_class("Progman"));
+        assert!(is_ignored_windows_overlay_class("WorkerW"));
+        assert!(is_ignored_windows_overlay_class("Shell_TrayWnd"));
+        assert!(is_ignored_windows_overlay_class("Windows.UI.Core.CoreWindow"));
+        assert!(!is_ignored_windows_overlay_class("Chrome_WidgetWin_1"));
+        assert!(!is_ignored_windows_overlay_class("Notepad"));
     }
 }

@@ -11,11 +11,15 @@ use objc2_app_kit::{
     NSNormalWindowLevel, NSScreen, NSStatusWindowLevel, NSTrackingArea, NSTrackingAreaOptions,
     NSWindow, NSWindowCollectionBehavior,
 };
-use objc2_core_foundation::{CFDictionary, CFNumber, CFNumberType, CFString, CGRect};
+use objc2_core_foundation::{
+    CFBoolean, CFDictionary, CFGetTypeID, CFNumber, CFNumberType, CFString, CFType, CGRect,
+    ConcreteType,
+};
 use objc2_core_graphics::{
-    kCGNullWindowID, kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer, kCGWindowOwnerPID,
-    CGDisplayBounds, CGMainDisplayID, CGRectMakeWithDictionaryRepresentation,
-    CGWindowListCopyWindowInfo, CGWindowListOption,
+    kCGNullWindowID, kCGWindowAlpha, kCGWindowBounds, kCGWindowIsOnscreen, kCGWindowLayer,
+    kCGWindowMemoryUsage, kCGWindowNumber, kCGWindowOwnerName, kCGWindowOwnerPID, CGDisplayBounds,
+    CGMainDisplayID, CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo,
+    CGWindowListOption,
 };
 use objc2_foundation::{MainThreadMarker, NSObject, NSPoint, NSRect, NSSize};
 use objc2_quartz_core::{kCAMediaTimingFunctionEaseOut, CAMediaTimingFunction};
@@ -23,7 +27,7 @@ use tauri::{AppHandle, Emitter, WebviewWindow};
 use window_vibrancy::{apply_vibrancy, clear_vibrancy, NSVisualEffectMaterial};
 
 use crate::db::NativeHoverPayload;
-use crate::platform::ExternalWindowRect;
+use crate::platform::{is_ignored_macos_window_owner, ExternalWindowRect};
 
 const EVENT_NATIVE_HOVER: &str = "zmemo://native-hover";
 const HOVER_MOVE_THROTTLE: Duration = Duration::from_millis(16);
@@ -151,7 +155,15 @@ fn set_window_frame_logical_on_main(
             }
             NSAnimationContext::endGrouping();
         } else {
-            ns_window.setFrame_display_animate(ns_rect, true, false);
+            let cur_size = ns_window.frame().size;
+            if (cur_size.width - ns_rect.size.width).abs() < 0.5
+                && (cur_size.height - ns_rect.size.height).abs() < 0.5
+            {
+                // Fast-path pure translation avoids redundant full-window redraws during 60fps pet motion.
+                ns_window.setFrameOrigin(ns_rect.origin);
+            } else {
+                ns_window.setFrame_display_animate(ns_rect, true, false);
+            }
         }
     }
 }
@@ -206,6 +218,12 @@ pub fn get_cursor_logical_position() -> Option<(f64, f64)> {
     Some((loc.x, primary_h - loc.y))
 }
 
+/// Query whether the primary (left) mouse button is currently pressed using public `NSEvent::pressedMouseButtons()`.
+/// Requires zero macOS privacy permissions.
+pub fn is_primary_mouse_button_down() -> Option<bool> {
+    Some((NSEvent::pressedMouseButtons() & 1) != 0)
+}
+
 /// Perform a subtle native trackpad alignment haptic pulse on the main thread.
 pub fn trigger_alignment_haptic() {
     if MainThreadMarker::new().is_some() {
@@ -255,9 +273,30 @@ pub fn list_visible_external_windows() -> Vec<ExternalWindowRect> {
             }
 
             let alpha = cf_dict_f64(dict, kCGWindowAlpha).unwrap_or(1.0);
-            if alpha <= 0.1 {
+            if alpha < 0.85 {
                 continue;
             }
+
+            if matches!(cf_dict_bool(dict, kCGWindowIsOnscreen), Some(false)) {
+                continue;
+            }
+
+            if let Some(mem) = cf_dict_i64(dict, kCGWindowMemoryUsage) {
+                if mem <= 0 {
+                    continue;
+                }
+            }
+
+            if let Some(owner_name) = cf_dict_string(dict, kCGWindowOwnerName) {
+                if is_ignored_macos_window_owner(&owner_name) {
+                    continue;
+                }
+            }
+
+            let window_key = cf_dict_i64(dict, kCGWindowNumber)
+                .filter(|&n| n > 0)
+                .map(|n| n as u64)
+                .unwrap_or(0);
 
             let bounds_ptr = dict.value((kCGWindowBounds as *const CFString).cast());
             if bounds_ptr.is_null() {
@@ -278,11 +317,12 @@ pub fn list_visible_external_windows() -> Vec<ExternalWindowRect> {
             }
 
             if rect.size.width >= 180.0 && rect.size.height >= 100.0 {
-                windows.push(ExternalWindowRect::external(
+                windows.push(ExternalWindowRect::external_with_key(
                     rect.origin.x,
                     rect.origin.y,
                     rect.size.width,
                     rect.size.height,
+                    window_key,
                 ));
             }
         }
@@ -294,6 +334,10 @@ pub fn list_visible_external_windows() -> Vec<ExternalWindowRect> {
 unsafe fn cf_dict_i64(dict: &CFDictionary, key: &'static CFString) -> Option<i64> {
     let ptr = dict.value((key as *const CFString).cast());
     if ptr.is_null() {
+        return None;
+    }
+    let cf = &*(ptr as *const CFType);
+    if CFGetTypeID(Some(cf)) != CFNumber::type_id() {
         return None;
     }
     let num = &*(ptr as *const CFNumber);
@@ -310,6 +354,10 @@ unsafe fn cf_dict_f64(dict: &CFDictionary, key: &'static CFString) -> Option<f64
     if ptr.is_null() {
         return None;
     }
+    let cf = &*(ptr as *const CFType);
+    if CFGetTypeID(Some(cf)) != CFNumber::type_id() {
+        return None;
+    }
     let num = &*(ptr as *const CFNumber);
     let mut val: f64 = 0.0;
     if num.value(CFNumberType::Float64Type, (&mut val as *mut f64).cast::<c_void>()) {
@@ -317,6 +365,42 @@ unsafe fn cf_dict_f64(dict: &CFDictionary, key: &'static CFString) -> Option<f64
     } else {
         None
     }
+}
+
+unsafe fn cf_dict_bool(dict: &CFDictionary, key: &'static CFString) -> Option<bool> {
+    let ptr = dict.value((key as *const CFString).cast());
+    if ptr.is_null() {
+        return None;
+    }
+    let cf = &*(ptr as *const CFType);
+    let tid = CFGetTypeID(Some(cf));
+    if tid == CFBoolean::type_id() {
+        let b = &*(ptr as *const CFBoolean);
+        Some(b.value())
+    } else if tid == CFNumber::type_id() {
+        let num = &*(ptr as *const CFNumber);
+        let mut val: i64 = 0;
+        if num.value(CFNumberType::SInt64Type, (&mut val as *mut i64).cast::<c_void>()) {
+            Some(val != 0)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+unsafe fn cf_dict_string(dict: &CFDictionary, key: &'static CFString) -> Option<String> {
+    let ptr = dict.value((key as *const CFString).cast());
+    if ptr.is_null() {
+        return None;
+    }
+    let cf = &*(ptr as *const CFType);
+    if CFGetTypeID(Some(cf)) != CFString::type_id() {
+        return None;
+    }
+    let s = &*(ptr as *const CFString);
+    Some(s.to_string())
 }
 
 // ============================================================================
