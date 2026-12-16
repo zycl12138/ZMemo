@@ -22,7 +22,11 @@ export type PetAnim =
   | 'type'
   | 'petted'
   | 'dangle'
-  | 'climb';
+  | 'climb'
+  | 'eat'
+  | 'pout'
+  | 'roll'
+  | 'wave';
 
 export interface PetOptionMeta {
   id: PetId;
@@ -90,6 +94,10 @@ export function normalizePetAnim(raw: string | null | undefined): PetAnim {
     case 'petted':
     case 'dangle':
     case 'climb':
+    case 'eat':
+    case 'pout':
+    case 'roll':
+    case 'wave':
       return raw;
     default:
       return 'none';

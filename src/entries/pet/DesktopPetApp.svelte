@@ -15,12 +15,21 @@
   } from '../../lib/ipc';
   import type {
     AppSettingsDto,
+    DesktopPetAction,
     DesktopPetStateDto,
+    PetBubbleKind,
     PetId,
+    PetMoodKind,
     PetSignalEvent,
     UnlistenFn
   } from '../../lib/ipc/types';
   import PetSprite from '../../lib/pet/PetSprite.svelte';
+  import {
+    getAffectionHearts,
+    getAffectionTierLabel,
+    getMoodMeta,
+    getZmemoPerchLabel
+  } from '../../lib/pet/lines';
   import {
     normalizePetAnim,
     resolvePetSpecies,
@@ -33,6 +42,19 @@
   const STAGE_SIZE = 156;
   const STROKE_TRIGGER_PX = 24;
   const SPECIES_CYCLE: readonly PetSpecies[] = ['puppy', 'cat', 'pixel'];
+  const HEART_SLOTS = [1, 2, 3, 4, 5] as const;
+
+  const SPECIES_SHORT_LABELS: Readonly<Record<PetSpecies, string>> = {
+    puppy: '小狗',
+    cat: '奶猫',
+    pixel: '像素'
+  };
+
+  type MenuActionId =
+    | DesktopPetAction
+    | 'toggle-chase'
+    | 'toggle-mischief'
+    | 'switch-pet';
 
   const runtimeKind = isTauriRuntime() ? 'tauri' : 'browser';
 
@@ -78,9 +100,13 @@
   let docHidden = $state(typeof document !== 'undefined' ? document.hidden : false);
   let menuOpen = $state(false);
   let isDragging = $state(false);
+  let actorHovered = $state(false);
   let dangleTilt = $state(0);
   let showHearts = $state(false);
   let heartsKey = $state(0);
+  let showSnackBurst = $state(false);
+  let snackBurstKey = $state(0);
+  let emoteKey = $state(0);
   let localTypingActive = $state(false);
   let localPerkActive = $state(false);
 
@@ -91,8 +117,12 @@
   let dragRaf: number | null = null;
   let clickDisambigTimer: ReturnType<typeof setTimeout> | null = null;
   let heartTimer: ReturnType<typeof setTimeout> | null = null;
+  let snackTimer: ReturnType<typeof setTimeout> | null = null;
   let typingTimer: ReturnType<typeof setTimeout> | null = null;
   let perkTimer: ReturnType<typeof setTimeout> | null = null;
+
+  let lastHeartsTriggerAt = 0;
+  let lastSnackBurstAt = 0;
 
   let pointerDownActive = false;
   let pointerIdActive = -1;
@@ -115,11 +145,52 @@
     if (settings.petId === 'none') return null;
     return resolvePetSpecies(settings.petId, resolvedSkin) ?? 'puppy';
   });
+  const speciesLabel = $derived(species ? SPECIES_SHORT_LABELS[species] : '小狗');
 
   const isSleeping = $derived((petState.sleeping && !isDragging && !menuOpen) || docHidden);
   const isClimbLeft = $derived(petState.surface === 'climb-left');
   const isClimbRight = $derived(petState.surface === 'climb-right');
   const isClimbingSurface = $derived(isClimbLeft || isClimbRight);
+
+  const safeMood = $derived<PetMoodKind>(petState.mood ?? 'cozy');
+  const moodMeta = $derived(getMoodMeta(safeMood));
+  const safeAffection = $derived(
+    Math.max(0, Math.min(100, Math.round(Number(petState.affection ?? 20))))
+  );
+  const affectionTier = $derived(getAffectionTierLabel(safeAffection));
+  const affectionHearts = $derived(getAffectionHearts(safeAffection));
+
+  const safeBubbleKind = $derived<PetBubbleKind>(petState.bubbleKind ?? 'chat');
+  const isInteractiveBubble = $derived(
+    safeBubbleKind === 'note' || safeBubbleKind === 'mischief'
+  );
+  const perchLabel = $derived(getZmemoPerchLabel(petState.anchoredZmemoType));
+  const isPerchedOnZmemo = $derived(petState.anchoredZmemoType !== null);
+
+  const showEmoteBadge = $derived(
+    !isSleeping &&
+      !menuOpen &&
+      !isDragging &&
+      (safeMood === 'needy' || safeMood === 'mischief')
+  );
+  const emoteSymbol = $derived(safeMood === 'mischief' ? '!' : '?');
+
+  const showPerchTooltip = $derived(
+    isPerchedOnZmemo &&
+      perchLabel !== null &&
+      actorHovered &&
+      !petState.bubbleText &&
+      !menuOpen &&
+      !isDragging &&
+      !isSleeping
+  );
+
+  const actorTitle = $derived.by(() => {
+    if (perchLabel) {
+      return `${perchLabel} · ${moodMeta.emoji} ${moodMeta.label}（亲密度 ${safeAffection}）`;
+    }
+    return `${moodMeta.emoji} ${moodMeta.label} · 亲密度 ${safeAffection}（单击互动、双击丢球、拖拽抛投、右键菜单）`;
+  });
 
   const effectivePose = $derived.by((): PetPose => {
     if (isDragging) return 'dangle';
@@ -147,8 +218,12 @@
     return petState.facing === 'left';
   });
 
-  const clampedBallX = $derived(Math.max(10, Math.min(STAGE_SIZE - 18, Math.round(petState.ballX))));
-  const clampedBallY = $derived(Math.max(10, Math.min(STAGE_SIZE - 18, Math.round(petState.ballY))));
+  const clampedBallX = $derived(
+    Math.max(10, Math.min(STAGE_SIZE - 18, Math.round(petState.ballX)))
+  );
+  const clampedBallY = $derived(
+    Math.max(10, Math.min(STAGE_SIZE - 18, Math.round(petState.ballY)))
+  );
 
   function clearTransientTimers(): void {
     if (dragRaf !== null) {
@@ -163,6 +238,10 @@
       clearTimeout(heartTimer);
       heartTimer = null;
     }
+    if (snackTimer !== null) {
+      clearTimeout(snackTimer);
+      snackTimer = null;
+    }
     if (typingTimer !== null) {
       clearTimeout(typingTimer);
       typingTimer = null;
@@ -174,14 +253,53 @@
   }
 
   function triggerHearts(): void {
-    if (isSleeping) return;
+    if (docHidden) return;
+    const now = Date.now();
+    if (now - lastHeartsTriggerAt < 220 && showHearts) return;
+    lastHeartsTriggerAt = now;
     if (heartTimer !== null) clearTimeout(heartTimer);
     showHearts = true;
     heartsKey += 1;
     heartTimer = setTimeout(() => {
       heartTimer = null;
       showHearts = false;
-    }, 1000);
+    }, 980);
+  }
+
+  function triggerSnackBurst(): void {
+    if (docHidden) return;
+    const now = Date.now();
+    if (now - lastSnackBurstAt < 220 && showSnackBurst) return;
+    lastSnackBurstAt = now;
+    if (snackTimer !== null) clearTimeout(snackTimer);
+    showSnackBurst = true;
+    snackBurstKey += 1;
+    snackTimer = setTimeout(() => {
+      snackTimer = null;
+      showSnackBurst = false;
+    }, 900);
+  }
+
+  function applyIncomingPetState(nextState: DesktopPetStateDto): void {
+    const prevPose = petState.pose;
+    const prevAnim = petState.anim;
+    const prevMood = petState.mood;
+
+    petState = nextState;
+
+    if (nextState.pose === 'petted' && prevPose !== 'petted') {
+      triggerHearts();
+    }
+    if (nextState.anim === 'eat' && prevAnim !== 'eat') {
+      triggerSnackBurst();
+      triggerHearts();
+    }
+    if (
+      (nextState.mood === 'needy' || nextState.mood === 'mischief') &&
+      nextState.mood !== prevMood
+    ) {
+      emoteKey += 1;
+    }
   }
 
   function handleIncomingSignal(evt: PetSignalEvent): void {
@@ -222,6 +340,8 @@
       localTypingActive = false;
       localPerkActive = false;
       showHearts = false;
+      showSnackBurst = false;
+      actorHovered = false;
     }
   });
 
@@ -234,10 +354,12 @@
       docHidden = document.hidden;
       if (document.hidden) {
         menuOpen = false;
+        actorHovered = false;
       }
     };
     const onBlur = (): void => {
       menuOpen = false;
+      actorHovered = false;
     };
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('blur', onBlur);
@@ -250,13 +372,10 @@
         ]);
         if (!active) return;
         settings = initialSettings;
-        petState = initialPetState;
+        applyIncomingPetState(initialPetState);
 
         const u1 = await onDesktopPetState((nextState) => {
-          if (nextState.pose === 'petted' && petState.pose !== 'petted') {
-            triggerHearts();
-          }
-          petState = nextState;
+          applyIncomingPetState(nextState);
         });
         const u2 = await onSettingsChanged((nextSettings) => {
           settings = nextSettings;
@@ -288,6 +407,10 @@
 
   function clampAnchor(v: number): number {
     return Math.max(0, Math.min(STAGE_SIZE, Math.round(v)));
+  }
+
+  function handleActorPointerEnter(): void {
+    actorHovered = true;
   }
 
   function handleActorPointerDown(event: PointerEvent): void {
@@ -328,7 +451,7 @@
         const anchorY = clampAnchor(downClientY);
         void petDragStart(anchorX, anchorY)
           .then((nextState) => {
-            petState = nextState;
+            applyIncomingPetState(nextState);
           })
           .catch(() => {});
       }
@@ -384,7 +507,7 @@
           triggerHearts();
           void petTriggerAction('petted')
             .then((nextState) => {
-              petState = nextState;
+              applyIncomingPetState(nextState);
             })
             .catch(() => {});
         }
@@ -415,12 +538,13 @@
 
     void petDragEnd()
       .then((nextState) => {
-        petState = nextState;
+        applyIncomingPetState(nextState);
       })
       .catch(() => {});
   }
 
   function handleActorPointerLeave(): void {
+    actorHovered = false;
     strokeLastX = null;
     strokeDir = 0;
     strokeSegDist = 0;
@@ -443,7 +567,7 @@
       clickDisambigTimer = null;
       void petTriggerAction('ball')
         .then((nextState) => {
-          petState = nextState;
+          applyIncomingPetState(nextState);
         })
         .catch(() => {});
       return;
@@ -451,12 +575,27 @@
 
     clickDisambigTimer = setTimeout(() => {
       clickDisambigTimer = null;
+      triggerHearts();
       void petTriggerAction('click')
         .then((nextState) => {
-          petState = nextState;
+          applyIncomingPetState(nextState);
         })
         .catch(() => {});
     }, 195);
+  }
+
+  function handleInteractiveBubbleClick(event: MouseEvent): void {
+    event.stopPropagation();
+    if (menuOpen) {
+      menuOpen = false;
+      return;
+    }
+    triggerHearts();
+    void petTriggerAction('petted')
+      .then((nextState) => {
+        applyIncomingPetState(nextState);
+      })
+      .catch(() => {});
   }
 
   function handleContextMenu(event: MouseEvent): void {
@@ -465,13 +604,19 @@
     menuOpen = !menuOpen;
   }
 
-  async function runMenuAction(
-    action: 'ball' | 'toggle-chase' | 'climb-nearest' | 'return-to-window' | 'switch-pet'
-  ): Promise<void> {
-    menuOpen = false;
+  async function runMenuAction(action: MenuActionId): Promise<void> {
+    if (action !== 'toggle-mischief') {
+      menuOpen = false;
+    }
     try {
       if (action === 'toggle-chase') {
-        petState = await petSetChaseCursor(!petState.chasingCursor);
+        applyIncomingPetState(await petSetChaseCursor(!petState.chasingCursor));
+        return;
+      }
+      if (action === 'toggle-mischief') {
+        settings = await updateSettings({
+          petMischiefEnabled: !settings.petMischiefEnabled
+        });
         return;
       }
       if (action === 'switch-pet') {
@@ -482,7 +627,11 @@
         triggerHearts();
         return;
       }
-      petState = await petTriggerAction(action);
+      if (action === 'feed') {
+        triggerSnackBurst();
+        triggerHearts();
+      }
+      applyIncomingPetState(await petTriggerAction(action));
     } catch (err) {
       console.error('[ZMemo] desktop-pet menu action failed:', err);
     }
@@ -507,8 +656,11 @@
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
   class="desktop-pet-stage"
+  class:is-menu-open={menuOpen}
   data-surface={petState.surface}
   data-pose={effectivePose}
+  data-mood={safeMood}
+  data-anchored={petState.anchoredZmemoType ?? 'none'}
   data-sleeping={isSleeping ? 'true' : 'false'}
   onmousedown={handleStageMouseDown}
   oncontextmenu={handleContextMenu}
@@ -522,18 +674,75 @@
         aria-hidden="true"
       >
         <svg viewBox="0 0 16 16" width="15" height="15" fill="none">
-          <circle cx="8" cy="8" r="6.5" fill="var(--accent, #ee8a9b)" stroke="rgba(0,0,0,0.24)" stroke-width="1" />
-          <path d="M3.2 5.4 Q8 3.6 12.8 6.4" stroke="rgba(255,255,255,0.72)" stroke-width="1.2" stroke-linecap="round" />
-          <path d="M2.8 9.2 Q8 7.5 13 10.2" stroke="rgba(255,255,255,0.58)" stroke-width="1.1" stroke-linecap="round" />
-          <path d="M5.5 2.5 Q8.8 7.5 5.2 13.4" stroke="rgba(255,255,255,0.5)" stroke-width="1.1" stroke-linecap="round" />
+          <circle
+            cx="8"
+            cy="8"
+            r="6.5"
+            fill="var(--accent, #ee8a9b)"
+            stroke="rgba(0,0,0,0.24)"
+            stroke-width="1"
+          />
+          <path
+            d="M3.2 5.4 Q8 3.6 12.8 6.4"
+            stroke="rgba(255,255,255,0.72)"
+            stroke-width="1.2"
+            stroke-linecap="round"
+          />
+          <path
+            d="M2.8 9.2 Q8 7.5 13 10.2"
+            stroke="rgba(255,255,255,0.58)"
+            stroke-width="1.1"
+            stroke-linecap="round"
+          />
+          <path
+            d="M5.5 2.5 Q8.8 7.5 5.2 13.4"
+            stroke="rgba(255,255,255,0.5)"
+            stroke-width="1.1"
+            stroke-linecap="round"
+          />
         </svg>
       </div>
     {/if}
 
-    <!-- Speech Bubble (hidden when context menu is open so nothing collides in 156x156) -->
+    <!-- Multi-Kind Speech Bubbles (hidden when context menu is open so nothing collides in 156x156) -->
     {#if petState.bubbleText && !menuOpen}
-      <div class="desktop-bubble" role="status" aria-live="polite">
-        {petState.bubbleText}
+      {#key `${safeBubbleKind}:${petState.bubbleText}`}
+        {#if isInteractiveBubble}
+          <button
+            type="button"
+            class="desktop-bubble is-interactive"
+            class:is-note={safeBubbleKind === 'note'}
+            class:is-mischief={safeBubbleKind === 'mischief'}
+            title={safeBubbleKind === 'note' ? '点一下收起小纸条并摸摸头' : '点一下安抚并摸摸头'}
+            aria-label={safeBubbleKind === 'note'
+              ? `小纸条：${petState.bubbleText}，点击收起并摸摸头`
+              : `${petState.bubbleText}，点击安抚伙伴`}
+            onclick={handleInteractiveBubbleClick}
+          >
+            {#if safeBubbleKind === 'note'}
+              <span class="note-pin" aria-hidden="true"></span>
+            {/if}
+            <span class="bubble-text">{petState.bubbleText}</span>
+          </button>
+        {:else}
+          <div
+            class="desktop-bubble"
+            class:is-chat={safeBubbleKind === 'chat'}
+            class:is-care={safeBubbleKind === 'care'}
+            role="status"
+            aria-live="polite"
+          >
+            {#if safeBubbleKind === 'care'}
+              <span class="care-sparkle-dot" aria-hidden="true"></span>
+            {/if}
+            <span class="bubble-text">{petState.bubbleText}</span>
+          </div>
+        {/if}
+      {/key}
+    {:else if showPerchTooltip}
+      <div class="desktop-perch-tip" role="status">
+        <span class="perch-tip-dot" aria-hidden="true"></span>
+        <span>{perchLabel}</span>
       </div>
     {/if}
 
@@ -543,6 +752,7 @@
       class:is-climb-left={isClimbLeft}
       class:is-climb-right={isClimbRight}
       class:is-airborne={petState.surface === 'air' || petState.surface === 'drag' || isDragging}
+      class:is-perched={isPerchedOnZmemo}
     >
       {#if effectivePose === 'sleep' && !menuOpen}
         <div class="desktop-zzz" aria-hidden="true">
@@ -550,6 +760,19 @@
           <span class="zzz-char is-z2">z</span>
           <span class="zzz-char is-z3">Z</span>
         </div>
+      {/if}
+
+      {#if showEmoteBadge}
+        {#key `${safeMood}-${emoteKey}`}
+          <div
+            class="desktop-emote"
+            class:is-needy={safeMood === 'needy'}
+            class:is-mischief={safeMood === 'mischief'}
+            aria-hidden="true"
+          >
+            {emoteSymbol}
+          </div>
+        {/key}
       {/if}
 
       {#if showHearts}
@@ -571,17 +794,42 @@
         {/key}
       {/if}
 
+      {#if showSnackBurst}
+        {#key snackBurstKey}
+          <div class="pet-snack-burst" aria-hidden="true">
+            <span class="snack-crumb is-c1"></span>
+            <span class="snack-crumb is-c2"></span>
+            <span class="snack-crumb is-c3"></span>
+            <svg class="snack-star is-s1" viewBox="0 0 12 12" width="10" height="10">
+              <path
+                d="M6 0.5 L7.4 4.6 L11.5 6 L7.4 7.4 L6 11.5 L4.6 7.4 L0.5 6 L4.6 4.6 Z"
+                fill="#FFC857"
+              />
+            </svg>
+            <svg class="snack-star is-s2" viewBox="0 0 12 12" width="8" height="8">
+              <path
+                d="M6 0.5 L7.4 4.6 L11.5 6 L7.4 7.4 L6 11.5 L4.6 7.4 L0.5 6 L4.6 4.6 Z"
+                fill="#FF9F68"
+              />
+            </svg>
+          </div>
+        {/key}
+      {/if}
+
       <button
         bind:this={actorEl}
         type="button"
         class="desktop-actor"
         class:is-dragging={isDragging}
+        class:is-perched={isPerchedOnZmemo}
         class:is-anim-hop={effectiveAnim === 'hop'}
         class:is-anim-celebrate={effectiveAnim === 'celebrate'}
         class:is-anim-land={effectiveAnim === 'land'}
         class:is-anim-tilt={effectiveAnim === 'tilt'}
         class:is-anim-shy={effectiveAnim === 'shy'}
+        title={actorTitle}
         aria-label="ZMemo 全桌面伙伴，拖拽抛投、单击互动、双击丢毛球、右键打开菜单"
+        onpointerenter={handleActorPointerEnter}
         onpointerdown={handleActorPointerDown}
         onpointermove={handleActorPointerMove}
         onpointerup={handleActorPointerUp}
@@ -606,7 +854,7 @@
       </button>
     </div>
 
-    <!-- Compact Right-Click Mini Context Menu (fits cleanly inside 156x156!) -->
+    <!-- Compact Scrollable Right-Click Mini Menu (fits cleanly inside 156x156!) -->
     {#if menuOpen}
       <div
         bind:this={menuEl}
@@ -614,56 +862,151 @@
         role="menu"
         aria-label="桌面伙伴快捷菜单"
       >
-        <button
-          type="button"
-          role="menuitem"
-          class="pet-menu-btn"
-          onclick={() => void runMenuAction('ball')}
-        >
-          <span class="menu-dot is-ball" aria-hidden="true"></span>
-          <span>丢毛球</span>
-        </button>
+        <div class="pet-menu-header">
+          <div class="pet-menu-header-top">
+            <span class="pet-mood-label">
+              <span class="pet-mood-emoji" aria-hidden="true">{moodMeta.emoji}</span>
+              <span>{moodMeta.label}</span>
+            </span>
+            <span class="pet-tier-pill">{affectionTier}</span>
+          </div>
+          <div class="pet-menu-header-bottom">
+            <span class="pet-affection-score">亲密度 {safeAffection}</span>
+            <span
+              class="pet-heart-meter"
+              aria-label={`亲密度 ${affectionHearts} 颗心，共 5 颗`}
+            >
+              {#each HEART_SLOTS as slot}
+                <svg
+                  class="meter-heart"
+                  class:is-filled={slot <= affectionHearts}
+                  viewBox="0 0 12 11"
+                  width="9"
+                  height="8"
+                  aria-hidden="true"
+                >
+                  <path
+                    d="M6 10.2 C6 10.2 0.8 6.9 0.8 3.4 C0.8 1.6 2.2 0.5 3.8 0.5 C4.8 0.5 5.6 1.0 6 1.9 C6.4 1.0 7.2 0.5 8.2 0.5 C9.8 0.5 11.2 1.6 11.2 3.4 C11.2 6.9 6 10.2 6 10.2 Z"
+                  />
+                </svg>
+              {/each}
+            </span>
+          </div>
+        </div>
 
-        <button
-          type="button"
-          role="menuitem"
-          class="pet-menu-btn"
-          class:is-active={petState.chasingCursor}
-          onclick={() => void runMenuAction('toggle-chase')}
-        >
-          <span class="menu-dot is-chase" aria-hidden="true"></span>
-          <span>{petState.chasingCursor ? '停下追鼠标' : '追鼠标'}</span>
-        </button>
+        <div class="pet-menu-list">
+          <button
+            type="button"
+            role="menuitem"
+            class="pet-menu-btn"
+            onclick={() => void runMenuAction('feed')}
+          >
+            <span class="menu-dot is-feed" aria-hidden="true"></span>
+            <span class="menu-label">喂小零食 🍪</span>
+          </button>
 
-        <button
-          type="button"
-          role="menuitem"
-          class="pet-menu-btn"
-          onclick={() => void runMenuAction('climb-nearest')}
-        >
-          <span class="menu-dot is-climb" aria-hidden="true"></span>
-          <span>爬旁边窗口</span>
-        </button>
+          <button
+            type="button"
+            role="menuitem"
+            class="pet-menu-btn"
+            class:is-active={isPerchedOnZmemo}
+            onclick={() => void runMenuAction('jump-to-zmemo')}
+          >
+            <span class="menu-dot is-perch" aria-hidden="true"></span>
+            <span class="menu-label">跳上便签/输入框</span>
+          </button>
 
-        <button
-          type="button"
-          role="menuitem"
-          class="pet-menu-btn"
-          onclick={() => void runMenuAction('switch-pet')}
-        >
-          <span class="menu-dot is-switch" aria-hidden="true"></span>
-          <span>切换伙伴</span>
-        </button>
+          <button
+            type="button"
+            role="menuitem"
+            class="pet-menu-btn"
+            onclick={() => void runMenuAction('mischief-now')}
+          >
+            <span class="menu-dot is-mischief" aria-hidden="true"></span>
+            <span class="menu-label">逗它捣乱看看</span>
+          </button>
 
-        <button
-          type="button"
-          role="menuitem"
-          class="pet-menu-btn is-return"
-          onclick={() => void runMenuAction('return-to-window')}
-        >
-          <span class="menu-dot is-return" aria-hidden="true"></span>
-          <span>回窗口陪伴</span>
-        </button>
+          <button
+            type="button"
+            role="menuitem"
+            class="pet-menu-btn"
+            onclick={() => void runMenuAction('ball')}
+          >
+            <span class="menu-dot is-ball" aria-hidden="true"></span>
+            <span class="menu-label">丢毛线球</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            class="pet-menu-btn"
+            class:is-active={petState.chasingCursor}
+            onclick={() => void runMenuAction('toggle-chase')}
+          >
+            <span class="menu-dot is-chase" aria-hidden="true"></span>
+            <span class="menu-label">{petState.chasingCursor ? '停止追鼠标' : '追鼠标玩'}</span>
+          </button>
+
+          <div class="pet-menu-split">
+            <button
+              type="button"
+              role="menuitem"
+              class="pet-menu-btn is-half"
+              title="爬到旁边窗口边缘"
+              onclick={() => void runMenuAction('climb-nearest')}
+            >
+              <span class="menu-dot is-climb" aria-hidden="true"></span>
+              <span class="menu-label">爬窗</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              class="pet-menu-btn is-half"
+              title="全屏也能爬屏幕边缘"
+              onclick={() => void runMenuAction('climb-edge')}
+            >
+              <span class="menu-dot is-edge" aria-hidden="true"></span>
+              <span class="menu-label">爬屏边</span>
+            </button>
+          </div>
+
+          <button
+            type="button"
+            role="menuitem"
+            class="pet-menu-btn is-toggle"
+            onclick={() => void runMenuAction('toggle-mischief')}
+          >
+            <span class="menu-dot is-toggle-dot" aria-hidden="true"></span>
+            <span class="menu-label">久不理我轻捣乱</span>
+            <span
+              class="menu-status-pill"
+              class:is-on={settings.petMischiefEnabled}
+            >
+              {settings.petMischiefEnabled ? '开' : '关'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            class="pet-menu-btn"
+            onclick={() => void runMenuAction('switch-pet')}
+          >
+            <span class="menu-dot is-switch" aria-hidden="true"></span>
+            <span class="menu-label">切换伙伴</span>
+            <span class="menu-meta-tag">{speciesLabel}</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            class="pet-menu-btn is-return"
+            onclick={() => void runMenuAction('return-to-window')}
+          >
+            <span class="menu-dot is-return" aria-hidden="true"></span>
+            <span class="menu-label">回到窗口内</span>
+          </button>
+        </div>
       </div>
     {/if}
   {/if}
@@ -678,6 +1021,11 @@
     background: transparent;
     font-family: var(--font-sans);
     color: var(--text-primary);
+    pointer-events: none;
+  }
+
+  .desktop-pet-stage.is-menu-open {
+    pointer-events: auto;
   }
 
   .desktop-ball {
@@ -692,15 +1040,19 @@
     filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.28));
   }
 
+  /* ============================================================
+   * Multi-Kind Speech Bubbles (all strictly finite entrance!)
+   * ============================================================ */
   .desktop-bubble {
     position: absolute;
-    top: 10px;
+    top: 6px;
     left: 50%;
     transform: translateX(-50%);
-    max-width: 142px;
+    max-width: 146px;
     width: max-content;
-    padding: 4px 8px;
-    border-radius: 10px;
+    margin: 0;
+    padding: 5px 9px;
+    border-radius: 11px;
     background: var(--bg-popover);
     -webkit-backdrop-filter: blur(18px);
     backdrop-filter: blur(18px);
@@ -715,9 +1067,185 @@
     word-break: break-word;
     pointer-events: none;
     z-index: 12;
-    animation: zm-dp-bubble-in 180ms cubic-bezier(0.22, 1, 0.36, 1) 1 both;
+    animation: zm-dp-bubble-in 180ms cubic-bezier(0.22, 1, 0.36, 1) 1 backwards;
   }
 
+  .desktop-bubble.is-interactive {
+    pointer-events: auto;
+    cursor: pointer;
+    outline: none;
+    -webkit-tap-highlight-color: transparent;
+    transition: transform 130ms ease, box-shadow 130ms ease;
+  }
+
+  .desktop-bubble.is-interactive:hover {
+    transform: translateX(-50%) translateY(-1px);
+  }
+
+  .desktop-bubble.is-interactive:active {
+    transform: translateX(-50%) scale(0.97);
+  }
+
+  .bubble-text {
+    display: inline;
+  }
+
+  /* 1. Chat bubble: translucent pill with subtle downward tail */
+  .desktop-bubble.is-chat::after {
+    content: '';
+    position: absolute;
+    left: 50%;
+    bottom: -4px;
+    width: 7px;
+    height: 7px;
+    margin-left: -3.5px;
+    background: var(--bg-popover);
+    border-right: 1px solid var(--border-subtle);
+    border-bottom: 1px solid var(--border-subtle);
+    transform: rotate(45deg);
+    pointer-events: none;
+  }
+
+  /* 2. Care bubble: warm amber/cream wellness pill with sparkle dot */
+  .desktop-bubble.is-care {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    padding: 5px 10px;
+    border-radius: 13px;
+    background: var(--bubble-care-bg);
+    border: 1px solid var(--bubble-care-border);
+    color: var(--bubble-care-text);
+    box-shadow: 0 6px 16px rgba(180, 120, 24, 0.16);
+  }
+
+  .care-sparkle-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: var(--bubble-care-dot);
+    box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.22);
+  }
+
+  /* 3. Note bubble: Desktop Goose-inspired mini cream sticky note */
+  .desktop-bubble.is-note {
+    top: 8px;
+    transform: translateX(-50%) rotate(-1.6deg);
+    padding: 9px 10px 8px;
+    border-radius: 4px 4px 10px 4px;
+    background: linear-gradient(165deg, var(--bubble-note-bg) 0%, var(--bubble-note-bg-end) 100%);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    border: 1px solid var(--bubble-note-border);
+    color: var(--bubble-note-text);
+    font-weight: 600;
+    box-shadow: 0 5px 14px rgba(82, 58, 20, 0.24), 0 1px 0 rgba(255, 255, 255, 0.85) inset;
+    animation: zm-dp-note-in 240ms cubic-bezier(0.22, 1, 0.36, 1) 1 backwards;
+  }
+
+  .desktop-bubble.is-note:hover {
+    transform: translateX(-50%) rotate(-0.5deg) translateY(-1px);
+    box-shadow: 0 7px 16px rgba(82, 58, 20, 0.28), 0 1px 0 rgba(255, 255, 255, 0.9) inset;
+  }
+
+  .desktop-bubble.is-note:active {
+    transform: translateX(-50%) rotate(-1.6deg) scale(0.97);
+  }
+
+  .desktop-bubble.is-note::after {
+    content: '';
+    position: absolute;
+    right: 0;
+    bottom: 0;
+    width: 10px;
+    height: 10px;
+    background: linear-gradient(135deg, var(--bubble-note-fold) 50%, rgba(255, 255, 255, 0.18) 50%);
+    border-top-left-radius: 3px;
+    pointer-events: none;
+  }
+
+  .note-pin {
+    position: absolute;
+    top: -3.5px;
+    left: 50%;
+    width: 7px;
+    height: 7px;
+    margin-left: -3.5px;
+    border-radius: 50%;
+    background: var(--bubble-note-pin);
+    border: 1px solid rgba(140, 32, 32, 0.32);
+    box-shadow: 0 1px 3px rgba(120, 24, 24, 0.35), 1px 1px 0 rgba(255, 255, 255, 0.55) inset;
+    pointer-events: none;
+  }
+
+  /* 4. Mischief bubble: playful coral-pink teasing bubble with finite wiggle entrance */
+  .desktop-bubble.is-mischief {
+    padding: 5px 9px;
+    border-radius: 12px;
+    background: var(--bubble-mischief-bg);
+    border: 1px solid var(--bubble-mischief-border);
+    color: var(--bubble-mischief-text);
+    font-weight: 600;
+    box-shadow: 0 6px 16px rgba(214, 40, 81, 0.2);
+    animation: zm-dp-mischief-in 420ms cubic-bezier(0.34, 1.4, 0.64, 1) 1 backwards;
+  }
+
+  .desktop-bubble.is-mischief::after {
+    content: '';
+    position: absolute;
+    left: 50%;
+    bottom: -4px;
+    width: 7px;
+    height: 7px;
+    margin-left: -3.5px;
+    background: var(--bubble-mischief-bg);
+    border-right: 1px solid var(--bubble-mischief-border);
+    border-bottom: 1px solid var(--bubble-mischief-border);
+    transform: rotate(45deg);
+    pointer-events: none;
+  }
+
+  /* Joyful ZMemo perch hover tooltip */
+  .desktop-perch-tip {
+    position: absolute;
+    top: 22px;
+    left: 50%;
+    transform: translateX(-50%);
+    max-width: 142px;
+    width: max-content;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: var(--bubble-perch-bg);
+    -webkit-backdrop-filter: blur(14px);
+    backdrop-filter: blur(14px);
+    border: 1px solid var(--bubble-perch-border);
+    color: var(--bubble-perch-text);
+    box-shadow: 0 4px 12px rgba(15, 23, 42, 0.14);
+    font-size: 9.5px;
+    font-weight: 500;
+    line-height: 1.3;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
+    pointer-events: none;
+    z-index: 11;
+    animation: zm-dp-bubble-in 150ms cubic-bezier(0.22, 1, 0.36, 1) 1 backwards;
+  }
+
+  .perch-tip-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--accent);
+    flex-shrink: 0;
+  }
+
+  /* ============================================================
+   * Pet Anchor & Interactive Actor
+   * ============================================================ */
   .desktop-pet-anchor {
     position: absolute;
     left: 50%;
@@ -727,6 +1255,7 @@
     display: flex;
     align-items: flex-end;
     justify-content: center;
+    pointer-events: none;
     transition: left 180ms cubic-bezier(0.22, 1, 0.36, 1),
       bottom 180ms cubic-bezier(0.22, 1, 0.36, 1),
       transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
@@ -762,7 +1291,13 @@
     cursor: grab;
     touch-action: none;
     outline: none;
+    pointer-events: auto;
     -webkit-tap-highlight-color: transparent;
+    transition: transform 150ms cubic-bezier(0.34, 1.56, 0.64, 1);
+  }
+
+  .desktop-actor.is-perched:hover {
+    transform: translate3d(0, -2px, 0);
   }
 
   .desktop-actor.is-dragging {
@@ -790,16 +1325,22 @@
     transform: scaleX(-1);
   }
 
-  /* Compact right-click floating menu designed strictly to fit inside 156x156 */
+  /* ============================================================
+   * Upgraded Compact Right-Click Mini Menu (fits 156x156 cleanly)
+   * ============================================================ */
   .pet-mini-menu {
     position: absolute;
-    top: 8px;
+    top: 6px;
     left: 50%;
     transform: translateX(-50%);
-    width: 136px;
+    width: 144px;
+    max-height: 144px;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: contain;
     z-index: 25;
     padding: 4px;
-    border-radius: 11px;
+    border-radius: 12px;
     background: var(--bg-popover);
     -webkit-backdrop-filter: blur(20px);
     backdrop-filter: blur(20px);
@@ -807,8 +1348,102 @@
     box-shadow: var(--shadow-popover);
     display: flex;
     flex-direction: column;
+    gap: 3px;
+    pointer-events: auto;
+    animation: zm-dp-menu-in 140ms cubic-bezier(0.22, 1, 0.36, 1) 1 backwards;
+  }
+
+  .pet-mini-menu::-webkit-scrollbar {
+    width: 3px;
+  }
+
+  .pet-mini-menu::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .pet-mini-menu::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 3px;
+  }
+
+  .pet-menu-header {
+    padding: 5px 6px;
+    border-radius: 8px;
+    background: var(--bg-menu-header);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    flex-shrink: 0;
+  }
+
+  .pet-menu-header-top,
+  .pet-menu-header-bottom {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+  }
+
+  .pet-mood-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+    line-height: 1.2;
+  }
+
+  .pet-mood-emoji {
+    font-size: 11px;
+    line-height: 1;
+  }
+
+  .pet-tier-pill {
+    padding: 1px 5px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 9px;
+    font-weight: 600;
+    line-height: 1.3;
+    flex-shrink: 0;
+  }
+
+  .pet-affection-score {
+    font-size: 9.5px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    line-height: 1.2;
+  }
+
+  .pet-heart-meter {
+    display: inline-flex;
+    align-items: center;
+    gap: 1.5px;
+    flex-shrink: 0;
+  }
+
+  .meter-heart {
+    display: block;
+    fill: var(--heart-empty);
+  }
+
+  .meter-heart.is-filled {
+    fill: var(--heart-filled);
+  }
+
+  .pet-menu-list {
+    display: flex;
+    flex-direction: column;
     gap: 1px;
-    animation: zm-dp-menu-in 140ms cubic-bezier(0.22, 1, 0.36, 1) 1 both;
+  }
+
+  .pet-menu-split {
+    display: flex;
+    align-items: center;
+    gap: 2px;
   }
 
   .pet-menu-btn {
@@ -817,16 +1452,22 @@
     border-radius: 7px;
     background: transparent;
     color: var(--text-primary);
-    font-size: 11px;
+    font-size: 10.5px;
     font-weight: 500;
     line-height: 1.25;
-    padding: 5px 8px;
+    padding: 4.5px 6px;
     display: flex;
     align-items: center;
-    gap: 7px;
+    gap: 5px;
     cursor: pointer;
     text-align: left;
     transition: background-color 120ms ease, color 120ms ease;
+  }
+
+  .pet-menu-btn.is-half {
+    width: 50%;
+    padding: 4.5px 5px;
+    justify-content: flex-start;
   }
 
   .pet-menu-btn:hover {
@@ -844,15 +1485,57 @@
     border-top: 1px solid var(--border-subtle);
     border-radius: 0 0 7px 7px;
     margin-top: 2px;
-    padding-top: 6px;
+    padding-top: 5.5px;
+  }
+
+  .menu-label {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .menu-status-pill {
+    padding: 1px 5px;
+    border-radius: 999px;
+    background: var(--menu-pill-off-bg);
+    color: var(--menu-pill-off-text);
+    font-size: 9px;
+    font-weight: 600;
+    line-height: 1.3;
+    flex-shrink: 0;
+  }
+
+  .menu-status-pill.is-on {
+    background: var(--menu-pill-on-bg);
+    color: var(--menu-pill-on-text);
+  }
+
+  .menu-meta-tag {
+    font-size: 9.5px;
+    color: var(--text-muted);
+    flex-shrink: 0;
   }
 
   .menu-dot {
-    width: 6px;
-    height: 6px;
+    width: 5.5px;
+    height: 5.5px;
     border-radius: 50%;
     flex-shrink: 0;
     background: var(--accent);
+  }
+
+  .menu-dot.is-feed {
+    background: #f59e0b;
+  }
+
+  .menu-dot.is-perch {
+    background: #38bdf8;
+  }
+
+  .menu-dot.is-mischief {
+    background: #ff6b8a;
   }
 
   .menu-dot.is-ball {
@@ -867,6 +1550,14 @@
     background: #34c759;
   }
 
+  .menu-dot.is-edge {
+    background: #2dd4bf;
+  }
+
+  .menu-dot.is-toggle-dot {
+    background: #f97316;
+  }
+
   .menu-dot.is-switch {
     background: #af82ff;
   }
@@ -875,7 +1566,44 @@
     background: #ff9f43;
   }
 
-  /* Sleeping Zzz */
+  /* ============================================================
+   * Finite Emotional Indicators & Particle Bursts
+   * ============================================================ */
+
+  /* Playful "!" / "?" emote badge (1-shot pop, zero idle CPU) */
+  .desktop-emote {
+    position: absolute;
+    top: -6px;
+    right: -4px;
+    min-width: 17px;
+    height: 17px;
+    padding: 0 4px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    font-weight: 800;
+    line-height: 1;
+    pointer-events: none;
+    z-index: 9;
+    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.18);
+    animation: zm-dp-emote-pop 460ms cubic-bezier(0.34, 1.56, 0.64, 1) 1 backwards;
+  }
+
+  .desktop-emote.is-needy {
+    background: var(--emote-needy-bg);
+    border: 1px solid var(--emote-needy-border);
+    color: var(--emote-needy-text);
+  }
+
+  .desktop-emote.is-mischief {
+    background: var(--emote-mischief-bg);
+    border: 1px solid var(--emote-mischief-border);
+    color: var(--emote-mischief-text);
+  }
+
+  /* Sleeping Zzz (finite 3 cycles) */
   .desktop-zzz {
     position: absolute;
     top: -10px;
@@ -909,15 +1637,16 @@
     animation-delay: 480ms;
   }
 
-  /* Floating hearts */
+  /* Floating hearts (finite 1-shot) */
   .desktop-hearts {
     position: absolute;
     top: -10px;
     left: 50%;
-    width: 30px;
-    height: 22px;
-    margin-left: -15px;
+    width: 34px;
+    height: 24px;
+    margin-left: -17px;
     pointer-events: none;
+    z-index: 10;
   }
 
   .heart-item {
@@ -927,16 +1656,77 @@
   }
 
   .heart-item.is-h1 {
-    left: 3px;
+    left: 4px;
     animation: zm-dp-heart-a 900ms ease-out 1 forwards;
   }
 
   .heart-item.is-h2 {
-    right: 2px;
+    right: 3px;
     animation: zm-dp-heart-b 900ms ease-out 140ms 1 forwards;
   }
 
-  /* Actor organic animations */
+  /* Snack crumb & sparkle burst (finite 850ms 1-shot) */
+  .pet-snack-burst {
+    position: absolute;
+    top: 12px;
+    left: 50%;
+    width: 48px;
+    height: 30px;
+    margin-left: -24px;
+    pointer-events: none;
+    z-index: 10;
+  }
+
+  .snack-crumb {
+    position: absolute;
+    left: 50%;
+    top: 52%;
+    width: 4.5px;
+    height: 4.5px;
+    margin-left: -2.25px;
+    margin-top: -2.25px;
+    border-radius: 2px;
+    opacity: 0;
+  }
+
+  .snack-crumb.is-c1 {
+    background: #e9a94b;
+    animation: zm-dp-crumb-a 850ms cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
+  }
+
+  .snack-crumb.is-c2 {
+    background: #d9822b;
+    width: 4px;
+    height: 4px;
+    animation: zm-dp-crumb-b 850ms cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
+  }
+
+  .snack-crumb.is-c3 {
+    background: #f6c967;
+    width: 3.5px;
+    height: 3.5px;
+    border-radius: 50%;
+    animation: zm-dp-crumb-c 850ms cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
+  }
+
+  .snack-star {
+    position: absolute;
+    left: 50%;
+    top: 44%;
+    margin-left: -5px;
+    margin-top: -5px;
+    opacity: 0;
+  }
+
+  .snack-star.is-s1 {
+    animation: zm-dp-sparkle-a 850ms ease-out 1 forwards;
+  }
+
+  .snack-star.is-s2 {
+    animation: zm-dp-sparkle-b 850ms ease-out 1 forwards;
+  }
+
+  /* Actor organic animations (strictly finite) */
   .desktop-actor.is-anim-hop {
     transform-origin: center bottom;
     animation: zm-dp-hop 440ms cubic-bezier(0.34, 1.56, 0.64, 1) 2;
@@ -970,6 +1760,63 @@
     to {
       opacity: 1;
       transform: translateX(-50%) translateY(0);
+    }
+  }
+
+  @keyframes zm-dp-note-in {
+    0% {
+      opacity: 0;
+      transform: translateX(-50%) translateY(-6px) rotate(-4deg) scale(0.92);
+    }
+    70% {
+      opacity: 1;
+      transform: translateX(-50%) translateY(1px) rotate(-1deg) scale(1.02);
+    }
+    100% {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0) rotate(-1.6deg) scale(1);
+    }
+  }
+
+  @keyframes zm-dp-mischief-in {
+    0% {
+      opacity: 0;
+      transform: translateX(-50%) translateY(4px) scale(0.88) rotate(0deg);
+    }
+    32% {
+      opacity: 1;
+      transform: translateX(-50%) translateY(-1px) scale(1.04) rotate(-3.2deg);
+    }
+    62% {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0) scale(1.01) rotate(2.8deg);
+    }
+    82% {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0) scale(1) rotate(-1.4deg);
+    }
+    100% {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0) scale(1) rotate(0deg);
+    }
+  }
+
+  @keyframes zm-dp-emote-pop {
+    0% {
+      opacity: 0;
+      transform: translate3d(0, 6px, 0) scale(0.45) rotate(-10deg);
+    }
+    58% {
+      opacity: 1;
+      transform: translate3d(0, -3px, 0) scale(1.18) rotate(6deg);
+    }
+    82% {
+      opacity: 1;
+      transform: translate3d(0, 1px, 0) scale(0.95) rotate(-2deg);
+    }
+    100% {
+      opacity: 1;
+      transform: translate3d(0, 0, 0) scale(1) rotate(0deg);
     }
   }
 
@@ -1026,6 +1873,81 @@
     100% {
       opacity: 0;
       transform: translate3d(6px, -18px, 0) scale(0.82);
+    }
+  }
+
+  @keyframes zm-dp-crumb-a {
+    0% {
+      opacity: 0;
+      transform: translate3d(0, 0, 0) scale(0.4) rotate(0deg);
+    }
+    22% {
+      opacity: 1;
+      transform: translate3d(-12px, -11px, 0) scale(1.05) rotate(-35deg);
+    }
+    100% {
+      opacity: 0;
+      transform: translate3d(-22px, 5px, 0) scale(0.6) rotate(-110deg);
+    }
+  }
+
+  @keyframes zm-dp-crumb-b {
+    0% {
+      opacity: 0;
+      transform: translate3d(0, 0, 0) scale(0.4) rotate(0deg);
+    }
+    25% {
+      opacity: 1;
+      transform: translate3d(13px, -10px, 0) scale(1.08) rotate(40deg);
+    }
+    100% {
+      opacity: 0;
+      transform: translate3d(23px, 6px, 0) scale(0.55) rotate(125deg);
+    }
+  }
+
+  @keyframes zm-dp-crumb-c {
+    0% {
+      opacity: 0;
+      transform: translate3d(0, 0, 0) scale(0.5);
+    }
+    26% {
+      opacity: 1;
+      transform: translate3d(2px, -15px, 0) scale(1.1);
+    }
+    100% {
+      opacity: 0;
+      transform: translate3d(5px, -2px, 0) scale(0.5);
+    }
+  }
+
+  @keyframes zm-dp-sparkle-a {
+    0% {
+      opacity: 0;
+      transform: translate3d(-4px, 0, 0) scale(0.35) rotate(0deg);
+    }
+    30% {
+      opacity: 1;
+      transform: translate3d(-17px, -16px, 0) scale(1.12) rotate(45deg);
+    }
+    100% {
+      opacity: 0;
+      transform: translate3d(-22px, -22px, 0) scale(0.45) rotate(90deg);
+    }
+  }
+
+  @keyframes zm-dp-sparkle-b {
+    0% {
+      opacity: 0;
+      transform: translate3d(4px, 0, 0) scale(0.35) rotate(0deg);
+    }
+    32% {
+      opacity: 1;
+      transform: translate3d(16px, -15px, 0) scale(1.06) rotate(-40deg);
+    }
+    100% {
+      opacity: 0;
+      transform: translate3d(21px, -21px, 0) scale(0.45) rotate(-85deg);
     }
   }
 
@@ -1095,14 +2017,22 @@
     .desktop-pet-anchor,
     .desktop-flip,
     .desktop-tilt-wrap,
+    .desktop-actor,
+    .desktop-bubble.is-interactive,
     .pet-menu-btn {
       transition-duration: 0ms !important;
     }
 
     .desktop-bubble,
+    .desktop-bubble.is-note,
+    .desktop-bubble.is-mischief,
+    .desktop-perch-tip,
+    .desktop-emote,
     .pet-mini-menu,
     .zzz-char,
     .heart-item,
+    .snack-crumb,
+    .snack-star,
     .desktop-actor.is-anim-hop,
     .desktop-actor.is-anim-celebrate,
     .desktop-actor.is-anim-land,

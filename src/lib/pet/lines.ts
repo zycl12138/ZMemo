@@ -1,3 +1,5 @@
+import type { PetMoodKind, ZMemoPerchKind } from '../ipc/types';
+
 export const WARM_LINES: readonly string[] = [
   '今天也在认真生活，辛苦啦',
   '累了就发会儿呆，我替你看着清单',
@@ -34,9 +36,89 @@ export const ALL_DONE_LINES: readonly string[] = [
   '全都划掉啦，接下来的时间属于你自己'
 ];
 
+export const FEED_LINES: readonly string[] = [
+  '啊呜啊呜～小零食真香！',
+  '咔嚓咔嚓，最喜欢你投喂啦',
+  '吃饱饱更有力气陪你干活咯',
+  '呜哇，是我最爱的小饼干！',
+  '贴贴你，今天的零食满分～'
+];
+
+export const CARE_LINES: readonly string[] = [
+  '专注好久啦，喝口温水润润喉吧',
+  '眨眨眼看看远处，放松十秒钟哦',
+  '伸个大懒腰，肩膀不要绷太紧啦',
+  '再忙也要照顾好自己，我替你看着表'
+];
+
+export const MISCHIEF_NOTE_LINES: readonly string[] = [
+  '小纸条：现在立刻喝一口水！',
+  '紧急通知：该摸摸我的小脑袋啦',
+  '偷偷留张纸条：你今天也很棒哦',
+  '抗议！太久没理我，申请贴贴一次'
+];
+
+export const NEEDY_LINES: readonly string[] = [
+  '戳戳～快看看我嘛',
+  '忙完这一小段记得摸摸我哦',
+  '我就在鼠标旁边乖乖等你理我'
+];
+
 export const LATE_NIGHT_LINE = '夜深啦，早点休息哦';
 export const OVERDUE_SIGN_TEXT = '有事过期啦';
 export const EMPTY_STATE_TEXT = '清单空空，去喝杯水吧';
+
+export interface PetMoodMeta {
+  label: string;
+  emoji: string;
+  accent: string;
+}
+
+export const MOOD_LABELS: Readonly<Record<PetMoodKind, PetMoodMeta>> = {
+  happy: { label: '超开心', emoji: '✨', accent: '#ff7a90' },
+  cozy: { label: '暖呼呼', emoji: '☁️', accent: '#f59e0b' },
+  needy: { label: '求贴贴', emoji: '🥺', accent: '#fb7185' },
+  mischief: { label: '小淘气', emoji: '😼', accent: '#ff6b6b' },
+  sleepy: { label: '犯迷糊', emoji: '💤', accent: '#818cf8' },
+  excited: { label: '超兴奋', emoji: '🌟', accent: '#34c759' }
+};
+
+export const ZMEMO_PERCH_LABELS: Readonly<Record<ZMemoPerchKind, string>> = {
+  compose: '趴在输入框上陪你',
+  note: '蹲在便签顶上陪你',
+  list: '蹲在清单顶上陪你',
+  group: '守在分组便签顶上',
+  drawer: '蹲在抽屉顶上陪你'
+};
+
+export function getMoodMeta(mood: PetMoodKind | string | null | undefined): PetMoodMeta {
+  if (mood && mood in MOOD_LABELS) {
+    return MOOD_LABELS[mood as PetMoodKind];
+  }
+  return MOOD_LABELS.cozy;
+}
+
+export function getAffectionTierLabel(affection: number): string {
+  const score = Number.isFinite(affection) ? Math.max(0, Math.min(100, affection)) : 0;
+  if (score < 20) return '初见';
+  if (score < 40) return '熟悉';
+  if (score < 65) return '粘人';
+  if (score < 85) return '挚友';
+  return '灵魂伴侣';
+}
+
+export function getAffectionHearts(affection: number): number {
+  const score = Number.isFinite(affection) ? Math.max(0, Math.min(100, affection)) : 0;
+  if (score <= 0) return 0;
+  return Math.min(5, Math.max(1, Math.round(score / 20)));
+}
+
+export function getZmemoPerchLabel(kind: ZMemoPerchKind | null | undefined): string | null {
+  if (kind && kind in ZMEMO_PERCH_LABELS) {
+    return ZMEMO_PERCH_LABELS[kind];
+  }
+  return null;
+}
 
 export function pickRandomLine(
   lines: readonly string[],

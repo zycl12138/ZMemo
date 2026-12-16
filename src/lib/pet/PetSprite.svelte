@@ -47,6 +47,10 @@
   const isClimbing = $derived(pose === 'climb' || anim === 'climb');
   const isFalling = $derived(pose === 'fall');
   const isPetted = $derived(pose === 'petted' || anim === 'petted');
+  const isEating = $derived(anim === 'eat');
+  const isPouting = $derived(anim === 'pout');
+  const isRolling = $derived(anim === 'roll');
+  const isWaving = $derived(anim === 'wave');
   const isBreathing = $derived(
     !sleeping &&
       mode === 'normal' &&
@@ -57,6 +61,8 @@
     !sleeping &&
       mode === 'normal' &&
       !isYawning &&
+      !isEating &&
+      !isRolling &&
       (pose === 'sit' || pose === 'stand' || pose === 'walk')
   );
   const hideShadow = $derived(
@@ -242,6 +248,10 @@
     class:is-climbing={isClimbing}
     class:is-falling={isFalling}
     class:is-petted={isPetted}
+    class:is-eating={isEating}
+    class:is-pouting={isPouting}
+    class:is-rolling={isRolling}
+    class:is-waving={isWaving}
     class:is-breathing={isBreathing}
     class:is-blinking={isBlinking}
     style={`--pet-walk-cycles:${walkCycles}`}
@@ -255,6 +265,7 @@
     {#if !hideShadow}
       <ellipse
         class="pet-shadow"
+        style="transform-origin: 30px 48.5px;"
         cx="30"
         cy="48.5"
         rx={pose === 'sleep' ? 21 : pose === 'happy' ? 12 : pose === 'petted' ? 18 : 16}
@@ -465,7 +476,7 @@
         </g>
       </g>
     {:else if pose === 'sit'}
-      <g class="pet-body-group" style="transform-origin: 31px 46px;">
+      <g class="pet-body-group" style={isRolling ? 'transform-origin: 30px 30px;' : 'transform-origin: 31px 46px;'}>
         <g class="pet-tail" style="transform-origin: 18px 39px;">
           <path
             d="M18 40 C11 39 8 33 10.5 29 C12.2 26.8 15.2 28.5 14.5 31.4 C13.8 34 15.8 36.5 19.5 37.4"
@@ -494,9 +505,17 @@
           <g class="pet-type-paw-r" style="transform-origin: 38px 41px;">
             <ellipse cx="39" cy="43.5" rx="4.2" ry="3" fill="#FFFDF7" stroke="#46372A" stroke-width="1.9" />
           </g>
+        {:else if isWaving}
+          <ellipse cx="27.5" cy="45.8" rx="3.9" ry="2.7" fill="#FFFDF7" stroke="#46372A" stroke-width="1.9" />
+          <g class="pet-wave-paw" style="transform-origin: 41px 36px;">
+            <ellipse cx="45.5" cy="30.5" rx="3.4" ry="4.4" transform="rotate(34 45.5 30.5)" fill="#FFFDF7" stroke="#46372A" stroke-width="1.9" />
+            <circle cx="46.2" cy="29.5" r="1.05" fill="#F7B3C0" />
+          </g>
         {:else}
           <ellipse cx="27.5" cy="45.8" rx="3.9" ry="2.7" fill="#FFFDF7" stroke="#46372A" stroke-width="1.9" />
-          <ellipse cx="36" cy="45.8" rx="3.9" ry="2.7" fill="#FFFDF7" stroke="#46372A" stroke-width="1.9" />
+          <g class="pet-tap-paw" style="transform-origin: 36px 46px;">
+            <ellipse cx="36" cy="45.8" rx="3.9" ry="2.7" fill="#FFFDF7" stroke="#46372A" stroke-width="1.9" />
+          </g>
         {/if}
         <g class="pet-head" style="transform-origin: 31.5px 27px;">
           <g class="pet-ear-l" style="transform-origin: 21px 16px;">
@@ -535,13 +554,13 @@
             </g>
             <path d="M28.8 23.2 C29.8 24.4 30.9 24 31.5 22.8 C32.1 24 33.2 24.4 34.2 23.2" stroke="#46372A" stroke-width="1.55" stroke-linecap="round" />
           {/if}
-          <ellipse cx="23.2" cy="21.4" rx="2.5" ry="1.35" fill="#F7B3C0" opacity="0.82" />
-          <ellipse cx="39.8" cy="21.4" rx="2.5" ry="1.35" fill="#F7B3C0" opacity="0.82" />
+          <ellipse cx="23.2" cy="21.4" rx={isPouting ? 3.2 : 2.5} ry={isPouting ? 1.85 : 1.35} fill={isPouting ? '#FF8AA6' : '#F7B3C0'} opacity={isPouting ? 0.95 : 0.82} />
+          <ellipse cx="39.8" cy="21.4" rx={isPouting ? 3.2 : 2.5} ry={isPouting ? 1.85 : 1.35} fill={isPouting ? '#FF8AA6' : '#F7B3C0'} opacity={isPouting ? 0.95 : 0.82} />
           <path d="M29.8 20.1 C29.8 19.1 33.2 19.1 33.2 20.1 C33.2 21.1 31.5 22 31.5 22 C31.5 22 29.8 21.1 29.8 20.1 Z" fill="#3E3024" />
         </g>
       </g>
     {:else if pose === 'happy'}
-      <g class="pet-body-group" style="transform-origin: 30px 44px;">
+      <g class="pet-body-group" style={isRolling ? 'transform-origin: 30px 28px;' : 'transform-origin: 30px 44px;'}>
         <g class="pet-tail" style="transform-origin: 16px 32px;">
           <path
             d="M16 33 C9 30 7 23 10.5 19.5 C12.8 17.5 15.5 20 14.2 22.8 C13 25.5 15 28.5 18 30"
@@ -556,8 +575,10 @@
         <ellipse cx="30" cy="32.5" rx="11.5" ry="9.2" fill="#FFFDF7" stroke="#46372A" stroke-width="2" />
         <path d="M22.5 26 Q30 29 37.5 26" stroke="var(--accent, #ee8a9b)" stroke-width="2.5" stroke-linecap="round" />
         <ellipse cx="20.5" cy="27.5" rx="3.3" ry="4.3" transform="rotate(-38 20.5 27.5)" fill="#FFFDF7" stroke="#46372A" stroke-width="1.9" />
-        <ellipse cx="40.5" cy="27.5" rx="3.3" ry="4.3" transform="rotate(38 40.5 27.5)" fill="#FFFDF7" stroke="#46372A" stroke-width="1.9" />
-        <g class="pet-head">
+        <g class="pet-wave-paw pet-tap-paw" style="transform-origin: 38px 30px;">
+          <ellipse cx="40.5" cy="27.5" rx="3.3" ry="4.3" transform="rotate(38 40.5 27.5)" fill="#FFFDF7" stroke="#46372A" stroke-width="1.9" />
+        </g>
+        <g class="pet-head" style="transform-origin: 30px 24px;">
           <g class="pet-ear-l" style="transform-origin: 20px 12px;">
             <path d="M20 12.5 C12.5 11.5 9.5 17 12 21.5 C14.2 23.6 19 22 20.8 17.8" fill="#F3DFC1" stroke="#46372A" stroke-width="2" stroke-linecap="round" />
           </g>
@@ -567,8 +588,8 @@
           <ellipse cx="30" cy="15.5" rx="11.5" ry="10" fill="#FFFDF7" stroke="#46372A" stroke-width="2" />
           <path d="M23.8 15.2 C24.8 13.4 26.8 13.4 27.8 15.2" stroke="#3E3024" stroke-width="1.8" stroke-linecap="round" />
           <path d="M32.2 15.2 C33.2 13.4 35.2 13.4 36.2 15.2" stroke="#3E3024" stroke-width="1.8" stroke-linecap="round" />
-          <ellipse cx="22" cy="18.2" rx="2.6" ry="1.4" fill="#F79EB0" opacity="0.9" />
-          <ellipse cx="38" cy="18.2" rx="2.6" ry="1.4" fill="#F79EB0" opacity="0.9" />
+          <ellipse cx="22" cy="18.2" rx={isPouting ? 3.2 : 2.6} ry={isPouting ? 1.85 : 1.4} fill={isPouting ? '#FF8AA6' : '#F79EB0'} opacity={isPouting ? 0.96 : 0.9} />
+          <ellipse cx="38" cy="18.2" rx={isPouting ? 3.2 : 2.6} ry={isPouting ? 1.85 : 1.4} fill={isPouting ? '#FF8AA6' : '#F79EB0'} opacity={isPouting ? 0.96 : 0.9} />
           <path d="M28.4 17.2 C28.4 16.2 31.6 16.2 31.6 17.2 C31.6 18.2 30 19 30 19 C30 19 28.4 18.2 28.4 17.2 Z" fill="#3E3024" />
           <path d="M27.2 20 Q30 24.4 32.8 20 Z" fill="#F79EB0" stroke="#46372A" stroke-width="1.45" stroke-linejoin="round" />
         </g>
@@ -611,7 +632,7 @@
       </g>
     {:else}
       <!-- Stand & Walk poses -->
-      <g class="pet-body-group" style="transform-origin: 30px 46px;">
+      <g class="pet-body-group" style={isRolling ? 'transform-origin: 30px 30px;' : 'transform-origin: 30px 46px;'}>
         <g class="pet-leg-b" style="transform-origin: 21px 36px;">
           <rect x="18" y="36" width="5.2" height="10.5" rx="2.6" fill="#F3DFC1" stroke="#46372A" stroke-width="1.85" />
         </g>
@@ -644,8 +665,19 @@
             />
             <circle cx="53.5" cy="33.8" r="1.2" fill="#F7B3C0" />
           </g>
+        {:else if isWaving}
+          <g class="pet-wave-paw" style="transform-origin: 40px 34px;">
+            <path
+              d="M39.5 34.5 C44.5 31 49.5 26 52.8 27.6 C55.2 28.8 54.4 32.4 51.4 33.4 C47.8 34.6 43.8 36 39.8 37.2"
+              fill="#FFFDF7"
+              stroke="#46372A"
+              stroke-width="1.9"
+              stroke-linecap="round"
+            />
+            <circle cx="51.6" cy="29.8" r="1.2" fill="#F7B3C0" />
+          </g>
         {:else}
-          <g class="pet-leg-a" style="transform-origin: 39px 36px;">
+          <g class="pet-leg-a pet-tap-paw" style="transform-origin: 39px 36px;">
             <rect x="36.2" y="36" width="5.4" height="11" rx="2.7" fill="#FFFDF7" stroke="#46372A" stroke-width="1.9" />
           </g>
         {/if}
@@ -678,8 +710,8 @@
               <circle cx="44.6" cy="16.8" r="0.62" fill="#FFFDF7" />
             </g>
           </g>
-          <ellipse cx="34.2" cy="20.7" rx="2.2" ry="1.2" fill="#F7B3C0" opacity="0.82" />
-          <ellipse cx="48.2" cy="20.7" rx="2.2" ry="1.2" fill="#F7B3C0" opacity="0.82" />
+          <ellipse cx="34.2" cy="20.7" rx={isPouting ? 2.9 : 2.2} ry={isPouting ? 1.65 : 1.2} fill={isPouting ? '#FF8AA6' : '#F7B3C0'} opacity={isPouting ? 0.95 : 0.82} />
+          <ellipse cx="48.2" cy="20.7" rx={isPouting ? 2.9 : 2.2} ry={isPouting ? 1.65 : 1.2} fill={isPouting ? '#FF8AA6' : '#F7B3C0'} opacity={isPouting ? 0.95 : 0.82} />
           <path d="M40.3 19.5 C40.3 18.6 43.3 18.6 43.3 19.5 C43.3 20.4 41.8 21.2 41.8 21.2 C41.8 21.2 40.3 20.4 40.3 19.5 Z" fill="#3E3024" />
           <path d="M39.2 22.5 C40.1 23.6 41.2 23.2 41.8 22.2 C42.4 23.2 43.5 23.6 44.4 22.5" stroke="#46372A" stroke-width="1.5" stroke-linecap="round" />
         </g>
@@ -700,6 +732,10 @@
     class:is-climbing={isClimbing}
     class:is-falling={isFalling}
     class:is-petted={isPetted}
+    class:is-eating={isEating}
+    class:is-pouting={isPouting}
+    class:is-rolling={isRolling}
+    class:is-waving={isWaving}
     class:is-breathing={isBreathing}
     class:is-blinking={isBlinking}
     style={`--pet-walk-cycles:${walkCycles}`}
@@ -713,6 +749,7 @@
     {#if !hideShadow}
       <ellipse
         class="pet-shadow"
+        style="transform-origin: 30px 48.5px;"
         cx="30"
         cy="48.5"
         rx={pose === 'sleep' ? 21 : pose === 'happy' ? 12 : pose === 'petted' ? 18 : 16}
@@ -903,7 +940,7 @@
         </g>
       </g>
     {:else if pose === 'sit'}
-      <g class="pet-body-group" style="transform-origin: 31px 46px;">
+      <g class="pet-body-group" style={isRolling ? 'transform-origin: 30px 30px;' : 'transform-origin: 31px 46px;'}>
         <g class="pet-tail" style="transform-origin: 18px 42px;">
           <path
             d="M19 43 C11 43 7.5 36.5 10.5 31 C12.5 27.5 16.2 29.8 14.8 33.2 C13.8 35.8 16 38.8 20 39.6"
@@ -930,9 +967,17 @@
           <g class="pet-type-paw-r" style="transform-origin: 37px 41px;">
             <ellipse cx="37.8" cy="43.5" rx="3.8" ry="2.8" fill="#FFFFFF" stroke="#5A7DA6" stroke-width="1.85" />
           </g>
+        {:else if isWaving}
+          <ellipse cx="27.8" cy="45.8" rx="3.4" ry="2.4" fill="#FFFFFF" stroke="#5A7DA6" stroke-width="1.85" />
+          <g class="pet-wave-paw" style="transform-origin: 40px 36px;">
+            <ellipse cx="44.8" cy="30.5" rx="3.1" ry="4.2" transform="rotate(34 44.8 30.5)" fill="#FFFFFF" stroke="#5A7DA6" stroke-width="1.85" />
+            <circle cx="45.4" cy="29.4" r="1.05" fill="#FFB8C9" />
+          </g>
         {:else}
           <ellipse cx="27.8" cy="45.8" rx="3.4" ry="2.4" fill="#FFFFFF" stroke="#5A7DA6" stroke-width="1.85" />
-          <ellipse cx="34.6" cy="45.8" rx="3.4" ry="2.4" fill="#FFFFFF" stroke="#5A7DA6" stroke-width="1.85" />
+          <g class="pet-tap-paw" style="transform-origin: 34.6px 46px;">
+            <ellipse cx="34.6" cy="45.8" rx="3.4" ry="2.4" fill="#FFFFFF" stroke="#5A7DA6" stroke-width="1.85" />
+          </g>
         {/if}
         <g class="pet-head" style="transform-origin: 31px 27px;">
           <path
@@ -963,15 +1008,15 @@
             </g>
             <path d="M28.4 23.4 C29.4 24.4 30.4 24 31 22.9 C31.6 24 32.6 24.4 33.6 23.4" stroke="#5A7DA6" stroke-width="1.45" stroke-linecap="round" />
           {/if}
-          <ellipse cx="22.8" cy="22" rx="2.4" ry="1.3" fill="#FFB8C9" opacity="0.85" />
-          <ellipse cx="39.2" cy="22" rx="2.4" ry="1.3" fill="#FFB8C9" opacity="0.85" />
+          <ellipse cx="22.8" cy="22" rx={isPouting ? 3.1 : 2.4} ry={isPouting ? 1.8 : 1.3} fill={isPouting ? '#FF8AA6' : '#FFB8C9'} opacity={isPouting ? 0.95 : 0.85} />
+          <ellipse cx="39.2" cy="22" rx={isPouting ? 3.1 : 2.4} ry={isPouting ? 1.8 : 1.3} fill={isPouting ? '#FF8AA6' : '#FFB8C9'} opacity={isPouting ? 0.95 : 0.85} />
           <path d="M29.8 20.8 L32.2 20.8 L31 22.1 Z" fill="#F291AA" />
           <path d="M15 20 L19.8 20.8 M15 23 L19.8 22.6" stroke="#7E9EC4" stroke-width="1.15" stroke-linecap="round" />
           <path d="M47 20 L42.2 20.8 M47 23 L42.2 22.6" stroke="#7E9EC4" stroke-width="1.15" stroke-linecap="round" />
         </g>
       </g>
     {:else if pose === 'happy'}
-      <g class="pet-body-group" style="transform-origin: 30px 44px;">
+      <g class="pet-body-group" style={isRolling ? 'transform-origin: 30px 28px;' : 'transform-origin: 30px 44px;'}>
         <g class="pet-tail" style="transform-origin: 16px 31px;">
           <path d="M17 32 C9 29 7 21 11.5 17.5 C14.5 15.2 17.2 18.5 15 21.5 C13.5 23.5 15 27 18.5 29" fill="#FFFFFF" stroke="#5A7DA6" stroke-width="2" stroke-linecap="round" />
         </g>
@@ -979,9 +1024,11 @@
         <ellipse cx="37.5" cy="40" rx="3.1" ry="4.2" transform="rotate(-20 37.5 40)" fill="#FFFFFF" stroke="#5A7DA6" stroke-width="1.85" />
         <ellipse cx="30" cy="32.5" rx="11" ry="9" fill="#FFFFFF" stroke="#5A7DA6" stroke-width="2" />
         <ellipse cx="20.5" cy="26.8" rx="3" ry="4" transform="rotate(-38 20.5 26.8)" fill="#FFFFFF" stroke="#5A7DA6" stroke-width="1.85" />
-        <ellipse cx="39.5" cy="26.8" rx="3" ry="4" transform="rotate(38 39.5 26.8)" fill="#FFFFFF" stroke="#5A7DA6" stroke-width="1.85" />
+        <g class="pet-wave-paw pet-tap-paw" style="transform-origin: 37px 29px;">
+          <ellipse cx="39.5" cy="26.8" rx="3" ry="4" transform="rotate(38 39.5 26.8)" fill="#FFFFFF" stroke="#5A7DA6" stroke-width="1.85" />
+        </g>
         <path d="M23.5 26 Q30 28.8 36.5 26" stroke="var(--accent, #6da7e8)" stroke-width="2.3" stroke-linecap="round" />
-        <g class="pet-head">
+        <g class="pet-head" style="transform-origin: 30px 24px;">
           <path
             d="M20.5 12.5 L18 5 L25.5 9.2 C28.5 8.2 31.5 8.2 34.5 9.2 L42 5 L39.5 12.5 C42.4 15.5 42.5 20.5 39.5 23.8 C36.5 27 23.5 27 20.5 23.8 C17.5 20.5 17.6 15.5 20.5 12.5 Z"
             fill="#FFFFFF"
@@ -989,12 +1036,16 @@
             stroke-width="2"
             stroke-linejoin="round"
           />
-          <path d="M21.2 11.2 L20.2 7.5 L24.2 9.8 Z" fill="#FFD3DF" />
-          <path d="M38.8 11.2 L39.8 7.5 L35.8 9.8 Z" fill="#FFD3DF" />
+          <g class="pet-ear-l" style="transform-origin: 21px 11px;">
+            <path d="M21.2 11.2 L20.2 7.5 L24.2 9.8 Z" fill="#FFD3DF" />
+          </g>
+          <g class="pet-ear-r" style="transform-origin: 39px 11px;">
+            <path d="M38.8 11.2 L39.8 7.5 L35.8 9.8 Z" fill="#FFD3DF" />
+          </g>
           <path d="M23.8 16.5 C24.8 14.6 26.8 14.6 27.8 16.5" stroke="#3A5372" stroke-width="1.8" stroke-linecap="round" />
           <path d="M32.2 16.5 C33.2 14.6 35.2 14.6 36.2 16.5" stroke="#3A5372" stroke-width="1.8" stroke-linecap="round" />
-          <ellipse cx="22.2" cy="19.2" rx="2.5" ry="1.4" fill="#FFB8C9" opacity="0.92" />
-          <ellipse cx="37.8" cy="19.2" rx="2.5" ry="1.4" fill="#FFB8C9" opacity="0.92" />
+          <ellipse cx="22.2" cy="19.2" rx={isPouting ? 3.1 : 2.5} ry={isPouting ? 1.85 : 1.4} fill={isPouting ? '#FF8AA6' : '#FFB8C9'} opacity={isPouting ? 0.96 : 0.92} />
+          <ellipse cx="37.8" cy="19.2" rx={isPouting ? 3.1 : 2.5} ry={isPouting ? 1.85 : 1.4} fill={isPouting ? '#FF8AA6' : '#FFB8C9'} opacity={isPouting ? 0.96 : 0.92} />
           <path d="M28.8 18 L31.2 18 L30 19.3 Z" fill="#F291AA" />
           <path d="M27.2 20.6 C28.2 22 29.4 21.5 30 20.2 C30.6 21.5 31.8 22 32.8 20.6" stroke="#5A7DA6" stroke-width="1.5" stroke-linecap="round" />
         </g>
@@ -1043,7 +1094,7 @@
       </g>
     {:else}
       <!-- Stand & Walk cloud cat -->
-      <g class="pet-body-group" style="transform-origin: 30px 46px;">
+      <g class="pet-body-group" style={isRolling ? 'transform-origin: 30px 30px;' : 'transform-origin: 30px 46px;'}>
         <g class="pet-leg-b" style="transform-origin: 21px 36px;">
           <rect x="18.2" y="36" width="4.8" height="10.5" rx="2.4" fill="#E8F2FC" stroke="#5A7DA6" stroke-width="1.8" />
         </g>
@@ -1070,8 +1121,19 @@
             />
             <circle cx="53.5" cy="33.8" r="1.2" fill="#FFB8C9" />
           </g>
+        {:else if isWaving}
+          <g class="pet-wave-paw" style="transform-origin: 39px 34px;">
+            <path
+              d="M39 34.5 C44 31 49.5 26 52.8 27.6 C55 28.8 54.2 32.2 51.2 33.4 C47.6 34.6 43.5 36 39.5 37"
+              fill="#FFFFFF"
+              stroke="#5A7DA6"
+              stroke-width="1.85"
+              stroke-linecap="round"
+            />
+            <circle cx="51.6" cy="29.8" r="1.2" fill="#FFB8C9" />
+          </g>
         {:else}
-          <g class="pet-leg-a" style="transform-origin: 38px 36px;">
+          <g class="pet-leg-a pet-tap-paw" style="transform-origin: 38px 36px;">
             <rect x="35.8" y="36" width="5" height="11" rx="2.5" fill="#FFFFFF" stroke="#5A7DA6" stroke-width="1.85" />
           </g>
         {/if}
@@ -1097,8 +1159,8 @@
               <circle cx="44.9" cy="17.3" r="0.6" fill="#FFFFFF" />
             </g>
           </g>
-          <ellipse cx="34.4" cy="20.8" rx="2.1" ry="1.15" fill="#FFB8C9" opacity="0.85" />
-          <ellipse cx="48.5" cy="20.8" rx="2.1" ry="1.15" fill="#FFB8C9" opacity="0.85" />
+          <ellipse cx="34.4" cy="20.8" rx={isPouting ? 2.8 : 2.1} ry={isPouting ? 1.6 : 1.15} fill={isPouting ? '#FF8AA6' : '#FFB8C9'} opacity={isPouting ? 0.95 : 0.85} />
+          <ellipse cx="48.5" cy="20.8" rx={isPouting ? 2.8 : 2.1} ry={isPouting ? 1.6 : 1.15} fill={isPouting ? '#FF8AA6' : '#FFB8C9'} opacity={isPouting ? 0.95 : 0.85} />
           <path d="M40.5 19.6 L42.9 19.6 L41.7 20.8 Z" fill="#F291AA" />
           <path d="M39.3 22 C40.2 23 41.2 22.6 41.7 21.7 C42.2 22.6 43.2 23 44.1 22" stroke="#5A7DA6" stroke-width="1.4" stroke-linecap="round" />
           <path d="M51 19 L55.5 19.6 M51 21.8 L55.5 21.5" stroke="#7E9EC4" stroke-width="1.1" stroke-linecap="round" />
@@ -1120,6 +1182,10 @@
     class:is-climbing={isClimbing}
     class:is-falling={isFalling}
     class:is-petted={isPetted}
+    class:is-eating={isEating}
+    class:is-pouting={isPouting}
+    class:is-rolling={isRolling}
+    class:is-waving={isWaving}
     class:is-breathing={isBreathing}
     class:is-blinking={isBlinking}
     style={`--pet-walk-cycles:${walkCycles}`}
@@ -1132,6 +1198,8 @@
   >
     {#if !hideShadow}
       <rect
+        class="pet-shadow"
+        style="transform-origin: 14px 23px;"
         x={pose === 'sleep' ? 5 : 7}
         y="22"
         width={pose === 'sleep' ? 18 : 14}
@@ -1282,7 +1350,7 @@
         <rect x="16" y="20" width="3" height="2" fill="#FF7EA7" />
       </g>
     {:else if pose === 'sit'}
-      <g class="pet-body-group" style="transform-origin: 14px 21px;">
+      <g class="pet-body-group" style={isRolling ? 'transform-origin: 14px 13px;' : 'transform-origin: 14px 21px;'}>
         <g class="pet-ear-l" style="transform-origin: 14px 6px;">
           <rect x="13" y="3" width="2" height="3" fill="#3FA877" />
           <rect x="15" y="3" width="3" height="2" fill="#63D29E" />
@@ -1310,8 +1378,16 @@
           </g>
           <rect x="13" y="14" width="2" height="1" fill="#344640" />
         {/if}
-        <rect x="8" y="14" width="2" height="1" fill="#FF84AA" />
-        <rect x="18" y="14" width="2" height="1" fill="#FF84AA" />
+        <rect x={isPouting ? 7 : 8} y="14" width={isPouting ? 3 : 2} height={isPouting ? 2 : 1} fill={isPouting ? '#FF6B93' : '#FF84AA'} />
+        <rect x="18" y="14" width={isPouting ? 3 : 2} height={isPouting ? 2 : 1} fill={isPouting ? '#FF6B93' : '#FF84AA'} />
+        {#if isWaving}
+          <g class="pet-wave-paw" style="transform-origin: 21px 14px;">
+            <rect x="22" y="10" width="2" height="4" fill="#FFFDF7" />
+            <rect x="22" y="9" width="2" height="1" fill="#344640" />
+            <rect x="24" y="10" width="1" height="3" fill="#344640" />
+            <rect x="22" y="10" width="1" height="1" fill="#FF7EA7" />
+          </g>
+        {/if}
         {#if isTyping}
           <g class="pet-type-paw-l" style="transform-origin: 9px 19px;">
             <rect x="7" y="19" width="4" height="3" fill="#FF7EA7" />
@@ -1321,11 +1397,13 @@
           </g>
         {:else}
           <rect x="9" y="20" width="3" height="2" fill="#FF7EA7" />
-          <rect x="16" y="20" width="3" height="2" fill="#FF7EA7" />
+          <g class="pet-tap-paw" style="transform-origin: 17.5px 21px;">
+            <rect x="16" y="20" width="3" height="2" fill="#FF7EA7" />
+          </g>
         {/if}
       </g>
     {:else if pose === 'happy'}
-      <g class="pet-body-group" style="transform-origin: 14px 20px;">
+      <g class="pet-body-group" style={isRolling ? 'transform-origin: 14px 12px;' : 'transform-origin: 14px 20px;'}>
         <rect x="5" y="4" width="2" height="2" fill="var(--accent, #ff5d8f)" />
         <rect x="21" y="3" width="2" height="2" fill="#FFD166" />
         <g class="pet-ear-l" style="transform-origin: 14px 4px;">
@@ -1335,8 +1413,10 @@
         </g>
         <rect x="4" y="9" width="2" height="3" fill="#FFFDF7" />
         <rect x="4" y="8" width="2" height="1" fill="#344640" />
-        <rect x="22" y="9" width="2" height="3" fill="#FFFDF7" />
-        <rect x="22" y="8" width="2" height="1" fill="#344640" />
+        <g class="pet-wave-paw pet-tap-paw" style="transform-origin: 21px 11px;">
+          <rect x="22" y="9" width="2" height="3" fill="#FFFDF7" />
+          <rect x="22" y="8" width="2" height="1" fill="#344640" />
+        </g>
         <rect x="9" y="4" width="10" height="2" fill="#344640" />
         <rect x="7" y="6" width="2" height="2" fill="#344640" />
         <rect x="19" y="6" width="2" height="2" fill="#344640" />
@@ -1352,8 +1432,8 @@
         <rect x="15" y="10" width="1" height="1" fill="#24342F" />
         <rect x="16" y="9" width="1" height="1" fill="#24342F" />
         <rect x="17" y="10" width="1" height="1" fill="#24342F" />
-        <rect x="8" y="12" width="2" height="1" fill="#FF84AA" />
-        <rect x="18" y="12" width="2" height="1" fill="#FF84AA" />
+        <rect x={isPouting ? 7 : 8} y="12" width={isPouting ? 3 : 2} height={isPouting ? 2 : 1} fill={isPouting ? '#FF6B93' : '#FF84AA'} />
+        <rect x="18" y="12" width={isPouting ? 3 : 2} height={isPouting ? 2 : 1} fill={isPouting ? '#FF6B93' : '#FF84AA'} />
         <rect x="13" y="12" width="2" height="2" fill="#FF7EA7" />
         <rect x="8" y="18" width="3" height="2" fill="#FF7EA7" />
         <rect x="17" y="18" width="3" height="2" fill="#FF7EA7" />
@@ -1387,7 +1467,7 @@
       </g>
     {:else}
       <!-- Stand & Walk pixel mochi -->
-      <g class="pet-body-group" style="transform-origin: 14px 21px;">
+      <g class="pet-body-group" style={isRolling ? 'transform-origin: 14px 13px;' : 'transform-origin: 14px 21px;'}>
         <g class="pet-ear-l" style="transform-origin: 14px 5px;">
           <rect x="13" y="2" width="2" height="3" fill="#3FA877" />
           <rect x="15" y="2" width="3" height="2" fill="#63D29E" />
@@ -1413,8 +1493,8 @@
             <rect x="16" y="11" width="2" height="2" fill="#24342F" />
           </g>
         </g>
-        <rect x="8" y="13" width="2" height="1" fill="#FF84AA" />
-        <rect x="18" y="13" width="2" height="1" fill="#FF84AA" />
+        <rect x={isPouting ? 7 : 8} y="13" width={isPouting ? 3 : 2} height={isPouting ? 2 : 1} fill={isPouting ? '#FF6B93' : '#FF84AA'} />
+        <rect x="18" y="13" width={isPouting ? 3 : 2} height={isPouting ? 2 : 1} fill={isPouting ? '#FF6B93' : '#FF84AA'} />
         <rect x="13" y="13" width="2" height="1" fill="#344640" />
         {#if isPatting}
           <g class="pet-pat-paw" style="transform-origin: 21px 14px;">
@@ -1423,12 +1503,19 @@
             <rect x="21" y="15" width="5" height="1" fill="#344640" />
             <rect x="26" y="13" width="1" height="2" fill="#FF7EA7" />
           </g>
+        {:else if isWaving}
+          <g class="pet-wave-paw" style="transform-origin: 21px 13px;">
+            <rect x="22" y="9" width="2" height="4" fill="#FFFDF7" />
+            <rect x="22" y="8" width="2" height="1" fill="#344640" />
+            <rect x="24" y="9" width="1" height="3" fill="#344640" />
+            <rect x="22" y="9" width="1" height="1" fill="#FF7EA7" />
+          </g>
         {/if}
         <g class="pet-leg-a" style="transform-origin: 10.5px 19px;">
           <rect x="9" y="19" width="3" height="3" fill="#FF7EA7" />
           <rect x="9" y="21" width="3" height="1" fill="#344640" />
         </g>
-        <g class="pet-leg-b" style="transform-origin: 17.5px 19px;">
+        <g class="pet-leg-b pet-tap-paw" style="transform-origin: 17.5px 19px;">
           <rect x="16" y="19" width="3" height="3" fill="#FF7EA7" />
           <rect x="16" y="21" width="3" height="1" fill="#344640" />
         </g>
@@ -1584,6 +1671,71 @@
 
   .pet-svg.is-petted .pet-tail {
     animation: zm-pet-tail-wag 460ms ease-in-out infinite;
+  }
+
+  /* V3 Finite Emotional Animations (strictly finite so idle WebKit CPU drops to 0.0%) */
+
+  /* Happy munching snack animation (3 finite cycles) */
+  .pet-svg.is-eating .pet-body-group {
+    animation: zm-pet-eat-body 320ms ease-in-out 3;
+  }
+
+  .pet-svg.is-eating .pet-head {
+    animation: zm-pet-eat-head 320ms ease-in-out 3;
+  }
+
+  .pet-svg.is-eating .pet-tail {
+    animation: zm-pet-tail-wag 240ms ease-in-out 3;
+  }
+
+  .pet-svg.is-eating .pet-ear-l,
+  .pet-svg.is-eating .pet-ear-r {
+    animation: zm-pet-ear-bounce 320ms ease-in-out 3;
+  }
+
+  /* Cute sulky puffed-cheek tilt + paw tap (2 finite cycles) */
+  .pet-svg.is-pouting .pet-body-group {
+    animation: zm-pet-pout-body 540ms ease-in-out 2;
+  }
+
+  .pet-svg.is-pouting .pet-head {
+    animation: zm-pet-pout-head 540ms ease-in-out 2;
+  }
+
+  .pet-svg.is-pouting .pet-ear-l,
+  .pet-svg.is-pouting .pet-ear-r {
+    animation: zm-pet-pout-ear 540ms ease-in-out 2;
+  }
+
+  .pet-svg.is-pouting .pet-tap-paw {
+    animation: zm-pet-paw-tap 270ms ease-in-out 2;
+  }
+
+  /* Joyful playful tummy roll / spin (1 finite 520ms cycle) */
+  .pet-svg.is-rolling .pet-body-group {
+    animation: zm-pet-roll 520ms cubic-bezier(0.34, 1.24, 0.64, 1) 1;
+  }
+
+  .pet-svg.is-rolling .pet-shadow {
+    animation: zm-pet-roll-shadow 520ms ease-in-out 1;
+  }
+
+  /* Energetic greeting paw wave + ear bounce (3 finite cycles) */
+  .pet-svg.is-waving .pet-body-group {
+    animation: zm-pet-wave-bob 280ms ease-in-out 3;
+  }
+
+  .pet-svg.is-waving .pet-wave-paw {
+    animation: zm-pet-paw-wave 280ms ease-in-out 3;
+  }
+
+  .pet-svg.is-waving .pet-ear-l,
+  .pet-svg.is-waving .pet-ear-r {
+    animation: zm-pet-ear-bounce 280ms ease-in-out 3;
+  }
+
+  .pet-svg.is-waving .pet-tail {
+    animation: zm-pet-tail-wag 280ms ease-in-out 3;
   }
 
   @keyframes zm-pet-breathe {
@@ -1805,6 +1957,140 @@
     }
   }
 
+  @keyframes zm-pet-eat-body {
+    0%,
+    100% {
+      transform: translate3d(0, 0, 0) scale(1, 1);
+    }
+    40% {
+      transform: translate3d(0, 1.4px, 0) scale(1.07, 0.93);
+    }
+    75% {
+      transform: translate3d(0, -1.2px, 0) scale(0.96, 1.05);
+    }
+  }
+
+  @keyframes zm-pet-eat-head {
+    0%,
+    100% {
+      transform: translate3d(0, 0, 0) rotate(0deg) scale(1, 1);
+    }
+    42% {
+      transform: translate3d(0, 1.6px, 0) rotate(-3.5deg) scale(1.06, 0.94);
+    }
+    76% {
+      transform: translate3d(0, -1px, 0) rotate(2.5deg) scale(0.98, 1.03);
+    }
+  }
+
+  @keyframes zm-pet-pout-body {
+    0%,
+    100% {
+      transform: translate3d(0, 0, 0) rotate(0deg) scale(1, 1);
+    }
+    30% {
+      transform: translate3d(-1px, 0.8px, 0) rotate(-5.5deg) scale(1.04, 0.96);
+    }
+    68% {
+      transform: translate3d(1px, 0.4px, 0) rotate(4deg) scale(1.03, 0.97);
+    }
+  }
+
+  @keyframes zm-pet-pout-head {
+    0%,
+    100% {
+      transform: rotate(0deg) scale(1, 1);
+    }
+    32% {
+      transform: rotate(-7deg) scale(1.05, 0.97);
+    }
+    70% {
+      transform: rotate(5deg) scale(1.04, 0.98);
+    }
+  }
+
+  @keyframes zm-pet-pout-ear {
+    0%,
+    100% {
+      transform: rotate(0deg);
+    }
+    40% {
+      transform: rotate(10deg);
+    }
+    75% {
+      transform: rotate(-6deg);
+    }
+  }
+
+  @keyframes zm-pet-paw-tap {
+    0%,
+    100% {
+      transform: translate3d(0, 0, 0) rotate(0deg);
+    }
+    45% {
+      transform: translate3d(0, -2.6px, 0) rotate(-14deg);
+    }
+    80% {
+      transform: translate3d(0, 0.8px, 0) rotate(6deg);
+    }
+  }
+
+  @keyframes zm-pet-roll {
+    0% {
+      transform: translate3d(0, 0, 0) rotate(0deg) scale(1, 1);
+    }
+    18% {
+      transform: translate3d(0, -5px, 0) rotate(72deg) scale(0.94, 1.06);
+    }
+    52% {
+      transform: translate3d(0, -8px, 0) rotate(205deg) scale(1.04, 0.96);
+    }
+    84% {
+      transform: translate3d(0, 1.4px, 0) rotate(360deg) scale(1.12, 0.88);
+    }
+    100% {
+      transform: translate3d(0, 0, 0) rotate(360deg) scale(1, 1);
+    }
+  }
+
+  @keyframes zm-pet-roll-shadow {
+    0%,
+    100% {
+      opacity: 0.14;
+      transform: scaleX(1);
+    }
+    50% {
+      opacity: 0.06;
+      transform: scaleX(0.65);
+    }
+  }
+
+  @keyframes zm-pet-wave-bob {
+    0%,
+    100% {
+      transform: translate3d(0, 0, 0) rotate(0deg);
+    }
+    45% {
+      transform: translate3d(0, -1.8px, 0) rotate(-3deg);
+    }
+    75% {
+      transform: translate3d(0, 0.5px, 0) rotate(2deg);
+    }
+  }
+
+  @keyframes zm-pet-paw-wave {
+    0%,
+    100% {
+      transform: rotate(0deg);
+    }
+    30% {
+      transform: rotate(-22deg);
+    }
+    68% {
+      transform: rotate(16deg);
+    }
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .pet-eyes {
       transition: none;
@@ -1836,7 +2122,24 @@
     .pet-svg.is-climbing .pet-body-group,
     .pet-svg.is-falling .pet-flail-a,
     .pet-svg.is-falling .pet-flail-b,
-    .pet-svg.is-petted .pet-head {
+    .pet-svg.is-petted .pet-head,
+    .pet-svg.is-eating .pet-body-group,
+    .pet-svg.is-eating .pet-head,
+    .pet-svg.is-eating .pet-tail,
+    .pet-svg.is-eating .pet-ear-l,
+    .pet-svg.is-eating .pet-ear-r,
+    .pet-svg.is-pouting .pet-body-group,
+    .pet-svg.is-pouting .pet-head,
+    .pet-svg.is-pouting .pet-ear-l,
+    .pet-svg.is-pouting .pet-ear-r,
+    .pet-svg.is-pouting .pet-tap-paw,
+    .pet-svg.is-rolling .pet-body-group,
+    .pet-svg.is-rolling .pet-shadow,
+    .pet-svg.is-waving .pet-body-group,
+    .pet-svg.is-waving .pet-wave-paw,
+    .pet-svg.is-waving .pet-ear-l,
+    .pet-svg.is-waving .pet-ear-r,
+    .pet-svg.is-waving .pet-tail {
       animation: none;
     }
   }
