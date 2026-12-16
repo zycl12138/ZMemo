@@ -18,7 +18,36 @@ pub fn update_settings(
     input: UpdateSettingsInput,
 ) -> Result<AppSettingsDto, String> {
     let previous = state.repo.get_settings()?;
-    let updated = state.repo.update_settings(input)?;
+    let shortcut_changed = input
+        .global_shortcut
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| *s != previous.global_shortcut)
+        .map(str::to_string);
+
+    if let Some(ref next_shortcut) = shortcut_changed {
+        if let Err(err) =
+            drawer::replace_global_shortcut(&app, next_shortcut, &previous.global_shortcut)
+        {
+            crate::diagnostics::record_log(
+                "WARN",
+                "settings",
+                format!("failed to update global shortcut: {err}"),
+            );
+            eprintln!("[ZMemo] warning: failed to update global shortcut: {err}");
+            return Err(err);
+        }
+    }
+
+    let updated = match state.repo.update_settings(input) {
+        Ok(u) => u,
+        Err(err) => {
+            if shortcut_changed.is_some() {
+                let _ = drawer::apply_global_shortcut(&app, &previous.global_shortcut);
+            }
+            return Err(err);
+        }
+    };
 
     if updated.skin_id != previous.skin_id {
         platform::sync_skin_vibrancy_all(&app, &updated.skin_id);
@@ -34,17 +63,6 @@ pub fn update_settings(
 
     if updated.dock_side != previous.dock_side {
         drawer::sync_drawer_dock_side_from_settings(&app, &updated.dock_side);
-    }
-
-    if updated.global_shortcut != previous.global_shortcut {
-        if let Err(err) = drawer::apply_global_shortcut(&app, &updated.global_shortcut) {
-            crate::diagnostics::record_log(
-                "WARN",
-                "settings",
-                format!("failed to update global shortcut: {err}"),
-            );
-            eprintln!("[ZMemo] warning: failed to update global shortcut: {err}");
-        }
     }
 
     if updated.pet_mode != previous.pet_mode || updated.pet_id != previous.pet_id {

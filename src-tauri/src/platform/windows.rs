@@ -3,7 +3,7 @@ use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tauri::WebviewWindow;
-use window_vibrancy::{apply_acrylic, apply_mica, clear_acrylic};
+use window_vibrancy::{apply_acrylic, apply_mica, clear_acrylic, clear_mica};
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -13,28 +13,69 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetCursorPos, GetLayeredWindowAttributes, GetWindowLongPtrW,
     GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetWindowLongPtrW,
     SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
-use crate::platform::{is_ignored_windows_overlay_class, ExternalWindowRect};
+use crate::platform::{
+    is_ignored_windows_overlay_class, is_windows_translucent_skin, ExternalWindowRect,
+};
 
 const WIN10_ACRYLIC_TINT: (u8, u8, u8, u8) = (24, 24, 28, 180);
 // Windows 11 DWM attributes (harmlessly ignored on Windows 10).
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+const DWMWCP_DEFAULT: u32 = 0;
 const DWMWCP_DONOTROUND: u32 = 1;
 const DWMWA_BORDER_COLOR: u32 = 34;
 const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+const DWMWA_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
 
-static USING_WIN10_ACRYLIC: AtomicBool = AtomicBool::new(false);
+static DRAWER_ACRYLIC_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DRAG_SUSPENDED_ACRYLIC: AtomicBool = AtomicBool::new(false);
 
-/// Try Win11 Mica first; gracefully fall back to Win10 Acrylic.
-pub fn apply_window_effects(window: &WebviewWindow, is_sticky: bool) {
-    if apply_mica(window, None).is_err() {
-        if apply_acrylic(window, Some(WIN10_ACRYLIC_TINT)).is_ok() {
-            USING_WIN10_ACRYLIC.store(true, Ordering::Relaxed);
+/// Apply or clear Win11 Mica / Win10 Acrylic based on whether the active skin is translucent.
+/// Opaque rounded skins and collapsed/peek transparent states clear vibrancy and disable Win11
+/// rectangular DWM border/corner artifacts.
+pub fn apply_vibrancy_for_skin(window: &WebviewWindow, skin_id: Option<&str>) {
+    let is_drawer = window.label() == "drawer";
+    let want_translucent = skin_id.map(is_windows_translucent_skin).unwrap_or(false);
+
+    if !want_translucent {
+        let _ = clear_mica(window);
+        let _ = clear_acrylic(window);
+        if is_drawer {
+            DRAWER_ACRYLIC_ACTIVE.store(false, Ordering::Relaxed);
+            DRAG_SUSPENDED_ACRYLIC.store(false, Ordering::Relaxed);
+        }
+        if let Ok(raw_hwnd) = window.hwnd() {
+            let hwnd = raw_hwnd.0 as HWND;
+            if !hwnd.is_null() {
+                disable_win11_dwm_border_and_rounding(hwnd);
+            }
+        }
+        return;
+    }
+
+    if let Ok(raw_hwnd) = window.hwnd() {
+        let hwnd = raw_hwnd.0 as HWND;
+        if !hwnd.is_null() {
+            restore_win11_dwm_default_frame(hwnd);
         }
     }
+
+    let mut using_acrylic = false;
+    if apply_mica(window, None).is_err() && apply_acrylic(window, Some(WIN10_ACRYLIC_TINT)).is_ok()
+    {
+        using_acrylic = true;
+    }
+    if is_drawer {
+        DRAWER_ACRYLIC_ACTIVE.store(using_acrylic, Ordering::Relaxed);
+    }
+}
+
+/// Apply skin-aware Mica/Acrylic vibrancy and anti-Win+D sticky styling.
+pub fn apply_window_effects(window: &WebviewWindow, is_sticky: bool, skin_id: &str) {
+    apply_vibrancy_for_skin(window, Some(skin_id));
 
     if is_sticky {
         configure_anti_win_d(window);
@@ -100,6 +141,27 @@ fn disable_win11_dwm_border_and_rounding(hwnd: HWND) {
     }
 }
 
+/// Restore default Windows 11 DWM corner rounding and border for translucent Mica/Acrylic skins.
+/// Safe no-op on Windows 10.
+fn restore_win11_dwm_default_frame(hwnd: HWND) {
+    unsafe {
+        let corner_pref: u32 = DWMWCP_DEFAULT;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&corner_pref as *const u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        );
+        let default_border: u32 = DWMWA_COLOR_DEFAULT;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&default_border as *const u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        );
+    }
+}
+
 /// Atomically move and resize a window in logical coordinates by scaling to physical pixels.
 pub fn set_window_frame_logical(
     window: &WebviewWindow,
@@ -129,22 +191,58 @@ pub fn set_window_frame_physical(
         return Err("window HWND is null".to_string());
     }
 
+    let target_x = x.round() as i32;
+    let target_y = y.round() as i32;
+    let target_w = width.round().max(1.0) as i32;
+    let target_h = height.round().max(1.0) as i32;
+
     let ok = unsafe {
         SetWindowPos(
             hwnd,
             std::ptr::null_mut(),
-            x.round() as i32,
-            y.round() as i32,
-            width.round().max(1.0) as i32,
-            height.round().max(1.0) as i32,
+            target_x,
+            target_y,
+            target_w,
+            target_h,
             SWP_NOZORDER | SWP_NOACTIVATE,
         )
     };
     if ok == 0 {
-        Err("SetWindowPos failed".to_string())
-    } else {
-        Ok(())
+        return Err("SetWindowPos failed".to_string());
     }
+
+    // Moving across mixed-DPI monitors triggers WM_DPICHANGED, during which tao applies Windows'
+    // suggested rect and can shift our flush coordinates or size. Verify once and re-pin if drifted.
+    let mut actual = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let got_rect = unsafe { GetWindowRect(hwnd, &mut actual) };
+    if got_rect != 0 {
+        let actual_w = actual.right - actual.left;
+        let actual_h = actual.bottom - actual.top;
+        if actual.left != target_x
+            || actual.top != target_y
+            || actual_w != target_w
+            || actual_h != target_h
+        {
+            let _ = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    target_x,
+                    target_y,
+                    target_w,
+                    target_h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            };
+        }
+    }
+
+    Ok(())
 }
 
 /// Read global OS cursor position in virtual desktop coordinates via `GetCursorPos`.
@@ -270,14 +368,17 @@ pub fn list_visible_external_windows() -> Vec<ExternalWindowRect> {
 
 /// Temporarily clear Acrylic on Win10 during window drag to prevent DWM stutter.
 pub fn on_drawer_drag_start(window: &WebviewWindow) {
-    if USING_WIN10_ACRYLIC.load(Ordering::Relaxed) {
+    if DRAWER_ACRYLIC_ACTIVE.load(Ordering::Relaxed) {
         let _ = clear_acrylic(window);
+        DRAG_SUSPENDED_ACRYLIC.store(true, Ordering::Relaxed);
     }
 }
 
-/// Restore Acrylic on Win10 once window drag completes.
+/// Restore Acrylic on Win10 once window drag completes (only if it was suspended for a translucent skin).
 pub fn on_drawer_drag_end(window: &WebviewWindow) {
-    if USING_WIN10_ACRYLIC.load(Ordering::Relaxed) {
+    if DRAG_SUSPENDED_ACRYLIC.swap(false, Ordering::Relaxed)
+        && DRAWER_ACRYLIC_ACTIVE.load(Ordering::Relaxed)
+    {
         let _ = apply_acrylic(window, Some(WIN10_ACRYLIC_TINT));
     }
 }
@@ -295,7 +396,7 @@ fn configure_anti_win_d(window: &WebviewWindow) {
 
     unsafe {
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let updated = ex_style | (WS_EX_TOOLWINDOW as isize);
+        let updated = (ex_style | (WS_EX_TOOLWINDOW as isize)) & !(WS_EX_APPWINDOW as isize);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, updated);
         SetWindowPos(
             hwnd,

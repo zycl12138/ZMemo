@@ -13,6 +13,8 @@ use crate::window::drawer::{collect_monitors, read_current_window_rect, DRAWER_L
 use crate::window::geometry::{
     clamp_window_to_monitors, compute_sticky_initial_position_near_drawer, sticky_size_spec,
 };
+#[cfg(not(target_os = "macos"))]
+use crate::window::geometry::find_preferred_monitor;
 
 pub const EVENT_STICKY_SLEEP: &str = "zmemo://sticky-sleep";
 const EVENT_NOTES_CHANGED: &str = "zmemo://notes-changed";
@@ -249,18 +251,47 @@ fn spawn_sticky_webview(app: &AppHandle, dto: &StickyWindowDto) -> Result<Webvie
         .title("ZMemo Sticky")
         .inner_size(init_w, init_h)
         .min_inner_size(min_w, min_h)
-        .position(dto.x, dto.y)
         .transparent(true)
         .decorations(false)
         .always_on_top(dto.always_on_top)
         .resizable(true)
         .skip_taskbar(true);
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder.position(dto.x, dto.y);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Hide until exact virtual-desktop physical bounds are applied below so mixed-DPI
+        // monitors never flash at wrong primary-DPI coordinates.
+        builder = builder.visible(false);
+    }
     if is_compose {
         builder = builder.shadow(false);
     }
     let win = builder
         .build()
         .map_err(|e| format!("failed to spawn sticky window '{label}': {e}"))?;
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let monitors = app
+            .get_webview_window(DRAWER_LABEL)
+            .map(|w| collect_monitors(&w))
+            .unwrap_or_else(|| collect_monitors(&win));
+        let target_scale = find_preferred_monitor(&monitors, Some((dto.x, dto.y)))
+            .and_then(|idx| monitors.get(idx))
+            .map(|m| m.scale_factor.max(0.5))
+            .unwrap_or_else(|| win.scale_factor().unwrap_or(1.0).max(0.5));
+        let _ = platform::set_window_frame_desktop(
+            &win,
+            dto.x,
+            dto.y,
+            init_w * target_scale,
+            init_h * target_scale,
+            None,
+        );
+    }
 
     if is_compose {
         // Keep the top 28px perch genuinely transparent so the peeking pet floats above the capsule
@@ -281,6 +312,11 @@ fn spawn_sticky_webview(app: &AppHandle, dto: &StickyWindowDto) -> Result<Webvie
         if let Ok(settings) = state.repo.get_settings() {
             let _ = win.set_content_protected(settings.content_protected);
         }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = win.show();
     }
 
     let app_handle = app.clone();
@@ -323,7 +359,12 @@ fn persist_window_bounds(
     min_w: f64,
     min_h: f64,
 ) {
-    let (logical_x, logical_y, logical_w, logical_h) =
+    if win.is_minimized().unwrap_or(false) {
+        return;
+    }
+
+    #[cfg(target_os = "macos")]
+    let (saved_x, saved_y, logical_w, logical_h) =
         if let Some((x, y, w, h)) = platform::read_window_frame_logical(win) {
             (x, y, w.max(min_w), h.max(min_h))
         } else {
@@ -334,6 +375,9 @@ fn persist_window_bounds(
             let Ok(size) = win.inner_size() else {
                 return;
             };
+            if size.width == 0 || size.height == 0 {
+                return;
+            }
             (
                 pos.x as f64 / scale,
                 pos.y as f64 / scale,
@@ -342,9 +386,31 @@ fn persist_window_bounds(
             )
         };
 
+    #[cfg(not(target_os = "macos"))]
+    let (saved_x, saved_y, logical_w, logical_h) = {
+        let scale = win.scale_factor().unwrap_or(1.0).max(0.5);
+        let Ok(pos) = win.outer_position() else {
+            return;
+        };
+        let Ok(size) = win.inner_size() else {
+            return;
+        };
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        // Store `(x, y)` in unified virtual-desktop physical coordinates matching `MonitorRect`,
+        // while keeping `(width, height)` in logical CSS pixels.
+        (
+            pos.x as f64,
+            pos.y as f64,
+            (size.width as f64 / scale).max(min_w),
+            (size.height as f64 / scale).max(min_h),
+        )
+    };
+
     if let Some(state) = app.try_state::<AppState>() {
         let _ = state
             .repo
-            .update_sticky_bounds(sticky_id, logical_x, logical_y, logical_w, logical_h);
+            .update_sticky_bounds(sticky_id, saved_x, saved_y, logical_w, logical_h);
     }
 }

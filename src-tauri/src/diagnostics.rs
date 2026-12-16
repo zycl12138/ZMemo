@@ -418,6 +418,13 @@ fn resolve_export_directory(app: &AppHandle) -> Result<PathBuf, String> {
         .map_err(|e| format!("failed to resolve diagnostics export directory: {e}"))
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn format_windows_explorer_select_arg(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw).replace('"', "");
+    format!("/select,\"{clean}\"")
+}
+
 fn reveal_in_file_manager(path: &Path) {
     #[cfg(target_os = "macos")]
     {
@@ -428,8 +435,9 @@ fn reveal_in_file_manager(path: &Path) {
     }
     #[cfg(target_os = "windows")]
     {
-        let arg = format!("/select,{}", path.display());
-        let _ = std::process::Command::new("explorer").arg(arg).spawn();
+        use std::os::windows::process::CommandExt;
+        let arg = format_windows_explorer_select_arg(path);
+        let _ = std::process::Command::new("explorer").raw_arg(arg).spawn();
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -504,11 +512,29 @@ mod tests {
     }
 
     #[test]
+    fn windows_explorer_select_arg_quotes_spaces_and_strips_extended_prefix() {
+        let normal = Path::new(r"C:\Users\Alice Smith\Desktop\ZMemo-diagnostics.log");
+        assert_eq!(
+            format_windows_explorer_select_arg(normal),
+            r#"/select,"C:\Users\Alice Smith\Desktop\ZMemo-diagnostics.log""#
+        );
+
+        let extended = Path::new(r"\\?\C:\Users\Alice Smith\AppData\Roaming\zmemo.log");
+        assert_eq!(
+            format_windows_explorer_select_arg(extended),
+            r#"/select,"C:\Users\Alice Smith\AppData\Roaming\zmemo.log""#
+        );
+    }
+
+    #[test]
     fn diagnostics_report_sanitizes_custom_sticker_and_omits_user_notes() {
-        let mut settings = AppSettingsDto::default();
-        settings.custom_sticker_data_url =
-            Some("data:image/png;base64,TOP_SECRET_STICKER_PAYLOAD".to_string());
-        settings.custom_sticker_label = Some("secret-label".to_string());
+        let settings = AppSettingsDto {
+            custom_sticker_data_url: Some(
+                "data:image/png;base64,TOP_SECRET_STICKER_PAYLOAD".to_string(),
+            ),
+            custom_sticker_label: Some("secret-label".to_string()),
+            ..Default::default()
+        };
 
         let snap = DiagnosticsSnapshot {
             app_version: "0.1.0".to_string(),

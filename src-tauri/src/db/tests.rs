@@ -903,3 +903,47 @@ fn pet_size_setting_defaults_persists_validates_and_resolves_auto_by_pet_id() {
     assert_eq!(resolve_pet_window_size(140.0), 228.0);
     assert_eq!(resolve_pet_window_size(180.0), 268.0);
 }
+
+#[test]
+fn restore_note_clears_group_if_referenced_group_was_deleted() {
+    let repo = NoteRepository::open_in_memory().expect("in-memory repo");
+    let group = repo
+        .create_group(CreateGroupInput {
+            name: "临时分组".to_string(),
+            color: "#f59e0b".to_string(),
+        })
+        .expect("create group");
+
+    let note = repo
+        .create_note(CreateNoteInput {
+            title: "待恢复的备忘".to_string(),
+            content: None,
+            group_id: Some(group.id.clone()),
+            remind_at: None,
+        })
+        .expect("create note");
+
+    // Soft-delete note first, then delete the group, then undo/restore the note
+    repo.delete_note(&note.id).expect("delete note");
+    repo.delete_group(&group.id).expect("delete group");
+
+    let restored = repo.restore_note(&note.id).expect("restore note");
+    assert_eq!(
+        restored.group_id, None,
+        "restoring a note whose group was deleted must clear stale group_id"
+    );
+
+    // Restoring a note whose group is still active must preserve group_id
+    let active_group = repo.list_groups().expect("groups").remove(0);
+    let note2 = repo
+        .create_note(CreateNoteInput {
+            title: "保留分组的备忘".to_string(),
+            content: None,
+            group_id: Some(active_group.id.clone()),
+            remind_at: None,
+        })
+        .expect("create note2");
+    repo.delete_note(&note2.id).expect("delete note2");
+    let restored2 = repo.restore_note(&note2.id).expect("restore note2");
+    assert_eq!(restored2.group_id.as_deref(), Some(active_group.id.as_str()));
+}

@@ -581,8 +581,10 @@ pub fn compute_sticky_initial_position(monitors: &[MonitorRect], open_count: usi
     )
 }
 
-/// Compute cascaded logical initial position for a new sticky window on the drawer's current
-/// monitor, offset cleanly away from the drawer so it never obscures it.
+/// Compute cascaded initial position `(x, y)` in unified `MonitorRect` desktop coordinates
+/// (logical points on macOS where `scale_factor == 1.0`; virtual desktop physical pixels on
+/// Windows where `scale_factor` is the monitor's DPI scale) for a new sticky window of logical
+/// CSS dimensions `(width, height)`, offset cleanly away from the drawer so it never obscures it.
 pub fn compute_sticky_initial_position_near_drawer(
     monitors: &[MonitorRect],
     drawer_rect: Option<WindowRect>,
@@ -602,36 +604,39 @@ pub fn compute_sticky_initial_position_near_drawer(
         1.0
     };
 
-    let work_x = mon.work_x / scale;
-    let work_y = mon.work_y / scale;
-    let work_w = mon.work_width / scale;
-    let work_h = mon.work_height / scale;
+    let work_x = mon.work_x;
+    let work_y = mon.work_y;
+    let work_w = mon.work_width;
+    let work_h = mon.work_height;
 
-    let step = ((open_count % 6) as f64) * 28.0;
-    let gap = 24.0;
+    let phys_w = width * scale;
+    let phys_h = height * scale;
+    let step = ((open_count % 6) as f64) * 28.0 * scale;
+    let gap = 24.0 * scale;
+    let drawer_w = DRAWER_EXPANDED_WIDTH * scale;
 
     let (base_x, cascade_dir) = if let Some(d_rect) = drawer_rect {
-        let d_left = d_rect.x / scale;
-        let d_right = (d_rect.x + d_rect.width) / scale;
-        let d_center_x = d_rect.center().0 / scale;
+        let d_left = d_rect.x;
+        let d_right = d_rect.x + d_rect.width;
+        let d_center_x = d_rect.center().0;
         let mon_mid_x = work_x + work_w / 2.0;
 
         if d_center_x < mon_mid_x {
             // Drawer is on the left side -> spawn to the right of drawer and cascade rightward
-            let clear_left = d_right.max(work_x + DRAWER_EXPANDED_WIDTH);
+            let clear_left = d_right.max(work_x + drawer_w);
             (clear_left + gap, 1.0)
         } else {
             // Drawer is on the right side -> spawn to the left of drawer and cascade leftward
-            let clear_right = d_left.min(work_x + work_w - DRAWER_EXPANDED_WIDTH);
-            (clear_right - width - gap, -1.0)
+            let clear_right = d_left.min(work_x + work_w - drawer_w);
+            (clear_right - phys_w - gap, -1.0)
         }
     } else {
-        (work_x + (work_w - width - 400.0).max(40.0), 1.0)
+        (work_x + (work_w - phys_w - 400.0 * scale).max(40.0 * scale), 1.0)
     };
 
-    let base_y = work_y + ((work_h - height) * 0.25).max(36.0);
-    let max_x = (work_x + work_w - width).max(work_x);
-    let max_y = (work_y + work_h - height).max(work_y);
+    let base_y = work_y + ((work_h - phys_h) * 0.25).max(36.0 * scale);
+    let max_x = (work_x + work_w - phys_w).max(work_x);
+    let max_y = (work_y + work_h - phys_h).max(work_y);
 
     (
         (base_x + cascade_dir * step).clamp(work_x, max_x),
@@ -640,7 +645,9 @@ pub fn compute_sticky_initial_position_near_drawer(
 }
 
 /// Clamp restored or reopened sticky window bounds `(x, y, width, height)` into the current
-/// active monitor work areas so unplugging an external monitor never leaves a window off-screen.
+/// active monitor work areas so unplugging an external monitor or changing DPI never leaves a
+/// window off-screen. `(x, y)` are in unified `MonitorRect` desktop coordinates (logical on macOS,
+/// physical virtual desktop on Windows) and `(width, height)` are logical CSS dimensions.
 pub fn clamp_window_to_monitors(
     monitors: &[MonitorRect],
     x: f64,
@@ -656,30 +663,19 @@ pub fn clamp_window_to_monitors(
         return (x, y, w, h);
     }
 
-    let logical_work_areas: Vec<(f64, f64, f64, f64, bool)> = monitors
-        .iter()
-        .map(|m| {
-            let scale = if m.scale_factor > 0.0 {
-                m.scale_factor
-            } else {
-                1.0
-            };
-            (
-                m.work_x / scale,
-                m.work_y / scale,
-                m.work_width / scale,
-                m.work_height / scale,
-                m.is_primary,
-            )
-        })
-        .collect();
-
-    // Pick monitor with largest visible intersection area with the saved rect.
+    // Pick monitor with largest visible intersection area using each monitor's real desktop bounds.
     let mut best_overlap_idx: Option<usize> = None;
     let mut best_overlap_area = 0.0_f64;
-    for (i, &(wx, wy, ww, wh, _)) in logical_work_areas.iter().enumerate() {
-        let ox = ((x + w).min(wx + ww) - x.max(wx)).max(0.0);
-        let oy = ((y + h).min(wy + wh) - y.max(wy)).max(0.0);
+    for (i, m) in monitors.iter().enumerate() {
+        let scale = if m.scale_factor > 0.0 {
+            m.scale_factor
+        } else {
+            1.0
+        };
+        let pw = w * scale;
+        let ph = h * scale;
+        let ox = ((x + pw).min(m.work_x + m.work_width) - x.max(m.work_x)).max(0.0);
+        let oy = ((y + ph).min(m.work_y + m.work_height) - y.max(m.work_y)).max(0.0);
         let area = ox * oy;
         if area > best_overlap_area {
             best_overlap_area = area;
@@ -689,16 +685,19 @@ pub fn clamp_window_to_monitors(
 
     // If completely off-screen, pick nearest visible monitor (preferring primary on tie).
     let target_idx = best_overlap_idx.unwrap_or_else(|| {
-        let cx = x + w / 2.0;
-        let cy = y + h / 2.0;
-        let mut nearest = logical_work_areas
+        let primary_scale = monitors
             .iter()
-            .position(|a| a.4)
-            .unwrap_or(0);
+            .find(|m| m.is_primary)
+            .or_else(|| monitors.first())
+            .map(|m| if m.scale_factor > 0.0 { m.scale_factor } else { 1.0 })
+            .unwrap_or(1.0);
+        let cx = x + (w * primary_scale) / 2.0;
+        let cy = y + (h * primary_scale) / 2.0;
+        let mut nearest = monitors.iter().position(|m| m.is_primary).unwrap_or(0);
         let mut best_dist = f64::INFINITY;
-        for (i, &(wx, wy, ww, wh, _)) in logical_work_areas.iter().enumerate() {
-            let mcx = wx + ww / 2.0;
-            let mcy = wy + wh / 2.0;
+        for (i, m) in monitors.iter().enumerate() {
+            let mcx = m.work_x + m.work_width / 2.0;
+            let mcy = m.work_y + m.work_height / 2.0;
             let dist = (cx - mcx) * (cx - mcx) + (cy - mcy) * (cy - mcy);
             if dist < best_dist {
                 best_dist = dist;
@@ -708,15 +707,24 @@ pub fn clamp_window_to_monitors(
         nearest
     });
 
-    let (wx, wy, ww, wh, _) = logical_work_areas[target_idx];
-    let clamped_w = w.min(ww.max(min_width));
-    let clamped_h = h.min(wh.max(min_height));
-    let max_x = (wx + ww - clamped_w).max(wx);
-    let max_y = (wy + wh - clamped_h).max(wy);
+    let target = &monitors[target_idx];
+    let scale = if target.scale_factor > 0.0 {
+        target.scale_factor
+    } else {
+        1.0
+    };
+    let max_logical_w = (target.work_width / scale).max(min_width);
+    let max_logical_h = (target.work_height / scale).max(min_height);
+    let clamped_w = w.min(max_logical_w);
+    let clamped_h = h.min(max_logical_h);
+    let phys_w = clamped_w * scale;
+    let phys_h = clamped_h * scale;
+    let max_x = (target.work_x + target.work_width - phys_w).max(target.work_x);
+    let max_y = (target.work_y + target.work_height - phys_h).max(target.work_y);
 
     (
-        x.clamp(wx, max_x),
-        y.clamp(wy, max_y),
+        x.clamp(target.work_x, max_x),
+        y.clamp(target.work_y, max_y),
         clamped_w,
         clamped_h,
     )
@@ -1530,5 +1538,172 @@ mod tests {
         .expect("placed on 100% external");
         assert_eq!(placed.physical_x, (4480.0 - DRAWER_EXPANDED_WIDTH) as i32);
         assert_eq!(placed.physical_width, DRAWER_EXPANDED_WIDTH as u32);
+    }
+
+    #[test]
+    fn windows_dpi_scaling_125_150_200_and_all_four_taskbar_edges() {
+        // Test drawer & sticky geometry under Windows 125%, 150%, and 200% DPI with taskbar
+        // placed on Bottom, Top, Left, and Right edges.
+        let cases: [(f64, f64, f64, f64, f64); 4] = [
+            // (scale, work_x, work_y, work_w, work_h)
+            (1.25, 0.0, 0.0, 1920.0, 1030.0),    // 125% taskbar bottom (50px)
+            (1.50, 0.0, 60.0, 2560.0, 1380.0),   // 150% taskbar top (60px)
+            (1.50, 96.0, 0.0, 2464.0, 1440.0),   // 150% taskbar left (96px)
+            (2.00, 0.0, 0.0, 3712.0, 2160.0),    // 200% taskbar right (128px)
+        ];
+
+        for (scale, wx, wy, ww, wh) in cases {
+            let full_w = if wx > 0.0 { wx + ww } else { ww.max(1920.0) };
+            let full_h = if wy > 0.0 { wy + wh } else { wh.max(1080.0) };
+            let mon = MonitorRect {
+                x: 0.0,
+                y: 0.0,
+                width: full_w,
+                height: full_h,
+                work_x: wx,
+                work_y: wy,
+                work_width: ww,
+                work_height: wh,
+                scale_factor: scale,
+                is_primary: true,
+            };
+            let monitors = vec![mon];
+
+            for side in [DockSide::Left, DockSide::Right] {
+                for mode in [
+                    DrawerSizeMode::Expanded,
+                    DrawerSizeMode::Collapsed,
+                    DrawerSizeMode::Peek,
+                ] {
+                    let placed = compute_drawer_rect_for_mode(&monitors, side, mode, None)
+                        .expect("drawer placement");
+                    let expected_x = match side {
+                        DockSide::Left => wx.round() as i32,
+                        DockSide::Right => (wx + ww - placed.physical_width as f64).round() as i32,
+                    };
+                    assert_eq!(placed.physical_x, expected_x);
+                    assert!(placed.physical_y >= wy.round() as i32);
+                    assert!(
+                        placed.physical_y + placed.physical_height as i32
+                            <= (wy + wh).round() as i32 + 1
+                    );
+                }
+
+                // Spawn sticky next to expanded drawer and verify it never overlaps taskbar or drawer
+                let exp = compute_drawer_rect_for_mode(&monitors, side, DrawerSizeMode::Expanded, None)
+                    .expect("expanded");
+                let drawer_rect = WindowRect {
+                    x: exp.physical_x as f64,
+                    y: exp.physical_y as f64,
+                    width: exp.physical_width as f64,
+                    height: exp.physical_height as f64,
+                };
+                let (sx, sy) = compute_sticky_initial_position_near_drawer(
+                    &monitors,
+                    Some(drawer_rect),
+                    STICKY_DEFAULT_WIDTH,
+                    STICKY_DEFAULT_HEIGHT,
+                    0,
+                );
+                let phys_sw = STICKY_DEFAULT_WIDTH * scale;
+                let phys_sh = STICKY_DEFAULT_HEIGHT * scale;
+                assert!(sx >= wx && sx + phys_sw <= wx + ww + 0.5);
+                assert!(sy >= wy && sy + phys_sh <= wy + wh + 0.5);
+                match side {
+                    DockSide::Left => assert!(sx >= drawer_rect.x + drawer_rect.width),
+                    DockSide::Right => assert!(sx + phys_sw <= drawer_rect.x),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn windows_mixed_dpi_dual_monitors_sticky_position_and_clamp_have_no_gap_or_overlap() {
+        // Case A: Primary 4K laptop at 200% (0..3840) + Right 1080p external at 100% (3840..5760)
+        let primary_200 = MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 3840.0,
+            height: 2160.0,
+            work_x: 0.0,
+            work_y: 0.0,
+            work_width: 3840.0,
+            work_height: 2080.0,
+            scale_factor: 2.0,
+            is_primary: true,
+        };
+        let ext_100 = MonitorRect {
+            x: 3840.0,
+            y: 540.0,
+            width: 1920.0,
+            height: 1080.0,
+            work_x: 3840.0,
+            work_y: 540.0,
+            work_width: 1920.0,
+            work_height: 1040.0,
+            scale_factor: 1.0,
+            is_primary: false,
+        };
+        let dual_a = vec![primary_200, ext_100];
+
+        // Sticky saved on 200% laptop at physical x=2400 (which used to fall into the fake gap 1920..3840!)
+        let (cx, cy, cw, ch) =
+            clamp_window_to_monitors(&dual_a, 2400.0, 400.0, 280.0, 260.0, 220.0, 180.0);
+        assert_eq!((cx, cy, cw, ch), (2400.0, 400.0, 280.0, 260.0));
+
+        // Sticky saved on 100% right external at physical x=4200 stays on external monitor
+        let (ex, ey, ew, eh) =
+            clamp_window_to_monitors(&dual_a, 4200.0, 700.0, 280.0, 260.0, 220.0, 180.0);
+        assert_eq!((ex, ey, ew, eh), (4200.0, 700.0, 280.0, 260.0));
+
+        // Case B: Primary 1080p at 100% (0..1920) + Right 4K at 200% (1920..5760)
+        // Old code divided 4K monitor to [960..2880] causing huge overlap with primary!
+        let primary_100 = MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+            work_x: 0.0,
+            work_y: 0.0,
+            work_width: 1920.0,
+            work_height: 1040.0,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let ext_200 = MonitorRect {
+            x: 1920.0,
+            y: 0.0,
+            width: 3840.0,
+            height: 2160.0,
+            work_x: 1920.0,
+            work_y: 0.0,
+            work_width: 3840.0,
+            work_height: 2080.0,
+            scale_factor: 2.0,
+            is_primary: false,
+        };
+        let dual_b = vec![primary_100, ext_200];
+
+        // Sticky on right 200% monitor stays right there without jumping to primary
+        let (bx, by, bw, bh) =
+            clamp_window_to_monitors(&dual_b, 2600.0, 500.0, 280.0, 260.0, 220.0, 180.0);
+        assert_eq!((bx, by, bw, bh), (2600.0, 500.0, 280.0, 260.0));
+
+        // Drawer on right 200% monitor -> new sticky spawns cleanly on that monitor left of drawer
+        let drawer_ext = WindowRect {
+            x: 5760.0 - DRAWER_EXPANDED_WIDTH * 2.0,
+            y: 400.0,
+            width: DRAWER_EXPANDED_WIDTH * 2.0,
+            height: DRAWER_EXPANDED_HEIGHT * 2.0,
+        };
+        let (sx, sy) = compute_sticky_initial_position_near_drawer(
+            &dual_b,
+            Some(drawer_ext),
+            STICKY_DEFAULT_WIDTH,
+            STICKY_DEFAULT_HEIGHT,
+            0,
+        );
+        assert!(sx >= 1920.0 && sx + STICKY_DEFAULT_WIDTH * 2.0 <= drawer_ext.x);
+        assert!(sy >= 0.0 && sy + STICKY_DEFAULT_HEIGHT * 2.0 <= 2080.0);
     }
 }
