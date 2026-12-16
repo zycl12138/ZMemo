@@ -51,8 +51,12 @@ pub fn update_settings(
         pet::sync_desktop_pet_window(&app);
     }
 
-    if updated.pet_mischief_enabled != previous.pet_mischief_enabled {
-        pet::sync_pet_mischief_setting(&app, updated.pet_mischief_enabled);
+    if updated.pet_mischief_enabled != previous.pet_mischief_enabled
+        || updated.pet_size != previous.pet_size
+        || updated.pet_id != previous.pet_id
+        || updated.skin_id != previous.skin_id
+    {
+        pet::sync_pet_settings(&app, &updated);
     }
 
     let _ = app.emit(EVENT_SETTINGS_CHANGED, &updated);
