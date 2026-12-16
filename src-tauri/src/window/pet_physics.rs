@@ -474,10 +474,10 @@ pub fn find_horizontal_neighbor(
             DockSide::Left => (other.right() - mon.x).abs(),
             DockSide::Right => (other.x - mon.right()).abs(),
         };
-        if seam_gap <= MONITOR_SEAM_TOLERANCE {
-            if best.map(|(_, g)| seam_gap < g).unwrap_or(true) {
-                best = Some((j, seam_gap));
-            }
+        if seam_gap <= MONITOR_SEAM_TOLERANCE
+            && best.map(|(_, g)| seam_gap < g).unwrap_or(true)
+        {
+            best = Some((j, seam_gap));
         }
     }
     best.map(|(j, _)| j)
@@ -1494,22 +1494,27 @@ pub fn step_floor_walk(body: &mut PetBody, dt: f64, monitors: &[MonitorRect]) ->
     step_floor_walk_with_braking(body, dt, monitors, false)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalkTowardStatus {
+    Walking,
+    Arrived,
+    Blocked,
+}
+
 /// Walk smoothly along the floor toward a horizontal target `target_x` (e.g. before climbing a visible edge).
-/// Returns `Ok(true)` once arrived within `arrival_tol`, `Ok(false)` while still walking,
-/// or `Err(())` if blocked before reaching target.
 pub fn step_walk_toward_x(
     body: &mut PetBody,
     target_x: f64,
     dt: f64,
     monitors: &[MonitorRect],
     arrival_tol_logical: f64,
-) -> Result<bool, ()> {
+) -> WalkTowardStatus {
     let scale = body_scale(body, monitors);
     let dx = target_x - body.x;
     let tol = arrival_tol_logical.max(4.0) * scale;
     if dx.abs() <= tol {
         body.vx = 0.0;
-        return Ok(true);
+        return WalkTowardStatus::Arrived;
     }
     let desired_facing = if dx < 0.0 {
         PetFacing::Left
@@ -1524,12 +1529,12 @@ pub fn step_walk_toward_x(
     let hit = step_floor_walk_with_braking(body, dt, monitors, false);
     if body.surface == PetSurface::Air {
         // Launched a jump/drop arc across uneven monitors to keep heading to target!
-        return Ok(false);
+        return WalkTowardStatus::Walking;
     }
     let rem_dx = (target_x - body.x).abs();
     if rem_dx <= tol {
         body.vx = 0.0;
-        return Ok(true);
+        return WalkTowardStatus::Arrived;
     }
     // Smoothly taper walking speed in the final approach without ever stalling short of `tol`
     if rem_dx < 28.0 * scale {
@@ -1538,9 +1543,9 @@ pub fn step_walk_toward_x(
     }
     if hit && body.facing != prev_facing {
         // Hit an outer edge before reaching target
-        return Err(());
+        return WalkTowardStatus::Blocked;
     }
-    Ok(false)
+    WalkTowardStatus::Walking
 }
 
 /// Walk back and forth along a perched window's top edge with smooth acceleration/deceleration.
@@ -4057,10 +4062,9 @@ mod tests {
         for _ in 0..420 {
             if body.surface == PetSurface::Air {
                 step_air(&mut body, dt, &monitors, &windows);
-            } else if matches!(
-                step_walk_toward_x(&mut body, target.approach_x, dt, &monitors, 10.0),
-                Ok(true)
-            ) {
+            } else if step_walk_toward_x(&mut body, target.approach_x, dt, &monitors, 10.0)
+                == WalkTowardStatus::Arrived
+            {
                 attached = try_attach_window_climb(
                     &mut body,
                     &monitors,

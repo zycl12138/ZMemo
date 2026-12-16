@@ -27,7 +27,7 @@ use crate::window::pet_physics::{
     step_walk_toward_x, step_window_top_walk_with_braking, try_air_wall_catch,
     try_attach_screen_edge_climb_within, try_attach_window_climb, try_start_window_climb_down,
     validate_supporting_surface, ClimbDirection, ClimbTarget, ClimbTargetKind, PetBody, PetFacing,
-    PetSurface, MAX_DIRECT_CLIMB_ATTACH_DIST, PET_WINDOW_SIZE,
+    PetSurface, WalkTowardStatus, MAX_DIRECT_CLIMB_ATTACH_DIST, PET_WINDOW_SIZE,
 };
 
 pub const DESKTOP_PET_LABEL: &str = "desktop-pet";
@@ -580,7 +580,7 @@ impl PetRuntime {
     fn trigger_care_reminder(&mut self, now: Instant, local_hour: u32) {
         self.next_care_at = now + CARE_REMINDER_INTERVAL;
         self.body.sleeping = false;
-        self.body.mood = if local_hour >= 23 || local_hour < 5 {
+        self.body.mood = if !(5..23).contains(&local_hour) {
             "sleepy"
         } else {
             "cozy"
@@ -744,7 +744,7 @@ impl PetRuntime {
         self.body.ball_active = true;
         self.body.ball_x = stage * 0.5;
         self.body.ball_y = stage * 0.42;
-        let dir = if self.next_rand() % 2 == 0 { 1.0 } else { -1.0 };
+        let dir = if (self.next_rand() & 1) == 0 { 1.0 } else { -1.0 };
         self.body.ball_vx = dir * (135.0 + (self.next_rand() % 65) as f64);
         self.body.ball_vy = -280.0;
         self.body.mood = "excited".to_string();
@@ -1875,7 +1875,7 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
                 surface: PetSurface::Floor,
                 pose: "happy".to_string(),
                 anim: "hop".to_string(),
-                mood: if local_hour >= 23 || local_hour < 5 {
+                mood: if !(5..23).contains(&local_hour) {
                     "sleepy".to_string()
                 } else {
                     "cozy".to_string()
@@ -2351,7 +2351,7 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
                 rt.body.screen_edge_climb = None;
                 rt.body.mantle = None;
                 rt.body.mood = "cozy".to_string();
-                if rt.next_rand() % 2 == 0 {
+                if (rt.next_rand() & 1) == 0 {
                     rt.body.facing = rt.body.facing.flipped();
                 }
                 if rt.body.surface == PetSurface::Air
@@ -3002,7 +3002,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             &cached_monitors,
                             14.0,
                         ) {
-                            Ok(true) => {
+                            WalkTowardStatus::Arrived => {
                                 let attached = match target.kind {
                                     ClimbTargetKind::WindowEdge { .. } => try_attach_window_climb(
                                         &mut rt.body,
@@ -3029,7 +3029,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                                 moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size));
                                 emit_dto = Some(rt.body.to_dto());
                             }
-                            Ok(false) => {
+                            WalkTowardStatus::Walking => {
                                 moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size));
                                 if rt.body.surface == PetSurface::Air {
                                     rt.activity = PetActivity::Airborne {
@@ -3038,7 +3038,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                                     emit_dto = Some(rt.body.to_dto());
                                 }
                             }
-                            Err(()) => {
+                            WalkTowardStatus::Blocked => {
                                 rt.body.vx = 0.0;
                                 rt.activity = PetActivity::Idle;
                                 rt.body.pose = "sit".to_string();
@@ -3101,7 +3101,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                 PetActivity::ScreenEdgePause { until } => {
                     if now >= until {
                         // 50% climb back DOWN smoothly; 50% hop playfully back into the desktop!
-                        let climb_down = rt.next_rand() % 2 == 0;
+                        let climb_down = (rt.next_rand() & 1) == 0;
                         if climb_down {
                             if let Some(mut edge) = rt.body.screen_edge_climb {
                                 if let Some(mon) = cached_monitors.get(edge.monitor_index) {
@@ -3187,7 +3187,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     } else {
                         match step_walk_toward_x(&mut rt.body, target_x, dt, &cached_monitors, 12.0)
                         {
-                            Ok(true) | Err(()) => {
+                            WalkTowardStatus::Arrived | WalkTowardStatus::Blocked => {
                                 rt.body.vx = 0.0;
                                 rt.activity = PetActivity::Idle;
                                 rt.body.pose = "sit".to_string();
@@ -3197,7 +3197,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                                 moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size));
                                 emit_dto = Some(rt.body.to_dto());
                             }
-                            Ok(false) => {
+                            WalkTowardStatus::Walking => {
                                 moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size));
                             }
                         }
@@ -3378,21 +3378,20 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         let local_hour = current_local_hour();
                         let choice = rt.next_rand() % 10;
 
-                        if (rt.pending_return_greeting || choice < 5)
+                        let triggered_habit_or_jump = ((rt.pending_return_greeting || choice < 5)
                             && rt.trigger_species_habit(
                                 now,
                                 &cached_monitors,
                                 &cached_zmemo,
                                 cursor.is_some(),
                                 local_hour,
-                            )
-                        {
-                            emit_dto = Some(rt.body.to_dto());
-                        } else if choice == 5
-                            && !cached_zmemo.is_empty()
-                            && !rt.is_user_typing(now)
-                            && rt.launch_jump_to_zmemo(now, &cached_monitors, &cached_zmemo)
-                        {
+                            ))
+                            || (choice == 5
+                                && !cached_zmemo.is_empty()
+                                && !rt.is_user_typing(now)
+                                && rt.launch_jump_to_zmemo(now, &cached_monitors, &cached_zmemo));
+
+                        if triggered_habit_or_jump {
                             emit_dto = Some(rt.body.to_dto());
                         } else if choice == 6 {
                             // Climb down from WindowTop OR walk smoothly to a visible window/outer edge
@@ -3407,7 +3406,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             emit_dto = Some(rt.body.to_dto());
                         } else {
                             // Natural stroll (long enough to cross screens smoothly!)
-                            if rt.next_rand() % 2 == 0 {
+                            if (rt.next_rand() & 1) == 0 {
                                 rt.body.facing = rt.body.facing.flipped();
                             }
                             let walk_ms = 3200 + (rt.next_rand() % 3400);
@@ -3630,8 +3629,12 @@ mod tests {
             ("sticky-c1", "compose", true)
         );
 
-        let (back_lbl, back_kind, back_changed) =
-            resolve_next_inwindow_host("sticky-c1", &[drawer.clone()], None, "evacuate");
+        let (back_lbl, back_kind, back_changed) = resolve_next_inwindow_host(
+            "sticky-c1",
+            std::slice::from_ref(&drawer),
+            None,
+            "evacuate",
+        );
         assert_eq!(
             (back_lbl.as_str(), back_kind.as_str(), back_changed),
             ("drawer", "drawer", true)

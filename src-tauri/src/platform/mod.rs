@@ -82,8 +82,69 @@ pub fn normalize_zmemo_perch_type(raw: &str) -> Option<&'static str> {
     }
 }
 
-/// Filter out macOS system/overlay helper processes whose layer-0 windows are invisible or
-/// non-interactive curtains (preventing phantom climbing in empty space).
+/// Locale-independent filter for macOS system/overlay helper processes whose layer-0 windows
+/// are invisible or non-interactive curtains (preventing phantom climbing in empty space).
+///
+/// Primary signal: `NSRunningApplication.bundleIdentifier` + `activationPolicy` (completely
+/// independent of macOS UI language, so localized names like "終端機" / "通知中心" / "控制中心"
+/// / "程序坞" are handled reliably without maintaining translated string tables).
+pub fn is_ignored_macos_window_process(
+    bundle_id: Option<&str>,
+    is_regular_app: Option<bool>,
+    owner_name: Option<&str>,
+) -> bool {
+    if let Some(raw_bid) = bundle_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let bid = raw_bid.to_ascii_lowercase();
+        let explicit_ignored = matches!(
+            bid.as_str(),
+            "com.apple.dock"
+                | "com.apple.controlcenter"
+                | "com.apple.notificationcenterui"
+                | "com.apple.spotlight"
+                | "com.apple.windowmanager"
+                | "com.apple.systemuiserver"
+                | "com.apple.wallpaper.agent"
+                | "com.apple.wallpaperagent"
+                | "com.apple.siri"
+                | "com.apple.screencaptureui"
+                | "com.apple.loginwindow"
+                | "com.apple.usernotificationcenter"
+                | "com.apple.universalcontrol"
+                | "com.apple.osduihelper"
+                | "com.apple.textinputmenuagent"
+                | "com.apple.textinputswitcher"
+                | "com.apple.screensharingagent"
+                | "com.apple.coreservices.uiagent"
+                | "com.apple.cursoruiviewservice"
+                | "com.apple.autofillpanelservice"
+                | "com.apple.screencontinuityshell"
+        );
+        if explicit_ignored {
+            return true;
+        }
+        // Any Apple system UI daemon / agent whose activationPolicy != Regular (Accessory/Prohibited)
+        // is an OS overlay/menu/helper rather than a normal climbable user app window.
+        // Real Apple user apps (Finder, Terminal, Safari, Notes, Preview, etc.) have Regular policy
+        // regardless of system language ("終端機", "訪達", etc.) and remain climbable!
+        if bid.starts_with("com.apple.") && matches!(is_regular_app, Some(false)) {
+            return true;
+        }
+        return false;
+    }
+
+    // No bundle identifier:
+    // - `is_regular_app == None` means no NSRunningApplication exists (e.g. WindowServer / kernel)
+    // - `is_regular_app == Some(false)` means a background/accessory daemon without an app bundle
+    if !matches!(is_regular_app, Some(true)) {
+        return true;
+    }
+
+    owner_name
+        .map(is_ignored_macos_window_owner)
+        .unwrap_or(false)
+}
+
+/// Fallback English owner-name filter for macOS processes when bundle metadata is unavailable.
 pub fn is_ignored_macos_window_owner(owner: &str) -> bool {
     let trimmed = owner.trim();
     if trimmed.is_empty() {
@@ -498,14 +559,66 @@ mod tests {
 
     #[test]
     fn overlay_window_filters_block_system_curtains_and_keep_real_apps() {
+        // Locale-independent bundleId + activationPolicy filtering (handles Chinese/localized macOS!)
+        assert!(is_ignored_macos_window_process(
+            Some("com.apple.notificationcenterui"),
+            Some(false),
+            Some("通知中心"),
+        ));
+        assert!(is_ignored_macos_window_process(
+            Some("com.apple.controlcenter"),
+            Some(false),
+            Some("控制中心"),
+        ));
+        assert!(is_ignored_macos_window_process(
+            Some("com.apple.dock"),
+            Some(false),
+            Some("程序坞"),
+        ));
+        assert!(is_ignored_macos_window_process(
+            Some("com.apple.WindowManager"),
+            Some(false),
+            Some("WindowManager"),
+        ));
+        // Future unknown Apple non-regular overlay daemon is also filtered automatically
+        assert!(is_ignored_macos_window_process(
+            Some("com.apple.FutureOverlayAgent"),
+            Some(false),
+            Some("未知系统遮罩"),
+        ));
+        // Window Server has no NSRunningApplication (None, None) -> filtered in any locale
+        assert!(is_ignored_macos_window_process(
+            None,
+            None,
+            Some("視窗伺服器"),
+        ));
+        // Real localized Apple user apps (Regular policy) stay climbable!
+        assert!(!is_ignored_macos_window_process(
+            Some("com.apple.Terminal"),
+            Some(true),
+            Some("終端機"),
+        ));
+        assert!(!is_ignored_macos_window_process(
+            Some("com.apple.finder"),
+            Some(true),
+            Some("訪達"),
+        ));
+        // Real third-party user apps stay climbable
+        assert!(!is_ignored_macos_window_process(
+            Some("com.stablyai.orca"),
+            Some(true),
+            Some("Orca"),
+        ));
+        assert!(!is_ignored_macos_window_process(
+            Some("com.tencent.xinWeChat"),
+            Some(true),
+            Some("WeChat"),
+        ));
+
         assert!(is_ignored_macos_window_owner("Control Center"));
         assert!(is_ignored_macos_window_owner("Dock"));
-        assert!(is_ignored_macos_window_owner("WallpaperAgent"));
-        assert!(is_ignored_macos_window_owner("WindowManager"));
-        assert!(is_ignored_macos_window_owner("screencaptureui"));
         assert!(!is_ignored_macos_window_owner("Google Chrome"));
         assert!(!is_ignored_macos_window_owner("Orca"));
-        assert!(!is_ignored_macos_window_owner("Finder"));
 
         assert!(is_ignored_windows_overlay_class("Progman"));
         assert!(is_ignored_windows_overlay_class("WorkerW"));

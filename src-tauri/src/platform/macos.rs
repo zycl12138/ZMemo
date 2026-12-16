@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
@@ -6,10 +7,11 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{class, define_class, msg_send, AnyThread, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSAnimationContext, NSEvent, NSFloatingWindowLevel, NSHapticFeedbackManager,
-    NSHapticFeedbackPattern, NSHapticFeedbackPerformanceTime, NSHapticFeedbackPerformer,
-    NSNormalWindowLevel, NSScreen, NSStatusWindowLevel, NSTrackingArea, NSTrackingAreaOptions,
-    NSWindow, NSWindowCollectionBehavior,
+    NSAnimationContext, NSApplicationActivationPolicy, NSEvent, NSFloatingWindowLevel,
+    NSHapticFeedbackManager, NSHapticFeedbackPattern, NSHapticFeedbackPerformanceTime,
+    NSHapticFeedbackPerformer, NSNormalWindowLevel, NSRunningApplication, NSScreen,
+    NSStatusWindowLevel, NSTrackingArea, NSTrackingAreaOptions, NSWindow,
+    NSWindowCollectionBehavior,
 };
 use objc2_core_foundation::{
     CFBoolean, CFDictionary, CFGetTypeID, CFNumber, CFNumberType, CFString, CFType, CGRect,
@@ -27,7 +29,7 @@ use tauri::{AppHandle, Emitter, WebviewWindow};
 use window_vibrancy::{apply_vibrancy, clear_vibrancy, NSVisualEffectMaterial};
 
 use crate::db::NativeHoverPayload;
-use crate::platform::{is_ignored_macos_window_owner, ExternalWindowRect};
+use crate::platform::{is_ignored_macos_window_process, ExternalWindowRect};
 
 const EVENT_NATIVE_HOVER: &str = "zmemo://native-hover";
 const HOVER_MOVE_THROTTLE: Duration = Duration::from_millis(16);
@@ -247,6 +249,7 @@ pub fn list_visible_external_windows() -> Vec<ExternalWindowRect> {
     let self_pid = std::process::id() as i64;
     let count = array.count();
     let mut windows = Vec::new();
+    let mut pid_ignored_cache: HashMap<i32, bool> = HashMap::new();
 
     for idx in 0..count {
         // SAFETY: `array` came from `CGWindowListCopyWindowInfo`, whose elements are `CFDictionary`
@@ -287,10 +290,27 @@ pub fn list_visible_external_windows() -> Vec<ExternalWindowRect> {
                 }
             }
 
-            if let Some(owner_name) = cf_dict_string(dict, kCGWindowOwnerName) {
-                if is_ignored_macos_window_owner(&owner_name) {
-                    continue;
-                }
+            let pid = owner_pid as i32;
+            let owner_ignored = *pid_ignored_cache.entry(pid).or_insert_with(|| {
+                let owner_name = cf_dict_string(dict, kCGWindowOwnerName);
+                let running_app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid);
+                let (bundle_id, is_regular) = match running_app {
+                    Some(app) => {
+                        let bid = app.bundleIdentifier().map(|s| s.to_string());
+                        let regular =
+                            app.activationPolicy() == NSApplicationActivationPolicy::Regular;
+                        (bid, Some(regular))
+                    }
+                    None => (None, None),
+                };
+                is_ignored_macos_window_process(
+                    bundle_id.as_deref(),
+                    is_regular,
+                    owner_name.as_deref(),
+                )
+            });
+            if owner_ignored {
+                continue;
             }
 
             let window_key = cf_dict_i64(dict, kCGWindowNumber)
