@@ -688,6 +688,11 @@ fn v2_event_payloads_serialize_in_exact_contract_camel_case() {
         affection: 36,
         bubble_kind: "chat".to_string(),
         anchored_zmemo_type: Some("compose".to_string()),
+        sprite_width: 68.0,
+        window_size: 156.0,
+        drag_tilt_deg: 0.0,
+        landing_impact: 0.0,
+        typing_pace: "normal".to_string(),
     })
     .unwrap();
     assert_eq!(pet["chasingCursor"], false);
@@ -699,6 +704,11 @@ fn v2_event_payloads_serialize_in_exact_contract_camel_case() {
     assert_eq!(pet["affection"], 36);
     assert_eq!(pet["bubbleKind"], "chat");
     assert_eq!(pet["anchoredZmemoType"], "compose");
+    assert_eq!(pet["spriteWidth"], 68.0);
+    assert_eq!(pet["windowSize"], 156.0);
+    assert_eq!(pet["dragTiltDeg"], 0.0);
+    assert_eq!(pet["landingImpact"], 0.0);
+    assert_eq!(pet["typingPace"], "normal");
 
     let sig = serde_json::to_value(PetSignalPayload {
         signal: "overdue".to_string(),

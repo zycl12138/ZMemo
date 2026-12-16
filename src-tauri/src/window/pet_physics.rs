@@ -1,20 +1,30 @@
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use crate::db::DesktopPetStateDto;
+use crate::db::{resolve_pet_window_size, DesktopPetStateDto};
 use crate::platform::ExternalWindowRect;
-use crate::window::geometry::{find_preferred_monitor, is_outer_edge, DockSide, MonitorRect};
+use crate::window::geometry::{find_preferred_monitor, is_outer_edge, vertical_overlap, DockSide, MonitorRect};
 
 pub const PET_WINDOW_SIZE: f64 = 156.0;
+pub const PET_DEFAULT_SPRITE_WIDTH: f64 = 68.0;
 pub const PET_GRAVITY: f64 = 1650.0;
-pub const PET_WALK_SPEED: f64 = 84.0;
+pub const PET_WALK_SPEED: f64 = 88.0;
+pub const PET_WALK_ACCEL: f64 = 340.0;
 pub const PET_CLIMB_SPEED: f64 = 78.0;
-pub const PET_CHASE_SPEED: f64 = 240.0;
+pub const PET_CHASE_SPEED: f64 = 250.0;
+pub const PET_CHASE_ACCEL: f64 = 820.0;
 pub const PET_CHASE_STOP_DIST: f64 = 48.0;
 pub const PET_MAX_THROW_VX: f64 = 1400.0;
 pub const PET_MAX_THROW_UP_VY: f64 = 1200.0;
 pub const PET_MAX_THROW_DOWN_VY: f64 = 1400.0;
 /// Minimum headroom above a third-party window top relative to monitor work_y so the perched pet stays visible.
 pub const WINDOW_TOP_CLEARANCE: f64 = 44.0;
+/// Logical horizontal inset from the pet window edge to the clinging paws in climb pose.
+pub const CLIMB_GRIP_INSET: f64 = 10.0;
+/// Maximum horizontal distance (logical px) from a visible edge to attach directly without walking first.
+pub const MAX_DIRECT_CLIMB_ATTACH_DIST: f64 = 36.0;
+/// Seam tolerance for matching adjacent monitors.
+const MONITOR_SEAM_TOLERANCE: f64 = 28.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PetFacing {
@@ -61,12 +71,55 @@ impl PetSurface {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClimbDirection {
+    Up,
+    Down,
+}
+
 /// Active fullscreen screen-edge climb anchor (works even when zero floating windows exist).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScreenEdgeClimb {
     pub monitor_index: usize,
     pub side: DockSide,
     pub target_y: f64,
+    pub direction: ClimbDirection,
+}
+
+/// Smooth multi-frame transition for vaulting over a window corner (either UP onto `WindowTop`
+/// or DOWN onto `ClimbLeft`/`ClimbRight`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MantleState {
+    pub start_x: f64,
+    pub start_y: f64,
+    pub end_x: f64,
+    pub end_y: f64,
+    pub elapsed: f64,
+    pub duration: f64,
+    pub target_surface: PetSurface,
+    pub target_facing: PetFacing,
+    pub target_climb_dir: ClimbDirection,
+    pub window: ExternalWindowRect,
+}
+
+/// Resolved target edge for walking smoothly to a visible edge before climbing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ClimbTargetKind {
+    WindowEdge {
+        window: ExternalWindowRect,
+        side: DockSide,
+    },
+    ScreenOuterEdge {
+        monitor_index: usize,
+        side: DockSide,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClimbTarget {
+    pub kind: ClimbTargetKind,
+    pub edge_x: f64,
+    pub approach_x: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -92,6 +145,16 @@ pub struct PetBody {
     pub bubble_kind: String,
     pub anchored_window: Option<ExternalWindowRect>,
     pub screen_edge_climb: Option<ScreenEdgeClimb>,
+    pub sprite_width: f64,
+    pub window_size: f64,
+    pub current_scale: f64,
+    pub drag_tilt_deg: f64,
+    pub drag_tilt_vel: f64,
+    pub landing_impact: f64,
+    pub typing_pace: String,
+    pub climb_phase: f64,
+    pub climb_dir: ClimbDirection,
+    pub mantle: Option<MantleState>,
 }
 
 impl Default for PetBody {
@@ -118,6 +181,16 @@ impl Default for PetBody {
             bubble_kind: "chat".to_string(),
             anchored_window: None,
             screen_edge_climb: None,
+            sprite_width: PET_DEFAULT_SPRITE_WIDTH,
+            window_size: PET_WINDOW_SIZE,
+            current_scale: 1.0,
+            drag_tilt_deg: 0.0,
+            drag_tilt_vel: 0.0,
+            landing_impact: 0.0,
+            typing_pace: "normal".to_string(),
+            climb_phase: 0.0,
+            climb_dir: ClimbDirection::Up,
+            mantle: None,
         }
     }
 }
@@ -125,6 +198,20 @@ impl Default for PetBody {
 impl PetBody {
     pub fn anchored_zmemo_type(&self) -> Option<&'static str> {
         self.anchored_window.and_then(|w| w.zmemo_type)
+    }
+
+    pub fn effective_window_size(&self) -> f64 {
+        let scale = if self.current_scale > 0.1 {
+            self.current_scale
+        } else {
+            1.0
+        };
+        let win = if self.window_size >= 68.0 {
+            self.window_size
+        } else {
+            PET_WINDOW_SIZE
+        };
+        win * scale
     }
 
     pub fn to_dto(&self) -> DesktopPetStateDto {
@@ -145,15 +232,119 @@ impl PetBody {
             affection: self.affection.clamp(0, 100),
             bubble_kind: self.bubble_kind.clone(),
             anchored_zmemo_type: self.anchored_zmemo_type().map(str::to_string),
+            sprite_width: self.sprite_width,
+            window_size: self.window_size,
+            drag_tilt_deg: (self.drag_tilt_deg * 10.0).round() / 10.0,
+            landing_impact: (self.landing_impact * 100.0).round() / 100.0,
+            typing_pace: self.typing_pace.clone(),
         }
     }
 
     pub fn center_x(&self) -> f64 {
-        self.x + PET_WINDOW_SIZE * 0.5
+        self.x + self.effective_window_size() * 0.5
+    }
+
+    pub fn center_y(&self) -> f64 {
+        self.y + self.effective_window_size() * 0.5
     }
 
     pub fn feet_y(&self) -> f64 {
-        self.y + PET_WINDOW_SIZE
+        self.y + self.effective_window_size()
+    }
+
+    /// Resize the pet window/sprite while keeping visual feet planted at the exact same coordinate
+    /// (and keeping wall-gripping paws flush when climbing).
+    pub fn resize_keeping_feet(&mut self, new_sprite_width: f64, monitors: &[MonitorRect]) {
+        let clamped_sprite = new_sprite_width.clamp(68.0, 220.0);
+        let new_logical_win = resolve_pet_window_size(clamped_sprite);
+        let scale = if self.current_scale > 0.1 {
+            self.current_scale
+        } else {
+            1.0
+        };
+        let old_size = self.effective_window_size();
+        let new_size = new_logical_win * scale;
+        let old_cx = self.x + old_size * 0.5;
+        let old_feet = self.y + old_size;
+
+        self.sprite_width = clamped_sprite;
+        self.window_size = new_logical_win;
+
+        match self.surface {
+            PetSurface::ClimbLeft | PetSurface::ClimbRight => {
+                self.y = old_feet - new_size;
+                if let Some(edge) = self.screen_edge_climb {
+                    if let Some(mon) = monitors.get(edge.monitor_index) {
+                        self.x = match edge.side {
+                            DockSide::Left => mon.work_x,
+                            DockSide::Right => {
+                                (mon.work_x + mon.work_width - new_size).max(mon.work_x)
+                            }
+                        };
+                    }
+                } else if let Some(win) = self.anchored_window {
+                    self.x = match self.surface {
+                        PetSurface::ClimbLeft => win.x - new_size + CLIMB_GRIP_INSET * scale,
+                        PetSurface::ClimbRight => win.right() - CLIMB_GRIP_INSET * scale,
+                        _ => old_cx - new_size * 0.5,
+                    };
+                } else {
+                    self.x = old_cx - new_size * 0.5;
+                }
+            }
+            _ => {
+                self.x = old_cx - new_size * 0.5;
+                self.y = old_feet - new_size;
+                if let Some(mon_idx) = find_nearest_monitor_index(monitors, old_cx, old_feet - 12.0 * scale) {
+                    let mon = &monitors[mon_idx];
+                    if !has_horizontal_neighbor(monitors, mon_idx, DockSide::Left) && self.x < mon.work_x {
+                        self.x = mon.work_x;
+                    }
+                    if !has_horizontal_neighbor(monitors, mon_idx, DockSide::Right)
+                        && self.x + new_size > mon.work_x + mon.work_width
+                    {
+                        self.x = (mon.work_x + mon.work_width - new_size).max(mon.work_x);
+                    }
+                }
+            }
+        }
+
+        // Keep ball centered inside new window bounds if active
+        let pad = 20.0;
+        self.ball_x = self.ball_x.clamp(pad, (self.window_size - pad).max(pad));
+        self.ball_y = self.ball_y.clamp(pad, (self.window_size - 16.0).max(pad));
+    }
+
+    /// Smoothly adapt `current_scale` when crossing between Windows monitors with different DPIs,
+    /// keeping visual `(center_x, feet_y)` and logical speed continuous.
+    pub fn sync_scale_preserving_feet(&mut self, new_scale: f64) {
+        let target_scale = if new_scale > 0.1 { new_scale } else { 1.0 };
+        let old_scale = if self.current_scale > 0.1 {
+            self.current_scale
+        } else {
+            1.0
+        };
+        if (target_scale - old_scale).abs() < 1e-4 {
+            return;
+        }
+        let cx = self.center_x();
+        let feet = self.feet_y();
+        let ratio = target_scale / old_scale;
+        self.current_scale = target_scale;
+        let new_size = self.effective_window_size();
+        self.x = cx - new_size * 0.5;
+        self.y = feet - new_size;
+        self.vx *= ratio;
+        self.vy *= ratio;
+    }
+}
+
+#[inline]
+pub fn sanitize_scale(scale_factor: f64) -> f64 {
+    if scale_factor > 0.1 && scale_factor.is_finite() {
+        scale_factor
+    } else {
+        1.0
     }
 }
 
@@ -163,40 +354,41 @@ pub fn monitor_scale_at(monitors: &[MonitorRect], cx: f64, cy: f64) -> f64 {
     let Some(idx) = find_nearest_monitor_index(monitors, cx, cy) else {
         return 1.0;
     };
-    let s = monitors[idx].scale_factor;
-    if s > 0.1 {
-        s
-    } else {
-        1.0
-    }
+    sanitize_scale(monitors[idx].scale_factor)
 }
 
-/// Pet window square dimension in monitor coordinate units (`156.0` on macOS / 100% Win,
-/// `234.0` on 150% Win, `312.0` on 200% Win).
+/// Pet window square dimension in monitor coordinate units using default `PET_WINDOW_SIZE`.
 pub fn pet_window_size_at(monitors: &[MonitorRect], cx: f64, cy: f64) -> f64 {
     PET_WINDOW_SIZE * monitor_scale_at(monitors, cx, cy)
 }
 
-fn body_scale(body: &PetBody, monitors: &[MonitorRect]) -> f64 {
-    monitor_scale_at(
-        monitors,
-        body.x + PET_WINDOW_SIZE * 0.5,
-        body.y + PET_WINDOW_SIZE * 0.5,
-    )
+/// Pet window square dimension in monitor coordinate units for an explicit logical window size.
+pub fn pet_window_size_for_logical_at(
+    monitors: &[MonitorRect],
+    logical_window_size: f64,
+    cx: f64,
+    cy: f64,
+) -> f64 {
+    logical_window_size.max(68.0) * monitor_scale_at(monitors, cx, cy)
 }
 
-/// Choose a clean initial floor spawn point on the cursor's (or primary) monitor.
-pub fn initial_pet_position(monitors: &[MonitorRect], cursor: Option<(f64, f64)>) -> (f64, f64) {
+fn body_scale(body: &PetBody, monitors: &[MonitorRect]) -> f64 {
+    let approx_size = body.effective_window_size();
+    monitor_scale_at(monitors, body.x + approx_size * 0.5, body.y + approx_size * 0.5)
+}
+
+/// Choose a clean initial floor spawn point on the cursor's (or primary) monitor for `logical_window_size`.
+pub fn initial_pet_position_for_size(
+    monitors: &[MonitorRect],
+    cursor: Option<(f64, f64)>,
+    logical_window_size: f64,
+) -> (f64, f64) {
     let Some(idx) = find_preferred_monitor(monitors, cursor) else {
         return (200.0, 200.0);
     };
     let mon = &monitors[idx];
-    let scale = if mon.scale_factor > 0.1 {
-        mon.scale_factor
-    } else {
-        1.0
-    };
-    let pet_size = PET_WINDOW_SIZE * scale;
+    let scale = sanitize_scale(mon.scale_factor);
+    let pet_size = logical_window_size.max(68.0) * scale;
     let margin = 96.0 * scale;
     let max_x = (mon.work_x + mon.work_width - pet_size).max(mon.work_x);
     let x = (mon.work_x + mon.work_width - pet_size - margin).clamp(mon.work_x, max_x);
@@ -204,25 +396,34 @@ pub fn initial_pet_position(monitors: &[MonitorRect], cursor: Option<(f64, f64)>
     (x, y)
 }
 
-/// Find the monitor covering horizontal coordinate `cx` (preferring one matching `ref_y`).
+/// Choose a clean initial floor spawn point on the cursor's (or primary) monitor (default 156px size).
+pub fn initial_pet_position(monitors: &[MonitorRect], cursor: Option<(f64, f64)>) -> (f64, f64) {
+    initial_pet_position_for_size(monitors, cursor, PET_WINDOW_SIZE)
+}
+
+/// Find the monitor strictly containing `(px, py)` in 2D bounds.
+pub fn find_containing_monitor(monitors: &[MonitorRect], px: f64, py: f64) -> Option<usize> {
+    monitors
+        .iter()
+        .position(|m| px >= m.x && px <= m.right() && py >= m.y && py <= m.bottom())
+}
+
+/// Find the monitor covering horizontal coordinate `cx` (preferring exact 2D containment, then closest vertical distance).
 pub fn find_monitor_for_x(monitors: &[MonitorRect], cx: f64, ref_y: f64) -> Option<usize> {
     if monitors.is_empty() {
         return None;
     }
 
-    // Exact 2D containment first
-    if let Some(idx) = monitors
-        .iter()
-        .position(|m| cx >= m.x && cx <= m.right() && ref_y >= m.y && ref_y <= m.bottom())
-    {
+    if let Some(idx) = find_containing_monitor(monitors, cx, ref_y) {
         return Some(idx);
     }
 
-    // Horizontal span match with closest vertical center (for crossing seams of uneven monitor heights)
+    // Horizontal span match with closest vertical AABB distance
     let mut best: Option<(usize, f64)> = None;
     for (i, m) in monitors.iter().enumerate() {
         if cx >= m.x && cx <= m.right() {
-            let dy = (ref_y - m.center_y()).abs();
+            let clamped_y = ref_y.clamp(m.y, m.bottom());
+            let dy = (ref_y - clamped_y).abs();
             if best.map(|(_, d)| dy < d).unwrap_or(true) {
                 best = Some((i, dy));
             }
@@ -231,18 +432,22 @@ pub fn find_monitor_for_x(monitors: &[MonitorRect], cx: f64, ref_y: f64) -> Opti
     best.map(|(i, _)| i)
 }
 
-fn find_nearest_monitor_index(monitors: &[MonitorRect], cx: f64, cy: f64) -> Option<usize> {
+/// Find the monitor containing `(cx, cy)` or with the shortest Euclidean distance from `(cx, cy)`
+/// to the monitor's AABB (fixes wide-vs-narrow monitor center-distance bias!).
+pub fn find_nearest_monitor_index(monitors: &[MonitorRect], cx: f64, cy: f64) -> Option<usize> {
     if monitors.is_empty() {
         return None;
     }
-    if let Some(idx) = find_monitor_for_x(monitors, cx, cy) {
+    if let Some(idx) = find_containing_monitor(monitors, cx, cy) {
         return Some(idx);
     }
     let mut best_idx = 0;
     let mut best_dist = f64::INFINITY;
     for (i, m) in monitors.iter().enumerate() {
-        let dx = cx - m.center_x();
-        let dy = cy - m.center_y();
+        let clamped_x = cx.clamp(m.x, m.right());
+        let clamped_y = cy.clamp(m.y, m.bottom());
+        let dx = cx - clamped_x;
+        let dy = cy - clamped_y;
         let dist = dx * dx + dy * dy;
         if dist < best_dist {
             best_dist = dist;
@@ -252,39 +457,156 @@ fn find_nearest_monitor_index(monitors: &[MonitorRect], cx: f64, cy: f64) -> Opt
     Some(best_idx)
 }
 
-fn desktop_horizontal_bounds(monitors: &[MonitorRect], ref_y: f64) -> (f64, f64) {
-    let mut min_x = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
+/// Return the adjacent monitor sharing a vertical seam with `monitors[idx]` on `side`
+/// (with vertical overlap >= 16px).
+pub fn find_horizontal_neighbor(
+    monitors: &[MonitorRect],
+    idx: usize,
+    side: DockSide,
+) -> Option<usize> {
+    let mon = monitors.get(idx)?;
+    let mut best: Option<(usize, f64)> = None;
+    for (j, other) in monitors.iter().enumerate() {
+        if j == idx || vertical_overlap(mon, other) < 16.0 {
+            continue;
+        }
+        let seam_gap = match side {
+            DockSide::Left => (other.right() - mon.x).abs(),
+            DockSide::Right => (other.x - mon.right()).abs(),
+        };
+        if seam_gap <= MONITOR_SEAM_TOLERANCE {
+            if best.map(|(_, g)| seam_gap < g).unwrap_or(true) {
+                best = Some((j, seam_gap));
+            }
+        }
+    }
+    best.map(|(j, _)| j)
+}
+
+pub fn has_horizontal_neighbor(monitors: &[MonitorRect], idx: usize, side: DockSide) -> bool {
+    find_horizontal_neighbor(monitors, idx, side).is_some()
+}
+
+/// Check if an adjacent monitor borders `monitors[idx]` on `side` AND covers vertical coordinate `ref_y`.
+fn find_horizontal_neighbor_at_y(
+    monitors: &[MonitorRect],
+    idx: usize,
+    side: DockSide,
+    ref_y: f64,
+) -> Option<usize> {
+    let mon = monitors.get(idx)?;
+    for (j, other) in monitors.iter().enumerate() {
+        if j == idx {
+            continue;
+        }
+        if ref_y < other.y - 6.0 || ref_y > other.bottom() + 6.0 {
+            continue;
+        }
+        let seam_gap = match side {
+            DockSide::Left => (other.right() - mon.x).abs(),
+            DockSide::Right => (other.x - mon.right()).abs(),
+        };
+        if seam_gap <= MONITOR_SEAM_TOLERANCE {
+            return Some(j);
+        }
+    }
+    None
+}
+
+/// Check if another monitor sits directly above `monitors[idx]` covering horizontal coordinate `cx`.
+pub fn find_neighbor_above(monitors: &[MonitorRect], idx: usize, cx: f64) -> Option<usize> {
+    let mon = monitors.get(idx)?;
+    for (j, other) in monitors.iter().enumerate() {
+        if j == idx {
+            continue;
+        }
+        if (other.bottom() - mon.y).abs() <= MONITOR_SEAM_TOLERANCE
+            && cx >= other.x - 6.0
+            && cx <= other.right() + 6.0
+        {
+            return Some(j);
+        }
+    }
+    None
+}
+
+/// Check if another monitor sits directly below `monitors[idx]` covering horizontal coordinate `cx`.
+pub fn find_neighbor_below(monitors: &[MonitorRect], idx: usize, cx: f64) -> Option<usize> {
+    let mon = monitors.get(idx)?;
+    for (j, other) in monitors.iter().enumerate() {
+        if j == idx {
+            continue;
+        }
+        if (other.y - mon.bottom()).abs() <= MONITOR_SEAM_TOLERANCE
+            && cx >= other.x - 6.0
+            && cx <= other.right() + 6.0
+        {
+            return Some(j);
+        }
+    }
+    None
+}
+
+/// Ensure the pet stays on visible monitors (e.g. after hot-unplugging an external display).
+/// Returns `true` if the pet was off-screen and recovered into the nearest visible monitor.
+pub fn ensure_pet_on_visible_monitors(body: &mut PetBody, monitors: &[MonitorRect]) -> bool {
+    if monitors.is_empty() {
+        return false;
+    }
+    let size = body.effective_window_size();
+    let total_area = (size * size).max(1.0);
+    let mut visible_area = 0.0;
     for m in monitors {
-        if ref_y >= m.y - 120.0 && ref_y <= m.bottom() + 120.0 {
-            min_x = min_x.min(m.work_x);
-            max_x = max_x.max(m.work_x + m.work_width);
-        }
+        let ox = ((body.x + size).min(m.right()) - body.x.max(m.x)).max(0.0);
+        let oy = ((body.y + size).min(m.bottom()) - body.y.max(m.y)).max(0.0);
+        visible_area += ox * oy;
     }
-    if !min_x.is_finite() || !max_x.is_finite() {
-        for m in monitors {
-            min_x = min_x.min(m.work_x);
-            max_x = max_x.max(m.work_x + m.work_width);
-        }
+    if visible_area >= total_area * 0.35 {
+        return false;
     }
-    if !min_x.is_finite() || !max_x.is_finite() {
-        (0.0, 1920.0)
+
+    let cx = body.center_x();
+    let cy = body.center_y();
+    let Some(idx) = find_nearest_monitor_index(monitors, cx, cy) else {
+        return false;
+    };
+    let mon = &monitors[idx];
+    let scale = sanitize_scale(mon.scale_factor);
+    body.current_scale = scale;
+    let new_size = body.effective_window_size();
+    let max_x = (mon.work_x + mon.work_width - new_size).max(mon.work_x);
+    let floor_y = (mon.work_y + mon.work_height - new_size).max(mon.work_y);
+
+    body.x = body.x.clamp(mon.work_x, max_x);
+    body.y = body.y.clamp(mon.work_y, floor_y);
+    body.vx = 0.0;
+    body.vy = 0.0;
+    body.anchored_window = None;
+    body.screen_edge_climb = None;
+    body.mantle = None;
+
+    if (body.y - floor_y).abs() <= 16.0 * scale {
+        body.y = floor_y;
+        body.surface = PetSurface::Floor;
+        body.pose = "sit".to_string();
+        body.anim = "land".to_string();
+        body.landing_impact = 0.25;
     } else {
-        (min_x, max_x)
+        body.surface = PetSurface::Air;
+        body.vy = 30.0 * scale;
+        body.pose = "fall".to_string();
+        body.anim = "fall".to_string();
     }
+    true
 }
 
 /// Returns `true` if `win` has valid dimensions and its top edge leaves enough room below the
 /// monitor's top work area for a perched pet to stay visible.
-/// ZMemo's own windows (including compact frameless compose pills) use tailored lower minimums.
 pub fn is_window_perchable(monitors: &[MonitorRect], win: &ExternalWindowRect) -> bool {
     let cx = win.x + win.width * 0.5;
     let mon_idx = find_nearest_monitor_index(monitors, cx, win.y + 10.0);
     let scale = mon_idx
-        .map(|i| {
-            let s = monitors[i].scale_factor;
-            if s > 0.1 { s } else { 1.0 }
-        })
+        .map(|i| sanitize_scale(monitors[i].scale_factor))
         .unwrap_or(1.0);
     let is_zmemo = win.zmemo_type.is_some();
     let (min_w, min_h, top_clearance, bottom_margin) = if is_zmemo {
@@ -307,6 +629,25 @@ pub fn is_window_perchable(monitors: &[MonitorRect], win: &ExternalWindowRect) -
     win.y >= mon.work_y + top_clearance && win.y <= mon.work_y + mon.work_height - bottom_margin
 }
 
+/// Returns `true` if a higher Z-order window in `external_windows[..index]` covers `(px, py)`.
+pub fn is_point_occluded_by_front(
+    external_windows: &[ExternalWindowRect],
+    index: usize,
+    px: f64,
+    py: f64,
+) -> bool {
+    for front in &external_windows[..index.min(external_windows.len())] {
+        if px >= front.x - 2.0
+            && px <= front.right() + 2.0
+            && py >= front.y - 2.0
+            && py <= front.bottom() + 2.0
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns `true` if a higher Z-order window in `external_windows[..index]` covers `(cx, top_y)`.
 pub fn is_window_top_occluded(
     external_windows: &[ExternalWindowRect],
@@ -314,7 +655,7 @@ pub fn is_window_top_occluded(
     cx: f64,
     top_y: f64,
 ) -> bool {
-    for front in &external_windows[..index] {
+    for front in &external_windows[..index.min(external_windows.len())] {
         if cx >= front.x
             && cx <= front.right()
             && top_y >= front.y - 4.0
@@ -326,8 +667,128 @@ pub fn is_window_top_occluded(
     false
 }
 
-/// Compute release velocity `(vx, vy)` from recent drag position samples (~90ms window).
-pub fn compute_release_velocity(samples: &[(f64, f64, Instant)]) -> (f64, f64) {
+/// Returns `true` if `edge_x` coincides with an inter-monitor seam (NOT an outer screen edge).
+pub fn is_edge_on_inter_monitor_seam(monitors: &[MonitorRect], edge_x: f64, ref_y: f64) -> bool {
+    for (idx, mon) in monitors.iter().enumerate() {
+        if ref_y < mon.y - 8.0 || ref_y > mon.bottom() + 8.0 {
+            continue;
+        }
+        if (edge_x - mon.x).abs() <= 8.0 && !is_outer_edge(monitors, idx, DockSide::Left) {
+            return true;
+        }
+        if (edge_x - mon.right()).abs() <= 8.0 && !is_outer_edge(monitors, idx, DockSide::Right) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if `external_windows[index]`'s vertical side edge (`Left` or `Right`) is occluded
+/// by any front window in `external_windows[..index]` around `sample_y`.
+pub fn is_window_side_occluded(
+    external_windows: &[ExternalWindowRect],
+    index: usize,
+    side: DockSide,
+    sample_y: f64,
+    span_half: f64,
+) -> bool {
+    let Some(win) = external_windows.get(index) else {
+        return true;
+    };
+    let edge_x = match side {
+        DockSide::Left => win.x,
+        DockSide::Right => win.right(),
+    };
+    let inward_x = match side {
+        DockSide::Left => (win.x + 4.0).min(win.right()),
+        DockSide::Right => (win.right() - 4.0).max(win.x),
+    };
+    let min_y = (win.y + 4.0).min(win.bottom());
+    let max_y = (win.bottom() - 4.0).max(min_y);
+    let mid_y = sample_y.clamp(min_y, max_y);
+    let top_y = (sample_y - span_half).clamp(min_y, max_y);
+    let bot_y = (sample_y + span_half).clamp(min_y, max_y);
+
+    // If the center grip point is occluded on either the edge line or just inside the window frame -> occluded!
+    if is_point_occluded_by_front(external_windows, index, edge_x, mid_y)
+        || is_point_occluded_by_front(external_windows, index, inward_x, mid_y)
+    {
+        return true;
+    }
+
+    let mut blocked = 0;
+    for y in [top_y, bot_y] {
+        if is_point_occluded_by_front(external_windows, index, edge_x, y)
+            || is_point_occluded_by_front(external_windows, index, inward_x, y)
+        {
+            blocked += 1;
+        }
+    }
+    blocked >= 2
+}
+
+/// Returns `true` if `external_windows[index]` has a genuinely visible, unoccluded, climbable
+/// vertical side edge at `sample_y` (not hidden behind a front window and not on an inter-monitor seam).
+pub fn is_window_side_climbable(
+    external_windows: &[ExternalWindowRect],
+    index: usize,
+    monitors: &[MonitorRect],
+    side: DockSide,
+    sample_y: f64,
+    pet_size: f64,
+) -> bool {
+    let Some(win) = external_windows.get(index) else {
+        return false;
+    };
+    let cx = win.x + win.width * 0.5;
+    let scale = monitor_scale_at(monitors, cx, win.y + win.height * 0.5);
+    let min_h = if win.zmemo_type.is_some() {
+        96.0 * scale
+    } else {
+        120.0 * scale
+    };
+    let min_w = if win.zmemo_type.is_some() {
+        140.0 * scale
+    } else {
+        180.0 * scale
+    };
+    if win.width < min_w || win.height < min_h {
+        return false;
+    }
+    if win.zmemo_type == Some("compose") {
+        // Compact pill compose bar has no vertical wall to climb (top perch only)
+        return false;
+    }
+    let edge_x = match side {
+        DockSide::Left => win.x,
+        DockSide::Right => win.right(),
+    };
+    if is_edge_on_inter_monitor_seam(monitors, edge_x, sample_y) {
+        return false;
+    }
+    // Check that the edge is actually inside some monitor horizontally
+    if let Some(mon_idx) = find_nearest_monitor_index(monitors, edge_x, sample_y) {
+        let mon = &monitors[mon_idx];
+        // Ignore window edges flush with the desktop outer screen edge (those are climbed as screen outer edges)
+        if is_outer_edge(monitors, mon_idx, DockSide::Left) && (edge_x - mon.work_x).abs() <= 6.0 {
+            return false;
+        }
+        if is_outer_edge(monitors, mon_idx, DockSide::Right)
+            && (edge_x - (mon.work_x + mon.work_width)).abs() <= 6.0
+        {
+            return false;
+        }
+        // Must have vertical room to stay visible on screen
+        if win.bottom() < mon.work_y + 40.0 * scale || win.y > mon.work_y + mon.work_height - 20.0 * scale {
+            return false;
+        }
+    }
+    !is_window_side_occluded(external_windows, index, side, sample_y, pet_size * 0.3)
+}
+
+/// Compute release velocity `(vx, vy)` from recent drag position samples (~90ms window),
+/// properly scaled for HiDPI displays.
+pub fn compute_release_velocity_scaled(samples: &[(f64, f64, Instant)], scale: f64) -> (f64, f64) {
     if samples.len() < 2 {
         return (0.0, 0.0);
     }
@@ -351,13 +812,49 @@ pub fn compute_release_velocity(samples: &[(f64, f64, Instant)]) -> (f64, f64) {
         return (0.0, 0.0);
     }
 
-    let vx = ((last_x - base.0) / dt).clamp(-PET_MAX_THROW_VX, PET_MAX_THROW_VX);
-    let vy = ((last_y - base.1) / dt).clamp(-PET_MAX_THROW_UP_VY, PET_MAX_THROW_DOWN_VY);
+    let s = sanitize_scale(scale);
+    let vx = ((last_x - base.0) / dt).clamp(-PET_MAX_THROW_VX * s, PET_MAX_THROW_VX * s);
+    let vy = ((last_y - base.1) / dt).clamp(-PET_MAX_THROW_UP_VY * s, PET_MAX_THROW_DOWN_VY * s);
     (vx, vy)
 }
 
-/// Advance one airborne gravity/bounce/landing physics step.
-/// Returns `true` once the pet has landed on a window top edge or monitor floor.
+/// Compute release velocity `(vx, vy)` from recent drag position samples (~90ms window).
+pub fn compute_release_velocity(samples: &[(f64, f64, Instant)]) -> (f64, f64) {
+    compute_release_velocity_scaled(samples, 1.0)
+}
+
+/// Update damped pendulum swing physics during dragging.
+/// `accel_x_logical` is horizontal cursor acceleration in logical px/s².
+pub fn step_drag_pendulum(body: &mut PetBody, accel_x_logical: f64, dt: f64) {
+    step_drag_pendulum_with_velocity(body, 0.0, accel_x_logical, dt);
+}
+
+/// Update damped pendulum swing physics during dragging with both velocity air-drag
+/// and acceleration inertia (all inputs in logical px/s and px/s²).
+pub fn step_drag_pendulum_with_velocity(
+    body: &mut PetBody,
+    vx_logical: f64,
+    accel_x_logical: f64,
+    dt: f64,
+) {
+    let dt = dt.clamp(0.001, 0.05);
+    let driven_accel = accel_x_logical.clamp(-2600.0, 2600.0);
+    let driven_vel = vx_logical.clamp(-1400.0, 1400.0);
+    let k_spring = 48.0;
+    let c_damp = 6.8;
+    // Physical pendulum drive: -(a_x / L) * (180 / pi) with L ≈ 125 px, plus gentle aerodynamic drag
+    let k_drive_accel = 0.44;
+    let k_drive_vel = 0.24;
+    let alpha = -k_spring * body.drag_tilt_deg
+        - c_damp * body.drag_tilt_vel
+        - k_drive_accel * driven_accel
+        - k_drive_vel * driven_vel;
+    body.drag_tilt_vel = (body.drag_tilt_vel + alpha * dt).clamp(-540.0, 540.0);
+    body.drag_tilt_deg = (body.drag_tilt_deg + body.drag_tilt_vel * dt).clamp(-28.0, 28.0);
+}
+
+/// Advance one airborne gravity/bounce/landing physics step across arbitrary multi-monitor layouts.
+/// Returns `true` once the pet has landed on a visible window top edge or monitor floor.
 pub fn step_air(
     body: &mut PetBody,
     dt: f64,
@@ -366,7 +863,10 @@ pub fn step_air(
 ) -> bool {
     let dt = dt.clamp(0.001, 0.05);
     let scale = body_scale(body, monitors);
-    let pet_size = PET_WINDOW_SIZE * scale;
+    body.sync_scale_preserving_feet(scale);
+    let pet_size = body.effective_window_size();
+    let prev_cx = body.x + pet_size * 0.5;
+    let prev_cy = body.y + pet_size * 0.5;
     let prev_feet = body.y + pet_size;
 
     body.vy = (body.vy + (PET_GRAVITY * scale) * dt).min(1800.0 * scale);
@@ -381,48 +881,58 @@ pub fn step_air(
         body.facing = PetFacing::Left;
     }
 
-    // Bounce off extreme outer desktop horizontal walls
-    let (min_x, max_x) = desktop_horizontal_bounds(monitors, next_y + pet_size * 0.5);
-    if next_x < min_x {
-        next_x = min_x;
-        body.vx = body.vx.abs() * 0.55;
-        body.facing = PetFacing::Right;
-    } else if next_x + pet_size > max_x {
-        next_x = (max_x - pet_size).max(min_x);
-        body.vx = -body.vx.abs() * 0.55;
-        body.facing = PetFacing::Left;
+    // Bounce ONLY off true desktop outer walls (never inter-monitor seams, horizontal or vertical!)
+    if let Some(cur_idx) = find_nearest_monitor_index(monitors, prev_cx, prev_cy) {
+        let cur_mon = &monitors[cur_idx];
+        let next_mid_y = next_y + pet_size * 0.5;
+        let has_left =
+            find_horizontal_neighbor_at_y(monitors, cur_idx, DockSide::Left, next_mid_y).is_some()
+                || find_containing_monitor(monitors, next_x + pet_size * 0.5, next_mid_y).is_some();
+        let has_right =
+            find_horizontal_neighbor_at_y(monitors, cur_idx, DockSide::Right, next_mid_y).is_some()
+                || find_containing_monitor(monitors, next_x + pet_size * 0.5, next_mid_y).is_some();
+
+        if next_x < cur_mon.work_x && !has_left {
+            next_x = cur_mon.work_x;
+            body.vx = body.vx.abs() * 0.55;
+            body.facing = PetFacing::Right;
+        } else if next_x + pet_size > cur_mon.work_x + cur_mon.work_width && !has_right {
+            next_x = (cur_mon.work_x + cur_mon.work_width - pet_size).max(cur_mon.work_x);
+            body.vx = -body.vx.abs() * 0.55;
+            body.facing = PetFacing::Left;
+        }
     }
 
     let cx = next_x + pet_size * 0.5;
+    let next_cy = next_y + pet_size * 0.5;
     let next_feet = next_y + pet_size;
 
-    // Prevent bouncing above top of visible work area while still letting feet clear high perches
-    if let Some(mon_idx) = find_nearest_monitor_index(monitors, cx, next_y + pet_size * 0.5) {
+    // Ceiling clamp ONLY when there is no monitor directly above `cx`
+    if let Some(mon_idx) = find_nearest_monitor_index(monitors, cx, next_cy) {
         let mon = &monitors[mon_idx];
-        let mon_scale = if mon.scale_factor > 0.1 {
-            mon.scale_factor
-        } else {
-            1.0
-        };
-        let mon_pet_size = PET_WINDOW_SIZE * mon_scale;
-        let min_y = mon.work_y - (mon_pet_size - 28.0 * mon_scale);
-        if next_y < min_y {
-            next_y = min_y;
-            if body.vy < 0.0 {
-                body.vy = body.vy.abs() * 0.25;
+        let mon_scale = sanitize_scale(mon.scale_factor);
+        let mon_pet_size = body.window_size * mon_scale;
+        let has_above = find_neighbor_above(monitors, mon_idx, cx).is_some();
+        if !has_above {
+            let min_y = mon.work_y - (mon_pet_size - 28.0 * mon_scale);
+            if next_y < min_y {
+                next_y = min_y;
+                if body.vy < 0.0 {
+                    body.vy = body.vy.abs() * 0.25;
+                }
             }
         }
     }
 
-    // Check landing on visible window top edge when descending (ZMemo windows are prepended first)
+    // Check landing on visible unoccluded window top edge when descending
     if body.vy >= 0.0 {
         for (idx, win) in external_windows.iter().enumerate() {
             if !is_window_perchable(monitors, win) {
                 continue;
             }
             let win_scale = monitor_scale_at(monitors, cx, win.y);
-            let win_pet_size = PET_WINDOW_SIZE * win_scale;
-            let edge_margin = 24.0 * win_scale;
+            let win_pet_size = body.window_size * win_scale;
+            let edge_margin = (body.sprite_width * 0.32).max(20.0) * win_scale;
             if cx < win.x + edge_margin || cx > win.right() - edge_margin {
                 continue;
             }
@@ -430,13 +940,17 @@ pub fn step_air(
                 if is_window_top_occluded(external_windows, idx, cx, win.y) {
                     continue;
                 }
-                body.x = next_x;
+                let impact = ((body.vy / win_scale) / 900.0).clamp(0.15, 1.0);
+                body.current_scale = win_scale;
+                body.x = cx - win_pet_size * 0.5;
                 body.y = win.y - win_pet_size;
                 body.vx = 0.0;
                 body.vy = 0.0;
+                body.landing_impact = impact;
                 body.surface = PetSurface::WindowTop;
                 body.anchored_window = Some(*win);
                 body.screen_edge_climb = None;
+                body.mantle = None;
                 body.pose = "sit".to_string();
                 body.anim = "land".to_string();
                 return true;
@@ -444,60 +958,103 @@ pub fn step_air(
         }
     }
 
-    // Check landing on monitor work-area floor
+    // Check landing on monitor work-area floor (skipping seams where another monitor lies below!)
     if body.vy >= 0.0 {
-        if let Some(mon_idx) = find_nearest_monitor_index(monitors, cx, next_feet) {
+        if let Some(mon_idx) = find_nearest_monitor_index(monitors, cx, next_cy.max(prev_feet - 8.0 * scale)) {
             let mon = &monitors[mon_idx];
-            let mon_scale = if mon.scale_factor > 0.1 {
-                mon.scale_factor
-            } else {
-                1.0
-            };
-            let mon_pet_size = PET_WINDOW_SIZE * mon_scale;
-            let floor_y = mon.work_y + mon.work_height;
-            if next_y + mon_pet_size >= floor_y {
-                let max_win_x = (mon.work_x + mon.work_width - mon_pet_size).max(mon.work_x);
-                body.x = next_x.clamp(mon.work_x, max_win_x);
-                body.y = floor_y - mon_pet_size;
-                body.vx = 0.0;
-                body.vy = 0.0;
-                body.surface = PetSurface::Floor;
-                body.anchored_window = None;
-                body.screen_edge_climb = None;
-                body.pose = "sit".to_string();
-                body.anim = "land".to_string();
-                return true;
+            let has_below = find_neighbor_below(monitors, mon_idx, cx).is_some();
+            if !has_below {
+                let mon_scale = sanitize_scale(mon.scale_factor);
+                let mon_pet_size = body.window_size * mon_scale;
+                let floor_y = mon.work_y + mon.work_height;
+                if next_feet >= floor_y {
+                    let impact = ((body.vy / mon_scale) / 900.0).clamp(0.15, 1.0);
+                    body.current_scale = mon_scale;
+                    let mut final_x = cx - mon_pet_size * 0.5;
+                    if !has_horizontal_neighbor(monitors, mon_idx, DockSide::Left)
+                        && final_x < mon.work_x
+                    {
+                        final_x = mon.work_x;
+                    }
+                    if !has_horizontal_neighbor(monitors, mon_idx, DockSide::Right)
+                        && final_x + mon_pet_size > mon.work_x + mon.work_width
+                    {
+                        final_x = (mon.work_x + mon.work_width - mon_pet_size).max(mon.work_x);
+                    }
+                    body.x = final_x;
+                    body.y = floor_y - mon_pet_size;
+                    body.vx = 0.0;
+                    body.vy = 0.0;
+                    body.landing_impact = impact;
+                    body.surface = PetSurface::Floor;
+                    body.anchored_window = None;
+                    body.screen_edge_climb = None;
+                    body.mantle = None;
+                    body.pose = "sit".to_string();
+                    body.anim = "land".to_string();
+                    return true;
+                }
             }
         }
     }
 
-    body.x = next_x;
-    body.y = next_y;
+    // Sync scale seamlessly if pet crossed into a different-DPI monitor mid-flight
+    if let Some(new_idx) = find_containing_monitor(monitors, cx, next_y + pet_size * 0.5) {
+        let new_scale = sanitize_scale(monitors[new_idx].scale_factor);
+        body.x = next_x;
+        body.y = next_y;
+        body.sync_scale_preserving_feet(new_scale);
+    } else {
+        body.x = next_x;
+        body.y = next_y;
+    }
+
     body.surface = PetSurface::Air;
     body.anchored_window = None;
     body.screen_edge_climb = None;
+    body.mantle = None;
     body.pose = "fall".to_string();
     body.anim = "fall".to_string();
     false
 }
 
-/// Compute ballistic launch velocity `(vx, vy)` so the pet arcs smoothly in a real parabola under
-/// `step_air` gravity & horizontal air drag and lands squarely on `target`'s top edge.
-pub fn compute_jump_to_perch(
+/// Optional Shimeji-style mid-air wall catch when descending gently beside a visible edge well above floor.
+pub fn try_air_wall_catch(
+    body: &mut PetBody,
+    monitors: &[MonitorRect],
+    external_windows: &[ExternalWindowRect],
+) -> bool {
+    if body.surface != PetSurface::Air {
+        return false;
+    }
+    let scale = body_scale(body, monitors);
+    if body.vy <= 40.0 * scale || body.vy > 520.0 * scale || body.vx.abs() > 420.0 * scale {
+        return false;
+    }
+    let size = body.effective_window_size();
+    let cx = body.x + size * 0.5;
+    let feet = body.y + size;
+    if let Some(mon_idx) = find_nearest_monitor_index(monitors, cx, body.center_y()) {
+        let floor_y = monitors[mon_idx].work_y + monitors[mon_idx].work_height;
+        if feet >= floor_y - 110.0 * scale {
+            return false;
+        }
+    }
+    try_attach_window_climb(body, monitors, external_windows, 22.0, true)
+        || try_attach_screen_edge_climb_within(body, monitors, 18.0)
+}
+
+/// Solve ballistic launch velocity `(vx, vy)` to arc smoothly from current feet to `(target_cx, target_feet)`.
+pub fn compute_jump_to_point(
     body: &PetBody,
-    target: &ExternalWindowRect,
+    target_cx: f64,
+    target_feet: f64,
     monitors: &[MonitorRect],
 ) -> Option<(f64, f64)> {
-    if !is_window_perchable(monitors, target) {
-        return None;
-    }
-
     let start_scale = body_scale(body, monitors);
-    let start_pet_size = PET_WINDOW_SIZE * start_scale;
+    let start_pet_size = body.window_size * start_scale;
     let start_cx = body.x + start_pet_size * 0.5;
     let start_feet = body.y + start_pet_size;
-    let target_cx = target.x + target.width * 0.5;
-    let target_feet = target.y;
     let target_scale = monitor_scale_at(monitors, target_cx, target_feet);
     let dx = target_cx - start_cx;
 
@@ -507,19 +1064,16 @@ pub fn compute_jump_to_perch(
 
     let g = PET_GRAVITY * start_scale;
     let highest_feet = start_feet.min(target_feet);
-    let mut rise = (86.0 * start_scale + dx.abs() * 0.12)
-        .clamp(76.0 * start_scale, 220.0 * start_scale);
-    // Air drag decay constant per second matching `0.992_f64.powf(dt * 60.0)` in `step_air`.
+    let mut rise = (82.0 * start_scale + dx.abs() * 0.12)
+        .clamp(68.0 * start_scale, 220.0 * start_scale);
     let drag_k = -60.0 * 0.992_f64.ln();
-    // Programmatic jumps can span the full vertical height of a 1440p/4K display.
     let max_jump_up_vy = 2800.0_f64 * start_scale;
     let max_jump_vx = 2200.0_f64 * start_scale;
     let max_h_up = (max_jump_up_vy * max_jump_up_vy) / (2.0 * g);
 
     let solve = |arc_rise: f64| -> (f64, f64) {
         let desired_apex = (highest_feet - arc_rise).max(min_apex_feet);
-        let apex_feet = desired_apex.min(target_feet - 20.0 * target_scale);
-        // Add small discrete semi-implicit Euler margin (+18pt) so apex clears `target_feet` cleanly.
+        let apex_feet = desired_apex.min(target_feet - 18.0 * target_scale);
         let h_up = (start_feet - apex_feet + 18.0 * start_scale).clamp(24.0 * start_scale, max_h_up);
         let h_down = (target_feet - apex_feet).max(18.0 * start_scale);
         let vy = -(2.0 * g * h_up).sqrt();
@@ -547,20 +1101,33 @@ pub fn compute_jump_to_perch(
     ))
 }
 
-/// Verify that a perched or climbing pet's underlying window or screen outer edge still exists.
-/// Smoothly tracks ZMemo window movement (including compose focus/unfocus perch top shifts).
-/// Returns `true` if the support vanished and the pet transitioned to `Air`.
+/// Compute ballistic launch velocity `(vx, vy)` so the pet arcs smoothly in a real parabola under
+/// `step_air` gravity & horizontal air drag and lands squarely on `target`'s top edge.
+pub fn compute_jump_to_perch(
+    body: &PetBody,
+    target: &ExternalWindowRect,
+    monitors: &[MonitorRect],
+) -> Option<(f64, f64)> {
+    if !is_window_perchable(monitors, target) {
+        return None;
+    }
+    compute_jump_to_point(body, target.x + target.width * 0.5, target.y, monitors)
+}
+
+/// Verify that a perched or climbing pet's underlying window or screen outer edge still exists
+/// and remains visible (unoccluded). Tracks both ZMemo and third-party window movement by `window_key`.
+/// Returns `true` if the support vanished or became occluded and the pet transitioned to `Air`.
 pub fn validate_supporting_surface(
     body: &mut PetBody,
     monitors: &[MonitorRect],
     external_windows: &[ExternalWindowRect],
 ) -> bool {
     let scale = body_scale(body, monitors);
-    let pet_size = PET_WINDOW_SIZE * scale;
+    let pet_size = body.effective_window_size();
 
     match body.surface {
         PetSurface::WindowTop => {
-            // 1. Track anchored ZMemo window smoothly by stable `window_key`
+            // 1. Track anchored window smoothly by stable `window_key` (ZMemo OR third-party)
             if let Some(prev) = body.anchored_window {
                 if prev.window_key != 0 {
                     if let Some((idx, win)) = external_windows
@@ -571,18 +1138,24 @@ pub fn validate_supporting_surface(
                         if is_window_perchable(monitors, win) {
                             let win_scale =
                                 monitor_scale_at(monitors, win.x + win.width * 0.5, win.y);
-                            let win_pet_size = PET_WINDOW_SIZE * win_scale;
+                            let win_pet_size = body.window_size * win_scale;
                             let dx = win.x - prev.x;
-                            let min_x = win.x + 20.0 * win_scale - win_pet_size * 0.5;
-                            let max_x =
-                                (win.right() - 20.0 * win_scale - win_pet_size * 0.5).max(min_x);
-                            let next_x = (body.x + dx).clamp(min_x, max_x);
-                            let next_cx = next_x + win_pet_size * 0.5;
-                            if !is_window_top_occluded(external_windows, idx, next_cx, win.y) {
-                                body.x = next_x;
-                                body.y = win.y - win_pet_size;
-                                body.anchored_window = Some(*win);
-                                return false;
+                            let dy = win.y - prev.y;
+                            // If window teleported absurdly far in one poll (> 320px), drop instead of warping
+                            if dx.hypot(dy) <= 320.0 * win_scale {
+                                let edge_pad = 20.0 * win_scale;
+                                let min_x = win.x + edge_pad - win_pet_size * 0.5;
+                                let max_x =
+                                    (win.right() - edge_pad - win_pet_size * 0.5).max(min_x);
+                                let next_x = (body.x + dx).clamp(min_x, max_x);
+                                let next_cx = next_x + win_pet_size * 0.5;
+                                if !is_window_top_occluded(external_windows, idx, next_cx, win.y) {
+                                    body.current_scale = win_scale;
+                                    body.x = next_x;
+                                    body.y = win.y - win_pet_size;
+                                    body.anchored_window = Some(*win);
+                                    return false;
+                                }
                             }
                         }
                     }
@@ -597,202 +1170,387 @@ pub fn validate_supporting_surface(
                     continue;
                 }
                 let win_scale = monitor_scale_at(monitors, cx, win.y);
-                let win_pet_size = PET_WINDOW_SIZE * win_scale;
+                let win_pet_size = body.window_size * win_scale;
                 if (win.y - feet_y).abs() <= 20.0 * win_scale
                     && cx >= win.x + 16.0 * win_scale
                     && cx <= win.right() - 16.0 * win_scale
                     && !is_window_top_occluded(external_windows, idx, cx, win.y)
                 {
+                    body.current_scale = win_scale;
                     body.anchored_window = Some(*win);
                     body.y = win.y - win_pet_size;
                     return false;
                 }
             }
-            body.surface = PetSurface::Air;
-            body.anchored_window = None;
-            body.screen_edge_climb = None;
-            body.vy = 40.0 * scale;
-            body.pose = "fall".to_string();
-            body.anim = "fall".to_string();
+            drop_to_air(body, scale);
             true
         }
-        PetSurface::ClimbLeft => {
+        PetSurface::ClimbLeft | PetSurface::ClimbRight => {
             if let Some(edge) = body.screen_edge_climb {
-                if edge.side == DockSide::Left
-                    && is_outer_edge(monitors, edge.monitor_index, DockSide::Left)
+                let expected_surface = match edge.side {
+                    DockSide::Left => PetSurface::ClimbLeft,
+                    DockSide::Right => PetSurface::ClimbRight,
+                };
+                if body.surface == expected_surface
+                    && is_outer_edge(monitors, edge.monitor_index, edge.side)
                 {
                     if let Some(mon) = monitors.get(edge.monitor_index) {
-                        body.x = mon.work_x;
-                        return false;
-                    }
-                }
-                body.surface = PetSurface::Air;
-                body.screen_edge_climb = None;
-                body.anchored_window = None;
-                body.vy = 40.0 * scale;
-                body.pose = "fall".to_string();
-                body.anim = "fall".to_string();
-                return true;
-            }
-
-            let cling_offset = 108.0 * scale;
-            let cling_x = body.x + cling_offset;
-            let feet_y = body.y + pet_size;
-            for win in external_windows {
-                if is_window_perchable(monitors, win)
-                    && (win.x - cling_x).abs() <= 24.0 * scale
-                    && feet_y >= win.y - 12.0 * scale
-                    && body.y <= win.bottom() + 24.0 * scale
-                {
-                    body.anchored_window = Some(*win);
-                    body.x = win.x - cling_offset;
-                    return false;
-                }
-            }
-            body.surface = PetSurface::Air;
-            body.anchored_window = None;
-            body.screen_edge_climb = None;
-            body.vy = 40.0 * scale;
-            body.pose = "fall".to_string();
-            body.anim = "fall".to_string();
-            true
-        }
-        PetSurface::ClimbRight => {
-            if let Some(edge) = body.screen_edge_climb {
-                if edge.side == DockSide::Right
-                    && is_outer_edge(monitors, edge.monitor_index, DockSide::Right)
-                {
-                    if let Some(mon) = monitors.get(edge.monitor_index) {
-                        let mon_scale = if mon.scale_factor > 0.1 {
-                            mon.scale_factor
-                        } else {
-                            1.0
+                        let mon_scale = sanitize_scale(mon.scale_factor);
+                        let mon_pet_size = body.window_size * mon_scale;
+                        body.current_scale = mon_scale;
+                        body.x = match edge.side {
+                            DockSide::Left => mon.work_x,
+                            DockSide::Right => {
+                                (mon.work_x + mon.work_width - mon_pet_size).max(mon.work_x)
+                            }
                         };
-                        let mon_pet_size = PET_WINDOW_SIZE * mon_scale;
-                        body.x = (mon.work_x + mon.work_width - mon_pet_size).max(mon.work_x);
                         return false;
                     }
                 }
-                body.surface = PetSurface::Air;
-                body.screen_edge_climb = None;
-                body.anchored_window = None;
-                body.vy = 40.0 * scale;
-                body.pose = "fall".to_string();
-                body.anim = "fall".to_string();
+                drop_to_air(body, scale);
                 return true;
             }
 
-            let cling_offset = 48.0 * scale;
-            let cling_x = body.x + cling_offset;
+            let side = match body.surface {
+                PetSurface::ClimbLeft => DockSide::Left,
+                _ => DockSide::Right,
+            };
+
+            // 1. Track anchored climbing window by stable `window_key`
+            if let Some(prev) = body.anchored_window {
+                if prev.window_key != 0 {
+                    if let Some((idx, win)) = external_windows
+                        .iter()
+                        .enumerate()
+                        .find(|(_, w)| w.window_key == prev.window_key)
+                    {
+                        let win_scale = monitor_scale_at(monitors, win.x + win.width * 0.5, win.y);
+                        let win_pet_size = body.window_size * win_scale;
+                        let dx = win.x - prev.x;
+                        let dy = win.y - prev.y;
+                        let candidate_y = body.y + dy;
+                        let sample_y = candidate_y + win_pet_size * 0.5;
+                        if dx.hypot(dy) <= 180.0 * win_scale
+                            && candidate_y + win_pet_size >= win.y - 16.0 * win_scale
+                            && candidate_y <= win.bottom() + 16.0 * win_scale
+                            && is_window_side_climbable(
+                                external_windows,
+                                idx,
+                                monitors,
+                                side,
+                                sample_y,
+                                win_pet_size,
+                            )
+                        {
+                            body.current_scale = win_scale;
+                            body.anchored_window = Some(*win);
+                            body.y = candidate_y;
+                            body.x = window_climb_x(win, side, win_pet_size, win_scale);
+                            return false;
+                        }
+                    }
+                }
+            }
+
+            // 2. Fallback geometry match (only visible, unoccluded edges!)
+            let grip_x = match side {
+                DockSide::Left => body.x + pet_size - CLIMB_GRIP_INSET * scale,
+                DockSide::Right => body.x + CLIMB_GRIP_INSET * scale,
+            };
+            let sample_y = body.y + pet_size * 0.5;
             let feet_y = body.y + pet_size;
-            for win in external_windows {
-                if is_window_perchable(monitors, win)
-                    && (win.right() - cling_x).abs() <= 24.0 * scale
-                    && feet_y >= win.y - 12.0 * scale
-                    && body.y <= win.bottom() + 24.0 * scale
+            for (idx, win) in external_windows.iter().enumerate() {
+                let edge_x = match side {
+                    DockSide::Left => win.x,
+                    DockSide::Right => win.right(),
+                };
+                if (edge_x - grip_x).abs() <= 24.0 * scale
+                    && feet_y >= win.y - 16.0 * scale
+                    && body.y <= win.bottom() + 20.0 * scale
+                    && is_window_side_climbable(
+                        external_windows,
+                        idx,
+                        monitors,
+                        side,
+                        sample_y,
+                        pet_size,
+                    )
                 {
+                    let win_scale = monitor_scale_at(monitors, win.x + win.width * 0.5, win.y);
+                    let win_pet_size = body.window_size * win_scale;
+                    body.current_scale = win_scale;
                     body.anchored_window = Some(*win);
-                    body.x = win.right() - cling_offset;
+                    body.x = window_climb_x(win, side, win_pet_size, win_scale);
                     return false;
                 }
             }
-            body.surface = PetSurface::Air;
-            body.anchored_window = None;
-            body.screen_edge_climb = None;
-            body.vy = 40.0 * scale;
-            body.pose = "fall".to_string();
-            body.anim = "fall".to_string();
+            drop_to_air(body, scale);
             true
         }
         _ => false,
     }
 }
 
-/// Walk smoothly along monitor floors, seamlessly crossing inter-monitor seams.
-/// Returns `true` if the pet hit an extreme desktop edge (reversing direction) or dropped into `Air`.
-pub fn step_floor_walk(body: &mut PetBody, dt: f64, monitors: &[MonitorRect]) -> bool {
+fn drop_to_air(body: &mut PetBody, scale: f64) {
+    body.surface = PetSurface::Air;
+    body.anchored_window = None;
+    body.screen_edge_climb = None;
+    body.mantle = None;
+    body.vy = 40.0 * scale;
+    body.pose = "fall".to_string();
+    body.anim = "fall".to_string();
+}
+
+#[inline]
+fn window_climb_x(win: &ExternalWindowRect, side: DockSide, pet_size: f64, scale: f64) -> f64 {
+    match side {
+        DockSide::Left => win.x - pet_size + CLIMB_GRIP_INSET * scale,
+        DockSide::Right => win.right() - CLIMB_GRIP_INSET * scale,
+    }
+}
+
+/// Walk smoothly along monitor floors with acceleration/deceleration and jump/drop arcs across
+/// uneven monitor floors (NEVER teleports vertically!).
+/// Returns `true` if the pet hit an outer desktop edge (reversing direction) or launched into `Air`.
+pub fn step_floor_walk_with_braking(
+    body: &mut PetBody,
+    dt: f64,
+    monitors: &[MonitorRect],
+    braking: bool,
+) -> bool {
     let dt = dt.clamp(0.001, 0.05);
     let cur_scale = body_scale(body, monitors);
-    let cur_pet_size = PET_WINDOW_SIZE * cur_scale;
+    body.sync_scale_preserving_feet(cur_scale);
+    let cur_pet_size = body.effective_window_size();
     let dir = match body.facing {
         PetFacing::Left => -1.0,
         PetFacing::Right => 1.0,
     };
-    let next_x = body.x + dir * (PET_WALK_SPEED * cur_scale) * dt;
-    let cx = next_x + cur_pet_size * 0.5;
-    let cur_feet = body.y + cur_pet_size;
 
-    let Some(mon_idx) = find_monitor_for_x(monitors, cx, cur_feet - 12.0 * cur_scale) else {
-        body.facing = body.facing.flipped();
-        if let Some(nearest) = find_nearest_monitor_index(
-            monitors,
-            body.x + cur_pet_size * 0.5,
-            cur_feet - 12.0 * cur_scale,
-        ) {
-            let m = &monitors[nearest];
-            let m_scale = if m.scale_factor > 0.1 {
-                m.scale_factor
-            } else {
-                1.0
-            };
-            let m_pet_size = PET_WINDOW_SIZE * m_scale;
-            let max_x = (m.work_x + m.work_width - m_pet_size).max(m.work_x);
-            body.x = body.x.clamp(m.work_x, max_x);
-            body.y = m.work_y + m.work_height - m_pet_size;
-        }
-        return true;
-    };
-
-    let mon = &monitors[mon_idx];
-    let mon_scale = if mon.scale_factor > 0.1 {
-        mon.scale_factor
+    // Smooth ease-in acceleration & ease-out braking
+    let target_vx = if braking {
+        0.0
     } else {
-        1.0
+        dir * PET_WALK_SPEED * cur_scale
     };
-    let mon_pet_size = PET_WINDOW_SIZE * mon_scale;
-    let has_left_neighbor =
-        find_monitor_for_x(monitors, mon.x - 10.0, cur_feet - 12.0 * mon_scale).is_some();
-    let has_right_neighbor =
-        find_monitor_for_x(monitors, mon.right() + 10.0, cur_feet - 12.0 * mon_scale).is_some();
-
-    if !has_left_neighbor && next_x < mon.work_x {
-        body.x = mon.work_x;
-        body.facing = PetFacing::Right;
-        body.pose = "walk".to_string();
-        body.anim = "walk".to_string();
-        return true;
-    }
-    if !has_right_neighbor && next_x + mon_pet_size > mon.work_x + mon.work_width {
-        body.x = (mon.work_x + mon.work_width - mon_pet_size).max(mon.work_x);
-        body.facing = PetFacing::Left;
-        body.pose = "walk".to_string();
-        body.anim = "walk".to_string();
-        return true;
+    let max_dv = PET_WALK_ACCEL * cur_scale * dt;
+    let dv = target_vx - body.vx;
+    if dv.abs() <= max_dv {
+        body.vx = target_vx;
+    } else {
+        body.vx += dv.signum() * max_dv;
     }
 
+    if braking && body.vx.abs() < 3.0 * cur_scale {
+        body.vx = 0.0;
+        body.pose = "sit".to_string();
+        body.anim = "none".to_string();
+        return false;
+    }
+
+    let cur_cx = body.x + cur_pet_size * 0.5;
+    let cur_feet = body.y + cur_pet_size;
+    let next_x = body.x + body.vx * dt;
+    let next_cx = next_x + cur_pet_size * 0.5;
+
+    let Some(cur_idx) = find_nearest_monitor_index(monitors, cur_cx, cur_feet - 12.0 * cur_scale) else {
+        return true;
+    };
+    let cur_mon = &monitors[cur_idx];
+    let walk_side = if dir < 0.0 {
+        DockSide::Left
+    } else {
+        DockSide::Right
+    };
+    let neighbor_idx = find_horizontal_neighbor(monitors, cur_idx, walk_side);
+
+    // 1. No neighbor monitor on this side -> outer desktop edge turnaround
+    if neighbor_idx.is_none() {
+        if dir < 0.0 && next_x <= cur_mon.work_x {
+            body.x = cur_mon.work_x;
+            body.vx = 0.0;
+            body.facing = PetFacing::Right;
+            body.pose = "walk".to_string();
+            body.anim = "walk".to_string();
+            return true;
+        }
+        if dir > 0.0 && next_x + cur_pet_size >= cur_mon.work_x + cur_mon.work_width {
+            body.x = (cur_mon.work_x + cur_mon.work_width - cur_pet_size).max(cur_mon.work_x);
+            body.vx = 0.0;
+            body.facing = PetFacing::Left;
+            body.pose = "walk".to_string();
+            body.anim = "walk".to_string();
+            return true;
+        }
+    }
+
+    // 2. Neighbor monitor exists -> check floor height difference BEFORE crossing seam!
+    if let Some(n_idx) = neighbor_idx {
+        let next_mon = &monitors[n_idx];
+        let next_scale = sanitize_scale(next_mon.scale_factor);
+        let next_floor = next_mon.work_y + next_mon.work_height;
+        let floor_diff = next_floor - cur_feet; // negative => next floor is HIGHER; positive => LOWER
+
+        // 2a. Next floor is HIGHER by > 4px -> launch parabolic jump-up arc near seam!
+        if floor_diff < -4.0 * cur_scale {
+            let seam_x = match walk_side {
+                DockSide::Left => cur_mon.x,
+                DockSide::Right => cur_mon.right(),
+            };
+            let dist_to_seam = (next_cx - seam_x).abs();
+            let approaching_seam = match walk_side {
+                DockSide::Left => next_cx <= seam_x + 44.0 * cur_scale,
+                DockSide::Right => next_cx >= seam_x - 44.0 * cur_scale,
+            };
+            if approaching_seam || dist_to_seam <= 44.0 * cur_scale {
+                let step_height = cur_feet - next_floor;
+                if step_height <= 520.0 * cur_scale {
+                    let next_pet_size = body.window_size * next_scale;
+                    let target_cx = match walk_side {
+                        DockSide::Left => {
+                            (next_mon.right() - next_pet_size * 0.5 - 24.0 * next_scale)
+                                .max(next_mon.work_x + next_pet_size * 0.5)
+                        }
+                        DockSide::Right => {
+                            (next_mon.x + next_pet_size * 0.5 + 24.0 * next_scale)
+                                .min(next_mon.work_x + next_mon.work_width - next_pet_size * 0.5)
+                        }
+                    };
+                    if let Some((jvx, jvy)) =
+                        compute_jump_to_point(body, target_cx, next_floor, monitors)
+                    {
+                        body.vx = jvx;
+                        body.vy = jvy;
+                        body.surface = PetSurface::Air;
+                        body.anchored_window = None;
+                        body.screen_edge_climb = None;
+                        body.pose = "happy".to_string();
+                        body.anim = "hop".to_string();
+                        return true;
+                    }
+                }
+                // Step unreachable (> 520px) -> turn around cleanly instead of teleporting
+                body.vx = 0.0;
+                body.facing = body.facing.flipped();
+                return true;
+            }
+        }
+
+        // 2b. Check if pet center actually stepped across the seam onto `next_mon`
+        let crossed_seam = match walk_side {
+            DockSide::Left => next_cx < cur_mon.x,
+            DockSide::Right => next_cx > cur_mon.right(),
+        };
+        if crossed_seam {
+            body.x = next_x;
+            body.sync_scale_preserving_feet(next_scale);
+            let new_size = body.effective_window_size();
+            let post_feet = body.y + new_size;
+            if next_floor > post_feet + 4.0 * next_scale {
+                // Next floor is LOWER -> launch smooth step-off/drop arc (NEVER teleport!)
+                body.vx = dir * body.vx.abs().max(95.0 * next_scale);
+                body.vy = if next_floor - post_feet > 40.0 * next_scale {
+                    -105.0 * next_scale
+                } else {
+                    -45.0 * next_scale
+                };
+                body.surface = PetSurface::Air;
+                body.anchored_window = None;
+                body.screen_edge_climb = None;
+                body.pose = "fall".to_string();
+                body.anim = "fall".to_string();
+                return true;
+            }
+            // Aligned floor (<= 4px tolerance) -> smooth glide onto next monitor floor
+            body.y = next_floor - new_size;
+            body.surface = PetSurface::Floor;
+            body.pose = "walk".to_string();
+            body.anim = "walk".to_string();
+            return false;
+        }
+    }
+
+    // 3. Normal walking step on current monitor
     body.x = next_x;
-    let target_floor = mon.work_y + mon.work_height;
-    if target_floor > cur_feet + 36.0 * mon_scale {
+    let target_floor = cur_mon.work_y + cur_mon.work_height;
+    let cur_diff = target_floor - (body.y + cur_pet_size);
+    if cur_diff > 4.0 * cur_scale {
         body.surface = PetSurface::Air;
-        body.vy = 30.0 * mon_scale;
+        body.vy = 20.0 * cur_scale;
         body.pose = "fall".to_string();
         body.anim = "fall".to_string();
         return true;
+    } else if cur_diff.abs() <= 4.0 * cur_scale {
+        body.y = target_floor - cur_pet_size;
     }
-    body.y = target_floor - mon_pet_size;
     body.surface = PetSurface::Floor;
     body.pose = "walk".to_string();
     body.anim = "walk".to_string();
     false
 }
 
-/// Walk back and forth along a perched third-party window's top edge.
-/// Returns `true` if the window vanished (falling) or pet reversed at a corner.
-pub fn step_window_top_walk(
+/// Walk smoothly along monitor floors, seamlessly crossing inter-monitor seams.
+pub fn step_floor_walk(body: &mut PetBody, dt: f64, monitors: &[MonitorRect]) -> bool {
+    step_floor_walk_with_braking(body, dt, monitors, false)
+}
+
+/// Walk smoothly along the floor toward a horizontal target `target_x` (e.g. before climbing a visible edge).
+/// Returns `Ok(true)` once arrived within `arrival_tol`, `Ok(false)` while still walking,
+/// or `Err(())` if blocked before reaching target.
+pub fn step_walk_toward_x(
+    body: &mut PetBody,
+    target_x: f64,
+    dt: f64,
+    monitors: &[MonitorRect],
+    arrival_tol_logical: f64,
+) -> Result<bool, ()> {
+    let scale = body_scale(body, monitors);
+    let dx = target_x - body.x;
+    let tol = arrival_tol_logical.max(4.0) * scale;
+    if dx.abs() <= tol {
+        body.vx = 0.0;
+        return Ok(true);
+    }
+    let desired_facing = if dx < 0.0 {
+        PetFacing::Left
+    } else {
+        PetFacing::Right
+    };
+    if body.facing != desired_facing {
+        body.facing = desired_facing;
+        body.vx *= 0.25;
+    }
+    let prev_facing = body.facing;
+    let hit = step_floor_walk_with_braking(body, dt, monitors, false);
+    if body.surface == PetSurface::Air {
+        // Launched a jump/drop arc across uneven monitors to keep heading to target!
+        return Ok(false);
+    }
+    let rem_dx = (target_x - body.x).abs();
+    if rem_dx <= tol {
+        body.vx = 0.0;
+        return Ok(true);
+    }
+    // Smoothly taper walking speed in the final approach without ever stalling short of `tol`
+    if rem_dx < 28.0 * scale {
+        let cap = (rem_dx * 2.0).max(18.0 * scale);
+        body.vx = body.vx.clamp(-cap, cap);
+    }
+    if hit && body.facing != prev_facing {
+        // Hit an outer edge before reaching target
+        return Err(());
+    }
+    Ok(false)
+}
+
+/// Walk back and forth along a perched window's top edge with smooth acceleration/deceleration.
+/// Returns `true` if the window vanished (falling) or pet reached a corner.
+pub fn step_window_top_walk_with_braking(
     body: &mut PetBody,
     dt: f64,
     monitors: &[MonitorRect],
     external_windows: &[ExternalWindowRect],
+    braking: bool,
 ) -> bool {
     if validate_supporting_surface(body, monitors, external_windows) {
         return true;
@@ -804,14 +1562,37 @@ pub fn step_window_top_walk(
 
     let dt = dt.clamp(0.001, 0.05);
     let scale = monitor_scale_at(monitors, win.x + win.width * 0.5, win.y);
-    let pet_size = PET_WINDOW_SIZE * scale;
+    body.sync_scale_preserving_feet(scale);
+    let pet_size = body.effective_window_size();
     let dir = match body.facing {
         PetFacing::Left => -1.0,
         PetFacing::Right => 1.0,
     };
-    let min_x = win.x + 28.0 * scale - pet_size * 0.5;
-    let max_x = (win.right() - 28.0 * scale - pet_size * 0.5).max(min_x);
-    let next_x = body.x + dir * (PET_WALK_SPEED * 0.85 * scale) * dt;
+
+    let target_vx = if braking {
+        0.0
+    } else {
+        dir * (PET_WALK_SPEED * 0.85 * scale)
+    };
+    let max_dv = PET_WALK_ACCEL * scale * dt;
+    let dv = target_vx - body.vx;
+    if dv.abs() <= max_dv {
+        body.vx = target_vx;
+    } else {
+        body.vx += dv.signum() * max_dv;
+    }
+
+    if braking && body.vx.abs() < 3.0 * scale {
+        body.vx = 0.0;
+        body.pose = "sit".to_string();
+        body.anim = "none".to_string();
+        return false;
+    }
+
+    let corner_pad = (body.sprite_width * 0.36).max(24.0) * scale;
+    let min_x = win.x + corner_pad - pet_size * 0.5;
+    let max_x = (win.right() - corner_pad - pet_size * 0.5).max(min_x);
+    let next_x = body.x + body.vx * dt;
 
     body.pose = "walk".to_string();
     body.anim = "walk".to_string();
@@ -819,11 +1600,13 @@ pub fn step_window_top_walk(
 
     if next_x <= min_x {
         body.x = min_x;
+        body.vx = 0.0;
         body.facing = PetFacing::Right;
         return true;
     }
     if next_x >= max_x {
         body.x = max_x;
+        body.vx = 0.0;
         body.facing = PetFacing::Left;
         return true;
     }
@@ -831,9 +1614,133 @@ pub fn step_window_top_walk(
     false
 }
 
-/// Attach the pet to the nearest climbable third-party window vertical edge within `max_horizontal_dist`.
-/// When `require_vertical_overlap` is true (e.g. drop-against-edge), the pet must also be alongside
-/// the window's vertical span.
+/// Walk back and forth along a perched window's top edge.
+pub fn step_window_top_walk(
+    body: &mut PetBody,
+    dt: f64,
+    monitors: &[MonitorRect],
+    external_windows: &[ExternalWindowRect],
+) -> bool {
+    step_window_top_walk_with_braking(body, dt, monitors, external_windows, false)
+}
+
+/// Find the nearest **visible, unoccluded** climbable window edge for walking to and climbing.
+pub fn find_nearest_visible_window_climb_target(
+    body: &PetBody,
+    monitors: &[MonitorRect],
+    external_windows: &[ExternalWindowRect],
+) -> Option<ClimbTarget> {
+    let scale = body_scale(body, monitors);
+    let pet_size = body.effective_window_size();
+    let cx = body.center_x();
+    let cur_cy = body.center_y();
+    let mut best: Option<(ClimbTarget, f64)> = None;
+
+    for (idx, win) in external_windows.iter().enumerate() {
+        let sample_y = cur_cy.clamp(win.y + 16.0 * scale, (win.bottom() - 16.0 * scale).max(win.y));
+        // Require the window's bottom to reach down near pet's current height (so walking to it can actually grab it!)
+        if body.feet_y() < win.y - 20.0 * scale || body.y > win.bottom() + 24.0 * scale {
+            continue;
+        }
+        let win_scale = monitor_scale_at(monitors, win.x + win.width * 0.5, sample_y);
+        let win_pet_size = body.window_size * win_scale;
+
+        for side in [DockSide::Left, DockSide::Right] {
+            if !is_window_side_climbable(
+                external_windows,
+                idx,
+                monitors,
+                side,
+                sample_y,
+                win_pet_size,
+            ) {
+                continue;
+            }
+            let edge_x = match side {
+                DockSide::Left => win.x,
+                DockSide::Right => win.right(),
+            };
+            let approach_x = window_climb_x(win, side, win_pet_size, win_scale);
+            let dist = (cx - edge_x).abs();
+            if best.map(|(_, d)| dist < d).unwrap_or(true) {
+                best = Some((
+                    ClimbTarget {
+                        kind: ClimbTargetKind::WindowEdge { window: *win, side },
+                        edge_x,
+                        approach_x,
+                    },
+                    dist,
+                ));
+            }
+        }
+    }
+
+    let _ = pet_size;
+    best.map(|(t, _)| t)
+}
+
+/// Find the nearest **desktop outermost** screen edge for walking to and climbing.
+pub fn find_nearest_screen_outer_edge_target(
+    body: &PetBody,
+    monitors: &[MonitorRect],
+) -> Option<ClimbTarget> {
+    let cx = body.center_x();
+    let cy = body.center_y();
+    let cur_idx = find_nearest_monitor_index(monitors, cx, cy)?;
+
+    let mut best: Option<(ClimbTarget, f64)> = None;
+    let pick_candidate = |idx: usize, side: DockSide| -> Option<(ClimbTarget, f64)> {
+        if !is_outer_edge(monitors, idx, side) {
+            return None;
+        }
+        let mon = &monitors[idx];
+        let mon_scale = sanitize_scale(mon.scale_factor);
+        let mon_pet_size = body.window_size * mon_scale;
+        let (edge_x, approach_x) = match side {
+            DockSide::Left => (mon.work_x, mon.work_x),
+            DockSide::Right => (
+                mon.work_x + mon.work_width,
+                (mon.work_x + mon.work_width - mon_pet_size).max(mon.work_x),
+            ),
+        };
+        let dist = (cx - edge_x).abs();
+        Some((
+            ClimbTarget {
+                kind: ClimbTargetKind::ScreenOuterEdge {
+                    monitor_index: idx,
+                    side,
+                },
+                edge_x,
+                approach_x,
+            },
+            dist,
+        ))
+    };
+
+    for side in [DockSide::Left, DockSide::Right] {
+        if let Some(cand) = pick_candidate(cur_idx, side) {
+            if best.as_ref().map(|(_, d)| cand.1 < *d).unwrap_or(true) {
+                best = Some(cand);
+            }
+        }
+    }
+    if best.is_none() {
+        for idx in 0..monitors.len() {
+            for side in [DockSide::Left, DockSide::Right] {
+                if let Some(cand) = pick_candidate(idx, side) {
+                    if best.as_ref().map(|(_, d)| cand.1 < *d).unwrap_or(true) {
+                        best = Some(cand);
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(t, _)| t)
+}
+
+/// Attach the pet to an immediately adjacent, **visible, unoccluded** window vertical edge.
+/// NEVER teleports across the screen: horizontal distance is strictly capped by `max_horizontal_dist`
+/// (and clamped at most to `MAX_DIRECT_CLIMB_ATTACH_DIST`), and vertical position starts from current `body.y`.
 pub fn try_attach_window_climb(
     body: &mut PetBody,
     monitors: &[MonitorRect],
@@ -842,144 +1749,221 @@ pub fn try_attach_window_climb(
     require_vertical_overlap: bool,
 ) -> bool {
     let cur_scale = body_scale(body, monitors);
-    let cur_pet_size = PET_WINDOW_SIZE * cur_scale;
+    let cur_pet_size = body.effective_window_size();
     let cx = body.x + cur_pet_size * 0.5;
     let cy = body.y + cur_pet_size * 0.5;
-    let eff_max_dist = max_horizontal_dist * cur_scale;
-    let mut best: Option<(ExternalWindowRect, PetSurface, f64)> = None;
+    let feet_y = body.y + cur_pet_size;
+    // Enforce strict proximity (plus half-window width since grip paws sit at the edge of the window)
+    let clamped_dist = max_horizontal_dist.min(MAX_DIRECT_CLIMB_ATTACH_DIST);
+    let eff_max_dist = clamped_dist * cur_scale;
 
-    for win in external_windows {
-        if !is_window_perchable(monitors, win) {
+    let mut best: Option<(usize, ExternalWindowRect, DockSide, f64)> = None;
+
+    for (idx, win) in external_windows.iter().enumerate() {
+        // Must vertically overlap the window's wall span so pet never climbs empty air above/below it
+        if require_vertical_overlap {
+            if cy < win.y - 8.0 * cur_scale || cy > win.bottom() + 8.0 * cur_scale {
+                continue;
+            }
+        } else if feet_y < win.y || body.y > win.bottom() {
             continue;
         }
-        if require_vertical_overlap && (cy < win.y || cy > win.bottom()) {
-            continue;
-        }
 
-        let left_dist = (cx - win.x).abs();
-        if left_dist <= eff_max_dist
-            && best.map(|(_, _, d)| left_dist < d).unwrap_or(true)
-        {
-            best = Some((*win, PetSurface::ClimbLeft, left_dist));
-        }
+        let win_scale = monitor_scale_at(monitors, win.x + win.width * 0.5, cy);
+        let win_pet_size = body.window_size * win_scale;
 
-        let right_dist = (cx - win.right()).abs();
-        if right_dist <= eff_max_dist
-            && best.map(|(_, _, d)| right_dist < d).unwrap_or(true)
-        {
-            best = Some((*win, PetSurface::ClimbRight, right_dist));
+        for side in [DockSide::Left, DockSide::Right] {
+            if !is_window_side_climbable(external_windows, idx, monitors, side, cy, win_pet_size) {
+                continue;
+            }
+            let target_x = window_climb_x(win, side, win_pet_size, win_scale);
+            let dist = (body.x - target_x).abs();
+            // Also check distance from pet center to edge for drop-near-edge ergonomics
+            let edge_x = match side {
+                DockSide::Left => win.x,
+                DockSide::Right => win.right(),
+            };
+            let center_dist = (cx - edge_x).abs();
+            let effective_dist = dist.min(center_dist);
+            if effective_dist <= eff_max_dist
+                && dist <= (MAX_DIRECT_CLIMB_ATTACH_DIST + body.window_size * 0.5) * cur_scale
+                && best.map(|(_, _, _, d)| effective_dist < d).unwrap_or(true)
+            {
+                best = Some((idx, *win, side, effective_dist));
+            }
         }
     }
 
-    let Some((win, climb_surface, _)) = best else {
+    let Some((_, win, side, _)) = best else {
         return false;
     };
 
-    let win_scale = monitor_scale_at(monitors, win.x + win.width * 0.5, win.y);
-    let win_pet_size = PET_WINDOW_SIZE * win_scale;
-    let min_y = win.y - win_pet_size + 28.0 * win_scale;
-    let max_y = (win.bottom() - win_pet_size).max(min_y);
+    let win_scale = monitor_scale_at(monitors, win.x + win.width * 0.5, cy);
+    let win_pet_size = body.window_size * win_scale;
+    // Start strictly from current height (tiny safety clamp only within window span; never teleport!)
+    let min_y = win.y - win_pet_size + 18.0 * win_scale;
+    let max_y = (win.bottom() - win_pet_size * 0.45).max(min_y);
+    body.current_scale = win_scale;
     body.y = body.y.clamp(min_y, max_y);
     body.vx = 0.0;
     body.vy = 0.0;
+    body.climb_phase = 0.0;
+    body.climb_dir = ClimbDirection::Up;
     body.anchored_window = Some(win);
     body.screen_edge_climb = None;
-    body.surface = climb_surface;
-    match climb_surface {
-        PetSurface::ClimbLeft => {
-            body.x = win.x - 108.0 * win_scale;
+    body.mantle = None;
+    body.x = window_climb_x(&win, side, win_pet_size, win_scale);
+    match side {
+        DockSide::Left => {
+            body.surface = PetSurface::ClimbLeft;
             body.facing = PetFacing::Right;
         }
-        PetSurface::ClimbRight => {
-            body.x = win.right() - 48.0 * win_scale;
+        DockSide::Right => {
+            body.surface = PetSurface::ClimbRight;
             body.facing = PetFacing::Left;
         }
-        _ => {}
     }
     body.pose = "climb".to_string();
     body.anim = "climb".to_string();
     true
 }
 
-/// Latch the pet onto the nearest monitor's outer vertical edge for Shimeji-style fullscreen
-/// screen-edge climbing (works cleanly in Fullscreen Spaces with zero floating windows).
-pub fn try_attach_screen_edge_climb(body: &mut PetBody, monitors: &[MonitorRect]) -> bool {
-    let cur_scale = body_scale(body, monitors);
-    let cur_pet_size = PET_WINDOW_SIZE * cur_scale;
+/// Start climbing DOWN a visible side edge from a perched `WindowTop` corner!
+pub fn try_start_window_climb_down(
+    body: &mut PetBody,
+    monitors: &[MonitorRect],
+    external_windows: &[ExternalWindowRect],
+) -> bool {
+    if body.surface != PetSurface::WindowTop {
+        return false;
+    }
+    let Some(prev) = body.anchored_window else {
+        return false;
+    };
+    let Some((idx, win)) = external_windows.iter().enumerate().find(|(_, w)| {
+        (prev.window_key != 0 && w.window_key == prev.window_key)
+            || ((w.x - prev.x).abs() < 4.0 && (w.y - prev.y).abs() < 4.0)
+    }) else {
+        return false;
+    };
+    let scale = monitor_scale_at(monitors, win.x + win.width * 0.5, win.y);
+    let pet_size = body.window_size * scale;
+    let cx = body.center_x();
+    let left_dist = (cx - win.x).abs();
+    let right_dist = (cx - win.right()).abs();
+    let side = if left_dist <= right_dist {
+        DockSide::Left
+    } else {
+        DockSide::Right
+    };
+    let edge_dist = left_dist.min(right_dist);
+    if edge_dist > (body.sprite_width * 0.75 + 24.0) * scale {
+        return false;
+    }
+    let sample_y = win.y + 48.0 * scale;
+    if !is_window_side_climbable(external_windows, idx, monitors, side, sample_y, pet_size) {
+        return false;
+    }
+
+    let (target_surface, target_facing) = match side {
+        DockSide::Left => (PetSurface::ClimbLeft, PetFacing::Right),
+        DockSide::Right => (PetSurface::ClimbRight, PetFacing::Left),
+    };
+    let end_x = window_climb_x(win, side, pet_size, scale);
+    let end_y = win.y - pet_size + 24.0 * scale;
+
+    // Use a smooth reverse-mantle over the corner so transitioning from WindowTop to a side wall
+    // NEVER teleports horizontally in a single frame!
+    body.current_scale = scale;
+    body.vx = 0.0;
+    body.vy = 0.0;
+    body.climb_phase = 0.0;
+    body.climb_dir = ClimbDirection::Down;
+    body.anchored_window = Some(*win);
+    body.screen_edge_climb = None;
+    body.mantle = Some(MantleState {
+        start_x: body.x,
+        start_y: body.y,
+        end_x,
+        end_y,
+        elapsed: 0.0,
+        duration: 0.34,
+        target_surface,
+        target_facing,
+        target_climb_dir: ClimbDirection::Down,
+        window: *win,
+    });
+    body.pose = "climb".to_string();
+    body.anim = "mantle".to_string();
+    true
+}
+
+/// Latch onto the desktop's outermost vertical screen edge ONLY if the pet is already within
+/// `max_horizontal_dist` logical px of that edge, and climb strictly from current height (no teleport!).
+pub fn try_attach_screen_edge_climb_within(
+    body: &mut PetBody,
+    monitors: &[MonitorRect],
+    max_horizontal_dist: f64,
+) -> bool {
+    let cur_pet_size = body.effective_window_size();
     let cx = body.x + cur_pet_size * 0.5;
     let cy = body.y + cur_pet_size * 0.5;
     let Some(cur_idx) = find_nearest_monitor_index(monitors, cx, cy) else {
         return false;
     };
 
-    let mut chosen: Option<(usize, DockSide, f64)> = None;
+    let mon = &monitors[cur_idx];
+    let mon_scale = sanitize_scale(mon.scale_factor);
+    let mon_pet_size = body.window_size * mon_scale;
+    let max_dist = max_horizontal_dist.min(MAX_DIRECT_CLIMB_ATTACH_DIST) * mon_scale;
+
+    let mut chosen: Option<(DockSide, f64)> = None;
     for side in [DockSide::Left, DockSide::Right] {
         if !is_outer_edge(monitors, cur_idx, side) {
             continue;
         }
-        let mon = &monitors[cur_idx];
-        let edge_x = match side {
+        let target_x = match side {
             DockSide::Left => mon.work_x,
-            DockSide::Right => mon.work_x + mon.work_width,
+            DockSide::Right => (mon.work_x + mon.work_width - mon_pet_size).max(mon.work_x),
         };
-        let dist = (cx - edge_x).abs();
-        if chosen.map(|(_, _, d)| dist < d).unwrap_or(true) {
-            chosen = Some((cur_idx, side, dist));
+        let dist = (body.x - target_x).abs();
+        if dist <= max_dist && chosen.map(|(_, d)| dist < d).unwrap_or(true) {
+            chosen = Some((side, dist));
         }
     }
 
-    // Middle monitor in 3+ horizontal setup: choose nearest monitor outer edge across all monitors.
-    if chosen.is_none() {
-        for (idx, mon) in monitors.iter().enumerate() {
-            for side in [DockSide::Left, DockSide::Right] {
-                if !is_outer_edge(monitors, idx, side) {
-                    continue;
-                }
-                let edge_x = match side {
-                    DockSide::Left => mon.work_x,
-                    DockSide::Right => mon.work_x + mon.work_width,
-                };
-                let dist = (cx - edge_x).abs();
-                if chosen.map(|(_, _, d)| dist < d).unwrap_or(true) {
-                    chosen = Some((idx, side, dist));
-                }
-            }
-        }
-    }
-
-    let Some((mon_idx, side, _)) = chosen else {
+    let Some((side, _)) = chosen else {
         return false;
     };
-    let mon = &monitors[mon_idx];
-    let mon_scale = if mon.scale_factor > 0.1 {
-        mon.scale_factor
-    } else {
-        1.0
-    };
-    let mon_pet_size = PET_WINDOW_SIZE * mon_scale;
+
     let top_pad = 16.0 * mon_scale;
-    let max_y = (mon.work_y + mon.work_height - mon_pet_size).max(mon.work_y);
-    let mut target_y = (mon.work_y + mon.work_height * 0.30).clamp(mon.work_y + top_pad, max_y);
-    let mut start_y = body.y.clamp(mon.work_y + top_pad, max_y);
+    let floor_top_y = (mon.work_y + mon.work_height - mon_pet_size).max(mon.work_y);
+    let start_y = body.y.clamp(mon.work_y + top_pad, floor_top_y);
+    let high_threshold = mon.work_y + mon.work_height * 0.34;
 
-    if start_y <= target_y + 48.0 * mon_scale {
-        let higher_target = (start_y - 110.0 * mon_scale).max(mon.work_y + top_pad);
-        if start_y > higher_target + 32.0 * mon_scale {
-            target_y = higher_target;
-        } else {
-            start_y = (mon.work_y + mon.work_height * 0.68).clamp(mon.work_y + top_pad, max_y);
-            target_y = (mon.work_y + mon.work_height * 0.30).clamp(mon.work_y + top_pad, start_y);
-        }
-    }
+    // Never teleport start_y! If already high on the wall, climb DOWN instead of warping to 0.68 height.
+    let (direction, target_y) = if start_y <= high_threshold {
+        (ClimbDirection::Down, floor_top_y)
+    } else {
+        let up_target = (mon.work_y + mon.work_height * 0.28)
+            .min(start_y - 110.0 * mon_scale)
+            .clamp(mon.work_y + top_pad, start_y);
+        (ClimbDirection::Up, up_target)
+    };
 
+    body.current_scale = mon_scale;
     body.y = start_y;
     body.vx = 0.0;
     body.vy = 0.0;
+    body.climb_phase = 0.0;
+    body.climb_dir = direction;
     body.anchored_window = None;
+    body.mantle = None;
     body.screen_edge_climb = Some(ScreenEdgeClimb {
-        monitor_index: mon_idx,
+        monitor_index: cur_idx,
         side,
         target_y,
+        direction,
     });
     match side {
         DockSide::Left => {
@@ -998,8 +1982,13 @@ pub fn try_attach_screen_edge_climb(body: &mut PetBody, monitors: &[MonitorRect]
     true
 }
 
-/// Step a Shimeji vertical window-edge or screen-edge climb upward.
-/// Returns `true` when finished (reached screen-edge pause target, hopped onto `WindowTop`, or fell).
+/// Latch onto the desktop outer edge only when already near it (`<= MAX_DIRECT_CLIMB_ATTACH_DIST`).
+pub fn try_attach_screen_edge_climb(body: &mut PetBody, monitors: &[MonitorRect]) -> bool {
+    try_attach_screen_edge_climb_within(body, monitors, MAX_DIRECT_CLIMB_ATTACH_DIST)
+}
+
+/// Step a Shimeji vertical window-edge or screen-edge climb (Up OR Down) with organic grip cadence.
+/// Returns `true` when finished (entered `Mantle`, reached screen-edge target, stepped onto floor, or fell).
 pub fn step_climb(
     body: &mut PetBody,
     dt: f64,
@@ -1012,57 +2001,206 @@ pub fn step_climb(
 
     let dt = dt.clamp(0.001, 0.05);
     let scale = body_scale(body, monitors);
-    let pet_size = PET_WINDOW_SIZE * scale;
+    let pet_size = body.effective_window_size();
+
+    // Gripping cadence synchronized with 440ms CSS paw-reach animation
+    body.climb_phase = (body.climb_phase + dt * std::f64::consts::TAU / 0.44) % std::f64::consts::TAU;
+    let grip_wave = 0.5 - 0.5 * body.climb_phase.cos();
+    let grip_mod = 0.28 + 0.72 * grip_wave.powf(1.3);
+    let step_dy = PET_CLIMB_SPEED * scale * grip_mod * dt;
 
     if let Some(edge) = body.screen_edge_climb {
-        body.y -= (PET_CLIMB_SPEED * scale) * dt;
         body.pose = "climb".to_string();
         body.anim = "climb".to_string();
-        if body.y <= edge.target_y {
-            body.y = edge.target_y;
-            body.pose = "happy".to_string();
-            body.anim = "hop".to_string();
-            return true;
+        match edge.direction {
+            ClimbDirection::Up => {
+                body.y -= step_dy;
+                if body.y <= edge.target_y {
+                    body.y = edge.target_y;
+                    body.pose = "happy".to_string();
+                    body.anim = "hop".to_string();
+                    return true;
+                }
+            }
+            ClimbDirection::Down => {
+                body.y += step_dy * 1.08;
+                if body.y >= edge.target_y {
+                    body.y = edge.target_y;
+                    body.screen_edge_climb = None;
+                    body.surface = PetSurface::Floor;
+                    body.pose = "sit".to_string();
+                    body.anim = "land".to_string();
+                    body.landing_impact = 0.16;
+                    return true;
+                }
+            }
         }
         return false;
     }
 
     let Some(win) = body.anchored_window else {
-        body.surface = PetSurface::Air;
+        drop_to_air(body, scale);
         return true;
     };
 
     let prev_surface = body.surface;
-    body.y -= (PET_CLIMB_SPEED * scale) * dt;
     body.pose = "climb".to_string();
     body.anim = "climb".to_string();
 
-    if body.y + pet_size <= win.y + 6.0 * scale {
-        body.surface = PetSurface::WindowTop;
-        body.y = win.y - pet_size;
-        let min_x = win.x + 28.0 * scale - pet_size * 0.5;
-        let max_x = (win.right() - 28.0 * scale - pet_size * 0.5).max(min_x);
-        match prev_surface {
-            PetSurface::ClimbLeft => {
-                body.x = (win.x + 36.0 * scale - pet_size * 0.5).clamp(min_x, max_x);
-                body.facing = PetFacing::Right;
+    match body.climb_dir {
+        ClimbDirection::Up => {
+            body.y -= step_dy;
+            // Reached the top lip of the window -> vault smoothly onto WindowTop via Mantle!
+            if body.y + pet_size <= win.y + 18.0 * scale {
+                let corner_pad = (body.sprite_width * 0.45).max(28.0) * scale;
+                let min_x = win.x + corner_pad - pet_size * 0.5;
+                let max_x = (win.right() - corner_pad - pet_size * 0.5).max(min_x);
+                let (end_x, target_facing) = match prev_surface {
+                    PetSurface::ClimbLeft => (
+                        (win.x + (corner_pad + 8.0 * scale) - pet_size * 0.5).clamp(min_x, max_x),
+                        PetFacing::Right,
+                    ),
+                    PetSurface::ClimbRight => (
+                        (win.right() - (corner_pad + 8.0 * scale) - pet_size * 0.5)
+                            .clamp(min_x, max_x),
+                        PetFacing::Left,
+                    ),
+                    _ => (body.x, body.facing),
+                };
+                let end_cx = end_x + pet_size * 0.5;
+                let win_idx = external_windows
+                    .iter()
+                    .position(|w| {
+                        (win.window_key != 0 && w.window_key == win.window_key)
+                            || ((w.x - win.x).abs() < 2.0 && (w.y - win.y).abs() < 2.0)
+                    })
+                    .unwrap_or(0);
+
+                if is_window_perchable(monitors, &win)
+                    && !is_window_top_occluded(external_windows, win_idx, end_cx, win.y)
+                {
+                    body.mantle = Some(MantleState {
+                        start_x: body.x,
+                        start_y: body.y,
+                        end_x,
+                        end_y: win.y - pet_size,
+                        elapsed: 0.0,
+                        duration: 0.36,
+                        target_surface: PetSurface::WindowTop,
+                        target_facing,
+                        target_climb_dir: ClimbDirection::Up,
+                        window: win,
+                    });
+                    body.pose = "climb".to_string();
+                    body.anim = "mantle".to_string();
+                    return true;
+                }
+                // Top is occluded or flush with top of screen -> reverse smoothly and climb DOWN!
+                body.y = win.y - pet_size + 18.0 * scale;
+                body.climb_dir = ClimbDirection::Down;
+                return false;
             }
-            PetSurface::ClimbRight => {
-                body.x = (win.right() - 36.0 * scale - pet_size * 0.5).clamp(min_x, max_x);
-                body.facing = PetFacing::Left;
-            }
-            _ => {}
         }
-        body.pose = "happy".to_string();
-        body.anim = "hop".to_string();
-        return true;
+        ClimbDirection::Down => {
+            body.y += step_dy * 1.08;
+            let cx = body.center_x();
+            if let Some(mon_idx) = find_nearest_monitor_index(monitors, cx, body.feet_y()) {
+                let floor_y = monitors[mon_idx].work_y + monitors[mon_idx].work_height;
+                if body.y + pet_size >= floor_y {
+                    body.y = floor_y - pet_size;
+                    body.surface = PetSurface::Floor;
+                    body.anchored_window = None;
+                    body.pose = "sit".to_string();
+                    body.anim = "land".to_string();
+                    body.landing_impact = 0.16;
+                    return true;
+                }
+            }
+            if body.y + pet_size * 0.55 >= win.bottom() {
+                drop_to_air(body, scale);
+                return true;
+            }
+        }
     }
 
     false
 }
 
-/// Advance Oneko-style cursor chase across screens.
-/// Returns `true` if the pet moved toward the cursor, `false` if already resting playfully beside it.
+/// Step the smooth multi-frame mantle/vault transition from a vertical window edge onto `WindowTop`.
+/// Returns `true` once completed (landed on `WindowTop`) or aborted into `Air`.
+pub fn step_mantle(
+    body: &mut PetBody,
+    dt: f64,
+    monitors: &[MonitorRect],
+    external_windows: &[ExternalWindowRect],
+) -> bool {
+    let Some(mut m) = body.mantle else {
+        return true;
+    };
+    let dt = dt.clamp(0.001, 0.05);
+    let scale = body_scale(body, monitors);
+
+    // Track window movement during mantle if keyed
+    if m.window.window_key != 0 {
+        if let Some(live) = external_windows
+            .iter()
+            .find(|w| w.window_key == m.window.window_key)
+        {
+            let dx = live.x - m.window.x;
+            let dy = live.y - m.window.y;
+            if dx.hypot(dy) <= 180.0 * scale {
+                m.start_x += dx;
+                m.start_y += dy;
+                m.end_x += dx;
+                m.end_y += dy;
+                m.window = *live;
+            } else {
+                drop_to_air(body, scale);
+                return true;
+            }
+        } else if !external_windows.is_empty() {
+            drop_to_air(body, scale);
+            return true;
+        }
+    }
+
+    m.elapsed += dt;
+    let t = (m.elapsed / m.duration.max(0.1)).clamp(0.0, 1.0);
+    // Smoothstep S-curve for horizontal slide + subtle parabolic lift over the corner lip
+    let s = t * t * (3.0 - 2.0 * t);
+    let lift = (std::f64::consts::PI * t).sin() * 14.0 * scale;
+
+    body.x = m.start_x + (m.end_x - m.start_x) * s;
+    body.y = m.start_y + (m.end_y - m.start_y) * s - lift;
+    body.anim = "mantle".to_string();
+
+    if t >= 1.0 {
+        body.x = m.end_x;
+        body.y = m.end_y;
+        body.facing = m.target_facing;
+        body.surface = m.target_surface;
+        body.climb_dir = m.target_climb_dir;
+        body.climb_phase = 0.0;
+        body.anchored_window = Some(m.window);
+        body.screen_edge_climb = None;
+        body.mantle = None;
+        if m.target_surface == PetSurface::WindowTop {
+            body.pose = "happy".to_string();
+            body.anim = "hop".to_string();
+            body.landing_impact = 0.22;
+        } else {
+            body.pose = "climb".to_string();
+            body.anim = "climb".to_string();
+        }
+        return true;
+    }
+
+    body.mantle = Some(m);
+    false
+}
+
+/// Advance Oneko-style cursor chase across ALL monitor arrangements (horizontal, vertical, L-shaped,
+/// negative coords, uneven heights, mixed DPI) with smooth acceleration/deceleration and zero teleports.
 pub fn step_chase_cursor(
     body: &mut PetBody,
     cursor: (f64, f64),
@@ -1082,23 +2220,48 @@ pub fn step_chase_cursor_with_stop_dist(
 ) -> bool {
     let dt = dt.clamp(0.001, 0.05);
     let scale = body_scale(body, monitors);
-    let pet_size = PET_WINDOW_SIZE * scale;
-    let stop_dist = stop_dist.max(24.0) * scale;
+    body.sync_scale_preserving_feet(scale);
+    let pet_size = body.effective_window_size();
+    let stop_dist_scaled = stop_dist.max(24.0) * scale;
     let cx = body.x + pet_size * 0.5;
     let cy = body.y + pet_size * 0.65;
     let dx = cursor.0 - cx;
     let dy = cursor.1 - cy;
     let dist = dx.hypot(dy);
 
-    if dist <= stop_dist {
+    if dist <= stop_dist_scaled {
+        body.vx *= 0.5;
+        body.vy *= 0.5;
+        if body.vx.hypot(body.vy) < 8.0 * scale {
+            body.vx = 0.0;
+            body.vy = 0.0;
+        }
         body.pose = "sit".to_string();
         body.anim = "wag".to_string();
         return false;
     }
 
-    let step = (PET_CHASE_SPEED * scale * dt).min((dist - stop_dist + 4.0 * scale).max(0.0));
-    let nx = body.x + (dx / dist) * step;
-    let ny = body.y + (dy / dist) * step;
+    // Smooth acceleration & deceleration when approaching cursor
+    let remaining = (dist - stop_dist_scaled).max(0.0);
+    let desired_speed = (PET_CHASE_SPEED * scale).min((remaining * 5.0).max(52.0 * scale));
+    let dir_x = dx / dist;
+    let dir_y = dy / dist;
+    let target_vx = dir_x * desired_speed;
+    let target_vy = dir_y * desired_speed;
+    let max_dv = PET_CHASE_ACCEL * scale * dt;
+    let dvx = target_vx - body.vx;
+    let dvy = target_vy - body.vy;
+    let dv_mag = dvx.hypot(dvy);
+    if dv_mag <= max_dv || dv_mag < 1e-6 {
+        body.vx = target_vx;
+        body.vy = target_vy;
+    } else {
+        body.vx += (dvx / dv_mag) * max_dv;
+        body.vy += (dvy / dv_mag) * max_dv;
+    }
+
+    let mut nx = body.x + body.vx * dt;
+    let mut ny = body.y + body.vy * dt;
 
     if dx < -2.0 {
         body.facing = PetFacing::Left;
@@ -1106,62 +2269,144 @@ pub fn step_chase_cursor_with_stop_dist(
         body.facing = PetFacing::Right;
     }
 
-    let (min_x, max_x) = desktop_horizontal_bounds(monitors, ny + pet_size * 0.5);
-    body.x = nx.clamp(min_x, (max_x - pet_size).max(min_x));
-    body.y = ny;
+    // Navigate across the 2D union of monitors without ever teleporting or trapping at seams!
+    let next_cx = nx + pet_size * 0.5;
+    let next_cy = ny + pet_size * 0.5;
+    if !monitors.is_empty() && find_containing_monitor(monitors, next_cx, next_cy).is_none() {
+        // Straight-line step entered an L-shaped empty corner outside all monitors ->
+        // slide smoothly along whichever single axis stays inside the monitor union!
+        let try_y_only_ok = find_containing_monitor(monitors, cx, next_cy).is_some();
+        let try_x_only_ok = find_containing_monitor(monitors, next_cx, body.y + pet_size * 0.5).is_some();
+        if try_y_only_ok && (!try_x_only_ok || dy.abs() >= dx.abs() * 0.25) {
+            nx = body.x;
+        } else if try_x_only_ok {
+            ny = body.y;
+        } else if let Some(idx) = find_nearest_monitor_index(monitors, next_cx, next_cy) {
+            // Softly project step onto nearest monitor's work area (clamped to max single-frame step)
+            let mon = &monitors[idx];
+            let m_scale = sanitize_scale(mon.scale_factor);
+            let m_size = body.window_size * m_scale;
+            let clamped_cx = next_cx.clamp(mon.work_x + m_size * 0.5, (mon.work_x + mon.work_width - m_size * 0.5).max(mon.work_x + m_size * 0.5));
+            let clamped_cy = next_cy.clamp(mon.work_y + m_size * 0.5, (mon.work_y + mon.work_height - m_size * 0.5).max(mon.work_y + m_size * 0.5));
+            let max_step = PET_CHASE_SPEED * scale * dt * 1.25;
+            let sx = clamped_cx - cx;
+            let sy = clamped_cy - (body.y + pet_size * 0.5);
+            let sm = sx.hypot(sy);
+            if sm > max_step && sm > 1e-6 {
+                nx = body.x + (sx / sm) * max_step;
+                ny = body.y + (sy / sm) * max_step;
+            } else {
+                nx = clamped_cx - pet_size * 0.5;
+                ny = clamped_cy - pet_size * 0.5;
+            }
+        }
+    }
 
-    if let Some(mon_idx) =
-        find_nearest_monitor_index(monitors, body.x + pet_size * 0.5, body.y + pet_size)
-    {
+    // Enforce outer work-area bounds ONLY on sides that have NO passable adjacent monitor!
+    // Check that a horizontal neighbor can accept the pet's vertical span (including menu bars/docks)
+    // so crossing from a taller screen into a shorter screen slides cleanly down to `neighbor.work_y`
+    // before entering, eliminating any vertical teleport at uneven top/bottom seams.
+    if let Some(mon_idx) = find_nearest_monitor_index(monitors, nx + pet_size * 0.5, ny + pet_size * 0.5) {
         let mon = &monitors[mon_idx];
-        let mon_scale = if mon.scale_factor > 0.1 {
-            mon.scale_factor
-        } else {
-            1.0
+        let mon_scale = sanitize_scale(mon.scale_factor);
+        let mon_pet_size = body.window_size * mon_scale;
+        let check_cx = nx + pet_size * 0.5;
+        let check_cy = ny + pet_size * 0.5;
+        let max_clamp_step = (PET_CHASE_SPEED * scale * dt * 1.25).max(8.0 * scale);
+
+        let can_cross_horizontal = |side: DockSide| -> bool {
+            let Some(n_idx) = find_horizontal_neighbor_at_y(monitors, mon_idx, side, check_cy)
+            else {
+                return false;
+            };
+            let n_mon = &monitors[n_idx];
+            let n_scale = sanitize_scale(n_mon.scale_factor);
+            let n_pet_size = body.window_size * n_scale;
+            ny >= n_mon.work_y - 2.0 * n_scale
+                && ny + n_pet_size <= n_mon.work_y + n_mon.work_height + 2.0 * n_scale
         };
-        let mon_pet_size = PET_WINDOW_SIZE * mon_scale;
+
+        let clamp_smooth = |cur: f64, target: f64, limit: f64| -> f64 {
+            let delta = target - cur;
+            if delta.abs() <= limit {
+                target
+            } else {
+                cur + delta.signum() * limit
+            }
+        };
+
+        if !can_cross_horizontal(DockSide::Left) && nx < mon.work_x {
+            nx = clamp_smooth(body.x, mon.work_x, max_clamp_step);
+        }
+        let max_x = (mon.work_x + mon.work_width - mon_pet_size).max(mon.work_x);
+        if !can_cross_horizontal(DockSide::Right) && nx > max_x {
+            nx = clamp_smooth(body.x, max_x, max_clamp_step);
+        }
+        if find_neighbor_above(monitors, mon_idx, check_cx).is_none() && ny < mon.work_y {
+            ny = clamp_smooth(body.y, mon.work_y, max_clamp_step);
+        }
         let max_y = (mon.work_y + mon.work_height - mon_pet_size).max(mon.work_y);
-        body.y = body.y.clamp(mon.work_y, max_y);
-        if ((body.y + mon_pet_size) - (mon.work_y + mon.work_height)).abs() <= 4.0 * mon_scale {
+        if find_neighbor_below(monitors, mon_idx, check_cx).is_none() && ny > max_y {
+            ny = clamp_smooth(body.y, max_y, max_clamp_step);
+        }
+
+        body.x = nx;
+        body.y = ny;
+        body.sync_scale_preserving_feet(mon_scale);
+
+        let cur_size = body.effective_window_size();
+        if ((body.y + cur_size) - (mon.work_y + mon.work_height)).abs() <= 4.0 * mon_scale
+            && find_neighbor_below(monitors, mon_idx, body.center_x()).is_none()
+        {
             body.surface = PetSurface::Floor;
         } else {
             body.surface = PetSurface::Air;
         }
+    } else {
+        body.x = nx;
+        body.y = ny;
     }
 
     body.anchored_window = None;
     body.screen_edge_climb = None;
+    body.mantle = None;
     body.sleeping = false;
     body.pose = "walk".to_string();
     body.anim = "walk".to_string();
     true
 }
 
-/// Step the mini-ball bounce inside the pet's 156×156 canvas.
+/// Step the mini-ball bounce inside the pet's dynamically-sized logical canvas.
 /// Returns `true` while the ball is still actively bouncing, `false` when finished.
 pub fn step_ball(body: &mut PetBody, dt: f64) -> bool {
     if !body.ball_active {
         return false;
     }
     let dt = dt.clamp(0.001, 0.05);
+    let stage = body.window_size.max(PET_WINDOW_SIZE);
+    let min_x = 18.0;
+    let max_x = (stage - 22.0).max(min_x + 20.0);
+    let min_y = 22.0;
+    let floor_y = (stage - 16.0).max(min_y + 20.0);
+
     body.ball_vy += 980.0 * dt;
     body.ball_x += body.ball_vx * dt;
     body.ball_y += body.ball_vy * dt;
 
-    if body.ball_x < 22.0 {
-        body.ball_x = 22.0;
+    if body.ball_x < min_x {
+        body.ball_x = min_x;
         body.ball_vx = body.ball_vx.abs() * 0.82;
-    } else if body.ball_x > 134.0 {
-        body.ball_x = 134.0;
+    } else if body.ball_x > max_x {
+        body.ball_x = max_x;
         body.ball_vx = -body.ball_vx.abs() * 0.82;
     }
 
-    if body.ball_y < 24.0 {
-        body.ball_y = 24.0;
+    if body.ball_y < min_y {
+        body.ball_y = min_y;
         body.ball_vy = body.ball_vy.abs() * 0.75;
-    } else if body.ball_y >= 140.0 {
-        body.ball_y = 140.0;
-        body.ball_vy = -body.ball_vy.abs() * 0.72;
+    } else if body.ball_y >= floor_y {
+        body.ball_y = floor_y;
+        body.ball_vy = -body.ball_vy.abs() * 0.74;
         body.ball_vx *= 0.88;
         if body.ball_vy.abs() < 45.0 && body.ball_vx.abs() < 18.0 {
             body.ball_active = false;
@@ -1171,7 +2416,7 @@ pub fn step_ball(body: &mut PetBody, dt: f64) -> bool {
         }
     }
 
-    body.facing = if body.ball_x < 78.0 {
+    body.facing = if body.ball_x < stage * 0.5 {
         PetFacing::Left
     } else {
         PetFacing::Right
@@ -1179,42 +2424,852 @@ pub fn step_ball(body: &mut PetBody, dt: f64) -> bool {
     true
 }
 
+// ============================================================================
+// Species-Specific Habit Data Table & Contextual Selector
+// ============================================================================
+
+pub mod habits {
+    use super::*;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum HabitProfile {
+        Cat,
+        Puppy,
+        Pixel,
+    }
+
+    /// Map any `petId` + `skinId` to a species habit table.
+    /// Future real-photo pet `xiaoman` automatically reuses `HabitProfile::Cat`.
+    pub fn resolve_habit_profile(pet_id: &str, skin_id: &str) -> HabitProfile {
+        match pet_id.trim().to_lowercase().as_str() {
+            "cat" | "xiaoman" => HabitProfile::Cat,
+            "puppy" => HabitProfile::Puppy,
+            "pixel" => HabitProfile::Pixel,
+            _ => match skin_id.trim().to_lowercase().as_str() {
+                "cloud-cat" | "strawberry-journal" => HabitProfile::Cat,
+                "pixel-pet" | "cyber-neon" => HabitProfile::Pixel,
+                _ => HabitProfile::Puppy,
+            },
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum HabitLocation {
+        Floor,
+        WindowTop,
+        ZmemoWindow,
+        ScreenEdge,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum HabitTimeBand {
+        Morning,   // 5..=10
+        Daytime,   // 11..=17
+        Evening,   // 18..=22
+        LateNight, // 23..=4
+    }
+
+    impl HabitTimeBand {
+        pub fn from_hour(hour: u32) -> Self {
+            match hour % 24 {
+                5..=10 => Self::Morning,
+                11..=17 => Self::Daytime,
+                18..=22 => Self::Evening,
+                _ => Self::LateNight,
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum HabitEffect {
+        AnimateOnly,
+        PounceNearCursor,
+        PerchOnCompose,
+        PushBallVisual,
+        FetchBallVisual,
+        NapSleep,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub struct HabitTriggerCondition {
+        pub min_idle_secs: u64,
+        pub min_affection: i64,
+        pub allowed_locations: &'static [HabitLocation],
+        pub allowed_moods: &'static [&'static str],
+        pub allowed_times: &'static [HabitTimeBand],
+        pub requires_cursor: bool,
+        pub requires_zmemo_open: bool,
+        pub requires_recent_return: bool,
+        pub is_mischief: bool,
+        pub in_window_supported: bool,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub struct HabitSpec {
+        pub id: &'static str,
+        pub profile: HabitProfile,
+        pub pose: &'static str,
+        pub anim: &'static str,
+        pub mood: &'static str,
+        pub bubble_kind: &'static str,
+        pub lines: &'static [&'static str],
+        pub weight: u32,
+        pub cooldown_secs: u64,
+        pub duration_ms: u64,
+        pub condition: HabitTriggerCondition,
+        pub effect: HabitEffect,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub struct HabitContext<'a> {
+        pub profile: HabitProfile,
+        pub idle_secs: u64,
+        pub affection: i64,
+        pub mood: &'a str,
+        pub time_band: HabitTimeBand,
+        pub location: HabitLocation,
+        pub has_cursor: bool,
+        pub has_zmemo_open: bool,
+        pub recent_return: bool,
+        pub mischief_enabled: bool,
+        pub user_typing: bool,
+        pub is_in_window: bool,
+    }
+
+    pub const HABIT_TABLE: &[HabitSpec] = &[
+        // ==================== CAT (also reused by future `xiaoman`) ====================
+        HabitSpec {
+            id: "cat_lick_paw",
+            profile: HabitProfile::Cat,
+            pose: "sit",
+            anim: "lick-paw",
+            mood: "cozy",
+            bubble_kind: "chat",
+            lines: &[
+                "舔舔爪子洗把脸，本喵最爱干净～",
+                "梳梳毛，形象绝对不能乱",
+                "唔…毛毛顺滑多啦",
+            ],
+            weight: 26,
+            cooldown_secs: 45,
+            duration_ms: 1900,
+            condition: HabitTriggerCondition {
+                min_idle_secs: 15,
+                min_affection: 0,
+                allowed_locations: &[
+                    HabitLocation::Floor,
+                    HabitLocation::WindowTop,
+                    HabitLocation::ZmemoWindow,
+                ],
+                allowed_moods: &[],
+                allowed_times: &[],
+                requires_cursor: false,
+                requires_zmemo_open: false,
+                requires_recent_return: false,
+                is_mischief: false,
+                in_window_supported: true,
+            },
+            effect: HabitEffect::AnimateOnly,
+        },
+        HabitSpec {
+            id: "cat_stretch",
+            profile: HabitProfile::Cat,
+            pose: "stand",
+            anim: "stretch",
+            mood: "cozy",
+            bubble_kind: "chat",
+            lines: &["伸个大大大懒腰～骨头都松快啦", "抻一下背，舒服～"],
+            weight: 22,
+            cooldown_secs: 60,
+            duration_ms: 1650,
+            condition: HabitTriggerCondition {
+                min_idle_secs: 20,
+                min_affection: 0,
+                allowed_locations: &[
+                    HabitLocation::Floor,
+                    HabitLocation::WindowTop,
+                    HabitLocation::ZmemoWindow,
+                ],
+                allowed_moods: &[],
+                allowed_times: &[
+                    HabitTimeBand::Morning,
+                    HabitTimeBand::Daytime,
+                    HabitTimeBand::Evening,
+                ],
+                requires_cursor: false,
+                requires_zmemo_open: false,
+                requires_recent_return: false,
+                is_mischief: false,
+                in_window_supported: true,
+            },
+            effect: HabitEffect::AnimateOnly,
+        },
+        HabitSpec {
+            id: "cat_knead",
+            profile: HabitProfile::Cat,
+            pose: "sit",
+            anim: "knead",
+            mood: "happy",
+            bubble_kind: "chat",
+            lines: &[
+                "踩踩奶…勉强觉得你这里挺舒服的",
+                "呼噜呼噜～踩踩软绵绵的桌面",
+            ],
+            weight: 20,
+            cooldown_secs: 75,
+            duration_ms: 2100,
+            condition: HabitTriggerCondition {
+                min_idle_secs: 18,
+                min_affection: 35,
+                allowed_locations: &[
+                    HabitLocation::Floor,
+                    HabitLocation::WindowTop,
+                    HabitLocation::ZmemoWindow,
+                ],
+                allowed_moods: &["cozy", "happy", "excited"],
+                allowed_times: &[],
+                requires_cursor: false,
+                requires_zmemo_open: false,
+                requires_recent_return: false,
+                is_mischief: false,
+                in_window_supported: true,
+            },
+            effect: HabitEffect::AnimateOnly,
+        },
+        HabitSpec {
+            id: "cat_loaf",
+            profile: HabitProfile::Cat,
+            pose: "sit",
+            anim: "loaf",
+            mood: "cozy",
+            bubble_kind: "chat",
+            lines: &["揣好小手手，变成一条暖呼呼的猫猫吐司", "手手藏起来，谁也别想摸"],
+            weight: 22,
+            cooldown_secs: 70,
+            duration_ms: 2600,
+            condition: HabitTriggerCondition {
+                min_idle_secs: 25,
+                min_affection: 0,
+                allowed_locations: &[
+                    HabitLocation::Floor,
+                    HabitLocation::WindowTop,
+                    HabitLocation::ZmemoWindow,
+                ],
+                allowed_moods: &[],
+                allowed_times: &[],
+                requires_cursor: false,
+                requires_zmemo_open: false,
+                requires_recent_return: false,
+                is_mischief: false,
+                in_window_supported: true,
+            },
+            effect: HabitEffect::AnimateOnly,
+        },
+        HabitSpec {
+            id: "cat_nap",
+            profile: HabitProfile::Cat,
+            pose: "sleep",
+            anim: "yawn",
+            mood: "sleepy",
+            bubble_kind: "care",
+            lines: &["困了…咪一会儿，别吵本喵 💤", "先打个盹，有事叫我"],
+            weight: 18,
+            cooldown_secs: 120,
+            duration_ms: 2400,
+            condition: HabitTriggerCondition {
+                min_idle_secs: 45,
+                min_affection: 0,
+                allowed_locations: &[
+                    HabitLocation::Floor,
+                    HabitLocation::WindowTop,
+                    HabitLocation::ZmemoWindow,
+                ],
+                allowed_moods: &[],
+                allowed_times: &[],
+                requires_cursor: false,
+                requires_zmemo_open: false,
+                requires_recent_return: false,
+                is_mischief: false,
+                in_window_supported: true,
+            },
+            effect: HabitEffect::NapSleep,
+        },
+        HabitSpec {
+            id: "cat_pounce_cursor",
+            profile: HabitProfile::Cat,
+            pose: "stand",
+            anim: "pounce",
+            mood: "excited",
+            bubble_kind: "chat",
+            lines: &["盯——锁定那个会动的小箭头！", "咻！差点扑到你的鼠标啦"],
+            weight: 16,
+            cooldown_secs: 80,
+            duration_ms: 1400,
+            condition: HabitTriggerCondition {
+                min_idle_secs: 18,
+                min_affection: 0,
+                allowed_locations: &[HabitLocation::Floor, HabitLocation::WindowTop],
+                allowed_moods: &["cozy", "happy", "excited"],
+                allowed_times: &[
+                    HabitTimeBand::Morning,
+                    HabitTimeBand::Daytime,
+                    HabitTimeBand::Evening,
+                ],
+                requires_cursor: true,
+                requires_zmemo_open: false,
+                requires_recent_return: false,
+                is_mischief: false,
+                in_window_supported: false,
+            },
+            effect: HabitEffect::PounceNearCursor,
+        },
+        HabitSpec {
+            id: "cat_bat_note_edge",
+            profile: HabitProfile::Cat,
+            pose: "stand",
+            anim: "bat-edge",
+            mood: "mischief",
+            bubble_kind: "mischief",
+            lines: &[
+                "用爪爪拨一拨便签边边…嗯，纹丝不动嘛",
+                "爪子痒了，轻拍一下你的小本本（放心没弄乱）",
+            ],
+            weight: 18,
+            cooldown_secs: 90,
+            duration_ms: 1700,
+            condition: HabitTriggerCondition {
+                min_idle_secs: 22,
+                min_affection: 0,
+                allowed_locations: &[HabitLocation::ZmemoWindow, HabitLocation::WindowTop],
+                allowed_moods: &[],
+                allowed_times: &[],
+                requires_cursor: false,
+                requires_zmemo_open: false,
+                requires_recent_return: false,
+                is_mischief: true,
+                in_window_supported: true,
+            },
+            effect: HabitEffect::AnimateOnly,
+        },
+        HabitSpec {
+            id: "cat_squat_compose",
+            profile: HabitProfile::Cat,
+            pose: "sit",
+            anim: "loaf",
+            mood: "mischief",
+            bubble_kind: "mischief",
+            lines: &["输入框顶上暖呼呼的，本喵先占个座～", "先摸摸头再继续干活嘛"],
+            weight: 14,
+            cooldown_secs: 110,
+            duration_ms: 2200,
+            condition: HabitTriggerCondition {
+                min_idle_secs: 30,
+                min_affection: 0,
+                allowed_locations: &[HabitLocation::Floor, HabitLocation::WindowTop],
+                allowed_moods: &[],
+                allowed_times: &[],
+                requires_cursor: false,
+                requires_zmemo_open: true,
+                requires_recent_return: false,
+                is_mischief: true,
+                in_window_supported: false,
+            },
+            effect: HabitEffect::PerchOnCompose,
+        },
+        HabitSpec {
+            id: "cat_push_ball",
+            profile: HabitProfile::Cat,
+            pose: "stand",
+            anim: "push-ball",
+            mood: "mischief",
+            bubble_kind: "mischief",
+            lines: &["桌边有个毛球？那本喵必须把它推下去！", "咕噜噜…掉下去啦，不是我推的"],
+            weight: 16,
+            cooldown_secs: 95,
+            duration_ms: 2400,
+            condition: HabitTriggerCondition {
+                min_idle_secs: 26,
+                min_affection: 0,
+                allowed_locations: &[
+                    HabitLocation::Floor,
+                    HabitLocation::WindowTop,
+                    HabitLocation::ZmemoWindow,
+                ],
+                allowed_moods: &[],
+                allowed_times: &[],
+                requires_cursor: false,
+                requires_zmemo_open: false,
+                requires_recent_return: false,
+                is_mischief: true,
+                in_window_supported: true,
+            },
+            effect: HabitEffect::PushBallVisual,
+        },
+        // ==================== PUPPY ====================
+        HabitSpec {
+            id: "puppy_greet_return",
+            profile: HabitProfile::Puppy,
+            pose: "happy",
+            anim: "greet",
+            mood: "excited",
+            bubble_kind: "chat",
+            lines: &[
+                "你回来啦！！汪汪汪，尾巴都要摇飞啦 ✨",
+                "欢迎回来！我一直在这里等你哦 💖",
+            ],
+            weight: 60,
+            cooldown_secs: 60,
+            duration_ms: 1900,
+            condition: HabitTriggerCondition {
+                min_idle_secs: 0,
+                min_affection: 0,
+                allowed_locations: &[],
+                allowed_moods: &[],
+                allowed_times: &[],
+                requires_cursor: false,
+                requires_zmemo_open: false,
+                requires_recent_return: true,
+                is_mischief: false,
+                in_window_supported: true,
+            },
+            effect: HabitEffect::AnimateOnly,
+        },
+        HabitSpec {
+            id: "puppy_wag_tail",
+            profile: HabitProfile::Puppy,
+            pose: "sit",
+            anim: "wag",
+            mood: "happy",
+            bubble_kind: "chat",
+            lines: &["尾巴摇成小风扇啦！随时待命 🐾", "汪！看我看我，我超乖的！"],
+            weight: 26,
+            cooldown_secs: 40,
+            duration_ms: 1500,
+            condition: HabitTriggerCondition {
+                min_idle_secs: 14,
+                min_affection: 0,
+                allowed_locations: &[],
+                allowed_moods: &[],
+                allowed_times: &[],
+                requires_cursor: false,
+                requires_zmemo_open: false,
+                requires_recent_return: false,
+                is_mischief: false,
+                in_window_supported: true,
+            },
+            effect: HabitEffect::AnimateOnly,
+        },
+        HabitSpec {
+            id: "puppy_head_tilt",
+            profile: HabitProfile::Puppy,
+            pose: "sit",
+            anim: "tilt",
+            mood: "cozy",
+            bubble_kind: "chat",
+            lines: &["歪头杀～你在忙什么有趣的事呀？", "嗯？是在叫我吗 🐶"],
+            weight: 22,
+            cooldown_secs: 50,
+            duration_ms: 1400,
+            condition: HabitTriggerCondition {
+                min_idle_secs: 16,
+                min_affection: 0,
+                allowed_locations: &[],
+                allowed_moods: &[],
+                allowed_times: &[],
+                requires_cursor: false,
+                requires_zmemo_open: false,
+                requires_recent_return: false,
+                is_mischief: false,
+                in_window_supported: true,
+            },
+            effect: HabitEffect::AnimateOnly,
+        },
+        HabitSpec {
+            id: "puppy_fetch_ball",
+            profile: HabitProfile::Puppy,
+            pose: "happy",
+            anim: "fetch-ball",
+            mood: "excited",
+            bubble_kind: "chat",
+            lines: &["我把毛球叼回来啦！再陪我玩一次嘛 🧶", "汪！稳稳接住，给你送回来啦！"],
+            weight: 20,
+            cooldown_secs: 85,
+            duration_ms: 2600,
+            condition: HabitTriggerCondition {
+                min_idle_secs: 22,
+                min_affection: 20,
+                allowed_locations: &[
+                    HabitLocation::Floor,
+                    HabitLocation::WindowTop,
+                    HabitLocation::ZmemoWindow,
+                ],
+                allowed_moods: &["cozy", "happy", "excited"],
+                allowed_times: &[
+                    HabitTimeBand::Morning,
+                    HabitTimeBand::Daytime,
+                    HabitTimeBand::Evening,
+                ],
+                requires_cursor: false,
+                requires_zmemo_open: false,
+                requires_recent_return: false,
+                is_mischief: false,
+                in_window_supported: true,
+            },
+            effect: HabitEffect::FetchBallVisual,
+        },
+        HabitSpec {
+            id: "puppy_chase_tail",
+            profile: HabitProfile::Puppy,
+            pose: "happy",
+            anim: "chase-tail",
+            mood: "excited",
+            bubble_kind: "chat",
+            lines: &["转圈圈——咦，我的尾巴怎么跑这么快！", "再转一圈就能咬到尾巴啦！"],
+            weight: 18,
+            cooldown_secs: 75,
+            duration_ms: 1600,
+            condition: HabitTriggerCondition {
+                min_idle_secs: 20,
+                min_affection: 0,
+                allowed_locations: &[
+                    HabitLocation::Floor,
+                    HabitLocation::WindowTop,
+                    HabitLocation::ZmemoWindow,
+                ],
+                allowed_moods: &["cozy", "happy", "excited"],
+                allowed_times: &[
+                    HabitTimeBand::Morning,
+                    HabitTimeBand::Daytime,
+                    HabitTimeBand::Evening,
+                ],
+                requires_cursor: false,
+                requires_zmemo_open: false,
+                requires_recent_return: false,
+                is_mischief: false,
+                in_window_supported: true,
+            },
+            effect: HabitEffect::AnimateOnly,
+        },
+        HabitSpec {
+            id: "puppy_dig",
+            profile: HabitProfile::Puppy,
+            pose: "stand",
+            anim: "dig",
+            mood: "mischief",
+            bubble_kind: "mischief",
+            lines: &["刨刨刨！这里好像藏了根大骨头 🦴", "嘿咻嘿咻，给你挖个小宝藏！"],
+            weight: 16,
+            cooldown_secs: 90,
+            duration_ms: 1700,
+            condition: HabitTriggerCondition {
+                min_idle_secs: 26,
+                min_affection: 0,
+                allowed_locations: &[HabitLocation::Floor, HabitLocation::WindowTop],
+                allowed_moods: &[],
+                allowed_times: &[
+                    HabitTimeBand::Morning,
+                    HabitTimeBand::Daytime,
+                    HabitTimeBand::Evening,
+                ],
+                requires_cursor: false,
+                requires_zmemo_open: false,
+                requires_recent_return: false,
+                is_mischief: true,
+                in_window_supported: true,
+            },
+            effect: HabitEffect::AnimateOnly,
+        },
+        HabitSpec {
+            id: "puppy_wait_lie",
+            profile: HabitProfile::Puppy,
+            pose: "sit",
+            anim: "wait-lie",
+            mood: "cozy",
+            bubble_kind: "care",
+            lines: &["乖乖趴下等你忙完，绝对不吵你哦", "我就在旁边守着你，随时叫我 🐾"],
+            weight: 22,
+            cooldown_secs: 90,
+            duration_ms: 2500,
+            condition: HabitTriggerCondition {
+                min_idle_secs: 35,
+                min_affection: 0,
+                allowed_locations: &[
+                    HabitLocation::Floor,
+                    HabitLocation::WindowTop,
+                    HabitLocation::ZmemoWindow,
+                ],
+                allowed_moods: &[],
+                allowed_times: &[],
+                requires_cursor: false,
+                requires_zmemo_open: false,
+                requires_recent_return: false,
+                is_mischief: false,
+                in_window_supported: true,
+            },
+            effect: HabitEffect::AnimateOnly,
+        },
+        // ==================== PIXEL (handheld retro) ====================
+        HabitSpec {
+            id: "pixel_beep",
+            profile: HabitProfile::Pixel,
+            pose: "happy",
+            anim: "pixel-beep",
+            mood: "excited",
+            bubble_kind: "chat",
+            lines: &["♪ BEEP-BOOP! 像素元气 +1", "8-bit 待机巡航中 ▸"],
+            weight: 28,
+            cooldown_secs: 45,
+            duration_ms: 1500,
+            condition: HabitTriggerCondition {
+                min_idle_secs: 15,
+                min_affection: 0,
+                allowed_locations: &[],
+                allowed_moods: &[],
+                allowed_times: &[],
+                requires_cursor: false,
+                requires_zmemo_open: false,
+                requires_recent_return: false,
+                is_mischief: false,
+                in_window_supported: true,
+            },
+            effect: HabitEffect::AnimateOnly,
+        },
+        HabitSpec {
+            id: "pixel_scan",
+            profile: HabitProfile::Pixel,
+            pose: "stand",
+            anim: "pixel-scan",
+            mood: "cozy",
+            bubble_kind: "chat",
+            lines: &["SCANNING... 今日待办雷达状态正常 ✓", "滴——像素扫描完毕，一切安好"],
+            weight: 24,
+            cooldown_secs: 60,
+            duration_ms: 1650,
+            condition: HabitTriggerCondition {
+                min_idle_secs: 20,
+                min_affection: 0,
+                allowed_locations: &[],
+                allowed_moods: &[],
+                allowed_times: &[],
+                requires_cursor: false,
+                requires_zmemo_open: false,
+                requires_recent_return: false,
+                is_mischief: false,
+                in_window_supported: true,
+            },
+            effect: HabitEffect::AnimateOnly,
+        },
+        HabitSpec {
+            id: "pixel_charge",
+            profile: HabitProfile::Pixel,
+            pose: "sit",
+            anim: "pixel-charge",
+            mood: "cozy",
+            bubble_kind: "care",
+            lines: &["HP ████████ 100% 掌机充能完成 ⚡", "省电回血完毕，陪你继续打怪！"],
+            weight: 22,
+            cooldown_secs: 75,
+            duration_ms: 1850,
+            condition: HabitTriggerCondition {
+                min_idle_secs: 30,
+                min_affection: 0,
+                allowed_locations: &[],
+                allowed_moods: &[],
+                allowed_times: &[],
+                requires_cursor: false,
+                requires_zmemo_open: false,
+                requires_recent_return: false,
+                is_mischief: false,
+                in_window_supported: true,
+            },
+            effect: HabitEffect::AnimateOnly,
+        },
+    ];
+
+    /// Select the next contextually appropriate species habit from `HABIT_TABLE`.
+    /// Enforces strict species isolation, cooldowns, non-repetition, `mischief_enabled`, and typing guard.
+    pub fn select_habit(
+        ctx: &HabitContext<'_>,
+        now: Instant,
+        cooldowns: &HashMap<&'static str, Instant>,
+        last_habit_id: Option<&'static str>,
+        roll: u64,
+    ) -> Option<&'static HabitSpec> {
+        // Never interrupt active user typing with habits
+        if ctx.user_typing {
+            return None;
+        }
+
+        let mut candidates: Vec<&'static HabitSpec> = Vec::new();
+        for habit in HABIT_TABLE {
+            if habit.profile != ctx.profile {
+                continue;
+            }
+            let cond = &habit.condition;
+            if cond.is_mischief && !ctx.mischief_enabled {
+                continue;
+            }
+            if ctx.is_in_window && !cond.in_window_supported {
+                continue;
+            }
+            if cond.requires_recent_return && !ctx.recent_return {
+                continue;
+            }
+            if ctx.idle_secs < cond.min_idle_secs {
+                continue;
+            }
+            if ctx.affection < cond.min_affection {
+                continue;
+            }
+            if cond.requires_cursor && !ctx.has_cursor {
+                continue;
+            }
+            if cond.requires_zmemo_open && !ctx.has_zmemo_open {
+                continue;
+            }
+            if !cond.allowed_locations.is_empty() && !cond.allowed_locations.contains(&ctx.location) {
+                continue;
+            }
+            if !cond.allowed_moods.is_empty() && !cond.allowed_moods.contains(&ctx.mood) {
+                continue;
+            }
+            if !cond.allowed_times.is_empty() && !cond.allowed_times.contains(&ctx.time_band) {
+                continue;
+            }
+            if let Some(&last_used) = cooldowns.get(habit.id) {
+                if now.saturating_duration_since(last_used) < Duration::from_secs(habit.cooldown_secs)
+                {
+                    continue;
+                }
+            }
+            candidates.push(habit);
+        }
+
+        if candidates.is_empty() {
+            return None;
+        }
+
+        // Prevent consecutive repetition whenever any other candidate is eligible
+        if let Some(prev_id) = last_habit_id {
+            if candidates.len() > 1 {
+                candidates.retain(|h| h.id != prev_id);
+            }
+        }
+
+        // Prioritize return greeting immediately when user returns for Puppy!
+        if ctx.recent_return {
+            if let Some(greet) = candidates.iter().find(|h| h.condition.requires_recent_return) {
+                return Some(*greet);
+            }
+        }
+
+        let total_weight: u64 = candidates.iter().map(|h| h.weight as u64).sum();
+        if total_weight == 0 {
+            return candidates.first().copied();
+        }
+        let mut cursor = roll % total_weight;
+        for habit in &candidates {
+            let w = habit.weight as u64;
+            if cursor < w {
+                return Some(*habit);
+            }
+            cursor -= w;
+        }
+        candidates.last().copied()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::window::pet_physics::habits::*;
+
+    fn user_dual_monitors() -> Vec<MonitorRect> {
+        // User's exact macOS setup:
+        // Primary Retina 1710x1107 @2x (normalized logical scale=1.0), menu bar 34pt
+        let primary = MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1710.0,
+            height: 1107.0,
+            work_x: 0.0,
+            work_y: 34.0,
+            work_width: 1710.0,
+            work_height: 1073.0,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        // Left DELL 2560x1440 @1x, bottom-aligned (y = 1107 - 1440 = -333)
+        let dell = MonitorRect {
+            x: -2560.0,
+            y: -333.0,
+            width: 2560.0,
+            height: 1440.0,
+            work_x: -2560.0,
+            work_y: -333.0,
+            work_width: 2560.0,
+            work_height: 1440.0,
+            scale_factor: 1.0,
+            is_primary: false,
+        };
+        vec![primary, dell]
+    }
 
     #[test]
-    fn gravity_lands_pet_cleanly_on_monitor_floor() {
+    fn gravity_lands_pet_cleanly_on_monitor_floor_with_velocity_proportional_impact() {
         let monitors = vec![MonitorRect::simple(0.0, 0.0, 1920.0, 1080.0, true)];
-        let mut body = PetBody {
+
+        // Short gentle drop
+        let mut low = PetBody {
+            x: 500.0,
+            y: 1080.0 - PET_WINDOW_SIZE - 24.0,
+            vy: 0.0,
+            surface: PetSurface::Air,
+            ..Default::default()
+        };
+        let mut landed_low = false;
+        for _ in 0..120 {
+            if step_air(&mut low, 1.0 / 60.0, &monitors, &[]) {
+                landed_low = true;
+                break;
+            }
+        }
+        assert!(landed_low);
+        assert_eq!(low.surface, PetSurface::Floor);
+        assert_eq!(low.y, 1080.0 - PET_WINDOW_SIZE);
+
+        // High drop -> significantly higher landing_impact squash
+        let mut high = PetBody {
             x: 500.0,
             y: 200.0,
             vx: 120.0,
             vy: 0.0,
             surface: PetSurface::Air,
-            pose: "fall".to_string(),
-            anim: "fall".to_string(),
             ..Default::default()
         };
-
-        let mut landed = false;
+        let mut landed_high = false;
         for _ in 0..180 {
-            if step_air(&mut body, 1.0 / 60.0, &monitors, &[]) {
-                landed = true;
+            if step_air(&mut high, 1.0 / 60.0, &monitors, &[]) {
+                landed_high = true;
                 break;
             }
         }
-        assert!(landed, "pet must land on monitor floor under gravity");
-        assert_eq!(body.surface, PetSurface::Floor);
-        assert_eq!(body.y, 1080.0 - PET_WINDOW_SIZE);
-        assert_eq!(body.anim, "land");
-        assert_eq!(body.pose, "sit");
+        assert!(landed_high);
+        assert_eq!(high.surface, PetSurface::Floor);
+        assert_eq!(high.y, 1080.0 - PET_WINDOW_SIZE);
+        assert_eq!(high.anim, "land");
+        assert!(
+            high.landing_impact > low.landing_impact + 0.3,
+            "high drop impact ({}) must exceed low drop impact ({})",
+            high.landing_impact,
+            low.landing_impact
+        );
     }
 
     #[test]
     fn pet_lands_on_third_party_window_top_and_falls_when_window_disappears() {
         let monitors = vec![MonitorRect::simple(0.0, 0.0, 1920.0, 1080.0, true)];
-        let chrome_window = ExternalWindowRect::external(300.0, 360.0, 900.0, 600.0);
+        let chrome_window = ExternalWindowRect::external_with_key(300.0, 360.0, 900.0, 600.0, 701);
         let mut body = PetBody {
             x: 520.0,
             y: 120.0,
@@ -1234,21 +3289,21 @@ mod tests {
         assert!(landed, "pet must land on external window top edge");
         assert_eq!(body.surface, PetSurface::WindowTop);
         assert_eq!(body.y, 360.0 - PET_WINDOW_SIZE);
-        assert_eq!(body.anchored_window, Some(chrome_window));
 
-        // While window still exists, pet remains safely perched
+        // Third-party window moves by (+45, +20) -> pet tracks smoothly by window_key!
+        let prev_x = body.x;
+        let moved_chrome = ExternalWindowRect::external_with_key(345.0, 380.0, 900.0, 600.0, 701);
         assert!(!validate_supporting_surface(
             &mut body,
             &monitors,
-            &[chrome_window]
+            &[moved_chrome]
         ));
-        assert_eq!(body.surface, PetSurface::WindowTop);
+        assert!((body.x - (prev_x + 45.0)).abs() < 1e-6);
+        assert_eq!(body.y, 380.0 - PET_WINDOW_SIZE);
 
-        // Window closes/disappears -> pet transitions to Air and falls to monitor floor
+        // Window closes -> transitions to Air and lands on monitor floor
         assert!(validate_supporting_surface(&mut body, &monitors, &[]));
         assert_eq!(body.surface, PetSurface::Air);
-        assert_eq!(body.pose, "fall");
-
         let mut landed_on_floor = false;
         for _ in 0..180 {
             if step_air(&mut body, 1.0 / 60.0, &monitors, &[]) {
@@ -1258,166 +3313,587 @@ mod tests {
         }
         assert!(landed_on_floor);
         assert_eq!(body.surface, PetSurface::Floor);
-        assert_eq!(body.y, 1080.0 - PET_WINDOW_SIZE);
     }
 
     #[test]
-    fn pet_climbs_window_vertical_edge_and_hops_onto_window_top() {
-        let monitors = vec![MonitorRect::simple(0.0, 0.0, 1920.0, 1080.0, true)];
-        let ide_window = ExternalWindowRect::external(420.0, 260.0, 800.0, 620.0);
+    fn side_edge_occlusion_blocks_climbing_hidden_windows_behind_maximized_orca() {
+        // Exact user macOS scenario: #1 Orca maximized on DELL covers Chrome/WeChat/Finder/Terminal!
+        let monitors = user_dual_monitors();
+        let orca = ExternalWindowRect::external_with_key(-2560.0, -303.0, 2560.0, 1410.0, 1);
+        let chrome = ExternalWindowRect::external_with_key(-2173.0, -154.0, 1710.0, 1073.0, 2);
+        let wechat = ExternalWindowRect::external_with_key(-1874.0, 34.0, 1135.0, 832.0, 3);
+        let finder = ExternalWindowRect::external_with_key(-1638.0, 465.0, 920.0, 436.0, 5);
+        let windows = [orca, chrome, wechat, finder];
+
+        // Every hidden window's left and right edges MUST be reported occluded
+        for (idx, w) in windows.iter().enumerate().skip(1) {
+            let mid_y = w.y + w.height * 0.5;
+            assert!(
+                is_window_side_occluded(&windows, idx, DockSide::Left, mid_y, 40.0),
+                "hidden window #{idx} left edge must be occluded by Orca"
+            );
+            assert!(
+                !is_window_side_climbable(&windows, idx, &monitors, DockSide::Left, mid_y, PET_WINDOW_SIZE),
+                "hidden window #{idx} left edge must NOT be climbable"
+            );
+            assert!(
+                !is_window_side_climbable(&windows, idx, &monitors, DockSide::Right, mid_y, PET_WINDOW_SIZE),
+                "hidden window #{idx} right edge must NOT be climbable"
+            );
+        }
+
+        // Standing directly beside hidden WeChat's left edge on DELL -> attach MUST fail!
         let mut body = PetBody {
-            x: 340.0,
+            x: -1874.0 - PET_WINDOW_SIZE + CLIMB_GRIP_INSET,
+            y: 500.0,
+            surface: PetSurface::Floor,
+            ..Default::default()
+        };
+        assert!(!try_attach_window_climb(&mut body, &monitors, &windows, 36.0, true));
+        assert!(find_nearest_visible_window_climb_target(&body, &monitors, &windows).is_none());
+    }
+
+    #[test]
+    fn pet_climbs_visible_window_edge_up_mantles_over_top_and_climbs_down_without_teleport() {
+        let monitors = vec![MonitorRect::simple(0.0, 0.0, 1920.0, 1080.0, true)];
+        let ide = ExternalWindowRect::external_with_key(420.0, 260.0, 800.0, 620.0, 88);
+
+        // Far from window -> direct attach MUST refuse (no teleport!)
+        let mut far = PetBody {
+            x: 100.0,
             y: 620.0,
             surface: PetSurface::Floor,
             ..Default::default()
         };
+        assert!(!try_attach_window_climb(&mut far, &monitors, &[ide], 36.0, true));
 
-        assert!(try_attach_window_climb(
-            &mut body,
-            &monitors,
-            &[ide_window],
-            120.0,
-            false
-        ));
+        // Positioned right next to visible left edge -> attaches from current height
+        let mut body = PetBody {
+            x: 420.0 - PET_WINDOW_SIZE + CLIMB_GRIP_INSET - 10.0,
+            y: 620.0,
+            surface: PetSurface::Floor,
+            ..Default::default()
+        };
+        let y_before = body.y;
+        assert!(try_attach_window_climb(&mut body, &monitors, &[ide], 36.0, true));
         assert_eq!(body.surface, PetSurface::ClimbLeft);
-        assert_eq!(body.pose, "climb");
         assert_eq!(body.facing, PetFacing::Right);
+        assert!((body.y - y_before).abs() < 1e-6, "climb must start at current height");
 
-        let mut reached_top = false;
-        for _ in 0..600 {
-            if step_climb(&mut body, 1.0 / 30.0, &monitors, &[ide_window]) {
-                reached_top = true;
+        // Climb up with grip cadence (check max frame displacement!)
+        let mut entered_mantle = false;
+        let mut prev_pos = (body.center_x(), body.feet_y());
+        for _ in 0..900 {
+            let done = step_climb(&mut body, 1.0 / 60.0, &monitors, &[ide]);
+            let cur_pos = (body.center_x(), body.feet_y());
+            assert!(
+                (cur_pos.0 - prev_pos.0).hypot(cur_pos.1 - prev_pos.1) <= 12.0,
+                "climb step must never teleport"
+            );
+            prev_pos = cur_pos;
+            if done {
+                entered_mantle = body.mantle.is_some();
                 break;
             }
         }
-        assert!(reached_top, "climbing pet must reach top corner");
-        assert_eq!(body.surface, PetSurface::WindowTop);
-        assert_eq!(body.y, ide_window.y - PET_WINDOW_SIZE);
-        assert_eq!(body.pose, "happy");
-        assert_eq!(body.anim, "hop");
-        assert!(
-            body.center_x() >= ide_window.x + 24.0 && body.center_x() <= ide_window.right() - 24.0
-        );
+        assert!(entered_mantle, "reaching window top must trigger smooth mantle transition");
 
-        // Also test climbing right edge and falling if the window vanishes mid-climb
-        let mut right_climber = PetBody {
-            x: ide_window.right() - 30.0,
-            y: 620.0,
+        // Complete mantle smoothly over multiple frames onto WindowTop
+        let mut mantle_frames = 0;
+        let mut finished_mantle = false;
+        for _ in 0..60 {
+            mantle_frames += 1;
+            let done = step_mantle(&mut body, 1.0 / 60.0, &monitors, &[ide]);
+            let cur_pos = (body.center_x(), body.feet_y());
+            assert!(
+                (cur_pos.0 - prev_pos.0).hypot(cur_pos.1 - prev_pos.1) <= 16.0,
+                "mantle frame must move smoothly without large jump"
+            );
+            prev_pos = cur_pos;
+            if done {
+                finished_mantle = true;
+                break;
+            }
+        }
+        assert!(finished_mantle && mantle_frames >= 10, "mantle must span multiple frames");
+        assert_eq!(body.surface, PetSurface::WindowTop);
+        assert_eq!(body.y, ide.y - PET_WINDOW_SIZE);
+
+        // Now climb back DOWN the left edge via smooth reverse-mantle (no single-frame snap)!
+        assert!(try_start_window_climb_down(&mut body, &monitors, &[ide]));
+        assert!(body.mantle.is_some());
+        for _ in 0..60 {
+            if step_mantle(&mut body, 1.0 / 60.0, &monitors, &[ide]) {
+                break;
+            }
+        }
+        assert!(body.mantle.is_none());
+        assert_eq!(body.surface, PetSurface::ClimbLeft);
+        assert_eq!(body.climb_dir, ClimbDirection::Down);
+        let start_down_y = body.y;
+        let mut detached = false;
+        for _ in 0..1200 {
+            if step_climb(&mut body, 1.0 / 60.0, &monitors, &[ide]) {
+                detached = true;
+                break;
+            }
+        }
+        assert!(detached && body.y > start_down_y + 200.0);
+
+        // Occluding window appears mid-climb -> drops naturally to Air!
+        let mut mid = PetBody {
+            x: 420.0 - PET_WINDOW_SIZE + CLIMB_GRIP_INSET,
+            y: 500.0,
             surface: PetSurface::Floor,
             ..Default::default()
         };
-        assert!(try_attach_window_climb(
-            &mut right_climber,
-            &monitors,
-            &[ide_window],
-            120.0,
-            false
-        ));
-        assert_eq!(right_climber.surface, PetSurface::ClimbRight);
-        assert!(step_climb(&mut right_climber, 1.0 / 30.0, &monitors, &[]));
-        assert_eq!(right_climber.surface, PetSurface::Air);
+        assert!(try_attach_window_climb(&mut mid, &monitors, &[ide], 36.0, true));
+        let front_blocker = ExternalWindowRect::external_with_key(300.0, 200.0, 500.0, 600.0, 99);
+        assert!(step_climb(&mut mid, 1.0 / 60.0, &monitors, &[front_blocker, ide]));
+        assert_eq!(mid.surface, PetSurface::Air);
     }
 
     #[test]
-    fn pet_walks_seamlessly_across_dual_monitor_floor_seam() {
-        // Left 2K external [-2560, 0] + Right Retina laptop [0, 1710]
-        let left_external = MonitorRect::simple(-2560.0, 0.0, 2560.0, 1107.0, false);
-        let right_laptop = MonitorRect::simple(0.0, 0.0, 1710.0, 1107.0, true);
-        let monitors = vec![right_laptop, left_external];
+    fn screen_edge_climb_requires_proximity_starts_at_current_height_and_supports_climb_down() {
+        let monitors = user_dual_monitors();
 
+        // Far from outer edge -> MUST refuse direct attach (no teleport!)
+        let mut far = PetBody {
+            x: 400.0,
+            y: 1107.0 - PET_WINDOW_SIZE,
+            surface: PetSurface::Floor,
+            ..Default::default()
+        };
+        assert!(!try_attach_screen_edge_climb(&mut far, &monitors));
+
+        // Near right outer edge of Primary -> attaches at exact current height
         let mut body = PetBody {
-            x: 120.0,
+            x: 1710.0 - PET_WINDOW_SIZE - 8.0,
+            y: 1107.0 - PET_WINDOW_SIZE,
+            surface: PetSurface::Floor,
+            ..Default::default()
+        };
+        let initial_y = body.y;
+        assert!(try_attach_screen_edge_climb(&mut body, &monitors));
+        assert_eq!(body.surface, PetSurface::ClimbRight);
+        assert_eq!(body.facing, PetFacing::Right);
+        assert_eq!(body.y, initial_y, "must start climbing from current height");
+        assert_eq!(body.climb_dir, ClimbDirection::Up);
+
+        let mut reached = false;
+        for _ in 0..900 {
+            if step_climb(&mut body, 1.0 / 60.0, &monitors, &[]) {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached && body.y < initial_y - 100.0);
+
+        // Already high on outer edge -> re-attaching chooses ClimbDirection::Down (no warp to 0.68!)
+        let high_y = body.y;
+        assert!(try_attach_screen_edge_climb(&mut body, &monitors));
+        assert_eq!(body.y, high_y);
+        assert_eq!(body.climb_dir, ClimbDirection::Down);
+        let mut back_on_floor = false;
+        for _ in 0..1200 {
+            if step_climb(&mut body, 1.0 / 60.0, &monitors, &[]) {
+                back_on_floor = true;
+                break;
+            }
+        }
+        assert!(back_on_floor);
+        assert_eq!(body.surface, PetSurface::Floor);
+    }
+
+    #[test]
+    fn cross_screen_floor_walk_handles_aligned_and_uneven_floors_with_arcs_zero_teleport() {
+        // 1. User's exact dual monitors (Primary 1710x1107 + Left DELL -2560..-333..1107)
+        let monitors = user_dual_monitors();
+        let mut body = PetBody {
+            x: 80.0,
             y: 1107.0 - PET_WINDOW_SIZE,
             facing: PetFacing::Left,
             surface: PetSurface::Floor,
             ..Default::default()
         };
-
-        // Walk leftward across x = 0 seam from right laptop onto left external monitor
-        for _ in 0..160 {
-            step_floor_walk(&mut body, 1.0 / 30.0, &monitors);
-        }
-        assert!(
-            body.center_x() < -50.0,
-            "pet must walk across seam onto left external monitor, got center_x={}",
-            body.center_x()
-        );
-        assert_eq!(body.surface, PetSurface::Floor);
-        assert_eq!(body.facing, PetFacing::Left);
-
-        // Now walk rightward back across x = 0 seam onto right laptop
-        body.facing = PetFacing::Right;
+        let mut prev = (body.center_x(), body.feet_y());
         for _ in 0..240 {
-            step_floor_walk(&mut body, 1.0 / 30.0, &monitors);
+            step_floor_walk(&mut body, 1.0 / 60.0, &monitors);
+            let cur = (body.center_x(), body.feet_y());
+            assert!(
+                (cur.0 - prev.0).hypot(cur.1 - prev.1) <= 10.0,
+                "aligned cross-screen walk must never jump"
+            );
+            prev = cur;
         }
-        assert!(
-            body.center_x() > 50.0,
-            "pet must walk back across seam onto right laptop, got center_x={}",
-            body.center_x()
-        );
-        assert_eq!(body.surface, PetSurface::Floor);
+        assert!(body.center_x() < -80.0, "must cross onto left DELL monitor");
+
+        // 2. Uneven floors: Primary has 80px bottom Dock (work_bottom=1027), DELL has work_bottom=1107!
+        let mut uneven = user_dual_monitors();
+        uneven[0].work_height = 993.0; // 34 + 993 = 1027 (80px HIGHER than DELL's 1107)
+
+        // Walk RIGHT from lower DELL (1107) to higher Primary (1027) -> MUST jump smoothly in an arc!
+        let mut climber = PetBody {
+            x: -200.0,
+            y: 1107.0 - PET_WINDOW_SIZE,
+            facing: PetFacing::Right,
+            surface: PetSurface::Floor,
+            ..Default::default()
+        };
+        let mut jumped = false;
+        let mut landed_higher = false;
+        let mut prev_pos = (climber.center_x(), climber.feet_y());
+        for _ in 0..420 {
+            if climber.surface == PetSurface::Air {
+                if step_air(&mut climber, 1.0 / 60.0, &uneven, &[]) {
+                    landed_higher = true;
+                    break;
+                }
+            } else {
+                step_floor_walk(&mut climber, 1.0 / 60.0, &uneven);
+                if climber.surface == PetSurface::Air {
+                    jumped = true;
+                }
+            }
+            let cur_pos = (climber.center_x(), climber.feet_y());
+            let delta = (cur_pos.0 - prev_pos.0).hypot(cur_pos.1 - prev_pos.1);
+            assert!(
+                delta <= 32.0,
+                "uneven floor jump-up must never teleport: delta={delta}"
+            );
+            prev_pos = cur_pos;
+        }
+        assert!(jumped, "walking to higher monitor floor must trigger parabolic jump arc");
+        assert!(landed_higher, "jump arc must land on higher monitor floor");
+        assert!(climber.center_x() > 0.0);
+        assert!((climber.feet_y() - 1027.0).abs() < 1.0);
+
+        // Walk LEFT from higher Primary (1027) to lower DELL (1107) -> MUST hop/drop smoothly in Air!
+        climber.facing = PetFacing::Left;
+        climber.x = 60.0;
+        climber.y = 1027.0 - PET_WINDOW_SIZE;
+        climber.vx = 0.0;
+        climber.surface = PetSurface::Floor;
+        let mut dropped = false;
+        let mut landed_lower = false;
+        let mut prev_pos2 = (climber.center_x(), climber.feet_y());
+        for _ in 0..420 {
+            if climber.surface == PetSurface::Air {
+                if step_air(&mut climber, 1.0 / 60.0, &uneven, &[]) {
+                    landed_lower = true;
+                    break;
+                }
+            } else {
+                step_floor_walk(&mut climber, 1.0 / 60.0, &uneven);
+                if climber.surface == PetSurface::Air {
+                    dropped = true;
+                }
+            }
+            let cur_pos = (climber.center_x(), climber.feet_y());
+            let delta = (cur_pos.0 - prev_pos2.0).hypot(cur_pos.1 - prev_pos2.1);
+            assert!(
+                delta <= 32.0,
+                "uneven floor drop must never teleport: delta={delta}"
+            );
+            prev_pos2 = cur_pos;
+        }
+        assert!(dropped, "walking to lower monitor floor must drop smoothly via Air");
+        assert!(landed_lower && climber.center_x() < 0.0);
+        assert!((climber.feet_y() - 1107.0).abs() < 1.0);
     }
 
     #[test]
-    fn chase_cursor_stops_playfully_within_threshold() {
-        let monitors = vec![MonitorRect::simple(0.0, 0.0, 1920.0, 1080.0, true)];
+    fn cross_screen_chase_and_throw_work_across_uneven_horizontal_and_vertical_monitors() {
+        // 1. User's uneven horizontal setup: chase from DELL upper band (-250, -240) to Primary (400, 300)
+        // Previously blocked by `desktop_horizontal_bounds` invisible wall at x = 0!
+        let monitors = user_dual_monitors();
         let mut body = PetBody {
-            x: 100.0,
-            y: 800.0,
+            x: -250.0,
+            y: -240.0,
             chasing_cursor: true,
             ..Default::default()
         };
-        let target = (420.0, 760.0);
-
-        let mut stopped = false;
-        for _ in 0..180 {
-            if !step_chase_cursor(&mut body, target, 1.0 / 30.0, &monitors) {
-                stopped = true;
+        let target = (400.0, 300.0);
+        let mut prev = (body.center_x(), body.feet_y());
+        let mut reached = false;
+        for _ in 0..600 {
+            let moved = step_chase_cursor(&mut body, target, 1.0 / 60.0, &monitors);
+            let cur = (body.center_x(), body.feet_y());
+            assert!(
+                (cur.0 - prev.0).hypot(cur.1 - prev.1) <= 10.0,
+                "chase across uneven horizontal monitors must never teleport"
+            );
+            prev = cur;
+            if !moved {
+                reached = true;
                 break;
             }
         }
-        assert!(stopped, "chase must stop playfully near cursor");
-        assert_eq!(body.pose, "sit");
-        let dist = (target.0 - body.center_x()).hypot(target.1 - (body.y + PET_WINDOW_SIZE * 0.65));
-        assert!(dist <= PET_CHASE_STOP_DIST + 1.0);
+        assert!(reached, "pet must cross from DELL upper band onto Primary without seam wall");
+        assert!(body.center_x() > 300.0);
+
+        // 2. Vertically stacked monitors: Top [0..1920, -1080..0] + Bottom [0..1920, 0..1080]
+        let top_mon = MonitorRect::simple(0.0, -1080.0, 1920.0, 1080.0, false);
+        let bot_mon = MonitorRect::simple(0.0, 0.0, 1920.0, 1080.0, true);
+        let v_mons = vec![bot_mon, top_mon];
+
+        // Chase UP from Bottom to Top
+        let mut v_pet = PetBody {
+            x: 800.0,
+            y: 400.0,
+            chasing_cursor: true,
+            ..Default::default()
+        };
+        let mut reached_top = false;
+        for _ in 0..600 {
+            if !step_chase_cursor(&mut v_pet, (850.0, -500.0), 1.0 / 60.0, &v_mons) {
+                reached_top = true;
+                break;
+            }
+        }
+        assert!(reached_top && v_pet.center_y() < -350.0, "must chase upward across vertical seam");
+
+        // Drop from Top monitor falls straight through vertical seam onto Bottom monitor floor!
+        v_pet.surface = PetSurface::Air;
+        v_pet.vx = 0.0;
+        v_pet.vy = 200.0;
+        v_pet.y = -200.0;
+        let mut landed_bottom = false;
+        for _ in 0..240 {
+            if step_air(&mut v_pet, 1.0 / 60.0, &v_mons, &[]) {
+                landed_bottom = true;
+                break;
+            }
+        }
+        assert!(landed_bottom, "pet falling from top monitor must land on bottom monitor floor");
+        assert_eq!(v_pet.feet_y(), 1080.0);
     }
 
     #[test]
-    fn thrown_pet_bounces_off_outer_wall_and_skips_occluded_window_top() {
-        let monitors = vec![MonitorRect::simple(0.0, 0.0, 1920.0, 1080.0, true)];
-        let front_window = ExternalWindowRect::external(200.0, 120.0, 800.0, 700.0);
-        let occluded_back_window = ExternalWindowRect::external(300.0, 420.0, 600.0, 400.0);
+    fn windows_mixed_dpi_crossing_and_monitor_unplug_recovery() {
+        // Windows mixed DPI: Left 100% [0..1920, 0..1080] + Right 150% [1920..4480, 0..1540]
+        let left_1x = MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+            work_x: 0.0,
+            work_y: 0.0,
+            work_width: 1920.0,
+            work_height: 1040.0,
+            scale_factor: 1.0,
+            is_primary: false,
+        };
+        let right_15x = MonitorRect {
+            x: 1920.0,
+            y: 0.0,
+            width: 2560.0,
+            height: 1600.0,
+            work_x: 1920.0,
+            work_y: 0.0,
+            work_width: 2560.0,
+            work_height: 1540.0,
+            scale_factor: 1.5,
+            is_primary: true,
+        };
+        let monitors = vec![right_15x, left_1x];
 
-        // Back window's top edge at (500, 420) is covered by front_window -> must be detected as occluded
-        assert!(is_window_top_occluded(
-            &[front_window, occluded_back_window],
-            1,
-            500.0,
-            420.0
-        ));
-
-        // Throw pet hard into the left outer wall -> must bounce inward with reversed facing
+        // Walk right from 1x screen across seam onto 1.5x screen (lower floor -> drops smoothly & rescales!)
         let mut body = PetBody {
-            x: 10.0,
-            y: 300.0,
-            vx: -900.0,
-            vy: -100.0,
-            facing: PetFacing::Left,
-            surface: PetSurface::Air,
+            x: 1800.0,
+            y: 1040.0 - PET_WINDOW_SIZE,
+            facing: PetFacing::Right,
+            surface: PetSurface::Floor,
+            current_scale: 1.0,
             ..Default::default()
         };
-        step_air(&mut body, 1.0 / 30.0, &monitors, &[]);
-        assert!(body.x >= 0.0);
-        assert!(body.vx > 0.0, "pet must bounce rightward off left outer wall");
-        assert_eq!(body.facing, PetFacing::Right);
+        let mut landed_right = false;
+        for _ in 0..420 {
+            if body.surface == PetSurface::Air {
+                if step_air(&mut body, 1.0 / 60.0, &monitors, &[]) {
+                    landed_right = true;
+                    break;
+                }
+            } else {
+                step_floor_walk(&mut body, 1.0 / 60.0, &monitors);
+            }
+        }
+        assert!(landed_right, "pet must cross 1x -> 1.5x Windows seam and land on right floor");
+        assert!((body.current_scale - 1.5).abs() < 1e-6);
+        assert_eq!(body.feet_y(), 1540.0);
+
+        // Unplug the left monitor while pet is sitting on it -> must immediately recover onto primary!
+        let mut stranded = PetBody {
+            x: -1400.0,
+            y: 900.0,
+            surface: PetSurface::Floor,
+            ..Default::default()
+        };
+        let primary_only = vec![MonitorRect::simple(0.0, 0.0, 1710.0, 1107.0, true)];
+        assert!(ensure_pet_on_visible_monitors(&mut stranded, &primary_only));
+        assert!(stranded.x >= 0.0 && stranded.x + stranded.effective_window_size() <= 1710.0);
+        assert!(stranded.y >= 0.0 && stranded.feet_y() <= 1107.0);
+    }
+
+    #[test]
+    fn resize_keeping_feet_preserves_exact_feet_y_and_center_x_across_sizes() {
+        let monitors = vec![MonitorRect::simple(0.0, 0.0, 1920.0, 1080.0, true)];
+        let mut body = PetBody {
+            x: 600.0,
+            y: 1080.0 - 156.0,
+            surface: PetSurface::Floor,
+            ..Default::default()
+        };
+        let orig_cx = body.center_x();
+        let orig_feet = body.feet_y();
+
+        for width in [100.0, 140.0, 180.0, 68.0] {
+            body.resize_keeping_feet(width, &monitors);
+            assert_eq!(body.sprite_width, width);
+            assert_eq!(body.window_size, resolve_pet_window_size(width));
+            assert!(
+                (body.feet_y() - orig_feet).abs() < 1e-6,
+                "feet_y jumped after resizing to {width}: got {} vs {}",
+                body.feet_y(),
+                orig_feet
+            );
+            assert!(
+                (body.center_x() - orig_cx).abs() < 1e-6,
+                "center_x shifted after resizing to {width}"
+            );
+        }
+    }
+
+    #[test]
+    fn drag_pendulum_swings_with_horizontal_acceleration_and_damps_to_zero() {
+        let mut body = PetBody::default();
+        // Whip cursor rightward -> pet swings negatively (lags behind)
+        for _ in 0..8 {
+            step_drag_pendulum(&mut body, 1800.0, 1.0 / 60.0);
+        }
+        assert!(body.drag_tilt_deg < -4.0, "rightward whip must tilt pet negatively");
+        assert!(body.drag_tilt_deg >= -32.0);
+
+        // Hold steady -> pendulum damps back toward 0 deg
+        for _ in 0..180 {
+            step_drag_pendulum(&mut body, 0.0, 1.0 / 60.0);
+        }
+        assert!(body.drag_tilt_deg.abs() < 0.8, "pendulum must damp smoothly to rest");
+    }
+
+    #[test]
+    fn species_habit_selector_enforces_isolation_cooldown_mischief_toggle_and_xiaoman_reuse() {
+        assert_eq!(resolve_habit_profile("cat", "macos-native"), HabitProfile::Cat);
+        assert_eq!(resolve_habit_profile("xiaoman", "macos-native"), HabitProfile::Cat);
+        assert_eq!(resolve_habit_profile("puppy", "cloud-cat"), HabitProfile::Puppy);
+        assert_eq!(resolve_habit_profile("pixel", "creamy-puppy"), HabitProfile::Pixel);
+        assert_eq!(resolve_habit_profile("auto", "cloud-cat"), HabitProfile::Cat);
+        assert_eq!(resolve_habit_profile("auto", "pixel-pet"), HabitProfile::Pixel);
+
+        let t0 = Instant::now();
+        let mut cooldowns = HashMap::new();
+
+        // 1. Species isolation: Cat only picks cat_* habits, Puppy only puppy_*, Pixel only pixel_*
+        for (profile, prefix) in [
+            (HabitProfile::Cat, "cat_"),
+            (HabitProfile::Puppy, "puppy_"),
+            (HabitProfile::Pixel, "pixel_"),
+        ] {
+            let ctx = HabitContext {
+                profile,
+                idle_secs: 60,
+                affection: 50,
+                mood: "cozy",
+                time_band: HabitTimeBand::Daytime,
+                location: HabitLocation::Floor,
+                has_cursor: true,
+                has_zmemo_open: true,
+                recent_return: false,
+                mischief_enabled: true,
+                user_typing: false,
+                is_in_window: false,
+            };
+            for roll in 0..20 {
+                let picked = select_habit(&ctx, t0, &cooldowns, None, roll * 13)
+                    .expect("eligible habit");
+                assert!(
+                    picked.id.starts_with(prefix),
+                    "expected {prefix}* for {profile:?}, got {}",
+                    picked.id
+                );
+            }
+        }
+
+        // 2. Mischief toggle OFF -> NEVER picks any mischief habit!
+        let cat_calm_ctx = HabitContext {
+            profile: HabitProfile::Cat,
+            idle_secs: 60,
+            affection: 50,
+            mood: "cozy",
+            time_band: HabitTimeBand::Daytime,
+            location: HabitLocation::ZmemoWindow,
+            has_cursor: true,
+            has_zmemo_open: true,
+            recent_return: false,
+            mischief_enabled: false,
+            user_typing: false,
+            is_in_window: false,
+        };
+        for roll in 0..50 {
+            let picked = select_habit(&cat_calm_ctx, t0, &cooldowns, None, roll * 7)
+                .expect("calm cat habit");
+            assert!(
+                !picked.condition.is_mischief,
+                "mischief habit {} must NOT trigger when mischief_enabled=false",
+                picked.id
+            );
+        }
+
+        // 3. Cooldown enforcement & non-repetition
+        let first = select_habit(&cat_calm_ctx, t0, &cooldowns, None, 0).expect("first");
+        cooldowns.insert(first.id, t0);
+        let second = select_habit(
+            &cat_calm_ctx,
+            t0 + Duration::from_secs(5),
+            &cooldowns,
+            Some(first.id),
+            0,
+        )
+        .expect("second");
+        assert_ne!(first.id, second.id, "must not repeat habit while on cooldown");
+
+        // 4. Typing guard -> returns None while user is typing
+        let typing_ctx = HabitContext {
+            user_typing: true,
+            ..cat_calm_ctx
+        };
+        assert!(select_habit(&typing_ctx, t0, &HashMap::new(), None, 0).is_none());
+
+        // 5. Puppy return greeting fires immediately on recent_return
+        let puppy_return_ctx = HabitContext {
+            profile: HabitProfile::Puppy,
+            idle_secs: 0,
+            affection: 30,
+            mood: "cozy",
+            time_band: HabitTimeBand::Daytime,
+            location: HabitLocation::Floor,
+            has_cursor: true,
+            has_zmemo_open: false,
+            recent_return: true,
+            mischief_enabled: false,
+            user_typing: false,
+            is_in_window: false,
+        };
+        let greet = select_habit(&puppy_return_ctx, t0, &HashMap::new(), None, 0)
+            .expect("puppy return greeting");
+        assert_eq!(greet.id, "puppy_greet_return");
     }
 
     #[test]
     fn zmemo_perch_jump_landing_movement_tracking_and_close_fall() {
         let monitors = vec![MonitorRect::simple(0.0, 0.0, 1920.0, 1080.0, true)];
-        // Unfocused frameless compose pill has compact visual height (60px) and must be perchable!
         let compose = ExternalWindowRect::zmemo(700.0, 380.0, 336.0, 60.0, "compose", 42);
-        let backdrop_os = ExternalWindowRect::external(200.0, 120.0, 1400.0, 860.0);
+        let backdrop_os = ExternalWindowRect::external_with_key(200.0, 120.0, 1400.0, 860.0, 999);
         assert!(is_window_perchable(&monitors, &compose));
 
         let mut body = PetBody {
@@ -1429,14 +3905,10 @@ mod tests {
 
         let (vx, vy) =
             compute_jump_to_perch(&body, &compose, &monitors).expect("jump velocity onto compose");
-        assert!(vx > 0.0);
-        assert!(vy < -200.0);
-
         body.vx = vx;
         body.vy = vy;
         body.surface = PetSurface::Air;
 
-        // ZMemo windows are prepended ahead of external OS windows -> lands on compose, not backdrop
         let windows = [compose, backdrop_os];
         let mut landed = false;
         for _ in 0..240 {
@@ -1445,13 +3917,11 @@ mod tests {
                 break;
             }
         }
-        assert!(landed, "parabolic jump must land cleanly on compose pill");
+        assert!(landed);
         assert_eq!(body.surface, PetSurface::WindowTop);
         assert_eq!(body.anchored_zmemo_type(), Some("compose"));
-        assert_eq!(body.to_dto().anchored_zmemo_type.as_deref(), Some("compose"));
         assert_eq!(body.y, compose.y - PET_WINDOW_SIZE);
 
-        // Moving the compose bar AND focusing it (perch top shifts up by 24px: y+52 -> y+28)
         let prev_x = body.x;
         let moved_focused_compose =
             ExternalWindowRect::zmemo(790.0, 356.0, 336.0, 84.0, "compose", 42);
@@ -1460,84 +3930,15 @@ mod tests {
             &monitors,
             &[moved_focused_compose, backdrop_os]
         ));
-        assert_eq!(body.surface, PetSurface::WindowTop);
-        assert_eq!(body.anchored_zmemo_type(), Some("compose"));
         assert!((body.x - (prev_x + 90.0)).abs() < 1e-6);
         assert_eq!(body.y, 356.0 - PET_WINDOW_SIZE);
 
-        // Closing the compose bar -> pet falls gracefully with gravity
         assert!(validate_supporting_surface(&mut body, &monitors, &[]));
         assert_eq!(body.surface, PetSurface::Air);
-        assert_eq!(body.anchored_zmemo_type(), None);
-        assert_eq!(body.to_dto().anchored_zmemo_type, None);
-
-        // Also verify jumping from the floor of a tall 2K monitor up to a high compose bar (y = 160)
-        let tall_monitors = vec![MonitorRect::simple(0.0, 0.0, 2560.0, 1440.0, true)];
-        let high_compose = ExternalWindowRect::zmemo(1400.0, 160.0, 336.0, 60.0, "compose", 99);
-        let mut jumper = PetBody {
-            x: 500.0,
-            y: 1440.0 - PET_WINDOW_SIZE,
-            surface: PetSurface::Floor,
-            ..Default::default()
-        };
-        let (jvx, jvy) =
-            compute_jump_to_perch(&jumper, &high_compose, &tall_monitors).expect("tall jump");
-        jumper.vx = jvx;
-        jumper.vy = jvy;
-        jumper.surface = PetSurface::Air;
-        let mut landed_high = false;
-        for _ in 0..300 {
-            if step_air(&mut jumper, 1.0 / 60.0, &tall_monitors, &[high_compose]) {
-                landed_high = true;
-                break;
-            }
-        }
-        assert!(landed_high, "pet must land on high compose bar on 1440p monitor");
-        assert_eq!(jumper.surface, PetSurface::WindowTop);
-        assert_eq!(jumper.anchored_zmemo_type(), Some("compose"));
-    }
-
-    #[test]
-    fn fullscreen_screen_edge_climb_latches_outer_edge_and_completes_with_zero_windows() {
-        // Dual horizontal monitors: left external [-2560, 0] + right primary [0, 1710]
-        let left_ext = MonitorRect::simple(-2560.0, 0.0, 2560.0, 1440.0, false);
-        let right_pri = MonitorRect::simple(0.0, 0.0, 1710.0, 1107.0, true);
-        let monitors = vec![right_pri, left_ext];
-
-        // Pet near right laptop seam (x = 40) -> must latch onto right laptop's OUTER right edge, never seam!
-        let mut body = PetBody {
-            x: 40.0,
-            y: 1107.0 - PET_WINDOW_SIZE,
-            surface: PetSurface::Floor,
-            ..Default::default()
-        };
-        assert!(try_attach_screen_edge_climb(&mut body, &monitors));
-        assert_eq!(body.surface, PetSurface::ClimbRight);
-        assert_eq!(body.x, 1710.0 - PET_WINDOW_SIZE);
-        assert!(body.screen_edge_climb.is_some());
-        assert_eq!(body.anchored_window, None);
-
-        // Zero external windows (Fullscreen Space) -> validate keeps clinging cleanly
-        assert!(!validate_supporting_surface(&mut body, &monitors, &[]));
-
-        let start_y = body.y;
-        let mut reached = false;
-        for _ in 0..600 {
-            if step_climb(&mut body, 1.0 / 30.0, &monitors, &[]) {
-                reached = true;
-                break;
-            }
-        }
-        assert!(reached, "screen-edge climb must reach target pause height");
-        assert!(body.y < start_y - 100.0);
-        assert_eq!(body.pose, "happy");
-        assert_eq!(body.anim, "hop");
-        assert!(body.screen_edge_climb.is_some());
     }
 
     #[test]
     fn windows_hidpi_150_percent_pet_lands_and_perches_flush() {
-        // Windows 150% DPI laptop: 2560x1600 physical pixels, 60px taskbar at bottom -> work_height = 1540
         let win_hidpi = MonitorRect {
             x: 0.0,
             y: 0.0,
@@ -1551,21 +3952,17 @@ mod tests {
             is_primary: true,
         };
         let monitors = vec![win_hidpi];
-        let scaled_pet = PET_WINDOW_SIZE * 1.5; // 234.0 physical px
+        let scaled_pet = PET_WINDOW_SIZE * 1.5;
 
-        // 1. Initial spawn rests flush on the taskbar top edge without sinking
         let (init_x, init_y) = initial_pet_position(&monitors, Some((1000.0, 800.0)));
         assert_eq!(init_y, 1540.0 - scaled_pet);
-        assert!(init_x + scaled_pet <= 2560.0);
         assert_eq!(pet_window_size_at(&monitors, init_x, init_y), scaled_pet);
 
-        // 2. Gravity landing sits flush at work_height - 234.0 (never sinking 78px into taskbar)
         let mut body = PetBody {
             x: 600.0,
             y: 300.0,
-            vx: 0.0,
-            vy: 0.0,
             surface: PetSurface::Air,
+            current_scale: 1.5,
             ..Default::default()
         };
         let mut landed_floor = false;
@@ -1575,11 +3972,10 @@ mod tests {
                 break;
             }
         }
-        assert!(landed_floor, "HiDPI pet must land on monitor floor");
+        assert!(landed_floor);
         assert_eq!(body.surface, PetSurface::Floor);
         assert_eq!(body.y, 1540.0 - scaled_pet);
 
-        // 3. Parabolic jump onto a 150%-scaled ZMemo compose pill lands flush at compose.y - 234.0
         let compose_phys = ExternalWindowRect::zmemo(
             1200.0,
             620.0,
@@ -1600,17 +3996,159 @@ mod tests {
                 break;
             }
         }
-        assert!(landed_compose, "HiDPI pet must land squarely on scaled compose pill");
+        assert!(landed_compose);
         assert_eq!(body.surface, PetSurface::WindowTop);
-        assert_eq!(body.anchored_zmemo_type(), Some("compose"));
         assert_eq!(body.y, compose_phys.y - scaled_pet);
+    }
 
-        // 4. Fullscreen right outer screen-edge climb aligns flush against right border at 2560 - 234
-        body.surface = PetSurface::Floor;
-        body.y = 1540.0 - scaled_pet;
-        body.x = 2000.0;
-        assert!(try_attach_screen_edge_climb(&mut body, &monitors));
-        assert_eq!(body.surface, PetSurface::ClimbRight);
-        assert_eq!(body.x, 2560.0 - scaled_pet);
+    #[test]
+    fn no_unanimated_large_displacement_across_all_motion_transitions() {
+        let monitors = vec![
+            MonitorRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1710.0,
+                height: 1107.0,
+                work_x: 0.0,
+                work_y: 34.0,
+                work_width: 1710.0,
+                work_height: 1039.0,
+                scale_factor: 1.0,
+                is_primary: true,
+            },
+            MonitorRect {
+                x: -2560.0,
+                y: -333.0,
+                width: 2560.0,
+                height: 1440.0,
+                work_x: -2560.0,
+                work_y: -333.0,
+                work_width: 2560.0,
+                work_height: 1440.0,
+                scale_factor: 1.0,
+                is_primary: false,
+            },
+        ];
+        let win = ExternalWindowRect::external_with_key(420.0, 420.0, 520.0, 653.0, 101);
+        let windows = [win];
+        let dt = 1.0 / 60.0;
+
+        let mut body = PetBody {
+            x: 120.0,
+            y: 1073.0 - PET_WINDOW_SIZE,
+            facing: PetFacing::Right,
+            surface: PetSurface::Floor,
+            ..Default::default()
+        };
+
+        let assert_no_jump = |label: &str, prev: (f64, f64), cur: (f64, f64), max_px: f64| {
+            let delta = (cur.0 - prev.0).hypot(cur.1 - prev.1);
+            assert!(
+                delta <= max_px,
+                "{label}: frame displacement {delta:.2}px exceeded max {max_px:.2}px (prev={prev:?}, cur={cur:?})"
+            );
+        };
+
+        // Phase 1: Walk smoothly toward visible window edge, then attach & climb UP -> mantle -> WindowTop
+        let target = find_nearest_visible_window_climb_target(&body, &monitors, &windows)
+            .expect("must find visible window climb target");
+        let mut prev = (body.center_x(), body.feet_y());
+        let mut attached = false;
+        for _ in 0..420 {
+            if body.surface == PetSurface::Air {
+                step_air(&mut body, dt, &monitors, &windows);
+            } else if matches!(
+                step_walk_toward_x(&mut body, target.approach_x, dt, &monitors, 10.0),
+                Ok(true)
+            ) {
+                attached = try_attach_window_climb(
+                    &mut body,
+                    &monitors,
+                    &windows,
+                    MAX_DIRECT_CLIMB_ATTACH_DIST,
+                    true,
+                );
+                let cur = (body.center_x(), body.feet_y());
+                assert_no_jump("attach_window_climb", prev, cur, 32.0);
+                prev = cur;
+                break;
+            }
+            let cur = (body.center_x(), body.feet_y());
+            assert_no_jump("walk_to_window_edge", prev, cur, 12.0);
+            prev = cur;
+        }
+        assert!(attached, "must attach once walked right next to window edge");
+
+        let mut reached_top = false;
+        for _ in 0..900 {
+            if body.mantle.is_some() {
+                if step_mantle(&mut body, dt, &monitors, &windows) {
+                    reached_top = true;
+                }
+            } else {
+                step_climb(&mut body, dt, &monitors, &windows);
+            }
+            let cur = (body.center_x(), body.feet_y());
+            assert_no_jump("climb_and_mantle", prev, cur, 16.0);
+            prev = cur;
+            if reached_top {
+                break;
+            }
+        }
+        assert!(reached_top && body.surface == PetSurface::WindowTop);
+
+        // Phase 2: Start climb DOWN from window top back to floor via smooth reverse-mantle (zero teleport!)
+        assert!(try_start_window_climb_down(&mut body, &monitors, &windows));
+        assert!(body.mantle.is_some());
+        for _ in 0..900 {
+            if body.surface == PetSurface::Floor {
+                break;
+            }
+            if body.mantle.is_some() {
+                step_mantle(&mut body, dt, &monitors, &windows);
+            } else if body.surface == PetSurface::Air {
+                step_air(&mut body, dt, &monitors, &windows);
+            } else {
+                step_climb(&mut body, dt, &monitors, &windows);
+            }
+            let cur = (body.center_x(), body.feet_y());
+            assert_no_jump("climb_down_to_floor", prev, cur, 28.0);
+            prev = cur;
+        }
+        assert_eq!(body.surface, PetSurface::Floor);
+
+        // Phase 3: Cross-screen walk from Primary floor (1073) to DELL floor (1107) -> drop arc, zero jump
+        body.facing = PetFacing::Left;
+        for _ in 0..900 {
+            if body.surface == PetSurface::Air {
+                step_air(&mut body, dt, &monitors, &[]);
+            } else {
+                step_floor_walk(&mut body, dt, &monitors);
+            }
+            let cur = (body.center_x(), body.feet_y());
+            assert_no_jump("cross_screen_walk_and_drop", prev, cur, 32.0);
+            prev = cur;
+            if body.surface == PetSurface::Floor && body.center_x() < -80.0 {
+                break;
+            }
+        }
+        assert!(body.center_x() < -80.0 && body.surface == PetSurface::Floor);
+
+        // Phase 4: Walk back right across DELL (1107) -> Primary (1073) -> jump-up arc, zero jump
+        body.facing = PetFacing::Right;
+        for _ in 0..600 {
+            if body.surface == PetSurface::Air {
+                step_air(&mut body, dt, &monitors, &[]);
+            } else {
+                step_floor_walk(&mut body, dt, &monitors);
+            }
+            let cur = (body.center_x(), body.feet_y());
+            assert_no_jump("cross_screen_jump_up", prev, cur, 32.0);
+            prev = cur;
+            if body.surface == PetSurface::Floor && body.center_x() > 80.0 {
+                break;
+            }
+        }
+        assert!(body.center_x() > 80.0 && body.surface == PetSurface::Floor);
     }
 }

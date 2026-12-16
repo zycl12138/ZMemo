@@ -434,6 +434,28 @@ pub struct DesktopPetStateDto {
     pub affection: i64,
     pub bubble_kind: String,
     pub anchored_zmemo_type: Option<String>,
+    #[serde(default = "default_pet_sprite_width")]
+    pub sprite_width: f64,
+    #[serde(default = "default_pet_window_size")]
+    pub window_size: f64,
+    #[serde(default)]
+    pub drag_tilt_deg: f64,
+    #[serde(default)]
+    pub landing_impact: f64,
+    #[serde(default = "default_typing_pace")]
+    pub typing_pace: String,
+}
+
+fn default_pet_sprite_width() -> f64 {
+    68.0
+}
+
+fn default_pet_window_size() -> f64 {
+    156.0
+}
+
+fn default_typing_pace() -> String {
+    "normal".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
