@@ -14,7 +14,7 @@ use crate::db::models::{
 };
 use crate::db::schema::{
     init_schema, META_APP_SETTINGS_JSON, META_DEVICE_ID, META_LAST_SYNC_CURSOR,
-    META_ONBOARDING_PENDING, META_SYNC_PROVIDER,
+    META_ONBOARDING_PENDING, META_PET_AFFECTION_SCORE, META_SYNC_PROVIDER,
 };
 
 pub struct NoteRepository {
@@ -111,6 +111,21 @@ impl NoteRepository {
         Ok(self
             .get_meta(META_SYNC_PROVIDER)?
             .unwrap_or_else(|| "noop".to_string()))
+    }
+
+    pub fn get_pet_affection(&self) -> i64 {
+        self.get_meta(META_PET_AFFECTION_SCORE)
+            .ok()
+            .flatten()
+            .and_then(|raw| raw.trim().parse::<i64>().ok())
+            .map(|score| score.clamp(0, 100))
+            .unwrap_or(20)
+    }
+
+    pub fn set_pet_affection(&self, score: i64) -> Result<i64, String> {
+        let clamped = score.clamp(0, 100);
+        self.set_meta(META_PET_AFFECTION_SCORE, &clamped.to_string())?;
+        Ok(clamped)
     }
 
     // ==================== Groups ====================
@@ -941,6 +956,9 @@ impl NoteRepository {
             }
             settings.pet_mode = trimmed;
         }
+        if let Some(v) = input.pet_mischief_enabled {
+            settings.pet_mischief_enabled = v;
+        }
 
         settings.resolved_platform = current_platform().to_string();
 
@@ -1142,9 +1160,359 @@ fn append_markdown_note(out: &mut String, note: &NoteDto) {
     let check = if note.is_done { "x" } else { " " };
     let pin = if note.is_pinned { " 📌" } else { "" };
     out.push_str(&format!("- [{}] **{}**{}\n", check, note.title, pin));
-    if !note.content.trim().is_empty() {
-        for line in note.content.lines() {
+    let rendered = html_to_markdown(&note.content);
+    if !rendered.trim().is_empty() {
+        for line in rendered.lines() {
             out.push_str(&format!("  {}\n", line));
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HtmlListKind {
+    Unordered,
+    Ordered(usize),
+}
+
+fn decode_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp_idx) = rest.find('&') {
+        out.push_str(&rest[..amp_idx]);
+        let after_amp = &rest[amp_idx..];
+        let matched = if let Some(tail) = after_amp.strip_prefix("&amp;") {
+            out.push('&');
+            Some(tail)
+        } else if let Some(tail) = after_amp.strip_prefix("&lt;") {
+            out.push('<');
+            Some(tail)
+        } else if let Some(tail) = after_amp.strip_prefix("&gt;") {
+            out.push('>');
+            Some(tail)
+        } else if let Some(tail) = after_amp.strip_prefix("&quot;") {
+            out.push('"');
+            Some(tail)
+        } else if let Some(tail) = after_amp
+            .strip_prefix("&#39;")
+            .or_else(|| after_amp.strip_prefix("&#x27;"))
+            .or_else(|| after_amp.strip_prefix("&#X27;"))
+            .or_else(|| after_amp.strip_prefix("&apos;"))
+        {
+            out.push('\'');
+            Some(tail)
+        } else if let Some(tail) = after_amp.strip_prefix("&nbsp;") {
+            out.push(' ');
+            Some(tail)
+        } else {
+            None
+        };
+
+        if let Some(tail) = matched {
+            rest = tail;
+        } else {
+            out.push('&');
+            rest = &after_amp[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Find the end index (inclusive of `>`) if `s` starts with a valid HTML tag `<tag ...>` or `</tag>`.
+fn parse_html_tag(s: &str) -> Option<(bool, String, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 3 || bytes[0] != b'<' {
+        return None;
+    }
+    let mut idx = 1;
+    let is_closing = if bytes[idx] == b'/' {
+        idx += 1;
+        true
+    } else {
+        false
+    };
+    if idx >= bytes.len() || !bytes[idx].is_ascii_alphabetic() {
+        return None;
+    }
+    let name_start = idx;
+    while idx < bytes.len() && (bytes[idx].is_ascii_alphanumeric() || bytes[idx] == b'-') {
+        idx += 1;
+    }
+    let tag_name = s[name_start..idx].to_ascii_lowercase();
+    if idx < bytes.len()
+        && !matches!(bytes[idx], b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r')
+    {
+        return None;
+    }
+
+    let mut in_quote: Option<u8> = None;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        match in_quote {
+            Some(q) => {
+                if b == q {
+                    in_quote = None;
+                }
+            }
+            None => {
+                if b == b'"' || b == b'\'' {
+                    in_quote = Some(b);
+                } else if b == b'<' {
+                    return None;
+                } else if b == b'>' {
+                    return Some((is_closing, tag_name, idx + 1));
+                }
+            }
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn contains_html_tag(raw: &str) -> bool {
+    let mut rest = raw;
+    while let Some(lt) = rest.find('<') {
+        let candidate = &rest[lt..];
+        if parse_html_tag(candidate).is_some() {
+            return true;
+        }
+        rest = &candidate[1..];
+    }
+    false
+}
+
+/// Convert lightweight rich-text HTML stored in `notes.content` into clean Markdown.
+/// Plain-text notes without HTML tags pass through cleanly.
+pub fn html_to_markdown(raw: &str) -> String {
+    let normalized = if raw.contains('\r') {
+        raw.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        raw.to_string()
+    };
+
+    if !contains_html_tag(&normalized) {
+        return decode_html_entities(&normalized);
+    }
+
+    let mut out = String::with_capacity(normalized.len());
+    let mut list_stack: Vec<HtmlListKind> = Vec::new();
+    let mut in_list_item: usize = 0;
+    let mut in_blockquote: usize = 0;
+    let mut at_line_start = true;
+    let mut last_was_br = false;
+
+    let ensure_blockquote_prefix =
+        |out: &mut String, in_blockquote: usize, at_line_start: &mut bool| {
+            if *at_line_start && in_blockquote > 0 {
+                for _ in 0..in_blockquote {
+                    out.push_str("> ");
+                }
+                *at_line_start = false;
+            }
+        };
+
+    let push_text = |text: &str,
+                     out: &mut String,
+                     list_stack: &[HtmlListKind],
+                     in_list_item: usize,
+                     in_blockquote: usize,
+                     at_line_start: &mut bool,
+                     last_was_br: &mut bool| {
+        if text.is_empty() {
+            return;
+        }
+        // Ignore pure formatting whitespace between <ul>/<ol> and <li> tags.
+        if !list_stack.is_empty() && in_list_item == 0 && text.chars().all(char::is_whitespace) {
+            return;
+        }
+        let decoded = decode_html_entities(text);
+        let mut first = true;
+        for segment in decoded.split('\n') {
+            if !first {
+                out.push('\n');
+                *at_line_start = true;
+            }
+            first = false;
+            if !segment.is_empty() {
+                ensure_blockquote_prefix(out, in_blockquote, at_line_start);
+                out.push_str(segment);
+                *at_line_start = false;
+                *last_was_br = false;
+            }
+        }
+    };
+
+    let mut pos = 0;
+    while pos < normalized.len() {
+        let rest = &normalized[pos..];
+        let Some(rel_lt) = rest.find('<') else {
+            push_text(
+                rest,
+                &mut out,
+                &list_stack,
+                in_list_item,
+                in_blockquote,
+                &mut at_line_start,
+                &mut last_was_br,
+            );
+            break;
+        };
+
+        if rel_lt > 0 {
+            push_text(
+                &rest[..rel_lt],
+                &mut out,
+                &list_stack,
+                in_list_item,
+                in_blockquote,
+                &mut at_line_start,
+                &mut last_was_br,
+            );
+        }
+
+        let tag_slice = &rest[rel_lt..];
+        let Some((is_closing, tag_name, tag_len)) = parse_html_tag(tag_slice) else {
+            // Literal '<' (not a tag)
+            ensure_blockquote_prefix(&mut out, in_blockquote, &mut at_line_start);
+            out.push('<');
+            at_line_start = false;
+            last_was_br = false;
+            pos += rel_lt + 1;
+            continue;
+        };
+
+        match (is_closing, tag_name.as_str()) {
+            (false, "b" | "strong") => {
+                ensure_blockquote_prefix(&mut out, in_blockquote, &mut at_line_start);
+                out.push_str("**");
+                at_line_start = false;
+                last_was_br = false;
+            }
+            (true, "b" | "strong") => {
+                out.push_str("**");
+            }
+            (false, "i" | "em") => {
+                ensure_blockquote_prefix(&mut out, in_blockquote, &mut at_line_start);
+                out.push('*');
+                at_line_start = false;
+                last_was_br = false;
+            }
+            (true, "i" | "em") => {
+                out.push('*');
+            }
+            (false, "s" | "del") => {
+                ensure_blockquote_prefix(&mut out, in_blockquote, &mut at_line_start);
+                out.push_str("~~");
+                at_line_start = false;
+                last_was_br = false;
+            }
+            (true, "s" | "del") => {
+                out.push_str("~~");
+            }
+            (false, "code") => {
+                ensure_blockquote_prefix(&mut out, in_blockquote, &mut at_line_start);
+                out.push('`');
+                at_line_start = false;
+                last_was_br = false;
+            }
+            (true, "code") => {
+                out.push('`');
+            }
+            (false, "br") => {
+                out.push('\n');
+                at_line_start = true;
+                last_was_br = true;
+            }
+            (false, "p" | "div") => {
+                if !out.is_empty() && !at_line_start {
+                    out.push('\n');
+                    at_line_start = true;
+                }
+                last_was_br = false;
+            }
+            (true, "p" | "div") => {
+                if !last_was_br && !at_line_start {
+                    out.push('\n');
+                    at_line_start = true;
+                }
+                last_was_br = false;
+            }
+            (false, "blockquote") => {
+                if !out.is_empty() && !at_line_start {
+                    out.push('\n');
+                    at_line_start = true;
+                }
+                in_blockquote += 1;
+                last_was_br = false;
+            }
+            (true, "blockquote") => {
+                in_blockquote = in_blockquote.saturating_sub(1);
+                if !at_line_start {
+                    out.push('\n');
+                    at_line_start = true;
+                }
+                last_was_br = false;
+            }
+            (false, "ul") => {
+                if !out.is_empty() && !at_line_start {
+                    out.push('\n');
+                    at_line_start = true;
+                }
+                list_stack.push(HtmlListKind::Unordered);
+                last_was_br = false;
+            }
+            (false, "ol") => {
+                if !out.is_empty() && !at_line_start {
+                    out.push('\n');
+                    at_line_start = true;
+                }
+                list_stack.push(HtmlListKind::Ordered(0));
+                last_was_br = false;
+            }
+            (true, "ul" | "ol") => {
+                list_stack.pop();
+                if !at_line_start {
+                    out.push('\n');
+                    at_line_start = true;
+                }
+                last_was_br = false;
+            }
+            (false, "li") => {
+                if !out.is_empty() && !at_line_start {
+                    out.push('\n');
+                    at_line_start = true;
+                }
+                ensure_blockquote_prefix(&mut out, in_blockquote, &mut at_line_start);
+                match list_stack.last_mut() {
+                    Some(HtmlListKind::Ordered(n)) => {
+                        *n += 1;
+                        out.push_str(&format!("{n}. "));
+                    }
+                    _ => {
+                        out.push_str("- ");
+                    }
+                }
+                in_list_item += 1;
+                at_line_start = false;
+                last_was_br = false;
+            }
+            (true, "li") => {
+                in_list_item = in_list_item.saturating_sub(1);
+                if !at_line_start {
+                    out.push('\n');
+                    at_line_start = true;
+                }
+                last_was_br = false;
+            }
+            // Strip remaining formatting wrappers (span, mark, u, etc.) cleanly
+            _ => {}
+        }
+
+        pos += rel_lt + tag_len;
+    }
+
+    out.trim_end_matches('\n').to_string()
 }

@@ -177,6 +177,7 @@ pub fn close_sticky_window(app: &AppHandle, id: &str) -> Result<(), String> {
             let _ = win.close();
         }
     }
+    crate::window::pet::notify_zmemo_window_changed();
     Ok(())
 }
 
@@ -280,6 +281,7 @@ fn spawn_sticky_webview(app: &AppHandle, dto: &StickyWindowDto) -> Result<Webvie
     win.on_window_event(move |event| match event {
         WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
             persist_window_bounds(&app_handle, &win_for_events, &sticky_id, min_w, min_h);
+            crate::window::pet::notify_zmemo_window_changed();
         }
         WindowEvent::Focused(focused) => {
             let _ = app_handle.emit(
@@ -289,11 +291,13 @@ fn spawn_sticky_webview(app: &AppHandle, dto: &StickyWindowDto) -> Result<Webvie
                     sleeping: !*focused,
                 },
             );
+            crate::window::pet::notify_zmemo_window_changed();
         }
         WindowEvent::Destroyed => {
             if let Some(state) = app_handle.try_state::<AppState>() {
                 let _ = state.repo.set_sticky_open(&sticky_id, false);
             }
+            crate::window::pet::notify_zmemo_window_changed();
         }
         _ => {}
     });

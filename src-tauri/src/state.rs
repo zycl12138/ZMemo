@@ -23,6 +23,7 @@ impl AppState {
             drawer_state: Mutex::new(DrawerStateDto {
                 collapsed: false,
                 pinned: false,
+                docked: true,
                 dock_side,
                 sleeping: false,
             }),

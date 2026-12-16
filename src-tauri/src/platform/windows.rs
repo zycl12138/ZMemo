@@ -10,8 +10,9 @@ use windows_sys::Win32::Graphics::Dwm::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetCursorPos, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    IsIconic, IsWindowVisible, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_TOOLWINDOW,
+    IsIconic, IsWindowVisible, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
 };
 
 use crate::platform::ExternalWindowRect;
@@ -37,8 +38,31 @@ pub fn configure_transparent_floating_window(window: &WebviewWindow) {
     configure_anti_win_d(window);
 }
 
+/// Configure standalone desktop pet as a non-activating topmost tool window so it floats cleanly
+/// above fullscreen/borderless windows and clicking/dragging never steals focus.
 pub fn configure_desktop_pet_window(window: &WebviewWindow) {
-    configure_transparent_floating_window(window);
+    let Ok(raw_hwnd) = window.hwnd() else {
+        return;
+    };
+    let hwnd = raw_hwnd.0 as HWND;
+    if hwnd.is_null() {
+        return;
+    }
+
+    unsafe {
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let updated = ex_style | (WS_EX_TOOLWINDOW as isize) | (WS_EX_NOACTIVATE as isize);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, updated);
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
 }
 
 /// Atomically move and resize a window in logical coordinates by scaling to physical pixels.
@@ -148,12 +172,12 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
     let width = (rect.right - rect.left) as f64;
     let height = (rect.bottom - rect.top) as f64;
     if width >= 180.0 && height >= 100.0 {
-        ctx.windows.push(ExternalWindowRect {
-            x: rect.left as f64,
-            y: rect.top as f64,
+        ctx.windows.push(ExternalWindowRect::external(
+            rect.left as f64,
+            rect.top as f64,
             width,
             height,
-        });
+        ));
     }
 
     1
