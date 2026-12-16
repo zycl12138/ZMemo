@@ -1,4 +1,5 @@
 <script lang="ts">
+  import RichNoteEditor from '../../lib/components/RichNoteEditor.svelte';
   import SkinDecorations from '../../lib/components/SkinDecorations.svelte';
   import SkinHeaderAccent from '../../lib/components/SkinHeaderAccent.svelte';
   import TodoCheckbox from '../../lib/components/TodoCheckbox.svelte';
@@ -91,6 +92,8 @@
   let listDoneCollapsed = $state(false);
   let composeGroupId = $state<string | null>(null);
   let composeSavedFlash = $state(false);
+  let composeHovered = $state(false);
+  let composeFocused = $state(false);
   let petVisible = $state(readInitialPetVisible());
 
   // Local editable drafts for single-note sticky mode
@@ -104,14 +107,19 @@
   let docHidden = $state(typeof document !== 'undefined' ? document.hidden : false);
 
   let cardEl = $state<HTMLDivElement | null>(null);
+  let composeShellEl = $state<HTMLDivElement | null>(null);
   let composeInputEl = $state<HTMLInputElement | null>(null);
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
   let celebrateTimer: ReturnType<typeof setTimeout> | null = null;
   let composeFlashTimer: ReturnType<typeof setTimeout> | null = null;
+  let composeBlurRaf: number | null = null;
   let spotlightRaf: number | null = null;
   let lastTypingSignalAt = 0;
 
-  const isSleeping = $derived(remoteSleeping || windowBlurred || docHidden);
+  const isSleeping = $derived(
+    remoteSleeping || docHidden || (windowBlurred && !composeHovered)
+  );
+  const composeChromeVisible = $derived(composeHovered || composeFocused || skinPickerOpen);
   const effectiveSkinSetting = $derived(sticky?.skinId ?? settings.skinId);
   const resolvedSkin = $derived(resolveSkinId(effectiveSkinSetting, settings.resolvedPlatform));
   const isComposeMode = $derived(sticky?.targetType === 'compose');
@@ -268,9 +276,18 @@
     const onBlur = (): void => {
       windowBlurred = true;
       skinPickerOpen = false;
+      composeFocused = false;
     };
     const onFocus = (): void => {
       windowBlurred = false;
+      if (
+        typeof document !== 'undefined' &&
+        composeShellEl &&
+        document.activeElement &&
+        composeShellEl.contains(document.activeElement)
+      ) {
+        composeFocused = true;
+      }
     };
     const onVisibility = (): void => {
       docHidden = document.hidden;
@@ -329,6 +346,7 @@
       if (saveTimer) clearTimeout(saveTimer);
       if (celebrateTimer) clearTimeout(celebrateTimer);
       if (composeFlashTimer) clearTimeout(composeFlashTimer);
+      if (composeBlurRaf !== null) cancelAnimationFrame(composeBlurRaf);
       if (spotlightRaf !== null) cancelAnimationFrame(spotlightRaf);
     };
   });
@@ -342,10 +360,41 @@
     }, 900);
   }
 
+  function handleComposeMouseEnter(): void {
+    composeHovered = true;
+  }
+
+  function handleComposeMouseLeave(): void {
+    composeHovered = false;
+  }
+
+  function handleComposeFocusIn(): void {
+    if (composeBlurRaf !== null) {
+      cancelAnimationFrame(composeBlurRaf);
+      composeBlurRaf = null;
+    }
+    composeFocused = true;
+  }
+
+  function handleComposeFocusOut(event: FocusEvent): void {
+    const nextTarget = event.relatedTarget as Node | null;
+    if (nextTarget && composeShellEl?.contains(nextTarget)) {
+      return;
+    }
+    if (composeBlurRaf !== null) cancelAnimationFrame(composeBlurRaf);
+    composeBlurRaf = requestAnimationFrame(() => {
+      composeBlurRaf = null;
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+      if (!activeEl || !composeShellEl?.contains(activeEl)) {
+        composeFocused = false;
+      }
+    });
+  }
+
   function handleToolbarMouseDown(event: MouseEvent): void {
     if (event.button !== 0) return;
     const target = event.target as HTMLElement | null;
-    if (target?.closest('button, input, textarea')) return;
+    if (target?.closest('button, input, textarea, [contenteditable="true"]')) return;
     void startStickyDrag();
   }
 
@@ -456,8 +505,9 @@
     if (!sticky) return;
     if (saveTimer) {
       clearTimeout(saveTimer);
-      await flushSingleNoteEdits();
+      saveTimer = null;
     }
+    await flushSingleNoteEdits();
     await closeStickyWindow(sticky.id);
   }
 </script>
@@ -465,7 +515,15 @@
 <div class="sticky-viewport" class:is-compose-viewport={isComposeMode}>
   {#if isComposeMode}
     <!-- Ultra-Minimal Pinned Quick Compose Capsule with Top Perch Space for Peeking Pet -->
-    <div class="compose-shell-wrap">
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div
+      bind:this={composeShellEl}
+      class="compose-shell-wrap"
+      onmouseenter={handleComposeMouseEnter}
+      onmouseleave={handleComposeMouseLeave}
+      onfocusin={handleComposeFocusIn}
+      onfocusout={handleComposeFocusOut}
+    >
       {#if showWindowPet}
         <PetCompanion
           petId={settings.petId}
@@ -473,6 +531,7 @@
           context="compose"
           interactive={settings.petInteractive}
           sleeping={isSleeping}
+          composeCompact={!composeChromeVisible}
         />
       {/if}
 
@@ -480,19 +539,26 @@
       <div
         bind:this={cardEl}
         class="sticky-card is-compose-card skin-surface"
+        class:is-frameless={!composeChromeVisible}
         onmousemove={handleCardMouseMove}
       >
-        <SkinDecorations
-          skinId={resolvedSkin}
-          customStickerDataUrl={null}
-          customStickerLabel={null}
-          compact={true}
-          hideMascot={true}
-        />
+        {#if composeChromeVisible}
+          <SkinDecorations
+            skinId={resolvedSkin}
+            customStickerDataUrl={null}
+            customStickerLabel={null}
+            compact={true}
+            hideMascot={true}
+          />
+        {/if}
 
         <!-- Compact draggable top micro-bar -->
         <!-- svelte-ignore a11y_no_static_element_interactions -->
-        <header class="compose-toolbar" onmousedown={handleToolbarMouseDown}>
+        <header
+          class="compose-toolbar"
+          class:is-hidden={!composeChromeVisible}
+          onmousedown={handleToolbarMouseDown}
+        >
           <div class="compose-groups" title="拖动胶囊，点击色点切换写入分组">
             <svg viewBox="0 0 16 16" width="11" height="11" fill="currentColor" class="grip-icon" aria-hidden="true">
               <path d={ICONS.grip} />
@@ -837,19 +903,26 @@
                 </div>
               {/if}
 
-              <textarea
-                class="single-content-area zm-scroll"
-                bind:value={draftContent}
+              <RichNoteEditor
+                value={draftContent}
                 placeholder="在这里随手记下细节、草稿或链接，自动同步回主抽屉…"
-                onfocus={() => {
-                  noteEditing = true;
+                autoHideToolbar={true}
+                onchange={(html) => {
+                  draftContent = html;
+                  scheduleSingleNoteSave();
                 }}
-                oninput={scheduleSingleNoteSave}
-                onblur={() => {
-                  noteEditing = false;
-                  void flushSingleNoteEdits();
+                onfocuschange={(focused) => {
+                  noteEditing = focused;
+                  if (!focused) {
+                    if (saveTimer) {
+                      clearTimeout(saveTimer);
+                      saveTimer = null;
+                    }
+                    void flushSingleNoteEdits();
+                  }
                 }}
-              ></textarea>
+                ontyping={notifyTyping}
+              />
             </div>
           {/if}
         {:else if sticky.targetType === 'list'}
@@ -1091,6 +1164,17 @@
     justify-content: space-between;
     padding-bottom: 2px;
     box-shadow: 0 6px 16px rgba(0, 0, 0, 0.22), inset 0 1px 0 var(--border-shell);
+    transition: background-color 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+  }
+
+  .sticky-card.is-compose-card.is-frameless {
+    background: transparent;
+    background-image: none;
+    border-color: transparent;
+    box-shadow: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    overflow: visible;
   }
 
   .sticky-toolbar {
@@ -1119,6 +1203,16 @@
     padding: 5px 7px 2px 9px;
     cursor: grab;
     flex-shrink: 0;
+    opacity: 1;
+    transform: translateY(0);
+    transition: opacity 150ms ease, transform 150ms ease;
+  }
+
+  .compose-toolbar.is-hidden {
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(4px);
+    transition: opacity 160ms ease, transform 160ms ease;
   }
 
   .compose-groups {
@@ -1219,7 +1313,15 @@
     border-radius: var(--radius-input);
     background: var(--bg-input);
     border: 1px solid var(--border-subtle);
-    transition: border-color 150ms ease, box-shadow 150ms ease;
+    transition: background-color 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+  }
+
+  .sticky-card.is-compose-card.is-frameless .compose-input-row {
+    background: var(--bg-popover);
+    border: 1px solid var(--border-shell);
+    -webkit-backdrop-filter: blur(22px) saturate(160%);
+    backdrop-filter: blur(22px) saturate(160%);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22), inset 0 1px 0 var(--border-shell);
   }
 
   .compose-input-row:focus-within {
@@ -1514,24 +1616,6 @@
     color: var(--accent);
   }
 
-  .single-content-area {
-    flex: 1;
-    min-height: 0;
-    width: 100%;
-    border: 0;
-    resize: none;
-    background: transparent;
-    color: var(--text-secondary);
-    font-size: 12.5px;
-    line-height: 1.55;
-    padding: 2px 0;
-    outline: none;
-  }
-
-  .single-content-area::placeholder {
-    color: var(--text-muted);
-  }
-
   /* Group & Independent List Checklist Mode */
   .group-sticky-wrap {
     flex: 1;
@@ -1703,6 +1787,8 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
+    .sticky-card.is-compose-card,
+    .compose-toolbar,
     .toolbar-actions,
     .mini-tool,
     .skin-opt,

@@ -222,6 +222,18 @@
       />
     </label>
 
+    <label class="toggle-row">
+      <span>久不互动轻捣乱（求摸/小纸条/跳便签）</span>
+      <input
+        type="checkbox"
+        checked={settings.petMischiefEnabled}
+        onchange={() =>
+          void onupdatesettings({
+            petMischiefEnabled: !settings.petMischiefEnabled
+          })}
+      />
+    </label>
+
     <button
       type="button"
       class="guide-replay-btn"
@@ -301,35 +313,6 @@
   <div class="setting-group">
     <div class="group-heading">交互与隐私</div>
 
-    <div class="pet-mode-box">
-      <div class="pet-mode-head">栖息模式</div>
-      <div class="pet-mode-segment" role="radiogroup" aria-label="伙伴栖息模式">
-        <button
-          type="button"
-          role="radio"
-          aria-checked={currentPetMode === 'in-window'}
-          class="pet-mode-btn"
-          class:is-selected={currentPetMode === 'in-window'}
-          onclick={() => void handleSelectPetMode('in-window')}
-        >
-          仅窗口内
-        </button>
-        <button
-          type="button"
-          role="radio"
-          aria-checked={currentPetMode === 'desktop'}
-          class="pet-mode-btn"
-          class:is-selected={currentPetMode === 'desktop'}
-          onclick={() => void handleSelectPetMode('desktop')}
-        >
-          全桌面跨屏 (Shimeji 爬窗)
-        </button>
-      </div>
-      <p class="pet-mode-note">
-        全桌面模式可自由跨屏漫步、拎起抛投并爬上其他软件窗口，切回窗口内立即释放内存
-      </p>
-    </div>
-
     <label class="toggle-row">
       <span>打勾轻音效（Web Audio）</span>
       <input
@@ -339,35 +322,6 @@
           void onupdatesettings({ soundEnabled: (e.currentTarget as HTMLInputElement).checked })}
       />
     </label>
-
-    <div class="pet-mode-box">
-      <div class="pet-mode-head">栖息模式</div>
-      <div class="pet-mode-segment" role="radiogroup" aria-label="伙伴栖息模式">
-        <button
-          type="button"
-          role="radio"
-          aria-checked={currentPetMode === 'in-window'}
-          class="pet-mode-btn"
-          class:is-selected={currentPetMode === 'in-window'}
-          onclick={() => void handleSelectPetMode('in-window')}
-        >
-          仅窗口内
-        </button>
-        <button
-          type="button"
-          role="radio"
-          aria-checked={currentPetMode === 'desktop'}
-          class="pet-mode-btn"
-          class:is-selected={currentPetMode === 'desktop'}
-          onclick={() => void handleSelectPetMode('desktop')}
-        >
-          全桌面跨屏 (Shimeji 爬窗)
-        </button>
-      </div>
-      <p class="pet-mode-note">
-        全桌面模式可自由跨屏漫步、拎起抛投并爬上其他软件窗口，切回窗口内立即释放内存
-      </p>
-    </div>
 
     <label class="toggle-row">
       <span>在程序坞 / 任务栏显示图标</span>
@@ -382,36 +336,7 @@
     </label>
 
     <div class="privacy-box">
-      <div class="pet-mode-box">
-      <div class="pet-mode-head">栖息模式</div>
-      <div class="pet-mode-segment" role="radiogroup" aria-label="伙伴栖息模式">
-        <button
-          type="button"
-          role="radio"
-          aria-checked={currentPetMode === 'in-window'}
-          class="pet-mode-btn"
-          class:is-selected={currentPetMode === 'in-window'}
-          onclick={() => void handleSelectPetMode('in-window')}
-        >
-          仅窗口内
-        </button>
-        <button
-          type="button"
-          role="radio"
-          aria-checked={currentPetMode === 'desktop'}
-          class="pet-mode-btn"
-          class:is-selected={currentPetMode === 'desktop'}
-          onclick={() => void handleSelectPetMode('desktop')}
-        >
-          全桌面跨屏 (Shimeji 爬窗)
-        </button>
-      </div>
-      <p class="pet-mode-note">
-        全桌面模式可自由跨屏漫步、拎起抛投并爬上其他软件窗口，切回窗口内立即释放内存
-      </p>
-    </div>
-
-    <label class="toggle-row">
+      <label class="toggle-row">
         <span>防录屏 / 共享屏幕隐藏</span>
         <input
           type="checkbox"

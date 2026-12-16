@@ -26,6 +26,7 @@
 </script>
 
 <script lang="ts">
+  import RichNoteEditor from '../../../lib/components/RichNoteEditor.svelte';
   import TodoCheckbox from '../../../lib/components/TodoCheckbox.svelte';
   import { ICONS } from '../../../lib/components/icons';
   import type { GroupDto, NoteDto, UpdateNoteInput } from '../../../lib/ipc/types';
@@ -35,6 +36,7 @@
     fromDatetimeLocalValue,
     toDatetimeLocalValue
   } from '../../../lib/utils/format';
+  import { richHtmlToPlainText } from '../../../lib/utils/richtext';
 
   interface Props {
     note: NoteDto;
@@ -125,6 +127,9 @@
   const isOverdue = $derived(
     note.remindAt !== null && !note.isDone && note.remindAt < Date.now()
   );
+  const contentPreview = $derived(
+    richHtmlToPlainText(note.content).replace(/\s+/g, ' ').trim()
+  );
 
   function toggleExpand(): void {
     onexpand(expanded ? null : note.id);
@@ -208,7 +213,7 @@
       <span class="todo-title-text" class:is-done={note.isDone}>{note.title}</span>
     </div>
 
-    {#if !expanded && (group || note.content.trim() || note.remindAt || note.isPinned || note.isMenubarPinned)}
+    {#if !expanded && (group || contentPreview || note.remindAt || note.isPinned || note.isMenubarPinned)}
       <div class="todo-meta">
         {#if group}
           <span class="meta-dot-tag">
@@ -235,8 +240,8 @@
             {formatShortDateTime(note.remindAt)}
           </span>
         {/if}
-        {#if note.content.trim()}
-          <span class="meta-snippet">{note.content.trim()}</span>
+        {#if contentPreview}
+          <span class="meta-snippet">{contentPreview}</span>
         {/if}
       </div>
     {/if}
@@ -332,12 +337,14 @@
       bind:value={draftTitle}
       placeholder="备忘标题"
     />
-    <textarea
-      class="editor-remarks"
-      rows="3"
-      bind:value={draftContent}
+    <RichNoteEditor
+      value={draftContent}
       placeholder="添加详细备注、链接或步骤…"
-    ></textarea>
+      compact={true}
+      onchange={(html) => {
+        draftContent = html;
+      }}
+    />
 
     <div class="editor-controls">
       <label class="editor-field">
@@ -586,7 +593,6 @@
   }
 
   .editor-title-input,
-  .editor-remarks,
   .editor-field select,
   .editor-field input {
     width: 100%;
@@ -602,17 +608,10 @@
   }
 
   .editor-title-input:focus,
-  .editor-remarks:focus,
   .editor-field select:focus,
   .editor-field input:focus {
     border-color: var(--border-subtle);
     box-shadow: var(--focus-ring, 0 0 0 3px var(--accent-soft));
-  }
-
-  .editor-remarks {
-    resize: vertical;
-    min-height: 54px;
-    line-height: 1.45;
   }
 
   .editor-controls {
@@ -690,7 +689,6 @@
     .todo-actions,
     .action-btn,
     .editor-title-input,
-    .editor-remarks,
     .editor-field select,
     .editor-field input,
     .editor-link-btn,

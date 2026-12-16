@@ -576,6 +576,19 @@
         });
         const u2 = await onDrawerState((nextState) => {
           drawerState = nextState;
+          if (!nextState.docked) {
+            if (leaveTimer) {
+              clearTimeout(leaveTimer);
+              leaveTimer = null;
+            }
+            if (dockSnapTimer) {
+              clearTimeout(dockSnapTimer);
+              dockSnapTimer = null;
+            }
+            dockProxStrength = 0;
+            dockProxSide = null;
+            dockSnapped = false;
+          }
         });
         const u3 = await onSettingsChanged((nextSettings) => {
           settings = nextSettings;
@@ -872,6 +885,9 @@
   }
 
   function handleDrawerLeave(): void {
+    if (!drawerState.docked) {
+      return;
+    }
     if (
       isDraggingDrawer ||
       Date.now() < dragGraceUntil ||
@@ -913,7 +929,7 @@
   function handleHeaderPointerDown(event: PointerEvent): void {
     if (event.button !== 0) return;
     const target = event.target as HTMLElement | null;
-    if (target?.closest('button, input, select, textarea')) return;
+    if (target?.closest('button, input, select, textarea, [contenteditable="true"]')) return;
 
     dragPointerDown = true;
     activeDragPointerId = event.pointerId;
@@ -994,13 +1010,25 @@
       const nextState = await drawerDragEnd();
       if (nextState) {
         drawerState = nextState;
+        if (!nextState.docked) {
+          if (dockSnapTimer) {
+            clearTimeout(dockSnapTimer);
+            dockSnapTimer = null;
+          }
+          dockProxStrength = 0;
+          dockProxSide = null;
+          dockSnapped = false;
+        }
       }
     } catch {
       // Ignore transient drag-end errors
     } finally {
-      if (!dockSnapped) {
+      if (!dockSnapped || !drawerState.docked) {
         dockProxStrength = 0;
         dockProxSide = null;
+        if (!drawerState.docked) {
+          dockSnapped = false;
+        }
       }
     }
   }
@@ -1436,7 +1464,12 @@
         onpointerup={(e) => void finishHeaderDrag(e)}
         onpointercancel={(e) => void finishHeaderDrag(e)}
       >
-        <div class="drawer-hero" title="拖动调整位置">
+        <div
+          class="drawer-hero"
+          title={drawerState.docked
+            ? '拖动移出边缘即可自由悬浮，拖向左右外缘可切换吸附'
+            : '自由悬浮中 · 拖向屏幕左右外缘即可重新贴边吸附'}
+        >
           <div class="hero-main">
             {#if heroActiveCount > 0}
               <span class="hero-count">{heroActiveCount}</span>
@@ -1456,9 +1489,13 @@
             type="button"
             class="tool-btn"
             class:is-active={drawerState.pinned}
-            title={drawerState.pinned
-              ? '已钉住 · 点击恢复贴边自动收起'
-              : '钉住抽屉（未钉住时鼠标移开自动贴边收起）'}
+            title={!drawerState.docked
+              ? drawerState.pinned
+                ? '自由悬浮中（已开启钉住 · 重新贴边后仍保持展开）'
+                : '自由悬浮中（移开不会收起 · 点击预设贴边钉住）'
+              : drawerState.pinned
+                ? '已钉住 · 点击恢复贴边自动收起'
+                : '钉住抽屉（未钉住时鼠标移开自动贴边收起）'}
             aria-label={drawerState.pinned ? '取消钉住抽屉' : '钉住抽屉'}
             onclick={() => void togglePinned()}
           >
@@ -1470,8 +1507,8 @@
           <button
             type="button"
             class="tool-btn"
-            title="贴边收起"
-            aria-label="贴边收起"
+            title={drawerState.docked ? '贴边收起' : '重新贴边并收起'}
+            aria-label={drawerState.docked ? '贴边收起' : '重新贴边并收起'}
             onclick={() => void collapseNow()}
           >
             <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
@@ -1884,7 +1921,15 @@
             <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d={drawerState.dockSide === 'right' ? ICONS.dockLeft : ICONS.dockRight} />
             </svg>
-            <span>{drawerState.dockSide === 'right' ? '切换到左侧吸附' : '切换到右侧吸附'}</span>
+            <span>
+              {!drawerState.docked
+                ? drawerState.dockSide === 'right'
+                  ? '吸附到左侧边缘'
+                  : '吸附到右侧边缘'
+                : drawerState.dockSide === 'right'
+                  ? '切换到左侧吸附'
+                  : '切换到右侧吸附'}
+            </span>
           </button>
 
           <button
