@@ -7,6 +7,7 @@
   import { ICONS } from '../../lib/components/icons';
   import {
     checkForUpdate,
+    closeStickyWindow,
     createGroup,
     createNote,
     deleteGroup,
@@ -68,7 +69,10 @@
     resolveSkinId
   } from '../../lib/skins';
   import ArchiveView from './components/ArchiveView.svelte';
-  import Onboarding from './components/Onboarding.svelte';
+  import Onboarding, {
+    type OnboardingStep,
+    type SpotlightRect
+  } from './components/Onboarding.svelte';
   import SettingsPopover from './components/SettingsPopover.svelte';
   import SkinGalleryPopover from './components/SkinGalleryPopover.svelte';
   import TodoItem from './components/TodoItem.svelte';
@@ -242,11 +246,17 @@
   let cascadeAnimating = $state(false);
   let completingNoteId = $state<string | null>(null);
 
-  // Onboarding state
-  let onboardingStep = $state<1 | 2 | 3>(1);
+  // Onboarding state (5-step hands-on interactive coach)
+  let onboardingStep = $state<OnboardingStep>(1);
   let onboardingAwaitingReopen = $state(false);
-  let onboardingStep3Done = $state(false);
-  let onboardingSpotlightBottom = $state(164);
+  let onboardingFeedback = $state<string | null>(null);
+  let onboardingPracticeNoteId = $state<string | null>(null);
+  let onboardingPracticeStickyId = $state<string | null>(null);
+  let onboardingCompletedSteps = $state<Record<number, boolean>>({});
+  let onboardingSpotlight = $state<SpotlightRect | null>(null);
+  let onboardingPetCenterX = $state<number | null>(null);
+  let shellWidth = $state(348);
+  let shellHeight = $state(580);
 
   // Droplet peek & expand/collapse transition state
   let isPeeking = $state(false);
@@ -265,8 +275,10 @@
 
   let shellEl = $state<HTMLDivElement | null>(null);
   let headerEl = $state<HTMLElement | null>(null);
+  let collapseBtnEl = $state<HTMLButtonElement | null>(null);
   let quickComposeEl = $state<HTMLDivElement | null>(null);
   let quickInputEl = $state<HTMLInputElement | null>(null);
+  let todoListEl = $state<HTMLElement | null>(null);
   let peekZoneEl = $state<HTMLButtonElement | null>(null);
   let moreMenuEl = $state<HTMLDivElement | null>(null);
   let moreBtnEl = $state<HTMLButtonElement | null>(null);
@@ -282,9 +294,11 @@
   let collapseAnimTimer: ReturnType<typeof setTimeout> | null = null;
   let updateCheckTimer: ReturnType<typeof setTimeout> | null = null;
   let stripPopTimer: ReturnType<typeof setTimeout> | null = null;
-  let onboardingFinishTimer: ReturnType<typeof setTimeout> | null = null;
+  let onboardingAdvanceTimer: ReturnType<typeof setTimeout> | null = null;
+  let onboardingMeasureTimer: ReturnType<typeof setTimeout> | null = null;
   let dockSnapTimer: ReturnType<typeof setTimeout> | null = null;
   let spotlightRaf: number | null = null;
+  let onboardingMeasureRaf: number | null = null;
   let dropletRaf: number | null = null;
   let dragRaf: number | null = null;
   let dragPointerDown = false;
@@ -302,6 +316,9 @@
   let stripPeekEnteredAt = 0;
   let lastTypingSignalAt = 0;
   let lastEmittedOverdueCount = -1;
+  let submittingQuickNote = false;
+  let compositionEndedAt = 0;
+  let lastSettingsErrorAt = 0;
 
   const runtimeKind = isTauriRuntime() ? 'tauri' : 'browser';
   const resolvedSkin = $derived(resolveSkinId(settings.skinId, settings.resolvedPlatform));
@@ -365,6 +382,46 @@
   );
   const hasFooterContent = $derived(hasFooterQuote || runtimeKind === 'browser');
 
+  const onboardingPracticeNote = $derived.by(() => {
+    if (!onboardingPracticeNoteId) return null;
+    return notes.find((n) => n.id === onboardingPracticeNoteId && !n.isArchived) ?? null;
+  });
+
+  const onboardingStep2TargetNote = $derived.by(() => {
+    if (!onboardingActive || onboardingStep !== 2) return null;
+    if (onboardingPracticeNote && !onboardingPracticeNote.isDone) {
+      return onboardingPracticeNote;
+    }
+    return activeNotes[0] ?? null;
+  });
+
+  const onboardingStep3TargetNote = $derived.by(() => {
+    if (!onboardingActive || onboardingStep !== 3) return null;
+    return onboardingPracticeNote ?? activeNotes[0] ?? doneNotes[0] ?? null;
+  });
+
+  const onboardingHasTargetNote = $derived.by(() => {
+    if (onboardingStep === 2) return onboardingStep2TargetNote !== null;
+    if (onboardingStep === 3) return onboardingStep3TargetNote !== null;
+    return true;
+  });
+
+  const onboardingCanGoNext = $derived.by(() => {
+    if (onboardingStep >= 5) return false;
+    return Boolean(onboardingCompletedSteps[onboardingStep]);
+  });
+
+  function getTodoOnboardingMode(noteId: string): 'none' | 'checkbox' | 'tearoff' {
+    if (!onboardingActive || onboardingFeedback !== null) return 'none';
+    if (onboardingStep === 2 && onboardingStep2TargetNote?.id === noteId) {
+      return 'checkbox';
+    }
+    if (onboardingStep === 3 && onboardingStep3TargetNote?.id === noteId) {
+      return 'tearoff';
+    }
+    return 'none';
+  }
+
   function motionDuration(ms: number): number {
     return prefersReducedMotion() || isSleeping ? 0 : ms;
   }
@@ -401,11 +458,163 @@
     }
   }
 
-  function syncSpotlightRect(): void {
-    if (!quickComposeEl || !shellEl) return;
+  function clearOnboardingTimers(): void {
+    if (onboardingAdvanceTimer) {
+      clearTimeout(onboardingAdvanceTimer);
+      onboardingAdvanceTimer = null;
+    }
+    if (onboardingMeasureTimer) {
+      clearTimeout(onboardingMeasureTimer);
+      onboardingMeasureTimer = null;
+    }
+    if (onboardingMeasureRaf !== null) {
+      cancelAnimationFrame(onboardingMeasureRaf);
+      onboardingMeasureRaf = null;
+    }
+  }
+
+  function formatErrorMessage(err: unknown, fallback: string): string {
+    if (err instanceof Error && err.message.trim()) return err.message.trim();
+    if (typeof err === 'string' && err.trim()) return err.trim();
+    return fallback;
+  }
+
+  function measureOnboardingSpotlight(): void {
+    if (!onboardingActive || drawerState.collapsed || !shellEl) {
+      onboardingSpotlight = null;
+      return;
+    }
     const shellRect = shellEl.getBoundingClientRect();
-    const composeRect = quickComposeEl.getBoundingClientRect();
-    onboardingSpotlightBottom = Math.round(composeRect.bottom - shellRect.top);
+    shellWidth = Math.round(shellRect.width);
+    shellHeight = Math.round(shellRect.height);
+
+    const makeRect = (
+      el: HTMLElement | null,
+      padX: number,
+      padY: number,
+      radius: number,
+      pointerEl?: HTMLElement | null
+    ): SpotlightRect | null => {
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return null;
+      const left = Math.round(r.left - shellRect.left - padX);
+      const top = Math.round(r.top - shellRect.top - padY);
+      const width = Math.round(r.width + padX * 2);
+      const height = Math.round(r.height + padY * 2);
+      let pointerX = left + width / 2;
+      if (pointerEl) {
+        const pr = pointerEl.getBoundingClientRect();
+        if (pr.width > 0) {
+          pointerX = Math.round(pr.left + pr.width / 2 - shellRect.left);
+        }
+      }
+      return { left, top, width, height, radius, pointerX };
+    };
+
+    if (onboardingStep === 1) {
+      onboardingSpotlight = makeRect(quickComposeEl, 3, 3, 11, quickInputEl);
+      return;
+    }
+
+    if (onboardingStep === 2) {
+      const targetId = onboardingStep2TargetNote?.id;
+      if (!targetId || !todoListEl) {
+        onboardingSpotlight = null;
+        return;
+      }
+      const rowEl = todoListEl.querySelector<HTMLElement>(
+        `.todo-row[data-note-id="${CSS.escape(targetId)}"]`
+      );
+      if (!rowEl) {
+        onboardingSpotlight = null;
+        return;
+      }
+      const checkEl = rowEl.querySelector<HTMLElement>('[data-onboarding-checkbox="true"]');
+      onboardingSpotlight = makeRect(rowEl, 5, 4, 10, checkEl ?? rowEl);
+      return;
+    }
+
+    if (onboardingStep === 3) {
+      const targetId = onboardingStep3TargetNote?.id;
+      if (!targetId || !todoListEl) {
+        onboardingSpotlight = null;
+        return;
+      }
+      const rowEl = todoListEl.querySelector<HTMLElement>(
+        `.todo-row[data-note-id="${CSS.escape(targetId)}"]`
+      );
+      if (!rowEl) {
+        onboardingSpotlight = null;
+        return;
+      }
+      const tearoffEl = rowEl.querySelector<HTMLElement>('[data-onboarding-tearoff="true"]');
+      onboardingSpotlight = makeRect(rowEl, 5, 4, 10, tearoffEl ?? rowEl);
+      return;
+    }
+
+    if (onboardingStep === 4) {
+      onboardingSpotlight = makeRect(collapseBtnEl, 5, 5, 9, collapseBtnEl);
+      return;
+    }
+
+    const petBtn = shellEl.querySelector<HTMLElement>('.pet-host-layer button');
+    if (petBtn) {
+      const pr = petBtn.getBoundingClientRect();
+      onboardingPetCenterX = pr.width > 0 ? pr.left + pr.width / 2 - shellRect.left : null;
+    } else {
+      onboardingPetCenterX = null;
+    }
+
+    onboardingSpotlight = makeRect(moreBtnEl, 5, 5, 9, moreBtnEl);
+  }
+
+  function scheduleOnboardingMeasure(scrollIntoView = false): void {
+    if (!onboardingActive || drawerState.collapsed) {
+      onboardingSpotlight = null;
+      return;
+    }
+    if (onboardingMeasureRaf !== null) {
+      cancelAnimationFrame(onboardingMeasureRaf);
+    }
+    onboardingMeasureRaf = requestAnimationFrame(() => {
+      onboardingMeasureRaf = null;
+      if (scrollIntoView && todoListEl) {
+        const targetId =
+          onboardingStep === 2
+            ? onboardingStep2TargetNote?.id
+            : onboardingStep === 3
+              ? onboardingStep3TargetNote?.id
+              : null;
+        if (targetId) {
+          const rowEl = todoListEl.querySelector<HTMLElement>(
+            `.todo-row[data-note-id="${CSS.escape(targetId)}"]`
+          );
+          rowEl?.scrollIntoView({ block: 'nearest' });
+        }
+      }
+      measureOnboardingSpotlight();
+    });
+  }
+
+  function completeOnboardingStep(
+    stepNum: OnboardingStep,
+    message: string,
+    nextStep: OnboardingStep,
+    delayMs = 600
+  ): void {
+    clearOnboardingTimers();
+    onboardingCompletedSteps = { ...onboardingCompletedSteps, [stepNum]: true };
+    onboardingFeedback = message;
+    const petStep: 1 | 2 | 3 = stepNum <= 2 ? 2 : 3;
+    emitPet({ type: 'onboarding', step: petStep });
+    onboardingAdvanceTimer = setTimeout(() => {
+      onboardingAdvanceTimer = null;
+      onboardingFeedback = null;
+      if (onboardingActive && onboardingStep === stepNum) {
+        onboardingStep = nextStep;
+      }
+    }, delayMs);
   }
 
   // Sync skin, dock-side, and zero-CPU sleep attributes onto <html>
@@ -429,51 +638,87 @@
     }
   });
 
-  // React to settings.onboardingDone changes (fresh install or Settings "重新查看使用引导")
+  // React to settings.onboardingDone changes (fresh install or Settings "重新查看入门指引")
   $effect(() => {
     const doneNow = settings.onboardingDone;
     if (prevOnboardingDone && !doneNow) {
+      clearOnboardingTimers();
       onboardingStep = 1;
       onboardingAwaitingReopen = false;
-      onboardingStep3Done = false;
+      onboardingFeedback = null;
+      onboardingPracticeNoteId = null;
+      onboardingPracticeStickyId = null;
+      onboardingCompletedSteps = {};
       activePopover = 'none';
       viewMode = 'list';
-      if (onboardingFinishTimer) {
-        clearTimeout(onboardingFinishTimer);
-        onboardingFinishTimer = null;
-      }
+      selectedGroupId = null;
+      expandedNoteId = null;
+      expandedNoteDirty = false;
       emitPet({ type: 'onboarding', step: 1 });
     } else if (!prevOnboardingDone && doneNow) {
+      clearOnboardingTimers();
       onboardingAwaitingReopen = false;
-      onboardingStep3Done = false;
-      if (onboardingFinishTimer) {
-        clearTimeout(onboardingFinishTimer);
-        onboardingFinishTimer = null;
-      }
+      onboardingFeedback = null;
+      onboardingSpotlight = null;
     }
     prevOnboardingDone = doneNow;
   });
 
-  // Keep Step 2 spotlight aligned and focused
+  // Keep onboarding spotlight & target visibility aligned across steps, skins, and layout changes
   $effect(() => {
-    if (
-      onboardingActive &&
-      onboardingStep === 2 &&
-      !drawerState.collapsed &&
-      viewMode === 'list' &&
-      quickComposeEl &&
-      shellEl
-    ) {
-      const _skinDep = resolvedSkin;
-      void _skinDep;
-      queueMicrotask(() => {
-        syncSpotlightRect();
-        quickInputEl?.focus();
-      });
+    if (!onboardingActive || drawerState.collapsed || !shellEl) {
+      onboardingSpotlight = null;
+      return;
     }
+    // Reactive dependencies for re-measuring on skin / dock / list / step changes
+    const stepNow = onboardingStep;
+    const _skinDep = resolvedSkin;
+    const _dockDep = drawerState.dockSide;
+    const _target2 = onboardingStep2TargetNote?.id ?? '';
+    const _target3 = onboardingStep3TargetNote?.id ?? '';
+    const _activeLen = activeNotes.length;
+    const _doneLen = doneNotes.length;
+    const _doneCollapsed = doneCollapsed;
+    void [_skinDep, _dockDep, _target2, _target3, _activeLen, _doneLen, _doneCollapsed];
+
+    if (viewMode !== 'list') {
+      viewMode = 'list';
+    }
+    if (stepNow < 5 && activePopover !== 'none') {
+      activePopover = 'none';
+    }
+    if (expandedNoteId !== null) {
+      expandedNoteId = null;
+      expandedNoteDirty = false;
+    }
+    if (stepNow === 3 && onboardingStep3TargetNote?.isDone && doneCollapsed) {
+      doneCollapsed = false;
+    }
+
+    scheduleOnboardingMeasure(true);
+    if (onboardingMeasureTimer) clearTimeout(onboardingMeasureTimer);
+    onboardingMeasureTimer = setTimeout(() => {
+      onboardingMeasureTimer = null;
+      scheduleOnboardingMeasure(true);
+    }, 240);
+
+    if (stepNow === 1) {
+      queueMicrotask(() => quickInputEl?.focus());
+    }
+
+    const ro =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            scheduleOnboardingMeasure(false);
+          })
+        : null;
+    ro?.observe(shellEl);
+    return () => {
+      ro?.disconnect();
+    };
   });
 
-  // Handle expand/collapse transitions (droplet reveal, cascade, pet events, onboarding step 3)
+  // Handle expand/collapse transitions (droplet reveal, cascade, pet events, onboarding step 4)
   $effect(() => {
     const collapsedNow = drawerState.collapsed;
     if (wasCollapsed && !collapsedNow) {
@@ -488,15 +733,9 @@
       quoteIndex = (quoteIndex + 1) % CREAMY_PUPPY_QUOTES.length;
       heroDateText = formatHeroDate(new Date());
 
-      if (onboardingActive && onboardingStep === 3 && onboardingAwaitingReopen) {
+      if (onboardingActive && onboardingStep === 4 && onboardingAwaitingReopen) {
         onboardingAwaitingReopen = false;
-        onboardingStep3Done = true;
-        emitPet({ type: 'onboarding', step: 3 });
-        if (onboardingFinishTimer) clearTimeout(onboardingFinishTimer);
-        onboardingFinishTimer = setTimeout(() => {
-          onboardingFinishTimer = null;
-          void handleUpdateSettings({ onboardingDone: true });
-        }, 1500);
+        completeOnboardingStep(4, '叫出来啦！平时不用就这样藏在边上', 5, 700);
       }
 
       const animMs = prefersReducedMotion() ? REDUCED_MOTION_MS : EXPAND_ANIM_MS;
@@ -508,6 +747,9 @@
         triggerExpandCascade();
         emitPet({ type: 'drawer-opened' });
         checkAndEmitOverdue();
+        if (onboardingActive) {
+          scheduleOnboardingMeasure(false);
+        }
       }, animMs);
 
       if (viewMode === 'list' && activePopover === 'none' && !onboardingActive) {
@@ -521,6 +763,9 @@
       if (leaveTimer) {
         clearTimeout(leaveTimer);
         leaveTimer = null;
+      }
+      if (onboardingActive && onboardingStep === 4) {
+        onboardingAwaitingReopen = true;
       }
       expandPhase = 'idle';
       isPeeking = false;
@@ -659,7 +904,11 @@
             if (!active) return;
             void checkForUpdate()
               .then((res) => {
-                if (active) updateCheck = res;
+                // Silent startup check only surfaces available updates or clean status;
+                // never pollute Settings with a stale background network error.
+                if (active && (res.available || !res.error)) {
+                  updateCheck = res;
+                }
               })
               .catch(() => {});
           }, 8000);
@@ -741,22 +990,22 @@
     if (expandAnimTimer) clearTimeout(expandAnimTimer);
     if (collapseAnimTimer) clearTimeout(collapseAnimTimer);
     if (stripPopTimer) clearTimeout(stripPopTimer);
-    if (onboardingFinishTimer) clearTimeout(onboardingFinishTimer);
     if (dockSnapTimer) clearTimeout(dockSnapTimer);
     if (spotlightRaf !== null) cancelAnimationFrame(spotlightRaf);
     if (dropletRaf !== null) cancelAnimationFrame(dropletRaf);
     if (dragRaf !== null) cancelAnimationFrame(dragRaf);
+    clearOnboardingTimers();
     hoverTimer = null;
     leaveTimer = null;
     blurCollapseTimer = null;
     toastTimer = null;
     celebrateTimer = null;
+    updateCheckTimer = null;
     cascadeTimer = null;
     completingTimer = null;
     expandAnimTimer = null;
     collapseAnimTimer = null;
     stripPopTimer = null;
-    onboardingFinishTimer = null;
     dockSnapTimer = null;
     spotlightRaf = null;
     dropletRaf = null;
@@ -819,6 +1068,9 @@
     try {
       await waitForPaint();
       drawerState = await drawerExpand();
+    } catch (err) {
+      expandingFromFrontend = false;
+      console.error('[ZMemo] drawerExpand failed:', err);
     } finally {
       stripHidden = false;
     }
@@ -1195,12 +1447,17 @@
     if (collapseAnimTimer) clearTimeout(collapseAnimTimer);
     collapseAnimTimer = setTimeout(() => {
       collapseAnimTimer = null;
-      void drawerCollapse().then((state) => {
-        expandPhase = 'idle';
-        drawerState = state;
-        triggerStripPop();
-        collapsingFromFrontend = false;
-      });
+      void drawerCollapse()
+        .then((state) => {
+          expandPhase = 'idle';
+          drawerState = state;
+          triggerStripPop();
+          collapsingFromFrontend = false;
+        })
+        .catch(() => {
+          expandPhase = 'idle';
+          collapsingFromFrontend = false;
+        });
     }, animMs);
   }
 
@@ -1209,30 +1466,155 @@
   }
 
   async function handleUpdateSettings(patch: Partial<AppSettingsDto>): Promise<void> {
-    settings = await updateSettings(patch);
+    try {
+      settings = await updateSettings(patch);
+      lastSettingsErrorAt = 0;
+    } catch (err) {
+      lastSettingsErrorAt = Date.now();
+      settings = { ...settings };
+      showToast(formatErrorMessage(err, '保存设置失败'));
+    }
+  }
+
+  function handleOnboardingPrev(): void {
+    clearOnboardingTimers();
+    onboardingFeedback = null;
+    onboardingAwaitingReopen = false;
+    if (onboardingStep > 1) {
+      onboardingStep = (onboardingStep - 1) as OnboardingStep;
+    }
   }
 
   function handleOnboardingNext(): void {
-    if (onboardingStep === 1) {
-      onboardingStep = 2;
-    } else if (onboardingStep === 2) {
-      onboardingStep = 3;
+    clearOnboardingTimers();
+    onboardingFeedback = null;
+    onboardingAwaitingReopen = false;
+    if (onboardingStep < 5) {
+      onboardingStep = (onboardingStep + 1) as OnboardingStep;
     }
   }
 
-  function handleOnboardingPracticeCollapse(): void {
-    onboardingAwaitingReopen = true;
-    void collapseWithAnimation();
+  function handleOnboardingFillExample(): void {
+    quickInput = '喝杯水，试试 ZMemo';
+    queueMicrotask(() => {
+      quickInputEl?.focus();
+      quickInputEl?.setSelectionRange(quickInput.length, quickInput.length);
+    });
+  }
+
+  async function handleOnboardingCreatePractice(): Promise<void> {
+    try {
+      const created = await createNote({
+        title: '试试勾选完成并钉到桌面',
+        groupId: selectedGroupId
+      });
+      onboardingPracticeNoteId = created.id;
+      await refreshData();
+      scheduleOnboardingMeasure(true);
+    } catch (err) {
+      showToast(formatErrorMessage(err, '生成练习便签失败'));
+    }
+  }
+
+  async function cleanupOnboardingPractice(): Promise<{ deletedNoteId: string | null }> {
+    let deletedNoteId: string | null = null;
+    const stickyId = onboardingPracticeStickyId;
+    const practiceId = onboardingPracticeNoteId;
+    onboardingPracticeStickyId = null;
+    onboardingPracticeNoteId = null;
+
+    if (stickyId) {
+      await closeStickyWindow(stickyId).catch(() => {});
+    }
+    if (practiceId && notes.some((n) => n.id === practiceId && !n.isArchived)) {
+      if (expandedNoteId === practiceId) {
+        expandedNoteId = null;
+        expandedNoteDirty = false;
+      }
+      await deleteNote(practiceId).catch(() => {});
+      deletedNoteId = practiceId;
+      await refreshData().catch(() => {});
+    }
+    return { deletedNoteId };
+  }
+
+  async function handleOnboardingFinish(keepPracticeNote: boolean): Promise<void> {
+    clearOnboardingTimers();
+    onboardingAwaitingReopen = false;
+    onboardingFeedback = null;
+    activePopover = 'none';
+
+    let deletedNoteId: string | null = null;
+    if (!keepPracticeNote) {
+      const cleaned = await cleanupOnboardingPractice();
+      deletedNoteId = cleaned.deletedNoteId;
+    } else {
+      onboardingPracticeNoteId = null;
+      onboardingPracticeStickyId = null;
+    }
+
+    await handleUpdateSettings({ onboardingDone: true });
+    if (deletedNoteId) {
+      const idToRestore = deletedNoteId;
+      showToast('已清理练习便签，开始使用吧', {
+        undoLabel: '恢复',
+        onUndo: async () => {
+          await restoreNote(idToRestore);
+          await refreshData();
+        }
+      });
+    }
   }
 
   function handleOnboardingSkip(): void {
-    if (onboardingFinishTimer) {
-      clearTimeout(onboardingFinishTimer);
-      onboardingFinishTimer = null;
-    }
+    clearOnboardingTimers();
     onboardingAwaitingReopen = false;
-    onboardingStep3Done = false;
-    void handleUpdateSettings({ onboardingDone: true });
+    onboardingFeedback = null;
+    activePopover = 'none';
+    void (async () => {
+      const { deletedNoteId } = await cleanupOnboardingPractice();
+      await handleUpdateSettings({ onboardingDone: true });
+      if (deletedNoteId) {
+        showToast('已跳过入门指引（已清理练习便签）', {
+          undoLabel: '恢复',
+          onUndo: async () => {
+            await restoreNote(deletedNoteId);
+            await refreshData();
+          }
+        });
+      }
+    })();
+  }
+
+  function finishOnboardingForMenuAction(action: () => void): void {
+    if (onboardingActive && onboardingStep === 5) {
+      clearOnboardingTimers();
+      onboardingAwaitingReopen = false;
+      onboardingFeedback = null;
+      void (async () => {
+        const { deletedNoteId } = await cleanupOnboardingPractice();
+        await handleUpdateSettings({ onboardingDone: true });
+        action();
+        if (deletedNoteId) {
+          showToast('已清理练习便签', {
+            undoLabel: '恢复',
+            onUndo: async () => {
+              await restoreNote(deletedNoteId);
+              await refreshData();
+            }
+          });
+        }
+      })();
+      return;
+    }
+    action();
+  }
+
+  function handleShellContextMenu(event: MouseEvent): void {
+    if (!isTauriRuntime()) return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest('input, textarea, [contenteditable="true"]')) return;
+    event.preventDefault();
   }
 
   function handleTodoRowHover(rowEl: HTMLElement): void {
@@ -1257,30 +1639,47 @@
 
   // Quick note creation
   async function submitQuickNote(): Promise<void> {
+    if (submittingQuickNote) return;
     const text = quickInput.trim();
     if (!text) return;
-    quickInput = '';
-    await createNote({
-      title: text,
-      groupId: selectedGroupId
-    });
-    if (settings.soundEnabled) {
-      playSkinSound(resolvedSkin, 'create');
-    }
-    await refreshData();
-    emitPet({ type: 'note-added' });
-    void emitPetSignal('note-added').catch(() => {});
-    if (isInWindowPetEnabled && !isDrawerPetHost) {
-      void transferInWindowPet('drawer', 'note-added').catch(() => {});
-    }
-    if (onboardingActive && onboardingStep === 2) {
-      emitPet({ type: 'onboarding', step: 2 });
-      onboardingStep = 3;
+    submittingQuickNote = true;
+    try {
+      const created = await createNote({
+        title: text,
+        groupId: selectedGroupId
+      });
+      quickInput = '';
+      if (onboardingActive && onboardingStep === 1) {
+        onboardingPracticeNoteId = created.id;
+      }
+      if (settings.soundEnabled) {
+        playSkinSound(resolvedSkin, 'create');
+      }
+      await refreshData();
+      emitPet({ type: 'note-added' });
+      void emitPetSignal('note-added').catch(() => {});
+      if (isInWindowPetEnabled && !isDrawerPetHost) {
+        void transferInWindowPet('drawer', 'note-added').catch(() => {});
+      }
+      if (onboardingActive && onboardingStep === 1) {
+        completeOnboardingStep(1, '记好啦！这就去试着划掉它', 2, 550);
+      }
+    } catch (err) {
+      showToast(formatErrorMessage(err, '保存待办失败'));
+    } finally {
+      submittingQuickNote = false;
     }
   }
 
   function handleQuickKeydown(event: KeyboardEvent): void {
-    if (event.key === 'Enter' && !event.isComposing && !isComposingInput) {
+    const recentlyComposed = Date.now() - compositionEndedAt < 40;
+    if (
+      event.key === 'Enter' &&
+      !event.isComposing &&
+      !isComposingInput &&
+      event.keyCode !== 229 &&
+      !recentlyComposed
+    ) {
       event.preventDefault();
       void submitQuickNote();
     }
@@ -1321,25 +1720,32 @@
     const title = (lines[0] ?? trimmed).slice(0, 120);
     const content = lines.length > 1 ? lines.slice(1).join('\n') : '';
 
-    await createNote({
-      title,
-      content,
-      groupId: selectedGroupId
-    });
-    if (settings.soundEnabled) {
-      playSkinSound(resolvedSkin, 'create');
+    try {
+      const created = await createNote({
+        title,
+        content,
+        groupId: selectedGroupId
+      });
+      if (onboardingActive && onboardingStep === 1) {
+        onboardingPracticeNoteId = created.id;
+      }
+      if (settings.soundEnabled) {
+        playSkinSound(resolvedSkin, 'create');
+      }
+      await refreshData();
+      emitPet({ type: 'note-added' });
+      void emitPetSignal('note-added').catch(() => {});
+      if (isInWindowPetEnabled && !isDrawerPetHost) {
+        void transferInWindowPet('drawer', 'note-added').catch(() => {});
+      }
+      if (onboardingActive && onboardingStep === 1) {
+        completeOnboardingStep(1, '记好啦！这就去试着划掉它', 2, 550);
+      } else {
+        showToast('已拖入创建新备忘');
+      }
+    } catch (err) {
+      showToast(formatErrorMessage(err, '拖入创建备忘失败'));
     }
-    await refreshData();
-    emitPet({ type: 'note-added' });
-    void emitPetSignal('note-added').catch(() => {});
-    if (isInWindowPetEnabled && !isDrawerPetHost) {
-      void transferInWindowPet('drawer', 'note-added').catch(() => {});
-    }
-    if (onboardingActive && onboardingStep === 2) {
-      emitPet({ type: 'onboarding', step: 2 });
-      onboardingStep = 3;
-    }
-    showToast('已拖入创建新备忘');
   }
 
   // Note operations
@@ -1353,32 +1759,42 @@
         }
       }, 600);
     }
-    const updated = await toggleNoteDone(note.id);
-    if (updated.isDone) {
-      triggerCelebration();
-      if (settings.soundEnabled) playSkinSound(resolvedSkin, 'check');
-      showToast(`已完成「${note.title.slice(0, 14)}」`, {
-        undoLabel: '撤回',
-        onUndo: async () => {
-          await toggleNoteDone(note.id);
-          await refreshData();
+    try {
+      const updated = await toggleNoteDone(note.id);
+      const isOnboardingCompleteStep = onboardingActive && onboardingStep === 2 && updated.isDone;
+      if (updated.isDone) {
+        triggerCelebration();
+        if (settings.soundEnabled) playSkinSound(resolvedSkin, 'check');
+        if (!isOnboardingCompleteStep) {
+          showToast(`已完成「${note.title.slice(0, 14)}」`, {
+            undoLabel: '撤回',
+            onUndo: async () => {
+              await toggleNoteDone(note.id);
+              await refreshData();
+            }
+          });
         }
-      });
-    } else if (settings.soundEnabled) {
-      playSkinSound(resolvedSkin, 'uncheck');
-    }
-    await refreshData();
-    if (updated.isDone) {
-      const remaining = notes.filter((n) => !n.isArchived && !n.isDone).length;
-      emitPet({ type: 'note-completed', remaining });
-      void emitPetSignal('note-completed', remaining).catch(() => {});
-      if (isInWindowPetEnabled && !isDrawerPetHost) {
-        void transferInWindowPet('drawer', 'note-completed').catch(() => {});
+      } else if (settings.soundEnabled) {
+        playSkinSound(resolvedSkin, 'uncheck');
       }
-      if (remaining === 0) {
-        emitPet({ type: 'all-done' });
-        void emitPetSignal('all-done').catch(() => {});
+      await refreshData();
+      if (updated.isDone) {
+        const remaining = notes.filter((n) => !n.isArchived && !n.isDone).length;
+        emitPet({ type: 'note-completed', remaining });
+        void emitPetSignal('note-completed', remaining).catch(() => {});
+        if (isInWindowPetEnabled && !isDrawerPetHost) {
+          void transferInWindowPet('drawer', 'note-completed').catch(() => {});
+        }
+        if (remaining === 0) {
+          emitPet({ type: 'all-done' });
+          void emitPetSignal('all-done').catch(() => {});
+        }
       }
+      if (isOnboardingCompleteStep) {
+        completeOnboardingStep(2, '划掉啦，清爽！', 3, 620);
+      }
+    } catch (err) {
+      showToast(formatErrorMessage(err, '更新完成状态失败'));
     }
   }
 
@@ -1388,8 +1804,19 @@
   }
 
   async function handleTearOffNote(note: NoteDto): Promise<void> {
-    await openStickyWindow({ targetType: 'note', targetId: note.id });
-    showToast('已撕出为桌面便签');
+    try {
+      const sticky = await openStickyWindow({ targetType: 'note', targetId: note.id });
+      if (onboardingActive && onboardingStep === 3) {
+        if (onboardingPracticeNoteId && note.id === onboardingPracticeNoteId) {
+          onboardingPracticeStickyId = sticky.id;
+        }
+        completeOnboardingStep(3, '已钉到桌面！点便签右上角 × 随时收回', 4, 760);
+        return;
+      }
+      showToast('已撕出为桌面便签');
+    } catch (err) {
+      showToast(formatErrorMessage(err, '打开桌面便签失败'));
+    }
   }
 
   async function handleTearOffGroup(group: GroupDto): Promise<void> {
@@ -1435,7 +1862,10 @@
   }
 
   async function handleDeleteNote(note: NoteDto): Promise<void> {
-    if (expandedNoteId === note.id) expandedNoteId = null;
+    if (expandedNoteId === note.id) {
+      expandedNoteId = null;
+      expandedNoteDirty = false;
+    }
     await deleteNote(note.id);
     await refreshData();
     emitPet({ type: 'note-deleted' });
@@ -1575,6 +2005,7 @@
       onmouseenter={handleDrawerEnter}
       onmouseleave={handleDrawerLeave}
       onmousemove={handleShellMouseMove}
+      oncontextmenu={handleShellContextMenu}
       ondragover={handleShellDragOver}
       ondragleave={handleShellDragLeave}
       ondrop={handleShellDrop}
@@ -1662,6 +2093,7 @@
           </button>
 
           <button
+            bind:this={collapseBtnEl}
             type="button"
             class="tool-btn"
             title={drawerState.docked ? '贴边收起' : '重新贴边并收起'}
@@ -1854,7 +2286,7 @@
         <div
           bind:this={quickComposeEl}
           class="quick-compose"
-          class:is-onboarding-spotlight={onboardingActive && onboardingStep === 2 && viewMode === 'list'}
+          class:is-onboarding-step1={onboardingActive && onboardingStep === 1 && viewMode === 'list'}
         >
           {#if resolvedSkin === 'cyber-neon'}
             <span class="compose-prefix" aria-hidden="true">&gt;_</span>
@@ -1886,6 +2318,7 @@
             }}
             oncompositionend={() => {
               isComposingInput = false;
+              compositionEndedAt = Date.now();
             }}
             oninput={handleQuickInput}
             onkeydown={handleQuickKeydown}
@@ -1913,7 +2346,13 @@
         </div>
 
         <!-- Todo List -->
-        <main class="todo-list zm-scroll">
+        <main
+          bind:this={todoListEl}
+          class="todo-list zm-scroll"
+          onscroll={() => {
+            if (onboardingActive) scheduleOnboardingMeasure(false);
+          }}
+        >
           {#if activeNotes.length === 0 && doneNotes.length === 0}
             <div class="empty-state">
               <div class="empty-title">此刻轻装上阵</div>
@@ -1925,6 +2364,7 @@
                 class="todo-card"
                 class:is-done={note.isDone}
                 class:is-expanded={expandedNoteId === note.id}
+                class:is-onboarding-target={getTodoOnboardingMode(note.id) !== 'none'}
                 class:is-cascading={cascadeAnimating}
                 style={cascadeAnimating ? `--cascade-delay:${Math.min(idx, 4) * 30}ms` : undefined}
                 animate:flip={{ duration: motionDuration(200), easing: cubicOut }}
@@ -1956,6 +2396,7 @@
                   ondelete={(n) => void handleDeleteNote(n)}
                   onrowhover={handleTodoRowHover}
                   suppressTearoffTip={onboardingActive}
+                  onboardingMode={getTodoOnboardingMode(note.id)}
                 />
               </div>
             {/each}
@@ -1992,6 +2433,7 @@
                         class="todo-card"
                         class:is-done={note.isDone}
                         class:is-expanded={expandedNoteId === note.id}
+                        class:is-onboarding-target={getTodoOnboardingMode(note.id) !== 'none'}
                         class:is-cascading={cascadeAnimating}
                         style={cascadeAnimating
                           ? `--cascade-delay:${Math.min(activeNotes.length + idx, 4) * 30}ms`
@@ -2026,6 +2468,7 @@
                           ondelete={(n) => void handleDeleteNote(n)}
                           onrowhover={handleTodoRowHover}
                           suppressTearoffTip={onboardingActive}
+                          onboardingMode={getTodoOnboardingMode(note.id)}
                         />
                       </div>
                     {/each}
@@ -2098,7 +2541,10 @@
             role="menuitem"
             class="more-menu-item"
             onclick={() => {
-              activePopover = 'skins';
+              activePopover = 'none';
+              finishOnboardingForMenuAction(() => {
+                activePopover = 'skins';
+              });
             }}
           >
             <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -2114,7 +2560,9 @@
             class:is-active={viewMode === 'archive'}
             onclick={() => {
               activePopover = 'none';
-              viewMode = viewMode === 'archive' ? 'list' : 'archive';
+              finishOnboardingForMenuAction(() => {
+                viewMode = viewMode === 'archive' ? 'list' : 'archive';
+              });
             }}
           >
             <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -2128,7 +2576,10 @@
             role="menuitem"
             class="more-menu-item"
             onclick={() => {
-              activePopover = 'settings';
+              activePopover = 'none';
+              finishOnboardingForMenuAction(() => {
+                activePopover = 'settings';
+              });
             }}
           >
             <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -2177,7 +2628,10 @@
           }}
           onupdatesettings={handleUpdateSettings}
           onarchived={refreshData}
-          onnotify={(msg) => showToast(msg)}
+          onnotify={(msg) => {
+            if (Date.now() - lastSettingsErrorAt < 80) return;
+            showToast(msg);
+          }}
           onclose={() => {
             activePopover = 'none';
           }}
@@ -2195,15 +2649,24 @@
       {#if onboardingActive}
         <Onboarding
           step={onboardingStep}
-          step3Completed={onboardingStep3Done}
-          spotlightBottom={onboardingSpotlightBottom}
+          spotlight={onboardingSpotlight}
+          {shellWidth}
+          {shellHeight}
           dockSide={drawerState.dockSide}
           {settings}
-          skinId={resolvedSkin}
-          onupdatesettings={handleUpdateSettings}
+          feedback={onboardingFeedback}
+          canGoNext={onboardingCanGoNext}
+          hasTargetNote={onboardingHasTargetNote}
+          hasPracticeNote={onboardingPracticeNote !== null}
+          practiceNoteTitle={onboardingPracticeNote?.title ?? null}
+          hasPetVisible={isDrawerPetHost}
+          petCenterX={onboardingPetCenterX}
+          onprev={handleOnboardingPrev}
           onnext={handleOnboardingNext}
-          onpracticecollapse={handleOnboardingPracticeCollapse}
           onskip={handleOnboardingSkip}
+          onfillexample={handleOnboardingFillExample}
+          oncreatepractice={handleOnboardingCreatePractice}
+          onfinish={handleOnboardingFinish}
         />
       {/if}
 
@@ -2234,22 +2697,27 @@
 
       <!-- Desktop Pet Companion (single shared in-window pet; shuttles across open ZMemo windows) -->
       {#if isDrawerPetHost}
-        <PetCompanion
-          petId={settings.petId}
-          skinId={resolvedSkin}
-          context="drawer"
-          interactive={settings.petInteractive}
-          sleeping={isSleeping}
-          windowLabel="drawer"
-          arrivalSeq={inWindowPetHost.transferSeq}
-          arrivalFromKind={inWindowPetHost.fromKind}
-          arrivalReason={inWindowPetHost.reason}
-          shuttleTargets={inWindowPetHost.availableTargets}
-          todoStats={{ active: totalActiveCount, done: totalDoneCount }}
-          onshuttle={(target, reason) => {
-            void transferInWindowPet(target, reason).catch(() => {});
-          }}
-        />
+        <div
+          class="pet-host-layer"
+          class:is-onboarding-reveal={onboardingActive && onboardingStep === 5}
+        >
+          <PetCompanion
+            petId={settings.petId}
+            skinId={resolvedSkin}
+            context="drawer"
+            interactive={settings.petInteractive}
+            sleeping={isSleeping}
+            windowLabel="drawer"
+            arrivalSeq={inWindowPetHost.transferSeq}
+            arrivalFromKind={inWindowPetHost.fromKind}
+            arrivalReason={inWindowPetHost.reason}
+            shuttleTargets={inWindowPetHost.availableTargets}
+            todoStats={{ active: totalActiveCount, done: totalDoneCount }}
+            onshuttle={(target, reason) => {
+              void transferInWindowPet(target, reason).catch(() => {});
+            }}
+          />
+        </div>
       {/if}
     </div>
   {/if}
@@ -2689,7 +3157,7 @@
     top: 42px;
     right: 10px;
     min-width: 168px;
-    z-index: 32;
+    z-index: 36;
     background: var(--bg-popover);
     -webkit-backdrop-filter: blur(24px);
     backdrop-filter: blur(24px);
@@ -3006,12 +3474,27 @@
     box-shadow: var(--focus-ring, 0 0 0 3px var(--accent-soft));
   }
 
-  .quick-compose.is-onboarding-spotlight {
+  .quick-compose.is-onboarding-step1,
+  .quick-compose.is-onboarding-step1:focus-within {
+    background: var(--bg-input);
+    border-color: transparent;
+    box-shadow: none;
+  }
+
+  .quick-compose.is-onboarding-step1 .quick-pin-btn {
+    opacity: 0.2;
+    pointer-events: none;
+  }
+
+  .pet-host-layer {
+    position: absolute;
+    inset: 0;
+    z-index: 15;
+    pointer-events: none;
+  }
+
+  .pet-host-layer.is-onboarding-reveal {
     z-index: 32;
-    background: var(--bg-popover);
-    border-color: var(--accent);
-    box-shadow: 0 0 0 2px var(--accent), 0 0 0 6px var(--accent-soft),
-      0 10px 26px rgba(0, 0, 0, 0.22);
   }
 
   .compose-plus {
@@ -3128,6 +3611,10 @@
 
   .todo-card.is-done {
     opacity: 0.78;
+  }
+
+  .todo-card.is-done.is-onboarding-target {
+    opacity: 1;
   }
 
   .todo-card.is-expanded {

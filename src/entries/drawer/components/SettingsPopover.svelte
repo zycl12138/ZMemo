@@ -334,7 +334,7 @@
       class="guide-replay-btn"
       onclick={() => void handleReplayOnboarding()}
     >
-      重新查看使用引导
+      重新查看入门指引
     </button>
   </div>
 

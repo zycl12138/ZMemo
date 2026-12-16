@@ -55,6 +55,7 @@
     onrowhover?: (rowEl: HTMLElement) => void;
     ondirtychange?: (dirty: boolean) => void;
     suppressTearoffTip?: boolean;
+    onboardingMode?: 'none' | 'checkbox' | 'tearoff';
   }
 
   let {
@@ -73,7 +74,8 @@
     ondelete,
     onrowhover,
     ondirtychange,
-    suppressTearoffTip = false
+    suppressTearoffTip = false,
+    onboardingMode = 'none'
   }: Props = $props();
 
   let draftTitle = $state('');
@@ -84,6 +86,8 @@
   let rowEl = $state<HTMLDivElement | null>(null);
   let showTearoffTip = $state(false);
   let tearoffTipTimer: ReturnType<typeof setTimeout> | null = null;
+  let wasExpanded = false;
+  let draftSyncedNoteId = '';
 
   $effect(() => {
     return () => {
@@ -117,13 +121,21 @@
     }
   }
 
+  // Initialize drafts only when opening the inline editor (or switching note), never clobbering
+  // unsaved local edits when an unrelated `zmemo://notes-changed` event refreshes `notes`.
   $effect(() => {
-    if (expanded) {
+    const isOpen = expanded;
+    const currentId = note.id;
+    if (isOpen && (!wasExpanded || draftSyncedNoteId !== currentId)) {
       draftTitle = note.title;
       draftContent = note.content;
       draftGroupId = note.groupId ?? '';
       draftRemind = toDatetimeLocalValue(note.remindAt);
+      draftSyncedNoteId = currentId;
+    } else if (!isOpen) {
+      draftSyncedNoteId = '';
     }
+    wasExpanded = isOpen;
   });
 
   const hasUnsavedChanges = $derived.by(() => {
@@ -216,13 +228,22 @@
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<div bind:this={rowEl} class="todo-row" onmouseenter={handleRowMouseEnter}>
-  <TodoCheckbox
-    checked={note.isDone}
-    {skinId}
-    ariaLabel={note.isDone ? '标记为未完成' : '标记为已完成'}
-    ontoggle={() => ontoggle(note)}
-  />
+<div
+  bind:this={rowEl}
+  class="todo-row"
+  class:is-onboarding-checkbox={onboardingMode === 'checkbox'}
+  class:is-onboarding-tearoff={onboardingMode === 'tearoff'}
+  data-note-id={note.id}
+  onmouseenter={handleRowMouseEnter}
+>
+  <span class="checkbox-anchor" data-onboarding-checkbox={onboardingMode === 'checkbox' ? 'true' : undefined}>
+    <TodoCheckbox
+      checked={note.isDone}
+      {skinId}
+      ariaLabel={note.isDone ? '标记为未完成' : '标记为已完成'}
+      ontoggle={() => ontoggle(note)}
+    />
+  </span>
 
   <button
     type="button"
@@ -271,13 +292,20 @@
     {/if}
   </button>
 
-  <div class="todo-actions" class:has-tip={showTearoffTip}>
+  <div
+    class="todo-actions"
+    class:has-tip={showTearoffTip}
+    class:is-onboarding-visible={onboardingMode === 'tearoff'}
+    class:is-onboarding-muted={onboardingMode === 'checkbox'}
+  >
     {#if showTearoffTip}
       <div class="tearoff-tip-bubble" role="tooltip">拖出来可以钉在桌面哦</div>
     {/if}
     <button
       type="button"
       class="action-btn"
+      class:is-onboarding-highlight={onboardingMode === 'tearoff'}
+      data-onboarding-tearoff={onboardingMode === 'tearoff' ? 'true' : undefined}
       title="撕出为桌面便签"
       onclick={(e) => {
         e.stopPropagation();
@@ -424,6 +452,23 @@
     gap: 8px;
   }
 
+  .checkbox-anchor {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    border-radius: 50%;
+  }
+
+  .todo-row.is-onboarding-checkbox .checkbox-anchor {
+    box-shadow: 0 0 0 2px var(--accent), 0 0 0 5px var(--accent-soft);
+  }
+
+  .todo-row.is-onboarding-checkbox .todo-body-btn,
+  .todo-row.is-onboarding-tearoff .todo-body-btn {
+    pointer-events: none;
+  }
+
   .todo-body-btn {
     flex: 1;
     min-width: 0;
@@ -542,10 +587,33 @@
   :global(.todo-card:hover) .todo-actions,
   :global(.todo-card:focus-within) .todo-actions,
   :global(.todo-card.is-expanded) .todo-actions,
-  .todo-actions.has-tip {
+  .todo-actions.has-tip,
+  .todo-actions.is-onboarding-visible {
     opacity: 1;
     pointer-events: auto;
     transform: translate3d(0, 0, 0);
+  }
+
+  .todo-actions.is-onboarding-muted {
+    opacity: 0 !important;
+    pointer-events: none !important;
+  }
+
+  .todo-actions.is-onboarding-visible .action-btn:not(.is-onboarding-highlight) {
+    opacity: 0.32;
+    pointer-events: none;
+  }
+
+  .action-btn.is-onboarding-highlight {
+    background: var(--accent);
+    color: var(--accent-contrast);
+    box-shadow: 0 0 0 2px var(--accent-soft);
+  }
+
+  .action-btn.is-onboarding-highlight:hover {
+    background: var(--accent);
+    color: var(--accent-contrast);
+    opacity: 0.92;
   }
 
   .tearoff-tip-bubble {

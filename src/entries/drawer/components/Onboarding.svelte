@@ -1,113 +1,68 @@
 <script lang="ts">
-  import type { AppSettingsDto, DockSide, PetId, PlatformKind } from '../../../lib/ipc/types';
-  import { resolvePetSpecies } from '../../../lib/pet/species';
-  import {
-    CLOUD_CAT_SVG,
-    CREAMY_PUPPY_SVG,
-    PET_AVATAR_CAT_SVG,
-    PET_AVATAR_NONE_SVG,
-    PET_AVATAR_PIXEL_SVG,
-    PET_AVATAR_PUPPY_SVG,
-    PIXEL_PET_SVG
-  } from '../../../lib/skins/mascots';
-  import type { CheckboxStyle, ConcreteSkinId } from '../../../lib/skins/types';
+  import { ICONS } from '../../../lib/components/icons';
+  import type { AppSettingsDto, DockSide, PlatformKind } from '../../../lib/ipc/types';
+
+  export type OnboardingStep = 1 | 2 | 3 | 4 | 5;
+
+  export interface SpotlightRect {
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+    radius: number;
+    pointerX?: number;
+  }
 
   interface Props {
-    step: 1 | 2 | 3;
-    step3Completed: boolean;
-    spotlightBottom: number;
+    step: OnboardingStep;
+    spotlight: SpotlightRect | null;
+    shellWidth: number;
+    shellHeight: number;
     dockSide: DockSide;
     settings: AppSettingsDto;
-    skinId: ConcreteSkinId;
-    onupdatesettings: (patch: Partial<AppSettingsDto>) => Promise<void>;
+    feedback: string | null;
+    canGoNext: boolean;
+    hasTargetNote: boolean;
+    hasPracticeNote: boolean;
+    practiceNoteTitle: string | null;
+    hasPetVisible: boolean;
+    petCenterX: number | null;
+    onprev: () => void;
     onnext: () => void;
-    onpracticecollapse: () => void;
     onskip: () => void;
+    onfillexample: () => void;
+    oncreatepractice: () => Promise<void>;
+    onfinish: (keepPracticeNote: boolean) => Promise<void>;
   }
 
   let {
     step,
-    step3Completed,
-    spotlightBottom,
+    spotlight,
+    shellWidth,
+    shellHeight,
     dockSide,
     settings,
-    skinId,
-    onupdatesettings,
+    feedback,
+    canGoNext,
+    hasTargetNote,
+    hasPracticeNote,
+    practiceNoteTitle,
+    hasPetVisible,
+    petCenterX,
+    onprev,
     onnext,
-    onpracticecollapse,
-    onskip
+    onskip,
+    onfillexample,
+    oncreatepractice,
+    onfinish
   }: Props = $props();
 
-  interface SkinOption {
-    value: string;
-    previewId: ConcreteSkinId;
-    label: string;
-    checkboxStyle: CheckboxStyle;
-    isDark: boolean | 'auto';
-  }
+  const TOTAL_STEPS = 5;
+  const CARD_SIDE_INSET = 12;
+  const CARD_GAP = 12;
 
-  interface PartnerOption {
-    id: Exclude<PetId, 'auto'>;
-    label: string;
-    avatar: string;
-  }
-
-  const PARTNER_OPTIONS: readonly PartnerOption[] = [
-    { id: 'puppy', label: '小狗', avatar: PET_AVATAR_PUPPY_SVG },
-    { id: 'cat', label: '奶猫', avatar: PET_AVATAR_CAT_SVG },
-    { id: 'pixel', label: '像素', avatar: PET_AVATAR_PIXEL_SVG },
-    { id: 'none', label: '不要伙伴', avatar: PET_AVATAR_NONE_SVG }
-  ];
-
-  const nativePreviewId = $derived<ConcreteSkinId>(
-    settings.resolvedPlatform === 'windows' ? 'windows-native' : 'macos-native'
-  );
-
-  const skinOptions = $derived<readonly SkinOption[]>([
-    {
-      value: 'auto',
-      previewId: nativePreviewId,
-      label: '跟随系统原生',
-      checkboxStyle: 'round',
-      isDark: 'auto'
-    },
-    {
-      value: 'creamy-puppy',
-      previewId: 'creamy-puppy',
-      label: '奶油线条小狗',
-      checkboxStyle: 'paw',
-      isDark: false
-    },
-    {
-      value: 'aurora-glass',
-      previewId: 'aurora-glass',
-      label: '液态极光玻璃',
-      checkboxStyle: 'round',
-      isDark: true
-    },
-    {
-      value: 'craft-paper',
-      previewId: 'craft-paper',
-      label: '牛皮纸极简便签',
-      checkboxStyle: 'ink',
-      isDark: false
-    }
-  ]);
-
-  const effectivePartner = $derived.by((): Exclude<PetId, 'auto'> => {
-    return resolvePetSpecies(settings.petId, skinId) ?? 'none';
-  });
-
-  // Static mascot illustration on left of every step; fallback to creamy puppy when 'none'
-  const mascotKind = $derived<'puppy' | 'cat' | 'pixel'>(
-    effectivePartner === 'none' ? 'puppy' : effectivePartner
-  );
-
-  const mascotSvg = $derived.by(() => {
-    if (mascotKind === 'cat') return CLOUD_CAT_SVG;
-    if (mascotKind === 'pixel') return PIXEL_PET_SVG;
-    return CREAMY_PUPPY_SVG;
-  });
+  let finishing = $state(false);
+  let creatingPractice = $state(false);
 
   function formatShortcutDisplay(rawShortcut: string, platform: PlatformKind): string {
     const raw = (rawShortcut || 'Alt+Space').trim();
@@ -115,218 +70,406 @@
       .split('+')
       .map((t) => t.trim())
       .filter(Boolean);
-    if (platform === 'macos') {
-      return tokens
-        .map((token) => {
-          const lower = token.toLowerCase();
-          if (lower === 'alt' || lower === 'option') return '⌥';
-          if (
-            lower === 'commandorcontrol' ||
-            lower === 'cmdorctrl' ||
-            lower === 'command' ||
-            lower === 'cmd' ||
-            lower === 'meta' ||
-            lower === 'super'
-          ) {
-            return '⌘';
-          }
-          if (lower === 'shift') return '⇧';
-          if (lower === 'control' || lower === 'ctrl') return '⌃';
-          return token;
-        })
-        .join(' + ');
+    if (tokens.length === 0) {
+      return platform === 'macos' ? '⌥Space' : 'Alt+Space';
     }
-    return tokens.join(' + ');
+    if (platform === 'macos') {
+      const mapped = tokens.map((token) => {
+        const lower = token.toLowerCase();
+        if (lower === 'alt' || lower === 'option') return '⌥';
+        if (
+          lower === 'commandorcontrol' ||
+          lower === 'cmdorctrl' ||
+          lower === 'command' ||
+          lower === 'cmd' ||
+          lower === 'meta' ||
+          lower === 'super'
+        ) {
+          return '⌘';
+        }
+        if (lower === 'shift') return '⇧';
+        if (lower === 'control' || lower === 'ctrl') return '⌃';
+        return token;
+      });
+      return mapped.join('');
+    }
+    return tokens
+      .map((token) => {
+        const lower = token.toLowerCase();
+        if (lower === 'commandorcontrol' || lower === 'cmdorctrl' || lower === 'control' || lower === 'ctrl') {
+          return 'Ctrl';
+        }
+        if (lower === 'option' || lower === 'alt') return 'Alt';
+        if (lower === 'shift') return 'Shift';
+        if (lower === 'super' || lower === 'meta' || lower === 'cmd' || lower === 'command') {
+          return 'Win';
+        }
+        return token;
+      })
+      .join('+');
   }
 
   const shortcutDisplay = $derived(
     formatShortcutDisplay(settings.globalShortcut, settings.resolvedPlatform)
   );
 
-  const step2CardTop = $derived(Math.max(108, Math.min(320, spotlightBottom + 14)));
+  const edgeSideLabel = $derived(dockSide === 'left' ? '左' : '右');
 
-  function isSkinSelected(opt: SkinOption): boolean {
-    if (opt.value === 'auto') {
-      return settings.skinId === 'auto' || settings.skinId === nativePreviewId;
+  const safeW = $derived(Math.max(280, shellWidth || 348));
+  const safeH = $derived(Math.max(360, shellHeight || 580));
+  const petCalloutLeft = $derived(
+    petCenterX !== null ? Math.max(48, Math.min(safeW - 48, Math.round(petCenterX))) : null
+  );
+
+  const hole = $derived.by(() => {
+    if (!spotlight) return null;
+    const left = Math.max(0, Math.min(safeW - 8, spotlight.left));
+    const top = Math.max(0, Math.min(safeH - 8, spotlight.top));
+    const right = Math.max(left + 8, Math.min(safeW, spotlight.left + spotlight.width));
+    const bottom = Math.max(top + 8, Math.min(safeH, spotlight.top + spotlight.height));
+    return {
+      left,
+      top,
+      right,
+      bottom,
+      width: right - left,
+      height: bottom - top,
+      radius: spotlight.radius,
+      pointerX: spotlight.pointerX ?? left + (right - left) / 2
+    };
+  });
+
+  // Place card below spotlight by default; flip above spotlight when target sits in the lower half.
+  const cardPlacement = $derived.by(() => {
+    const estCardHeight = step === 5 ? 250 : 178;
+    if (!hole) {
+      return {
+        placement: 'center' as const,
+        top: Math.max(56, Math.round((safeH - estCardHeight) / 2)),
+        bottom: null as number | null,
+        arrowDir: 'none' as const,
+        arrowLeft: 28
+      };
     }
-    return settings.skinId === opt.value;
+
+    const spaceBelow = safeH - hole.bottom - CARD_GAP - 12;
+    const spaceAbove = hole.top - CARD_GAP - 12;
+    const putAbove = spaceBelow < estCardHeight && spaceAbove > spaceBelow;
+
+    const cardWidth = Math.max(180, safeW - CARD_SIDE_INSET * 2);
+    const rawArrow = Math.round(hole.pointerX - CARD_SIDE_INSET - 6);
+    const arrowLeft = Math.max(18, Math.min(cardWidth - 30, rawArrow));
+
+    if (putAbove) {
+      const bottom = Math.max(12, Math.round(safeH - hole.top + CARD_GAP));
+      return {
+        placement: 'above' as const,
+        top: null as number | null,
+        bottom,
+        arrowDir: 'down' as const,
+        arrowLeft
+      };
+    }
+
+    const top = Math.max(
+      12,
+      Math.min(safeH - 120, Math.round(hole.bottom + CARD_GAP))
+    );
+    return {
+      placement: 'below' as const,
+      top,
+      bottom: null as number | null,
+      arrowDir: 'up' as const,
+      arrowLeft
+    };
+  });
+
+  const stepTitle = $derived.by(() => {
+    if (step === 1) return '记一条待办';
+    if (step === 2) return '完成一条';
+    if (step === 3) return '把便签钉到桌面';
+    if (step === 4) return `收到屏幕${edgeSideLabel}边，再叫出来`;
+    return '全部学会啦';
+  });
+
+  async function handleFinishClick(keepPractice: boolean): Promise<void> {
+    if (finishing) return;
+    finishing = true;
+    try {
+      await onfinish(keepPractice);
+    } finally {
+      finishing = false;
+    }
   }
 
-  async function pickSkin(skinValue: string): Promise<void> {
-    await onupdatesettings({ skinId: skinValue });
-  }
-
-  async function pickPartner(petId: Exclude<PetId, 'auto'>): Promise<void> {
-    await onupdatesettings({ petId });
+  async function handleCreatePracticeClick(): Promise<void> {
+    if (creatingPractice) return;
+    creatingPractice = true;
+    try {
+      await oncreatepractice();
+    } finally {
+      creatingPractice = false;
+    }
   }
 </script>
 
-<div
-  class="onboarding-layer"
-  class:is-step-1={step === 1}
-  class:is-step-2={step === 2}
-  class:is-step-3={step === 3}
-  role="dialog"
-  aria-label="新手指引"
->
-  <div class="onboarding-scrim" aria-hidden="true"></div>
+<div class="onboarding-layer" role="dialog" aria-label="入门指引">
+  <!-- 4-segment real cutout scrim so the target control stays 100% clickable -->
+  {#if hole}
+    <div
+      class="scrim-part"
+      style={`top:0;left:0;right:0;height:${hole.top}px;`}
+      aria-hidden="true"
+    ></div>
+    <div
+      class="scrim-part"
+      style={`top:${hole.bottom}px;left:0;right:0;bottom:0;`}
+      aria-hidden="true"
+    ></div>
+    <div
+      class="scrim-part"
+      style={`top:${hole.top}px;left:0;width:${hole.left}px;height:${hole.height}px;`}
+      aria-hidden="true"
+    ></div>
+    <div
+      class="scrim-part"
+      style={`top:${hole.top}px;left:${hole.right}px;right:0;height:${hole.height}px;`}
+      aria-hidden="true"
+    ></div>
 
+    <div
+      class="spotlight-ring"
+      style={`left:${hole.left}px;top:${hole.top}px;width:${hole.width}px;height:${hole.height}px;border-radius:${hole.radius}px;`}
+      aria-hidden="true"
+    ></div>
+  {:else}
+    <div class="scrim-part is-full" aria-hidden="true"></div>
+  {/if}
+
+  <!-- Floating Coach Card (never covers the spotlighted target) -->
   <div
     class="onboarding-card"
-    class:is-spotlight-card={step === 2}
-    style={step === 2 ? `top:${step2CardTop}px` : undefined}
+    style={cardPlacement.top !== null
+      ? `top:${cardPlacement.top}px;`
+      : cardPlacement.bottom !== null
+        ? `bottom:${cardPlacement.bottom}px;`
+        : undefined}
   >
-    {#if step === 2}
-      <div class="spotlight-pointer" aria-hidden="true"></div>
+    {#if cardPlacement.arrowDir === 'up'}
+      <div
+        class="card-arrow is-up"
+        style={`left:${cardPlacement.arrowLeft}px;`}
+        aria-hidden="true"
+      ></div>
+    {:else if cardPlacement.arrowDir === 'down'}
+      <div
+        class="card-arrow is-down"
+        style={`left:${cardPlacement.arrowLeft}px;`}
+        aria-hidden="true"
+      ></div>
     {/if}
 
-    <!-- Progress dots + Skip -->
+    <!-- Top Progress Bar + Step Counter + Skip -->
     <div class="onboarding-topbar">
-      <div class="progress-dots" aria-label={`第 ${step} 步，共 3 步`}>
-        {#each [1, 2, 3] as idx (idx)}
-          <span
-            class="progress-dot"
-            class:is-current={step === idx}
-            class:is-passed={step > idx}
-          ></span>
-        {/each}
+      <div class="progress-wrap" aria-label={`第 ${step} 步，共 ${TOTAL_STEPS} 步`}>
+        <div class="progress-dots">
+          {#each [1, 2, 3, 4, 5] as idx (idx)}
+            <span
+              class="progress-dot"
+              class:is-current={step === idx}
+              class:is-passed={step > idx}
+            ></span>
+          {/each}
+        </div>
+        <span class="progress-label">{step} / {TOTAL_STEPS}</span>
       </div>
 
-      {#if !step3Completed}
+      {#if step < 5}
         <button type="button" class="skip-btn" onclick={onskip}>跳过</button>
       {/if}
     </div>
 
-    <!-- Static mascot + speech bubble -->
-    <div class="mascot-dialogue">
-      <div class="onboarding-mascot" class:is-pixel={mascotKind === 'pixel'} aria-hidden="true">
-        {@html mascotSvg}
-      </div>
+    <!-- Step Heading & Human Copy -->
+    <div class="step-body">
+      <div class="step-title">{stepTitle}</div>
 
-      <div class="speech-bubble">
-        {#if step === 1}
-          你好呀，我来帮你记小事～ 先挑个喜欢的样子吧
-        {:else if step === 2}
-          在这里打字，回车就存好啦
-        {:else if step3Completed}
-          太棒了，开始使用吧
+      {#if feedback}
+        <div class="feedback-pill" role="status" aria-live="polite">
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+            <path
+              d="M3.2 8.2 6.5 11.5 12.8 4.8"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+          <span>{feedback}</span>
+        </div>
+      {:else if step === 1}
+        <p class="step-desc">
+          在亮起的输入框写一句待办，按 <kbd class="shortcut-kbd">Enter</kbd> 就能存下。
+        </p>
+        <div class="helper-row">
+          <button type="button" class="chip-btn" onclick={onfillexample}>
+            帮我填一句示例
+          </button>
+        </div>
+      {:else if step === 2}
+        {#if hasTargetNote}
+          <p class="step-desc">
+            点亮起那条左侧的小圆圈，体验一下顺手划掉待办。
+          </p>
         {:else}
-          我会躲到屏幕{dockSide === 'left' ? '左' : '右'}边上，鼠标碰一下边缘我就出来，也可以按
-          <kbd class="shortcut-kbd">{shortcutDisplay}</kbd>
+          <p class="step-desc">
+            列表现在是空的，先生成一条练习待办，再点左侧圆圈划掉它。
+          </p>
+          <div class="helper-row">
+            <button
+              type="button"
+              class="chip-btn is-accent"
+              disabled={creatingPractice}
+              onclick={() => void handleCreatePracticeClick()}
+            >
+              {creatingPractice ? '生成中…' : '生成一条练习待办'}
+            </button>
+          </div>
         {/if}
-      </div>
+      {:else if step === 3}
+        {#if hasTargetNote}
+          <p class="step-desc">
+            点右侧亮起的「撕出」图标，把这条便签独立钉在桌面上对照看。
+          </p>
+        {:else}
+          <p class="step-desc">
+            列表里还没有便签，先生成一条练习便签再试着钉到桌面。
+          </p>
+          <div class="helper-row">
+            <button
+              type="button"
+              class="chip-btn is-accent"
+              disabled={creatingPractice}
+              onclick={() => void handleCreatePracticeClick()}
+            >
+              {creatingPractice ? '生成中…' : '生成一条练习便签'}
+            </button>
+          </div>
+        {/if}
+      {:else if step === 4}
+        <p class="step-desc">
+          点右上角亮起的收起按钮，抽屉会缩成贴边细条。
+        </p>
+        <p class="step-sub">
+          鼠标碰一下屏幕{edgeSideLabel}边，或按 <kbd class="shortcut-kbd">{shortcutDisplay}</kbd> 就能叫回来。
+        </p>
+      {:else}
+        <div class="summary-list">
+          <div class="summary-item">
+            <span class="summary-badge">⋯</span>
+            <div class="summary-copy">
+              <strong>右上角更多菜单</strong>：换 9 套皮肤、改快捷键/停靠边、随时重看指引
+            </div>
+          </div>
+          <div class="summary-item">
+            <span class="summary-badge is-paw" aria-hidden="true">
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor">
+                <path d={ICONS.paw} />
+              </svg>
+            </span>
+            <div class="summary-copy">
+              <strong>桌面伙伴</strong>：{hasPetVisible
+                ? '就在底部陪你，点击可互动，偏好设置里可换或关闭'
+                : '在「偏好设置 → 桌面伙伴」可随时开启或挑选喜欢的伙伴'}
+            </div>
+          </div>
+        </div>
+      {/if}
     </div>
 
-    {#if step === 1}
-      <div class="section-block">
-        <div class="section-label">选一款皮肤（实时生效）</div>
-        <div class="skin-mini-grid">
-          {#each skinOptions as opt (opt.value)}
+    <!-- Step Footer Navigation -->
+    {#if step === 5}
+      <div class="finish-actions">
+        {#if hasPracticeNote}
+          <div class="practice-choice-note">
+            刚才练习记下了一句{practiceNoteTitle
+              ? `「${practiceNoteTitle.length > 16 ? `${practiceNoteTitle.slice(0, 16)}…` : practiceNoteTitle}」`
+              : ''}：
+          </div>
+          <button
+            type="button"
+            class="primary-btn"
+            disabled={finishing}
+            onclick={() => void handleFinishClick(false)}
+          >
+            {finishing ? '处理中…' : '清理练习便签，开始使用'}
+          </button>
+          <div class="finish-secondary-row">
             <button
               type="button"
-              class="skin-mini-card"
-              class:is-selected={isSkinSelected(opt)}
-              onclick={() => void pickSkin(opt.value)}
+              class="ghost-btn"
+              disabled={finishing}
+              onclick={onprev}
             >
-              {#if isSkinSelected(opt)}
-                <span class="mini-check-badge" aria-hidden="true">
-                  <svg viewBox="0 0 12 12" width="9" height="9" fill="none">
-                    <path
-                      d="M2.4 6.2 4.9 8.7 9.6 3.5"
-                      stroke="currentColor"
-                      stroke-width="2"
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                    />
-                  </svg>
-                </span>
-              {/if}
-
-              <div
-                class="preview-stage"
-                class:is-auto-theme={opt.isDark === 'auto'}
-                class:is-dark-skin={opt.isDark === true}
-                data-skin-preview={opt.previewId}
-                aria-hidden="true"
-              >
-                <div class="skin-surface skin-preview-surface">
-                  <div class="drawer-header preview-header">
-                    <div class="drawer-hero preview-hero">
-                      <span class="hero-count preview-hero-count">3</span>
-                      <span class="hero-label preview-hero-label">待办</span>
-                    </div>
-                    <div class="preview-header-dots">
-                      <span class="preview-dot is-accent"></span>
-                      <span class="preview-dot"></span>
-                    </div>
-                  </div>
-                  <div class="todo-list preview-list">
-                    <div class="todo-card skin-preview-row is-preview-active">
-                      <span class="preview-check" data-shape={opt.checkboxStyle}></span>
-                      <span class="todo-title-text preview-line">整理今日清单</span>
-                    </div>
-                    <div class="todo-card skin-preview-row is-done">
-                      <span class="preview-check is-checked" data-shape={opt.checkboxStyle}></span>
-                      <span class="todo-title-text is-done preview-line">喝杯温水</span>
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <span class="skin-mini-name">{opt.label}</span>
+              上一步
             </button>
-          {/each}
-        </div>
-      </div>
-
-      <div class="section-block">
-        <div class="section-label">桌面伙伴</div>
-        <div class="partner-row">
-          {#each PARTNER_OPTIONS as partner (partner.id)}
             <button
               type="button"
-              class="partner-chip"
-              class:is-selected={effectivePartner === partner.id}
-              onclick={() => void pickPartner(partner.id)}
+              class="secondary-btn"
+              disabled={finishing}
+              onclick={() => void handleFinishClick(true)}
             >
-              <span class="partner-avatar" aria-hidden="true">
-                {@html partner.avatar}
-              </span>
-              <span class="partner-label">{partner.label}</span>
+              保留这条便签
             </button>
-          {/each}
-        </div>
+          </div>
+        {:else}
+          <div class="finish-secondary-row">
+            <button
+              type="button"
+              class="ghost-btn"
+              disabled={finishing}
+              onclick={onprev}
+            >
+              上一步
+            </button>
+            <button
+              type="button"
+              class="primary-btn is-flex"
+              disabled={finishing}
+              onclick={() => void handleFinishClick(true)}
+            >
+              {finishing ? '进入中…' : '开始使用'}
+            </button>
+          </div>
+        {/if}
       </div>
+    {:else}
+      <div class="card-nav">
+        {#if step > 1}
+          <button type="button" class="ghost-btn" onclick={onprev}>上一步</button>
+        {:else}
+          <span class="nav-hint">动手试一下会自动继续</span>
+        {/if}
 
-      <div class="card-footer">
-        <button type="button" class="primary-btn" onclick={onnext}>下一步</button>
-      </div>
-    {:else if step === 2}
-      <div class="step2-hint">
-        在上方高亮输入框里随便记一条，按 <kbd class="shortcut-kbd">Enter</kbd> 存下后自动继续
-      </div>
-    {:else if step === 3 && !step3Completed}
-      <div class="step3-edge-note">
-        收起后会缩成贴边细条，鼠标移过去会鼓起小水珠提醒待办数量
-      </div>
-      <div class="card-footer">
-        <button type="button" class="primary-btn" onclick={onpracticecollapse}>试试看</button>
-      </div>
-    {:else if step === 3 && step3Completed}
-      <div class="step3-done-pill">
-        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
-          <path
-            d="M3.2 8.2 6.5 11.5 12.8 4.8"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          />
-        </svg>
-        <span>引导完成，即将进入抽屉</span>
+        {#if canGoNext}
+          <button type="button" class="secondary-btn is-accent-text" onclick={onnext}>
+            下一步
+          </button>
+        {/if}
       </div>
     {/if}
   </div>
+
+  {#if step === 5 && hasPetVisible}
+    <div
+      class="pet-callout"
+      style={petCalloutLeft !== null
+        ? `left:${petCalloutLeft}px;right:auto;transform:translateX(-50%);`
+        : undefined}
+      aria-hidden="true"
+    >
+      伙伴在这儿 ↓
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -334,64 +477,65 @@
     position: absolute;
     inset: 0;
     z-index: 30;
-    display: flex;
-    flex-direction: column;
-    justify-content: flex-end;
-    padding: 12px;
     pointer-events: none;
   }
 
-  .onboarding-layer.is-step-3 {
-    justify-content: center;
-  }
-
-  .onboarding-scrim {
+  .scrim-part {
     position: absolute;
-    inset: 0;
-    background: rgba(15, 23, 42, 0.24);
+    background: rgba(10, 14, 24, 0.44);
     pointer-events: auto;
   }
 
-  .onboarding-layer.is-step-2 .onboarding-scrim {
-    background: rgba(15, 23, 42, 0.46);
+  .scrim-part.is-full {
+    inset: 0;
   }
 
-  .onboarding-layer.is-step-3 .onboarding-scrim {
-    background: rgba(15, 23, 42, 0.34);
+  .spotlight-ring {
+    position: absolute;
+    z-index: 31;
+    border: 2px solid var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft), 0 6px 20px rgba(0, 0, 0, 0.2);
+    pointer-events: none;
+    transition: left 160ms ease, top 160ms ease, width 160ms ease, height 160ms ease;
   }
 
   .onboarding-card {
-    position: relative;
-    z-index: 33;
-    pointer-events: auto;
-    border-radius: 14px;
-    background: var(--bg-popover);
-    -webkit-backdrop-filter: blur(22px);
-    backdrop-filter: blur(22px);
-    border: 1px solid var(--border-subtle);
-    box-shadow: var(--shadow-popover);
-    padding: 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-
-  .onboarding-card.is-spotlight-card {
     position: absolute;
     left: 12px;
     right: 12px;
+    z-index: 33;
+    pointer-events: auto;
+    border-radius: 13px;
+    background: var(--bg-popover);
+    -webkit-backdrop-filter: blur(22px);
+    backdrop-filter: blur(22px);
+    border: 1px solid var(--border-outer);
+    box-shadow: var(--shadow-popover);
+    padding: 12px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
   }
 
-  .spotlight-pointer {
+  .card-arrow {
     position: absolute;
-    top: -6px;
-    left: 34px;
     width: 11px;
     height: 11px;
     background: var(--bg-popover);
-    border-left: 1px solid var(--border-subtle);
-    border-top: 1px solid var(--border-subtle);
     transform: rotate(45deg);
+    pointer-events: none;
+  }
+
+  .card-arrow.is-up {
+    top: -6px;
+    border-left: 1px solid var(--border-outer);
+    border-top: 1px solid var(--border-outer);
+  }
+
+  .card-arrow.is-down {
+    bottom: -6px;
+    border-right: 1px solid var(--border-outer);
+    border-bottom: 1px solid var(--border-outer);
   }
 
   .onboarding-topbar {
@@ -401,10 +545,16 @@
     gap: 8px;
   }
 
+  .progress-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+
   .progress-dots {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
+    gap: 4px;
   }
 
   .progress-dot {
@@ -412,19 +562,26 @@
     height: 6px;
     border-radius: 999px;
     background: var(--border-outer);
-    opacity: 0.65;
+    opacity: 0.55;
     transition: width 160ms ease, background-color 160ms ease, opacity 160ms ease;
   }
 
   .progress-dot.is-passed {
     background: var(--accent);
-    opacity: 0.55;
+    opacity: 0.6;
   }
 
   .progress-dot.is-current {
     width: 16px;
     background: var(--accent);
     opacity: 1;
+  }
+
+  .progress-label {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
   }
 
   .skip-btn {
@@ -443,74 +600,31 @@
     color: var(--text-primary);
   }
 
-  .mascot-dialogue {
+  .step-body {
     display: flex;
-    align-items: center;
-    gap: 10px;
+    flex-direction: column;
+    gap: 6px;
   }
 
-  .onboarding-mascot {
-    width: 60px;
-    height: 48px;
-    border-radius: 12px;
-    background: var(--bg-card);
-    border: 1px solid var(--border-subtle);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-    overflow: hidden;
-    padding: 3px;
-  }
-
-  .onboarding-mascot :global(svg) {
-    max-width: 54px;
-    max-height: 40px;
-    width: auto;
-    height: auto;
-    display: block;
-  }
-
-  .onboarding-mascot.is-pixel :global(svg) {
-    width: 34px;
-    height: 34px;
-    image-rendering: pixelated;
-  }
-
-  /* Guarantee 100% static mascot inside onboarding (override any global mascot animations) */
-  .onboarding-mascot :global(.cloud-cat-zzz),
-  .onboarding-mascot :global(.cloud-cat-zzz-sm),
-  .onboarding-mascot :global(.puppy-tail),
-  .onboarding-mascot :global(.puppy-ear-l),
-  .onboarding-mascot :global(.puppy-ear-r),
-  .onboarding-mascot :global(.puppy-heart) {
-    animation: none !important;
-  }
-
-  .speech-bubble {
-    position: relative;
-    flex: 1;
-    min-width: 0;
-    padding: 8px 10px;
-    border-radius: 11px;
-    background: var(--bg-card);
-    border: 1px solid var(--border-subtle);
+  .step-title {
+    font-size: 13.5px;
+    font-weight: 700;
     color: var(--text-primary);
+    line-height: 1.3;
+  }
+
+  .step-desc {
+    margin: 0;
     font-size: 12px;
     line-height: 1.5;
+    color: var(--text-secondary);
   }
 
-  .speech-bubble::before {
-    content: '';
-    position: absolute;
-    left: -5px;
-    top: 16px;
-    width: 8px;
-    height: 8px;
-    background: var(--bg-card);
-    border-left: 1px solid var(--border-subtle);
-    border-bottom: 1px solid var(--border-subtle);
-    transform: rotate(45deg);
+  .step-sub {
+    margin: 0;
+    font-size: 11.5px;
+    line-height: 1.48;
+    color: var(--text-muted);
   }
 
   .shortcut-kbd {
@@ -518,7 +632,7 @@
     margin: 0 2px;
     padding: 1px 5px;
     border-radius: 5px;
-    border: 1px solid var(--border-subtle);
+    border: 1px solid var(--border-outer);
     background: var(--bg-chip);
     color: var(--text-primary);
     font-family: inherit;
@@ -527,245 +641,166 @@
     line-height: 1.35;
   }
 
-  .section-block {
+  .helper-row {
     display: flex;
-    flex-direction: column;
+    align-items: center;
     gap: 6px;
+    margin-top: 2px;
   }
 
-  .section-label {
-    font-size: 11px;
-    font-weight: 600;
-    color: var(--text-muted);
-  }
-
-  .skin-mini-grid {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 7px;
-  }
-
-  .skin-mini-card {
-    position: relative;
-    padding: 5px 5px 6px;
-    border-radius: 10px;
+  .chip-btn {
     border: 1px solid var(--border-subtle);
-    background: var(--bg-card);
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-    text-align: left;
-    cursor: pointer;
-    transition: border-color 140ms ease, box-shadow 140ms ease;
-  }
-
-  .skin-mini-card:hover {
-    border-color: var(--border-outer);
-  }
-
-  .skin-mini-card.is-selected {
-    border-color: var(--accent);
-    box-shadow: 0 0 0 1.5px var(--accent);
-  }
-
-  .mini-check-badge {
-    position: absolute;
-    top: 7px;
-    right: 7px;
-    z-index: 4;
-    width: 16px;
-    height: 16px;
-    border-radius: 50%;
-    background: var(--accent);
-    color: var(--accent-contrast);
-    border: 1.5px solid var(--bg-popover);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    pointer-events: none;
-  }
-
-  .skin-mini-card.is-selected .preview-header-dots {
-    opacity: 0;
-  }
-
-  .preview-stage {
-    width: 100%;
-    height: 60px;
-    border-radius: 7px;
-    overflow: hidden;
-    background: linear-gradient(135deg, #dfe9f5 0%, #eef2f7 52%, #e4e9f2 100%);
-    flex-shrink: 0;
-  }
-
-  .preview-stage.is-dark-skin {
-    background: linear-gradient(135deg, #0b1120 0%, #141d33 100%);
-  }
-
-  @media (prefers-color-scheme: dark) {
-    .preview-stage.is-auto-theme {
-      background: linear-gradient(135deg, #171a24 0%, #232836 55%, #191d28 100%);
-    }
-  }
-
-  .preview-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 0 2px 1px;
-    flex-shrink: 0;
-  }
-
-  .preview-hero {
-    display: inline-flex;
-    align-items: baseline;
-    gap: 3px;
-    line-height: 1;
-  }
-
-  .preview-hero-count {
-    font-size: 10px;
-    font-family: var(--font-display, var(--font-sans));
-    font-weight: var(--hero-weight, 300);
-    color: var(--hero-color, var(--text-primary));
-    line-height: 1;
-  }
-
-  .preview-hero-label {
-    font-size: 6px;
-    color: var(--text-muted);
-    line-height: 1;
-  }
-
-  .preview-header-dots {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-  }
-
-  .preview-dot {
-    width: 3.5px;
-    height: 3.5px;
-    border-radius: 50%;
-    background: var(--text-muted);
-    opacity: 0.45;
-  }
-
-  .preview-dot.is-accent {
-    background: var(--accent);
-    opacity: 0.9;
-  }
-
-  .preview-list {
-    display: flex;
-    flex-direction: column;
-    gap: calc(var(--row-gap, 0px) * 0.4);
-    flex: 1;
-    min-height: 0;
-    justify-content: center;
-  }
-
-  .preview-check {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    border: 1px solid var(--text-muted);
-    flex-shrink: 0;
-    display: inline-block;
-  }
-
-  .preview-check[data-shape='ink'] {
-    border-radius: 1.5px;
-  }
-
-  .preview-check.is-checked {
-    background: var(--accent);
-    border-color: var(--accent);
-  }
-
-  .preview-line {
-    font-size: 6.8px;
-    line-height: 1.2;
-    color: var(--text-primary);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .preview-line.is-done {
-    color: var(--text-muted);
-  }
-
-  .skin-mini-name {
-    font-size: 11px;
-    font-weight: 600;
-    color: var(--text-primary);
-    padding: 0 2px;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .partner-row {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 6px;
-  }
-
-  .partner-chip {
-    border: 1px solid var(--border-subtle);
-    border-radius: 8px;
-    background: var(--bg-card);
+    border-radius: 999px;
+    background: var(--bg-chip);
     color: var(--text-secondary);
-    padding: 6px 4px 5px;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 4px;
+    font-size: 11px;
+    padding: 3px 9px;
     cursor: pointer;
-    text-align: center;
-    white-space: nowrap;
-    transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+    transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
   }
 
-  .partner-avatar {
-    width: 24px;
-    height: 24px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
+  .chip-btn:hover {
+    border-color: var(--accent);
+    color: var(--accent);
   }
 
-  .partner-label {
-    font-size: 10.5px;
-    line-height: 1.2;
-  }
-
-  .partner-chip:hover {
-    color: var(--text-primary);
-    border-color: var(--border-outer);
-  }
-
-  .partner-chip.is-selected {
+  .chip-btn.is-accent {
     background: var(--accent-soft);
     border-color: var(--accent);
     color: var(--accent);
     font-weight: 600;
   }
 
-  .step2-hint,
-  .step3-edge-note {
-    font-size: 11px;
-    line-height: 1.5;
-    color: var(--text-muted);
-    padding: 0 2px;
+  .feedback-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 10px;
+    border-radius: 8px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 12px;
+    font-weight: 600;
   }
 
-  .card-footer {
+  .summary-list {
     display: flex;
-    justify-content: flex-end;
+    flex-direction: column;
+    gap: 7px;
+    margin-top: 1px;
+  }
+
+  .summary-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 7px 8px;
+    border-radius: 9px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .summary-badge {
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 12px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .summary-badge.is-paw {
+    font-size: 11px;
+  }
+
+  .summary-copy {
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: var(--text-secondary);
+  }
+
+  .summary-copy strong {
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .card-nav {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-top: 2px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .nav-hint {
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .ghost-btn {
+    border: 0;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    padding: 4px 8px;
+    border-radius: 7px;
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+
+  .ghost-btn:hover {
+    background: var(--bg-chip);
+    color: var(--text-primary);
+  }
+
+  .secondary-btn {
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-card);
+    color: var(--text-primary);
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 5px 10px;
+    border-radius: 8px;
+    cursor: pointer;
+    transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
+  }
+
+  .secondary-btn:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .secondary-btn.is-accent-text {
+    color: var(--accent);
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    font-weight: 600;
+  }
+
+  .finish-actions {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
     margin-top: 2px;
+  }
+
+  .practice-choice-note {
+    font-size: 11px;
+    color: var(--text-muted);
+    line-height: 1.4;
+  }
+
+  .finish-secondary-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
   }
 
   .primary-btn {
@@ -774,35 +809,52 @@
     border-radius: 9px;
     background: var(--accent);
     color: var(--accent-contrast);
-    font-size: 12.5px;
+    font-size: 12px;
     font-weight: 600;
-    padding: 8px 14px;
+    padding: 8px 12px;
     cursor: pointer;
     transition: opacity 140ms ease;
+  }
+
+  .primary-btn.is-flex {
+    flex: 1;
+    width: auto;
   }
 
   .primary-btn:hover {
     opacity: 0.92;
   }
 
-  .step3-done-pill {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    padding: 7px 10px;
-    border-radius: 9px;
-    background: var(--accent-soft);
-    color: var(--accent);
-    font-size: 12px;
+  .primary-btn:disabled,
+  .secondary-btn:disabled,
+  .ghost-btn:disabled,
+  .chip-btn:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+
+  .pet-callout {
+    position: absolute;
+    right: 14px;
+    bottom: 84px;
+    z-index: 33;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: var(--accent);
+    color: var(--accent-contrast);
+    font-size: 10.5px;
     font-weight: 600;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.24);
+    pointer-events: none;
   }
 
   @media (prefers-reduced-motion: reduce) {
+    .spotlight-ring,
     .progress-dot,
     .skip-btn,
-    .skin-mini-card,
-    .partner-chip,
+    .chip-btn,
+    .ghost-btn,
+    .secondary-btn,
     .primary-btn {
       transition-duration: 0ms;
     }
