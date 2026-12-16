@@ -130,7 +130,6 @@ pub fn read_current_window_rect(window: &WebviewWindow) -> Option<WindowRect> {
     }
 }
 
-#[cfg(target_os = "macos")]
 fn set_drawer_vibrancy_enabled(window: &WebviewWindow, enabled: bool, skin_id: &str) {
     let effective = if enabled { Some(skin_id) } else { None };
     platform::apply_skin_vibrancy(window, effective);
@@ -143,19 +142,6 @@ fn reveal_drawer_vibrancy(window: &WebviewWindow, skin_id: &str) {
     #[cfg(not(target_os = "macos"))]
     set_drawer_vibrancy_enabled(window, true, skin_id);
 }
-
-#[cfg(target_os = "windows")]
-fn set_drawer_vibrancy_enabled(window: &WebviewWindow, enabled: bool, skin_id: &str) {
-    if enabled {
-        platform::apply_window_effects(window, true, false, skin_id);
-    } else {
-        let _ = window_vibrancy::clear_mica(window);
-        let _ = window_vibrancy::clear_acrylic(window);
-    }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn set_drawer_vibrancy_enabled(_window: &WebviewWindow, _enabled: bool, _skin_id: &str) {}
 
 pub fn snap_drawer_window(
     window: &WebviewWindow,
@@ -370,7 +356,11 @@ pub fn drawer_prepare_collapse(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(DRAWER_LABEL) {
         platform::macos::fade_out_vibrancy(&window);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    if let Some(window) = app.get_webview_window(DRAWER_LABEL) {
+        platform::apply_skin_vibrancy(&window, None);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let _ = app;
 }
 
@@ -414,6 +404,7 @@ pub fn drawer_collapse(app: &AppHandle) -> Result<DrawerStateDto, String> {
         } else {
             let _ = snap_drawer_window_mode(&window, resolved_side, DrawerSizeMode::Collapsed);
         }
+        let _ = window.unminimize();
         let _ = window.show();
     }
 
@@ -684,9 +675,7 @@ fn emit_dock_proximity_for_rect(app: &AppHandle, monitors: &[MonitorRect], rect:
             let emit = match *guard {
                 None => true,
                 Some((prev_side, prev_q, prev_t)) => {
-                    if prev_side != prox.side {
-                        true
-                    } else if (prev_q == 0) != (quantized == 0) {
+                    if prev_side != prox.side || (prev_q == 0) != (quantized == 0) {
                         true
                     } else {
                         prev_q != quantized && now.duration_since(prev_t) >= PROXIMITY_EMIT_INTERVAL
@@ -866,27 +855,62 @@ pub fn sync_drawer_dock_side_from_settings(app: &AppHandle, side_str: &str) {
     let _ = app.emit(EVENT_DRAWER_STATE, &snapshot);
 }
 
-/// Register (or replace) the global expand/collapse hotkey without ever panicking on conflict.
-pub fn apply_global_shortcut(app: &AppHandle, shortcut_str: &str) -> Result<(), String> {
-    let manager = app.global_shortcut();
-    let _ = manager.unregister_all();
-
+/// Parse and validate a global shortcut string without touching OS registrations.
+pub fn parse_global_shortcut(shortcut_str: &str) -> Result<Option<Shortcut>, String> {
     let trimmed = shortcut_str.trim();
     if trimmed.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
+    trimmed
+        .parse::<Shortcut>()
+        .map(Some)
+        .map_err(|e| format!("快捷键格式无效 '{trimmed}'：{e}"))
+}
 
-    let parsed: Shortcut = trimmed
-        .parse()
-        .map_err(|e| format!("invalid global shortcut '{trimmed}': {e}"))?;
-
+fn register_parsed_shortcut(app: &AppHandle, parsed: Shortcut, raw: &str) -> Result<(), String> {
+    let manager = app.global_shortcut();
     manager
         .on_shortcut(parsed, |app_handle, _shortcut, event| {
             if event.state() == ShortcutState::Pressed {
                 let _ = toggle_drawer(app_handle);
             }
         })
-        .map_err(|e| format!("failed to register global shortcut '{trimmed}': {e}"))?;
+        .map_err(|e| format!("无法注册全局快捷键 '{raw}'（可能已被其他程序占用）：{e}"))
+}
+
+/// Register the global expand/collapse hotkey without unregistering before validation succeeds.
+pub fn apply_global_shortcut(app: &AppHandle, shortcut_str: &str) -> Result<(), String> {
+    let parsed = parse_global_shortcut(shortcut_str)?;
+    let manager = app.global_shortcut();
+    let _ = manager.unregister_all();
+
+    if let Some(shortcut) = parsed {
+        register_parsed_shortcut(app, shortcut, shortcut_str.trim())?;
+    }
+
+    Ok(())
+}
+
+/// Atomically replace the global shortcut, rolling back to `previous_shortcut` if OS registration fails.
+pub fn replace_global_shortcut(
+    app: &AppHandle,
+    new_shortcut: &str,
+    previous_shortcut: &str,
+) -> Result<(), String> {
+    let parsed_new = parse_global_shortcut(new_shortcut)?;
+    let parsed_prev = parse_global_shortcut(previous_shortcut).ok().flatten();
+
+    let manager = app.global_shortcut();
+    let _ = manager.unregister_all();
+
+    if let Some(shortcut) = parsed_new {
+        if let Err(err) = register_parsed_shortcut(app, shortcut, new_shortcut.trim()) {
+            if let Some(prev) = parsed_prev {
+                let _ = register_parsed_shortcut(app, prev, previous_shortcut.trim());
+            }
+            return Err(err);
+        }
+    }
 
     Ok(())
 }
@@ -903,5 +927,14 @@ mod tests {
             (DRAWER_EXPANDED_WIDTH * 0.5, 24.0)
         );
         assert_eq!(clamp_drag_anchor(120.0, 28.0), (120.0, 28.0));
+    }
+
+    #[test]
+    fn global_shortcut_parser_accepts_valid_and_empty_and_rejects_malformed() {
+        assert!(parse_global_shortcut("").unwrap().is_none());
+        assert!(parse_global_shortcut("   ").unwrap().is_none());
+        assert!(parse_global_shortcut("Alt+Space").unwrap().is_some());
+        assert!(parse_global_shortcut("Ctrl+Shift+M").unwrap().is_some());
+        assert!(parse_global_shortcut("NotAModifier+Space").is_err());
     }
 }

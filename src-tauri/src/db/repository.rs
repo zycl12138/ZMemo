@@ -548,12 +548,31 @@ impl NoteRepository {
         let existing = read_note_by_id(&conn, id, true)?
             .ok_or_else(|| format!("note not found for restore: {id}"))?;
 
+        let restored_group_id = match existing.group_id {
+            Some(ref gid) => {
+                let active: Option<i64> = conn
+                    .query_row(
+                        "SELECT 1 FROM groups WHERE id = ?1 AND deleted_at IS NULL",
+                        params![gid],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| format!("failed to check group for restored note: {e}"))?;
+                if active.is_some() {
+                    Some(gid.clone())
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+
         let ts = now_ms();
         conn.execute(
             "UPDATE notes
-             SET deleted_at = NULL, updated_at = ?1, version = version + 1, sync_status = 'pending'
-             WHERE id = ?2",
-            params![ts, existing.id],
+             SET deleted_at = NULL, group_id = ?1, updated_at = ?2, version = version + 1, sync_status = 'pending'
+             WHERE id = ?3",
+            params![restored_group_id, ts, existing.id],
         )
         .map_err(|e| format!("failed to restore note: {e}"))?;
 

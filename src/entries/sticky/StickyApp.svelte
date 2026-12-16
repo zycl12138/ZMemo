@@ -130,6 +130,10 @@
   let composeBlurRaf: number | null = null;
   let spotlightRaf: number | null = null;
   let lastTypingSignalAt = 0;
+  let singleDirty = false;
+  let singleSaveInFlight: Promise<void> | null = null;
+  let addingQuickNote = false;
+  let compositionEndedAt = 0;
 
   const isSleeping = $derived(
     docHidden || ((remoteSleeping || windowBlurred) && !composeHovered && !cardHovered)
@@ -281,7 +285,7 @@
       const all = await listNotes({ includeArchived: true });
       const found = all.find((n) => n.id === sticky?.targetId) ?? null;
       noteItem = found;
-      if (found && !noteEditing) {
+      if (found && !noteEditing && !singleDirty && !singleSaveInFlight) {
         draftTitle = found.title;
         draftContent = found.content;
       }
@@ -326,9 +330,16 @@
     const onVisibility = (): void => {
       docHidden = document.hidden;
     };
+    const onBeforeUnload = (): void => {
+      if (singleDirty || saveTimer) {
+        void flushSingleNoteEdits();
+      }
+    };
 
     window.addEventListener('blur', onBlur);
     window.addEventListener('focus', onFocus);
+    window.addEventListener('beforeunload', onBeforeUnload);
+    window.addEventListener('pagehide', onBeforeUnload);
     document.addEventListener('visibilitychange', onVisibility);
 
     void (async () => {
@@ -391,6 +402,8 @@
       active = false;
       window.removeEventListener('blur', onBlur);
       window.removeEventListener('focus', onFocus);
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      window.removeEventListener('pagehide', onBeforeUnload);
       document.removeEventListener('visibilitychange', onVisibility);
       unlisteners.forEach((fn) => fn());
       if (saveTimer) clearTimeout(saveTimer);
@@ -463,25 +476,85 @@
   }
 
   async function flushSingleNoteEdits(): Promise<void> {
-    if (!noteItem) return;
-    const cleanTitle = draftTitle.trim() || noteItem.title;
-    if (cleanTitle === noteItem.title && draftContent === noteItem.content) return;
-    noteItem = await updateNote({
-      id: noteItem.id,
-      title: cleanTitle,
-      content: draftContent
-    });
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    if (singleSaveInFlight) {
+      await singleSaveInFlight;
+    }
+    if (!noteItem) {
+      singleDirty = false;
+      return;
+    }
+    const targetId = noteItem.id;
+    const savedTitle = draftTitle.trim() || noteItem.title;
+    const savedContent = draftContent;
+    if (savedTitle === noteItem.title && savedContent === noteItem.content) {
+      singleDirty = false;
+      return;
+    }
+
+    const run = (async () => {
+      try {
+        const updated = await updateNote({
+          id: targetId,
+          title: savedTitle,
+          content: savedContent
+        });
+        noteItem = updated;
+        if (
+          (draftTitle.trim() || updated.title) === savedTitle &&
+          draftContent === savedContent
+        ) {
+          singleDirty = false;
+        }
+      } catch {
+        // Keep singleDirty = true so next blur/timer/close retries saving
+      }
+    })();
+
+    singleSaveInFlight = run;
+    try {
+      await run;
+    } finally {
+      if (singleSaveInFlight === run) {
+        singleSaveInFlight = null;
+      }
+    }
   }
 
   function scheduleSingleNoteSave(): void {
+    singleDirty = true;
     notifyTyping();
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
+      saveTimer = null;
       void flushSingleNoteEdits();
     }, 450);
   }
 
+  function isQuickAddEnter(event: KeyboardEvent): boolean {
+    return (
+      event.key === 'Enter' &&
+      !event.isComposing &&
+      !isComposing &&
+      event.keyCode !== 229 &&
+      Date.now() - compositionEndedAt >= 40
+    );
+  }
+
+  function handleStickyContextMenu(event: MouseEvent): void {
+    if (!isTauriRuntime() || event.defaultPrevented) return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest('input, textarea, [contenteditable="true"]')) return;
+    event.preventDefault();
+  }
+
   async function handleToggle(note: NoteDto): Promise<void> {
+    if (sticky?.targetType === 'note' && noteItem?.id === note.id) {
+      await flushSingleNoteEdits();
+    }
     const updated = await toggleNoteDone(note.id);
     if (updated.isDone) {
       triggerCelebration();
@@ -510,10 +583,10 @@
   }
 
   async function handleQuickAddNote(): Promise<void> {
-    if (!sticky) return;
+    if (!sticky || addingQuickNote) return;
     const title = quickAdd.trim();
     if (!title) return;
-    quickAdd = '';
+    addingQuickNote = true;
 
     const targetGroupId =
       sticky.targetType === 'group'
@@ -524,27 +597,32 @@
             ? composeGroupId
             : null;
 
-    await createNote({
-      title,
-      groupId: targetGroupId
-    });
-    if (settings.soundEnabled) playSkinSound(resolvedSkin, 'create');
-    emitPet({ type: 'note-added' });
-    void emitPetSignal('note-added').catch(() => {});
-    if (canShowWindowPet && !isStickyPetHost) {
-      persistPetVisible(true);
-      void transferInWindowPet(windowLabel, 'note-added').catch(() => {});
-    }
+    try {
+      await createNote({
+        title,
+        groupId: targetGroupId
+      });
+      quickAdd = '';
+      if (settings.soundEnabled) playSkinSound(resolvedSkin, 'create');
+      emitPet({ type: 'note-added' });
+      void emitPetSignal('note-added').catch(() => {});
+      if (canShowWindowPet && !isStickyPetHost) {
+        persistPetVisible(true);
+        void transferInWindowPet(windowLabel, 'note-added').catch(() => {});
+      }
 
-    if (sticky.targetType === 'compose') {
-      composeSavedFlash = true;
-      if (composeFlashTimer) clearTimeout(composeFlashTimer);
-      composeFlashTimer = setTimeout(() => {
-        composeFlashTimer = null;
-        composeSavedFlash = false;
-      }, 1350);
-    } else {
-      await refreshContent();
+      if (sticky.targetType === 'compose') {
+        composeSavedFlash = true;
+        if (composeFlashTimer) clearTimeout(composeFlashTimer);
+        composeFlashTimer = setTimeout(() => {
+          composeFlashTimer = null;
+          composeSavedFlash = false;
+        }, 1350);
+      } else {
+        await refreshContent();
+      }
+    } finally {
+      addingQuickNote = false;
     }
   }
 
@@ -570,7 +648,12 @@
   }
 </script>
 
-<div class="sticky-viewport" class:is-compose-viewport={isComposeMode}>
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div
+  class="sticky-viewport"
+  class:is-compose-viewport={isComposeMode}
+  oncontextmenu={handleStickyContextMenu}
+>
   {#if isComposeMode}
     <!-- Ultra-Minimal Pinned Quick Compose Capsule with Top Perch Space for Peeking Pet -->
     <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -781,10 +864,11 @@
             }}
             oncompositionend={() => {
               isComposing = false;
+              compositionEndedAt = Date.now();
             }}
             oninput={notifyTyping}
             onkeydown={(e) => {
-              if (e.key === 'Enter' && !e.isComposing && !isComposing) {
+              if (isQuickAddEnter(e)) {
                 e.preventDefault();
                 void handleQuickAddNote();
               } else if (e.key === 'Escape') {
@@ -1056,10 +1140,11 @@
               }}
               oncompositionend={() => {
                 isComposing = false;
+                compositionEndedAt = Date.now();
               }}
               oninput={notifyTyping}
               onkeydown={(e) => {
-                if (e.key === 'Enter' && !e.isComposing && !isComposing) {
+                if (isQuickAddEnter(e)) {
                   e.preventDefault();
                   void handleQuickAddNote();
                 }
@@ -1139,10 +1224,11 @@
               }}
               oncompositionend={() => {
                 isComposing = false;
+                compositionEndedAt = Date.now();
               }}
               oninput={notifyTyping}
               onkeydown={(e) => {
-                if (e.key === 'Enter' && !e.isComposing && !isComposing) {
+                if (isQuickAddEnter(e)) {
                   e.preventDefault();
                   void handleQuickAddNote();
                 }

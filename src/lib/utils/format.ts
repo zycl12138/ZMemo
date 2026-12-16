@@ -29,8 +29,29 @@ export function toDatetimeLocalValue(ms: number | null): string {
 }
 
 export function fromDatetimeLocalValue(value: string): number | null {
-  if (!value.trim()) return null;
-  const parsed = Date.parse(value);
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(trimmed);
+  if (match) {
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    const hour = Number(match[4]);
+    const minute = Number(match[5]);
+    const second = match[6] ? Number(match[6]) : 0;
+    const date = new Date(year, month - 1, day, hour, minute, second, 0);
+    if (
+      date.getFullYear() === year &&
+      date.getMonth() === month - 1 &&
+      date.getDate() === day &&
+      date.getHours() === hour &&
+      date.getMinutes() === minute
+    ) {
+      return date.getTime();
+    }
+    return null;
+  }
+  const parsed = Date.parse(trimmed);
   return Number.isNaN(parsed) ? null : parsed;
 }
 

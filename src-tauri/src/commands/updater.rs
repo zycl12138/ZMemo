@@ -146,11 +146,10 @@ pub async fn install_update(app: AppHandle) -> Result<(), String> {
                     .fetch_add(chunk_len as u64, Ordering::Relaxed)
                     .saturating_add(chunk_len as u64);
                 let pct = content_len.and_then(|total| {
-                    if total > 0 {
-                        Some(((total_done.saturating_mul(100)) / total).min(100) as u8)
-                    } else {
-                        None
-                    }
+                    total_done
+                        .saturating_mul(100)
+                        .checked_div(total)
+                        .map(|p| p.min(100) as u8)
                 });
                 let key = pct.map(u64::from).unwrap_or(total_done / (128 * 1024));
                 if last_pct_for_cb.swap(key, Ordering::Relaxed) != key {

@@ -3,6 +3,7 @@
   import { listNotes } from '../../../lib/ipc';
   import type { GroupDto, NoteDto } from '../../../lib/ipc/types';
   import { formatShortDateTime } from '../../../lib/utils/format';
+  import { richHtmlToPlainText } from '../../../lib/utils/richtext';
 
   interface Props {
     groups: GroupDto[];
@@ -19,31 +20,44 @@
   let results = $state<NoteDto[]>([]);
   let loading = $state(false);
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let fetchSeq = 0;
 
   const groupMap = $derived(new Map(groups.map((g) => [g.id, g])));
 
-  async function fetchHistory(queryText: string): Promise<void> {
+  async function fetchHistory(queryText: string, seq: number, isAlive: () => boolean): Promise<void> {
     loading = true;
     try {
       const items = await listNotes({
         includeArchived: true,
         search: queryText.trim() || null
       });
+      if (!isAlive() || seq !== fetchSeq) return;
       results = items;
+    } catch {
+      // Ignore transient query errors without crashing archive view
     } finally {
-      loading = false;
+      if (isAlive() && seq === fetchSeq) {
+        loading = false;
+      }
     }
   }
 
   $effect(() => {
     const query = search;
     void refreshToken;
+    let alive = true;
+    const seq = ++fetchSeq;
     if (debounceTimer) clearTimeout(debounceTimer);
     debounceTimer = setTimeout(() => {
-      void fetchHistory(query);
+      debounceTimer = null;
+      void fetchHistory(query, seq, () => alive);
     }, 160);
     return () => {
-      if (debounceTimer) clearTimeout(debounceTimer);
+      alive = false;
+      if (debounceTimer) {
+        clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
     };
   });
 
@@ -113,11 +127,12 @@
     {:else}
       {#each visibleItems as note (note.id)}
         {@const grp = note.groupId ? groupMap.get(note.groupId) : undefined}
+        {@const plainContent = richHtmlToPlainText(note.content)}
         <div class="archive-card">
           <div class="archive-main">
             <div class="archive-title" class:is-done={note.isDone}>{note.title}</div>
-            {#if note.content.trim()}
-              <div class="archive-content">{note.content.trim()}</div>
+            {#if plainContent}
+              <div class="archive-content">{plainContent}</div>
             {/if}
             <div class="archive-meta">
               {#if grp}
