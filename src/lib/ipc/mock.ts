@@ -1,6 +1,7 @@
 import {
   EVENT_DESKTOP_PET_STATE,
   EVENT_DRAWER_STATE,
+  EVENT_INWINDOW_PET_HOST,
   EVENT_NOTES_CHANGED,
   EVENT_PET_SIGNAL,
   EVENT_SETTINGS_CHANGED,
@@ -14,6 +15,9 @@ import {
   type DrawerStateDto,
   type ExportFormat,
   type GroupDto,
+  type InWindowPetHostDto,
+  type InWindowPetTargetDto,
+  type InWindowPetTargetKind,
   type ListNotesQuery,
   type NoteDto,
   type OpenStickyInput,
@@ -1144,4 +1148,97 @@ export async function mockCheckForUpdate(): Promise<UpdateCheckResultDto> {
 
 export async function mockInstallUpdate(): Promise<void> {
   // No-op in browser preview
+}
+
+let mockInWindowHost: InWindowPetHostDto = {
+  hostLabel: 'drawer',
+  hostKind: 'drawer',
+  fromLabel: null,
+  fromKind: null,
+  reason: 'init',
+  transferSeq: 0,
+  availableTargets: [{ label: 'drawer', kind: 'drawer', title: '主列表' }]
+};
+
+function buildMockTargets(): InWindowPetTargetDto[] {
+  const store = readStore();
+  const list: InWindowPetTargetDto[] = [];
+  if (!store.drawer.collapsed) {
+    list.push({ label: 'drawer', kind: 'drawer', title: '主列表' });
+  }
+  for (const st of store.stickies) {
+    if (!st.isOpen) continue;
+    const kind = st.targetType as InWindowPetTargetKind;
+    const title =
+      kind === 'compose'
+        ? '速记栏'
+        : kind === 'list'
+          ? '桌面列表'
+          : kind === 'group'
+            ? '分组便签'
+            : '桌面便签';
+    list.push({ label: `sticky-${st.id}`, kind, title });
+  }
+  return list;
+}
+
+export async function mockGetInWindowPetHost(): Promise<InWindowPetHostDto> {
+  const targets = buildMockTargets();
+  if (targets.length > 0 && !targets.some((t) => t.label === mockInWindowHost.hostLabel)) {
+    mockInWindowHost = {
+      ...mockInWindowHost,
+      fromLabel: mockInWindowHost.hostLabel,
+      fromKind: mockInWindowHost.hostKind,
+      hostLabel: targets[0].label,
+      hostKind: targets[0].kind,
+      reason: 'evacuate',
+      transferSeq: mockInWindowHost.transferSeq + 1,
+      availableTargets: targets
+    };
+  } else {
+    mockInWindowHost = { ...mockInWindowHost, availableTargets: targets };
+  }
+  return { ...mockInWindowHost };
+}
+
+export async function mockTransferInWindowPet(
+  targetLabel: string | null,
+  reason = 'summon'
+): Promise<InWindowPetHostDto> {
+  const targets = buildMockTargets();
+  if (targets.length === 0) {
+    return { ...mockInWindowHost, availableTargets: [] };
+  }
+  let chosen = targetLabel ? targets.find((t) => t.label === targetLabel) : undefined;
+  if (!chosen && (reason === 'hop' || reason === 'autonomy') && targets.length >= 2) {
+    const idx = targets.findIndex((t) => t.label === mockInWindowHost.hostLabel);
+    chosen = targets[(idx + 1) % targets.length];
+  }
+  if (!chosen) {
+    chosen = targets[0];
+  }
+  const changed = chosen.label !== mockInWindowHost.hostLabel;
+  mockInWindowHost = {
+    hostLabel: chosen.label,
+    hostKind: chosen.kind,
+    fromLabel: changed ? mockInWindowHost.hostLabel : mockInWindowHost.fromLabel,
+    fromKind: changed ? mockInWindowHost.hostKind : mockInWindowHost.fromKind,
+    reason,
+    transferSeq: changed ? mockInWindowHost.transferSeq + 1 : mockInWindowHost.transferSeq,
+    availableTargets: targets
+  };
+  emitEvent(EVENT_INWINDOW_PET_HOST, { ...mockInWindowHost });
+  return { ...mockInWindowHost };
+}
+
+export async function mockGetPetAffection(): Promise<number> {
+  return mockDesktopPet.affection;
+}
+
+export async function mockBumpPetAffection(delta: number): Promise<number> {
+  mockDesktopPet = {
+    ...mockDesktopPet,
+    affection: Math.max(0, Math.min(100, mockDesktopPet.affection + delta))
+  };
+  return mockDesktopPet.affection;
 }

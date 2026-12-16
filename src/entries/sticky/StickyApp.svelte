@@ -9,11 +9,13 @@
     createNote,
     emitPetSignal,
     getCurrentWindowLabel,
+    getInWindowPetHost,
     getSettings,
     getStickyWindow,
     isTauriRuntime,
     listGroups,
     listNotes,
+    onInWindowPetHost,
     onNotesChanged,
     onSettingsChanged,
     onStickySleep,
@@ -21,11 +23,13 @@
     setStickySkin,
     startStickyDrag,
     toggleNoteDone,
+    transferInWindowPet,
     updateNote
   } from '../../lib/ipc';
   import type {
     AppSettingsDto,
     GroupDto,
+    InWindowPetHostDto,
     NoteDto,
     StickyWindowDto,
     UnlistenFn
@@ -95,7 +99,17 @@
   let composeSavedFlash = $state(false);
   let composeHovered = $state(false);
   let composeFocused = $state(false);
+  let cardHovered = $state(false);
   let petVisible = $state(readInitialPetVisible());
+  let inWindowPetHost = $state<InWindowPetHostDto>({
+    hostLabel: 'drawer',
+    hostKind: 'drawer',
+    fromLabel: null,
+    fromKind: null,
+    reason: 'init',
+    transferSeq: 0,
+    availableTargets: []
+  });
 
   // Local editable drafts for single-note sticky mode
   let draftTitle = $state('');
@@ -118,7 +132,7 @@
   let lastTypingSignalAt = 0;
 
   const isSleeping = $derived(
-    remoteSleeping || docHidden || (windowBlurred && !composeHovered)
+    docHidden || ((remoteSleeping || windowBlurred) && !composeHovered && !cardHovered)
   );
   const composeChromeVisible = $derived(
     composeHovered || skinPickerOpen || (composeFocused && !windowBlurred && !remoteSleeping)
@@ -133,10 +147,14 @@
   const canShowWindowPet = $derived(
     settings.petMode !== 'desktop' && settings.petId !== 'none' && petSpecies !== null
   );
-  const showWindowPet = $derived(canShowWindowPet && petVisible);
-  const hideSkinMascot = $derived(
-    (settings.petMode === 'desktop' && settings.petId !== 'none') || isComposeMode
+  const isStickyPetHost = $derived(
+    canShowWindowPet && inWindowPetHost.hostLabel === windowLabel
   );
+  const showWindowPet = $derived(isStickyPetHost && petVisible);
+  const hasOtherShuttleTargets = $derived(
+    inWindowPetHost.availableTargets.some((t) => t.label !== windowLabel)
+  );
+  const hideSkinMascot = $derived(settings.petId !== 'none' || isComposeMode);
 
   const groupMap = $derived(new Map(groups.map((g) => [g.id, g])));
 
@@ -209,15 +227,28 @@
     void emitPetSignal('typing').catch(() => {});
   }
 
-  function toggleWindowPet(): void {
-    petVisible = !petVisible;
+  function persistPetVisible(visible: boolean): void {
+    petVisible = visible;
     if (typeof window !== 'undefined' && PET_TOGGLE_STORAGE_KEY) {
       try {
-        window.sessionStorage.setItem(PET_TOGGLE_STORAGE_KEY, petVisible ? '1' : '0');
+        window.sessionStorage.setItem(PET_TOGGLE_STORAGE_KEY, visible ? '1' : '0');
       } catch {
         // Ignore restricted sessionStorage
       }
     }
+  }
+
+  function handlePawButtonClick(): void {
+    if (!isStickyPetHost) {
+      persistPetVisible(true);
+      void transferInWindowPet(windowLabel, 'summon').catch(() => {});
+      return;
+    }
+    if (hasOtherShuttleTargets) {
+      void transferInWindowPet(null, 'hop').catch(() => {});
+      return;
+    }
+    persistPetVisible(!petVisible);
   }
 
   // Sync skin & zero-CPU sleep attributes onto <html>
@@ -302,13 +333,17 @@
 
     void (async () => {
       try {
-        const [initialSettings, loadedSticky] = await Promise.all([
+        const [initialSettings, loadedSticky, initialPetHost] = await Promise.all([
           getSettings(),
-          stickyId ? getStickyWindow(stickyId) : Promise.resolve(null)
+          stickyId ? getStickyWindow(stickyId) : Promise.resolve(null),
+          getInWindowPetHost().catch(() => null)
         ]);
         if (!active) return;
         settings = initialSettings;
         sticky = loadedSticky;
+        if (initialPetHost) {
+          inWindowPetHost = initialPetHost;
+        }
         if (loadedSticky) {
           await refreshContent();
           if (active && loadedSticky.targetType === 'compose') {
@@ -335,13 +370,17 @@
             }
           }
         });
+        const u4 = await onInWindowPetHost((host) => {
+          inWindowPetHost = host;
+        });
 
         if (!active) {
           u1();
           u2();
           u3();
+          u4();
         } else {
-          unlisteners.push(u1, u2, u3);
+          unlisteners.push(u1, u2, u3, u4);
         }
       } finally {
         if (active) loading = false;
@@ -459,6 +498,10 @@
           : 0;
       emitPet({ type: 'note-completed', remaining });
       void emitPetSignal('note-completed', remaining).catch(() => {});
+      if (canShowWindowPet && !isStickyPetHost) {
+        persistPetVisible(true);
+        void transferInWindowPet(windowLabel, 'note-completed').catch(() => {});
+      }
       if ((isListMode || isGroupMode) && remaining === 0 && totalCount > 0) {
         emitPet({ type: 'all-done' });
         void emitPetSignal('all-done').catch(() => {});
@@ -488,6 +531,10 @@
     if (settings.soundEnabled) playSkinSound(resolvedSkin, 'create');
     emitPet({ type: 'note-added' });
     void emitPetSignal('note-added').catch(() => {});
+    if (canShowWindowPet && !isStickyPetHost) {
+      persistPetVisible(true);
+      void transferInWindowPet(windowLabel, 'note-added').catch(() => {});
+    }
 
     if (sticky.targetType === 'compose') {
       composeSavedFlash = true;
@@ -543,6 +590,15 @@
           interactive={settings.petInteractive}
           sleeping={isSleeping}
           composeCompact={!composeChromeVisible}
+          {windowLabel}
+          arrivalSeq={inWindowPetHost.transferSeq}
+          arrivalFromKind={inWindowPetHost.fromKind}
+          arrivalReason={inWindowPetHost.reason}
+          shuttleTargets={inWindowPetHost.availableTargets}
+          todoStats={{ active: Math.max(0, totalCount - doneCount), done: doneCount }}
+          onshuttle={(target, reason) => {
+            void transferInWindowPet(target, reason).catch(() => {});
+          }}
         />
       {/if}
 
@@ -610,10 +666,16 @@
               <button
                 type="button"
                 class="mini-tool is-compact-tool"
-                class:is-active={petVisible}
-                title={petVisible ? '隐藏此窗口伙伴' : '显示此窗口伙伴'}
-                aria-label={petVisible ? '隐藏伙伴' : '显示伙伴'}
-                onclick={toggleWindowPet}
+                class:is-active={isStickyPetHost && petVisible}
+                title={!isStickyPetHost
+                  ? '伙伴正在其他窗口 · 点击唤到这里来'
+                  : hasOtherShuttleTargets
+                    ? '让伙伴穿梭去其他窗口'
+                    : petVisible
+                      ? '隐藏此窗口伙伴'
+                      : '显示此窗口伙伴'}
+                aria-label={!isStickyPetHost ? '唤回伙伴到此窗口' : '切换或穿梭伙伴'}
+                onclick={handlePawButtonClick}
               >
                 <svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor">
                   <path d={ICONS.paw} />
@@ -753,6 +815,12 @@
       bind:this={cardEl}
       class="sticky-card skin-surface"
       class:is-list-card={isListMode}
+      onmouseenter={() => {
+        cardHovered = true;
+      }}
+      onmouseleave={() => {
+        cardHovered = false;
+      }}
       onmousemove={handleCardMouseMove}
     >
       <SkinDecorations
@@ -787,10 +855,16 @@
             <button
               type="button"
               class="mini-tool"
-              class:is-active={petVisible}
-              title={petVisible ? '隐藏此窗口伙伴' : '显示此窗口伙伴'}
-              aria-label={petVisible ? '隐藏伙伴' : '显示伙伴'}
-              onclick={toggleWindowPet}
+              class:is-active={isStickyPetHost && petVisible}
+              title={!isStickyPetHost
+                ? '伙伴正在其他窗口 · 点击唤到这里来'
+                : hasOtherShuttleTargets
+                  ? '让伙伴穿梭去其他窗口'
+                  : petVisible
+                    ? '隐藏此窗口伙伴'
+                    : '显示此窗口伙伴'}
+              aria-label={!isStickyPetHost ? '唤回伙伴到此窗口' : '切换或穿梭伙伴'}
+              onclick={handlePawButtonClick}
             >
               <svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor">
                 <path d={ICONS.paw} />
@@ -1104,6 +1178,15 @@
           context="sticky"
           interactive={settings.petInteractive}
           sleeping={isSleeping}
+          {windowLabel}
+          arrivalSeq={inWindowPetHost.transferSeq}
+          arrivalFromKind={inWindowPetHost.fromKind}
+          arrivalReason={inWindowPetHost.reason}
+          shuttleTargets={inWindowPetHost.availableTargets}
+          todoStats={{ active: Math.max(0, totalCount - doneCount), done: doneCount }}
+          onshuttle={(target, reason) => {
+            void transferInWindowPet(target, reason).catch(() => {});
+          }}
         />
       {/if}
     </div>

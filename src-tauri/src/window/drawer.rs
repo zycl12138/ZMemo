@@ -265,6 +265,7 @@ pub fn drawer_expand(app: &AppHandle) -> Result<DrawerStateDto, String> {
     }
 
     let _ = app.emit(EVENT_DRAWER_STATE, &snapshot);
+    crate::window::pet::sync_inwindow_pet_host(app, "sync");
     Ok(snapshot)
 }
 
@@ -356,6 +357,7 @@ pub fn drawer_expand_at_cursor(app: &AppHandle) -> Result<DrawerStateDto, String
     let _ = window.set_focus();
 
     let _ = app.emit(EVENT_DRAWER_STATE, &snapshot);
+    crate::window::pet::sync_inwindow_pet_host(app, "sync");
     Ok(snapshot)
 }
 
@@ -438,6 +440,7 @@ pub fn drawer_collapse(app: &AppHandle) -> Result<DrawerStateDto, String> {
 
     let _ = app.emit(EVENT_DRAWER_STATE, &snapshot);
     crate::window::pet::notify_zmemo_window_changed();
+    crate::window::pet::sync_inwindow_pet_host(app, "evacuate");
     Ok(snapshot)
 }
 

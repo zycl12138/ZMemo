@@ -84,10 +84,12 @@ pub fn open_sticky_window(
             let _ = win.show();
             let _ = win.unminimize();
             let _ = win.set_focus();
+            crate::window::pet::sync_inwindow_pet_host(app, "sync");
             return Ok(persisted);
         }
 
         spawn_sticky_webview(app, &persisted)?;
+        crate::window::pet::sync_inwindow_pet_host(app, "sync");
         return Ok(persisted);
     }
 
@@ -119,6 +121,7 @@ pub fn open_sticky_window(
 
     let persisted = state.repo.upsert_sticky_window(&dto)?;
     spawn_sticky_webview(app, &persisted)?;
+    crate::window::pet::sync_inwindow_pet_host(app, "sync");
     Ok(persisted)
 }
 
@@ -170,6 +173,7 @@ pub fn restore_open_stickies(app: &AppHandle) {
             }
         }
     }
+    crate::window::pet::sync_inwindow_pet_host(app, "sync");
 }
 
 pub fn close_sticky_window(app: &AppHandle, id: &str) -> Result<(), String> {
@@ -183,6 +187,7 @@ pub fn close_sticky_window(app: &AppHandle, id: &str) -> Result<(), String> {
         }
     }
     crate::window::pet::notify_zmemo_window_changed();
+    crate::window::pet::sync_inwindow_pet_host(app, "evacuate");
     Ok(())
 }
 
@@ -303,6 +308,7 @@ fn spawn_sticky_webview(app: &AppHandle, dto: &StickyWindowDto) -> Result<Webvie
                 let _ = state.repo.set_sticky_open(&sticky_id, false);
             }
             crate::window::pet::notify_zmemo_window_changed();
+            crate::window::pet::sync_inwindow_pet_host(&app_handle, "evacuate");
         }
         _ => {}
     });

@@ -1,21 +1,26 @@
 <script lang="ts">
   import { untrack } from 'svelte';
+  import { bumpPetAffection, getPetAffection } from '../ipc';
+  import type { InWindowPetTargetDto, InWindowPetTargetKind } from '../ipc/types';
   import type { ConcreteSkinId } from '../skins/types';
   import PetSprite from './PetSprite.svelte';
   import {
     clearPetInstanceActive,
-    hasEmptyPetActive,
-    setEmptyPetActive,
     setPetInstanceActive
   } from './active.svelte';
   import { onPet, type PetEvent } from './bus';
   import {
     ALL_DONE_LINES,
+    CARE_LINES,
     EMPTY_STATE_TEXT,
+    FEED_LINES,
     LATE_NIGHT_LINE,
+    NEEDY_LINES,
     OVERDUE_SIGN_TEXT,
     PETTED_LINES,
     WARM_LINES,
+    getAffectionHearts,
+    getAffectionTierLabel,
     pickRandomLine
   } from './lines';
   import {
@@ -33,6 +38,13 @@
     interactive: boolean;
     sleeping: boolean;
     composeCompact?: boolean;
+    windowLabel?: string;
+    arrivalSeq?: number;
+    arrivalFromKind?: InWindowPetTargetKind | null;
+    arrivalReason?: string;
+    shuttleTargets?: InWindowPetTargetDto[];
+    todoStats?: { active: number; done: number };
+    onshuttle?: (targetLabel: string | null, reason: string) => void;
   }
 
   let {
@@ -41,18 +53,29 @@
     context,
     interactive,
     sleeping,
-    composeCompact = false
+    composeCompact = false,
+    windowLabel = 'drawer',
+    arrivalSeq = 0,
+    arrivalFromKind = null,
+    arrivalReason = 'init',
+    shuttleTargets = [],
+    todoStats = { active: 0, done: 0 },
+    onshuttle
   }: Props = $props();
 
-  const MISCHIEF_COOLDOWN_MS = 20_000;
-  const MISCHIEF_CHANCE = 0.3;
-  const IDLE_WANDER_MIN_MS = 45_000;
-  const IDLE_WANDER_RANGE_MS = 45_000;
-  const IDLE_SLEEP_MS = 180_000;
-  const EYE_TRACK_RADIUS = 84;
-  const TEASE_COOLDOWN_MS = 2200;
-  const STROKE_TRIGGER_PX = 24;
+  const MISCHIEF_COOLDOWN_MS = 14_000;
+  const MISCHIEF_CHANCE = 0.45;
+  const IDLE_WANDER_MIN_MS = 32_000;
+  const IDLE_WANDER_RANGE_MS = 32_000;
+  const IDLE_NEEDY_MS = 150_000;
+  const IDLE_SLEEP_MS = 240_000;
+  const AUTONOMOUS_SHUTTLE_MIN_MS = 38_000;
+  const AUTONOMOUS_SHUTTLE_RANGE_MS = 22_000;
+  const EYE_TRACK_RADIUS = 92;
+  const TEASE_COOLDOWN_MS = 2000;
+  const STROKE_TRIGGER_PX = 22;
   const GRAVITY_PX_S2 = 1520;
+  const HEART_SLOTS = [1, 2, 3, 4, 5] as const;
 
   let instanceId = `pet-${Math.random().toString(36).slice(2, 10)}`;
 
@@ -60,17 +83,20 @@
   const petWidth = $derived(context === 'drawer' ? 52 : 42);
   const petHeight = $derived(context === 'drawer' ? 45 : 36);
   const isStageContext = $derived(context === 'drawer' || context === 'sticky');
+  const otherShuttleTargets = $derived(
+    shuttleTargets.filter((t) => t.label !== windowLabel)
+  );
 
   let docHidden = $state(typeof document !== 'undefined' ? document.hidden : false);
-  const effectiveSleeping = $derived(sleeping || docHidden);
-  const hiddenByEmpty = $derived(context === 'drawer' && hasEmptyPetActive());
+  let menuOpen = $state(false);
+  const effectiveSleeping = $derived((sleeping && !menuOpen) || docHidden);
 
   // Core presentation state
   let pose = $state<PetPose>('sit');
   let anim = $state<PetAnim>('none');
   let facing = $state<'left' | 'right'>('right');
   let petX = $state(244);
-  let petBottom = $state(30);
+  let petBottom = $state(14);
   let moveDurationMs = $state(0);
   let walkCycles = $state(6);
 
@@ -81,6 +107,13 @@
   let mischiefActive = $state(false);
   let showPatPuff = $state(false);
   let overdueCount = $state(0);
+  let affection = $state(20);
+  let showSnackCrumbs = $state(false);
+  let snackBurstKey = $state(0);
+  let isShuttleDeparting = $state(false);
+
+  const affectionTier = $derived(getAffectionTierLabel(affection));
+  const affectionHearts = $derived(getAffectionHearts(affection));
 
   // Shimeji drag, dangle & throw physics state
   let isDragging = $state(false);
@@ -102,16 +135,21 @@
 
   let stageEl = $state<HTMLDivElement | null>(null);
   let actorEl = $state<HTMLButtonElement | null>(null);
+  let menuEl = $state<HTMLDivElement | null>(null);
   let stageWidth = $state(348);
 
   // Non-reactive timers & rAF handles
   const trackedTimers = new Set<ReturnType<typeof setTimeout>>();
   let wanderTimer: ReturnType<typeof setTimeout> | null = null;
+  let needyTimer: ReturnType<typeof setTimeout> | null = null;
   let sleepTimer: ReturnType<typeof setTimeout> | null = null;
+  let shuttleTimer: ReturnType<typeof setTimeout> | null = null;
+  let shuttleDepartTimer: ReturnType<typeof setTimeout> | null = null;
   let actionTimer: ReturnType<typeof setTimeout> | null = null;
   let stepTimer: ReturnType<typeof setTimeout> | null = null;
   let bubbleTimer: ReturnType<typeof setTimeout> | null = null;
   let heartTimer: ReturnType<typeof setTimeout> | null = null;
+  let snackTimer: ReturnType<typeof setTimeout> | null = null;
   let mischiefTimer: ReturnType<typeof setTimeout> | null = null;
   let typingTimer: ReturnType<typeof setTimeout> | null = null;
   let pettedTimer: ReturnType<typeof setTimeout> | null = null;
@@ -129,10 +167,14 @@
   let lastWarmLineIdx = -1;
   let lastPettedLineIdx = -1;
   let lastAllDoneLineIdx = -1;
+  let lastFeedLineIdx = -1;
+  let lastCareLineIdx = -1;
+  let lastNeedyLineIdx = -1;
   let clickCombo = 0;
   let lastClickAt = 0;
   let yawnedThisOpen = false;
   let stickyInitialized = false;
+  let lastHandledArrivalSeq = -1;
 
   // Pointer drag tracking
   let pointerDownActive = false;
@@ -197,16 +239,40 @@
     trackedTimers.forEach((id) => clearTimeout(id));
     trackedTimers.clear();
     wanderTimer = null;
+    needyTimer = null;
     sleepTimer = null;
+    shuttleTimer = null;
+    shuttleDepartTimer = null;
     actionTimer = null;
     stepTimer = null;
     bubbleTimer = null;
     heartTimer = null;
+    snackTimer = null;
     mischiefTimer = null;
     typingTimer = null;
     pettedTimer = null;
     clickDisambigTimer = null;
+    isShuttleDeparting = false;
     activeTimerCount = 0;
+  }
+
+  function addAffection(delta: number): void {
+    affection = Math.max(0, Math.min(100, affection + delta));
+    void bumpPetAffection(delta)
+      .then((next) => {
+        affection = next;
+      })
+      .catch(() => {});
+  }
+
+  function triggerSnackBurst(): void {
+    snackTimer = cancelTimer(snackTimer);
+    showSnackCrumbs = true;
+    snackBurstKey += 1;
+    snackTimer = scheduleTimer(() => {
+      snackTimer = null;
+      showSnackCrumbs = false;
+    }, 950);
   }
 
   function getDockSide(): 'left' | 'right' {
@@ -286,20 +352,79 @@
 
   function scheduleIdleCycle(): void {
     wanderTimer = cancelTimer(wanderTimer);
+    needyTimer = cancelTimer(needyTimer);
     sleepTimer = cancelTimer(sleepTimer);
+    shuttleTimer = cancelTimer(shuttleTimer);
 
     if (
-      context !== 'drawer' ||
+      context === 'empty' ||
       !interactive ||
       effectiveSleeping ||
       !species ||
       petAsleep ||
-      hiddenByEmpty
+      menuOpen ||
+      isShuttleDeparting
     ) {
       return;
     }
 
+    // Autonomous cross-window shuttle when multiple ZMemo windows are visible (0% idle CPU)
+    if (onshuttle && otherShuttleTargets.length > 0) {
+      const shuttleDelay = Math.round(
+        AUTONOMOUS_SHUTTLE_MIN_MS + Math.random() * AUTONOMOUS_SHUTTLE_RANGE_MS
+      );
+      shuttleTimer = scheduleTimer(() => {
+        shuttleTimer = null;
+        if (
+          effectiveSleeping ||
+          menuOpen ||
+          isDragging ||
+          isAirborne ||
+          ballActive ||
+          petAsleep ||
+          otherShuttleTargets.length === 0
+        ) {
+          return;
+        }
+        const nextTarget =
+          otherShuttleTargets[Math.floor(Math.random() * otherShuttleTargets.length)];
+        triggerShuttleDeparture(nextTarget.label, nextTarget.title, 'autonomy');
+      }, shuttleDelay);
+    }
+
+    if (context !== 'drawer') {
+      return;
+    }
+
     const elapsed = Date.now() - lastActivityAt;
+    const remainingToNeedy = IDLE_NEEDY_MS - elapsed;
+    if (remainingToNeedy > 4000) {
+      needyTimer = scheduleTimer(() => {
+        needyTimer = null;
+        if (
+          effectiveSleeping ||
+          petAsleep ||
+          menuOpen ||
+          isDragging ||
+          isAirborne ||
+          ballActive ||
+          overdueCount > 0
+        ) {
+          return;
+        }
+        pose = 'worried';
+        anim = 'pout';
+        const picked = pickRandomLine(NEEDY_LINES, lastNeedyLineIdx);
+        lastNeedyLineIdx = picked.index;
+        showSpeechBubble(picked.text, 4000);
+        actionTimer = cancelTimer(actionTimer);
+        actionTimer = scheduleTimer(() => {
+          actionTimer = null;
+          if (!petAsleep) settleToRestPose();
+        }, 1600);
+      }, remainingToNeedy);
+    }
+
     const remainingToSleep = Math.max(1000, IDLE_SLEEP_MS - elapsed);
 
     sleepTimer = scheduleTimer(() => {
@@ -316,22 +441,92 @@
     }
   }
 
-  function markUserActivity(): void {
+  function triggerShuttleDeparture(
+    targetLabel: string | null,
+    targetTitle: string | null,
+    reason: string
+  ): void {
+    if (!onshuttle || isShuttleDeparting) return;
+    menuOpen = false;
+    isShuttleDeparting = true;
+    stopPhysicsLoops();
+    actionTimer = cancelTimer(actionTimer);
+    stepTimer = cancelTimer(stepTimer);
+    shuttleDepartTimer = cancelTimer(shuttleDepartTimer);
+    pose = 'happy';
+    anim = 'wave';
+    showPatPuff = true;
+    showSpeechBubble(
+      targetTitle ? `我去「${targetTitle}」串门啦～ ✨` : '我去其他窗口逛逛～ ✨',
+      900
+    );
+    shuttleDepartTimer = scheduleTimer(() => {
+      shuttleDepartTimer = null;
+      isShuttleDeparting = false;
+      onshuttle(targetLabel, reason);
+    }, 320);
+  }
+
+  function buildArrivalGreeting(
+    fromKind: InWindowPetTargetKind | null,
+    reason: string
+  ): string {
+    if (reason === 'summon') return '叫我啦？咻～闪现到位！💖';
+    if (reason === 'note-added') return '听到你记新事啦，跑来点赞 ✨';
+    if (reason === 'note-completed') return '划掉一条！跑来给你鼓掌 👏';
+    if (reason === 'evacuate') {
+      if (fromKind === 'drawer') return '抽屉收起啦，我躲来这里陪你～';
+      return '那边收起啦，我跳回这边陪你！';
+    }
+    if (fromKind === 'compose') return '从速记栏跳过来串门啦～ ✨';
+    if (fromKind === 'drawer') return '从主列表溜过来陪你啦～ ✨';
+    if (fromKind === 'note' || fromKind === 'list' || fromKind === 'group') {
+      return '从便签溜回来啦，想我没？✨';
+    }
+    return '咻～我来这里陪你啦 ✨';
+  }
+
+  function playShuttleArrival(
+    fromKind: InWindowPetTargetKind | null,
+    reason: string
+  ): void {
+    if (context === 'empty') return;
+    petAsleep = false;
+    isShuttleDeparting = false;
     lastActivityAt = Date.now();
-    wakeIfAsleep();
-    scheduleIdleCycle();
+    if (isStageContext && stageEl) {
+      const { width, floorBottom } = measurePromenade();
+      petBottom = floorBottom;
+      petX = clampPromenadeX(
+        context === 'drawer' ? width - petWidth - 52 : width - petWidth - 10,
+        width
+      );
+    }
+    pose = 'happy';
+    anim = 'land';
+    triggerHearts();
+    showSpeechBubble(buildArrivalGreeting(fromKind, reason), 3000);
+    actionTimer = cancelTimer(actionTimer);
+    actionTimer = scheduleTimer(() => {
+      actionTimer = null;
+      settleToRestPose();
+      scheduleIdleCycle();
+    }, 820);
   }
 
   function enterSleepPose(): void {
-    if (context !== 'drawer' || !interactive || effectiveSleeping || !species || hiddenByEmpty) return;
+    if (context === 'empty' || !interactive || effectiveSleeping || !species) return;
     clearAllTimers();
 
-    const { width, floorBottom } = measurePromenade();
+    if (isStageContext) {
+      const { width, floorBottom } = measurePromenade();
+      petBottom = floorBottom;
+      petX = clampPromenadeX(petX, width);
+    }
     mischiefActive = false;
     isDragging = false;
     isBeingPetted = false;
-    petBottom = floorBottom;
-    petX = clampPromenadeX(petX, width);
+    menuOpen = false;
 
     petAsleep = true;
     pose = 'sleep';
@@ -342,6 +537,100 @@
     lookingUp = false;
     showPatPuff = false;
     bubbleText = '';
+  }
+
+  function feedSnack(): void {
+    if (!interactive || effectiveSleeping) return;
+    menuOpen = false;
+    markUserActivity();
+    addAffection(4);
+    actionTimer = cancelTimer(actionTimer);
+    typingTimer = cancelTimer(typingTimer);
+    pose = 'happy';
+    anim = 'eat';
+    triggerSnackBurst();
+    triggerHearts();
+    const picked = pickRandomLine(FEED_LINES, lastFeedLineIdx);
+    lastFeedLineIdx = picked.index;
+    showSpeechBubble(`${picked.text} (+4 💖)`, 3200);
+    actionTimer = scheduleTimer(() => {
+      actionTimer = null;
+      settleToRestPose();
+    }, 1150);
+  }
+
+  function doTummyRoll(): void {
+    if (!interactive || effectiveSleeping) return;
+    menuOpen = false;
+    markUserActivity();
+    addAffection(2);
+    actionTimer = cancelTimer(actionTimer);
+    typingTimer = cancelTimer(typingTimer);
+    pose = 'happy';
+    anim = 'roll';
+    triggerHearts();
+    showSpeechBubble('打个滚卖个萌～给你加满元气 ✨', 2800);
+    actionTimer = scheduleTimer(() => {
+      actionTimer = null;
+      settleToRestPose();
+    }, 900);
+  }
+
+  function sayEncouragement(): void {
+    if (!interactive || effectiveSleeping) return;
+    menuOpen = false;
+    markUserActivity();
+    addAffection(1);
+    actionTimer = cancelTimer(actionTimer);
+    typingTimer = cancelTimer(typingTimer);
+    pose = context === 'compose' ? 'sit' : 'stand';
+    anim = 'wave';
+    let line: string;
+    if (isLateNight()) {
+      line = LATE_NIGHT_LINE;
+    } else if (todoStats.active > 0 && Math.random() < 0.45) {
+      line = `还有 ${todoStats.active} 项待办，我陪你一件件慢慢划掉～`;
+    } else if (todoStats.done > 0 && todoStats.active === 0 && Math.random() < 0.5) {
+      line = `今天已经清空 ${todoStats.done} 项啦，超级棒！✨`;
+    } else if (Math.random() < 0.35) {
+      const picked = pickRandomLine(CARE_LINES, lastCareLineIdx);
+      lastCareLineIdx = picked.index;
+      line = picked.text;
+    } else {
+      const picked = pickRandomLine(WARM_LINES, lastWarmLineIdx);
+      lastWarmLineIdx = picked.index;
+      line = picked.text;
+    }
+    showSpeechBubble(line, 3600);
+    actionTimer = scheduleTimer(() => {
+      actionTimer = null;
+      settleToRestPose();
+    }, 1050);
+  }
+
+  function toggleManualNap(): void {
+    menuOpen = false;
+    if (petAsleep) {
+      markUserActivity();
+      pose = 'sit';
+      anim = 'yawn';
+      showSpeechBubble('伸个懒腰～睡醒继续陪你！☀️', 2600);
+      actionTimer = cancelTimer(actionTimer);
+      actionTimer = scheduleTimer(() => {
+        actionTimer = null;
+        settleToRestPose();
+      }, 1150);
+    } else {
+      enterSleepPose();
+    }
+  }
+
+  function handleActorContextMenu(event: MouseEvent): void {
+    if (!interactive || docHidden || context === 'empty') return;
+    event.preventDefault();
+    event.stopPropagation();
+    clickDisambigTimer = cancelTimer(clickDisambigTimer);
+    menuOpen = !menuOpen;
   }
 
   function walkToX(targetRawX: number, speedPxPerSec = 78, onArrived?: () => void): void {
@@ -373,6 +662,21 @@
         settleToRestPose();
       }
     }, Math.max(50, duration + 35));
+  }
+
+  function triggerManualStroll(): void {
+    menuOpen = false;
+    if (!interactive || effectiveSleeping || !isStageContext) return;
+    markUserActivity();
+    stopPhysicsLoops();
+    const { width } = measurePromenade();
+    const minX = skinId === 'pixel-pet' ? 16 : 14;
+    const maxX = Math.max(minX + 10, width - petWidth - (skinId === 'pixel-pet' ? 16 : 14));
+    const targetX = petX > (minX + maxX) / 2 ? minX + 12 : maxX - 12;
+    walkToX(targetX, 92, () => {
+      settleToRestPose();
+      scheduleIdleCycle();
+    });
   }
 
   function startIdleWander(): void {
@@ -416,10 +720,20 @@
     });
   }
 
+  function markUserActivity(): void {
+    lastActivityAt = Date.now();
+    wakeIfAsleep();
+    scheduleIdleCycle();
+  }
+
   function runDrawerOpenedWalkIn(): void {
     const { width, floorBottom } = measurePromenade();
     const side = getDockSide();
-    const startX = side === 'right' ? width - 10 : -petWidth + 10;
+    // Always start cleanly inside visible viewport bounds so interrupted timers can never strand the pet off-screen!
+    const startX =
+      side === 'right'
+        ? clampPromenadeX(width - petWidth - 10, width)
+        : clampPromenadeX(10, width);
     const restX =
       side === 'right'
         ? clampPromenadeX(width - petWidth - 52, width)
@@ -447,20 +761,20 @@
 
     moveDurationMs = 0;
     petX = startX;
-    walkCycles = 5;
+    walkCycles = 4;
     pose = 'walk';
     anim = 'walk';
 
     stepTimer = scheduleTimer(() => {
       stepTimer = null;
-      moveDurationMs = 1320;
+      moveDurationMs = 760;
       petX = restX;
 
       actionTimer = scheduleTimer(() => {
         actionTimer = null;
         settleToRestPose();
         maybeLateNightYawn();
-      }, 1350);
+      }, 790);
     }, 30);
   }
 
@@ -666,22 +980,19 @@
     }
   }
 
-  // Progressive single-click affection: 1st wag & tilt -> 2nd bouncy hop -> 3rd shy hearts + warm quote
+  // Progressive 5-stage single-click affection: tilt -> hop -> wave & quote -> tummy roll -> snack nibble!
   function runProgressiveSingleClick(): void {
     if (!interactive || effectiveSleeping || isDragging || isAirborne) return;
-    if (context === 'drawer') {
-      markUserActivity();
-    } else {
-      wakeIfAsleep();
-    }
+    menuOpen = false;
+    markUserActivity();
 
     const now = Date.now();
-    if (now - lastClickAt > 4500) {
+    if (now - lastClickAt > 5200) {
       clickCombo = 0;
     }
     lastClickAt = now;
-    const step = clickCombo % 3;
-    clickCombo = (clickCombo + 1) % 3;
+    const step = clickCombo % 5;
+    clickCombo = (clickCombo + 1) % 5;
 
     actionTimer = cancelTimer(actionTimer);
     typingTimer = cancelTimer(typingTimer);
@@ -689,6 +1000,7 @@
     isBeingPetted = false;
 
     if (step === 0) {
+      addAffection(1);
       pose = context === 'compose' ? 'sit' : 'stand';
       anim = 'tilt';
       actionTimer = scheduleTimer(() => {
@@ -702,17 +1014,13 @@
         actionTimer = null;
         settleToRestPose();
       }, 880);
-    } else {
-      pose = 'happy';
-      anim = 'shy';
+    } else if (step === 2) {
+      sayEncouragement();
       triggerHearts();
-      const picked = pickRandomLine(WARM_LINES, lastWarmLineIdx);
-      lastWarmLineIdx = picked.index;
-      showSpeechBubble(picked.text, 3600);
-      actionTimer = scheduleTimer(() => {
-        actionTimer = null;
-        settleToRestPose();
-      }, 950);
+    } else if (step === 3) {
+      doTummyRoll();
+    } else {
+      feedSnack();
     }
   }
 
@@ -1022,9 +1330,10 @@
     anim = 'petted';
 
     if (!wasAlreadyPetted) {
+      addAffection(2);
       triggerHearts();
       const now = Date.now();
-      if (now - lastPettedQuoteAt > 4800) {
+      if (now - lastPettedQuoteAt > 4200) {
         lastPettedQuoteAt = now;
         const picked = pickRandomLine(PETTED_LINES, lastPettedLineIdx);
         lastPettedLineIdx = picked.index;
@@ -1097,10 +1406,16 @@
         x = minX;
         vx = Math.abs(vx) * 0.62;
         facing = 'right';
+        if (Math.abs(vx) > 120) {
+          showSpeechBubble('咚！弹回来啦～', 1500);
+        }
       } else if (x > maxX) {
         x = maxX;
         vx = -Math.abs(vx) * 0.62;
         facing = 'left';
+        if (Math.abs(vx) > 120) {
+          showSpeechBubble('咚！弹回来啦～', 1500);
+        }
       }
 
       // Ceiling clamp
@@ -1255,9 +1570,7 @@
     untrack(() => {
       if (curContext === 'drawer' || curContext === 'sticky' || curContext === 'compose') {
         setPetInstanceActive(instanceId, curSpecies);
-        setEmptyPetActive(instanceId, false);
       } else if (curContext === 'empty') {
-        setEmptyPetActive(instanceId, curSpecies !== null);
         clearPetInstanceActive(instanceId);
       }
     });
@@ -1268,9 +1581,59 @@
     return () => {
       untrack(() => {
         clearPetInstanceActive(instanceId);
-        setEmptyPetActive(instanceId, false);
       });
     };
+  });
+
+  // Load persisted affection score from SQLite once on mount
+  $effect(() => {
+    if (context === 'empty') return;
+    let alive = true;
+    void getPetAffection()
+      .then((score) => {
+        if (alive && Number.isFinite(score)) {
+          affection = Math.max(0, Math.min(100, Math.round(score)));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  });
+
+  // Close interactive right-click menu on outside click or Escape
+  $effect(() => {
+    if (!menuOpen || typeof window === 'undefined') return;
+    const onPointerDown = (event: PointerEvent): void => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (menuEl?.contains(target) || actorEl?.contains(target)) return;
+      menuOpen = false;
+    };
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
+        menuOpen = false;
+      }
+    };
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  });
+
+  // React to shuttle arrivals into this window
+  $effect(() => {
+    const seq = arrivalSeq;
+    const fromKind = arrivalFromKind;
+    const reason = arrivalReason;
+    const curSpecies = species;
+    if (context === 'empty' || !curSpecies || seq <= 0 || seq === lastHandledArrivalSeq) return;
+    lastHandledArrivalSeq = seq;
+    untrack(() => {
+      playShuttleArrival(fromKind, reason);
+    });
   });
 
   // Track document visibility so background tabs immediately clear all timers & rAF loops
@@ -1291,21 +1654,23 @@
     return onPet(handlePetEvent);
   });
 
-  // React to sleeping, interactive, species, empty-state takeover, stage mount, and skin layout changes
+  // React to sleeping, interactive, species, stage mount, shuttle targets, and skin layout changes
   $effect(() => {
     const curSpecies = species;
     const curSleeping = effectiveSleeping;
     const curInteractive = interactive;
     const curSkin = skinId;
-    const curHiddenByEmpty = hiddenByEmpty;
     const curStageEl = stageEl;
+    const curTargetCount = otherShuttleTargets.length;
     void curStageEl;
+    void curTargetCount;
 
     if (context === 'empty') return;
 
     untrack(() => {
-      if (!curSpecies || curSleeping || curHiddenByEmpty) {
+      if (!curSpecies || curSleeping) {
         clearAllTimers();
+        menuOpen = false;
         isDragging = false;
         isBeingPetted = false;
         pointerDownActive = false;
@@ -1315,6 +1680,7 @@
         eyeY = 0;
         lookingUp = false;
         showHearts = false;
+        showSnackCrumbs = false;
         showPatPuff = false;
         bubbleText = '';
         mischiefActive = false;
@@ -1376,6 +1742,8 @@
           pose = 'sit';
           anim = 'none';
           bubbleText = '';
+        } else {
+          scheduleIdleCycle();
         }
       } else if (context === 'compose') {
         if (!curInteractive) {
@@ -1383,6 +1751,8 @@
           pose = 'sit';
           anim = 'none';
           bubbleText = '';
+        } else {
+          scheduleIdleCycle();
         }
       }
     });
@@ -1392,7 +1762,7 @@
 
   // Shell listeners: eye tracking + Oneko promenade cursor tease & trot (only when awake!)
   $effect(() => {
-    if (!isStageContext || !species || effectiveSleeping || hiddenByEmpty || !stageEl) return;
+    if (!isStageContext || !species || effectiveSleeping || !stageEl) return;
     const shell = stageEl.parentElement;
     if (!shell) return;
 
@@ -1533,10 +1903,73 @@
       data-sleeping={effectiveSleeping ? 'true' : 'false'}
       data-active-timers={activeTimerCount}
     >
-      {#if bubbleText}
+      {#if bubbleText && !menuOpen}
         {#key bubbleKey}
           <div class="pet-bubble is-compose-bubble" role="status" aria-live="polite">
             {bubbleText}
+          </div>
+        {/key}
+      {/if}
+
+      {#if menuOpen}
+        <div
+          bind:this={menuEl}
+          class="pet-compose-menu"
+          role="menu"
+          aria-label="桌面伙伴快捷互动"
+        >
+          <button
+            type="button"
+            class="pet-compose-menu-btn"
+            role="menuitem"
+            title={`喂小零食 (+4 💖 · 当前 ${affection})`}
+            onclick={feedSnack}
+          >
+            🍪
+          </button>
+          <button
+            type="button"
+            class="pet-compose-menu-btn"
+            role="menuitem"
+            title="打滚卖萌 (+2 💖)"
+            onclick={doTummyRoll}
+          >
+            🤸
+          </button>
+          <button
+            type="button"
+            class="pet-compose-menu-btn"
+            role="menuitem"
+            title="讲句悄悄话"
+            onclick={sayEncouragement}
+          >
+            💬
+          </button>
+          {#if otherShuttleTargets.length > 0 && onshuttle}
+            <button
+              type="button"
+              class="pet-compose-menu-btn is-shuttle"
+              role="menuitem"
+              title={`穿梭去「${otherShuttleTargets[0].title}」`}
+              onclick={() =>
+                triggerShuttleDeparture(
+                  otherShuttleTargets[0].label,
+                  otherShuttleTargets[0].title,
+                  'menu'
+                )}
+            >
+              ✨
+            </button>
+          {/if}
+        </div>
+      {/if}
+
+      {#if showSnackCrumbs}
+        {#key snackBurstKey}
+          <div class="pet-snacks is-compose-snacks" aria-hidden="true">
+            <span class="pet-crumb is-c1"></span>
+            <span class="pet-crumb is-c2"></span>
+            <span class="pet-crumb is-c3"></span>
           </div>
         {/key}
       {/if}
@@ -1565,21 +1998,23 @@
         type="button"
         class="pet-actor is-compose-actor"
         class:is-noninteractive={!interactive}
+        class:is-departing={isShuttleDeparting}
         class:is-anim-hop={anim === 'hop'}
         class:is-anim-celebrate={anim === 'celebrate'}
         class:is-anim-tilt={anim === 'tilt'}
         class:is-anim-shy={anim === 'shy'}
         class:is-anim-nod={anim === 'nod'}
-        aria-label="桌面伙伴，点击或摸头互动"
+        aria-label="桌面伙伴，单击互动、摸头撒娇、右键打开互动菜单"
         tabindex={interactive ? 0 : -1}
         onpointermove={handleActorPointerMove}
         onpointerleave={handleActorPointerLeave}
         onclick={handleActorClick}
+        oncontextmenu={handleActorContextMenu}
       >
         <PetSprite {species} {pose} {anim} compact={true} sleeping={effectiveSleeping} />
       </button>
     </div>
-  {:else if !hiddenByEmpty}
+  {:else}
     <!-- Full interactive promenade stage for both 'drawer' and 'sticky' -->
     <div
       bind:this={stageEl}
@@ -1615,8 +2050,90 @@
         class:is-dragging={isDragging}
         style={`transform:translate3d(${petX}px, ${-petBottom}px, 0);transition-duration:${moveDurationMs}ms;`}
       >
-        <!-- Speech bubble (outside flipped container so text stays readable) -->
-        {#if bubbleText}
+        <!-- Speech bubble or interactive context menu (outside flipped container so text stays readable) -->
+        {#if menuOpen}
+          <div
+            bind:this={menuEl}
+            class="pet-menu"
+            class:is-align-left={bubbleAlign === 'left'}
+            class:is-align-center={bubbleAlign === 'center'}
+            class:is-align-right={bubbleAlign === 'right'}
+            role="menu"
+            aria-label="桌面伙伴互动菜单"
+          >
+            <div class="pet-menu-header">
+              <div class="pet-menu-mood">
+                <span class="pet-menu-tier">{affectionTier}</span>
+                <span class="pet-menu-score">💖 {affection}</span>
+              </div>
+              <div class="pet-menu-hearts" aria-hidden="true">
+                {#each HEART_SLOTS as slot}
+                  <span class="pet-menu-heart" class:is-filled={slot <= affectionHearts}>♥</span>
+                {/each}
+              </div>
+            </div>
+
+            <div class="pet-menu-divider"></div>
+
+            <button type="button" class="pet-menu-item" role="menuitem" onclick={feedSnack}>
+              <span class="pet-menu-icon">🍪</span>
+              <span class="pet-menu-label">喂小零食</span>
+              <span class="pet-menu-badge">+4</span>
+            </button>
+            <button type="button" class="pet-menu-item" role="menuitem" onclick={doTummyRoll}>
+              <span class="pet-menu-icon">🤸</span>
+              <span class="pet-menu-label">打滚卖萌</span>
+              <span class="pet-menu-badge">+2</span>
+            </button>
+            <button type="button" class="pet-menu-item" role="menuitem" onclick={sayEncouragement}>
+              <span class="pet-menu-icon">💬</span>
+              <span class="pet-menu-label">讲句悄悄话</span>
+            </button>
+            <button
+              type="button"
+              class="pet-menu-item"
+              role="menuitem"
+              onclick={() => {
+                menuOpen = false;
+                tossWoolBall();
+              }}
+            >
+              <span class="pet-menu-icon">🧶</span>
+              <span class="pet-menu-label">抛毛线球</span>
+            </button>
+
+            <div class="pet-menu-divider"></div>
+
+            {#if otherShuttleTargets.length > 0 && onshuttle}
+              {#each otherShuttleTargets.slice(0, 2) as target (target.label)}
+                <button
+                  type="button"
+                  class="pet-menu-item is-shuttle"
+                  role="menuitem"
+                  onclick={() => triggerShuttleDeparture(target.label, target.title, 'menu')}
+                >
+                  <span class="pet-menu-icon">✨</span>
+                  <span class="pet-menu-label">去「{target.title}」</span>
+                </button>
+              {/each}
+            {:else}
+              <button
+                type="button"
+                class="pet-menu-item"
+                role="menuitem"
+                onclick={triggerManualStroll}
+              >
+                <span class="pet-menu-icon">🐾</span>
+                <span class="pet-menu-label">散步巡逻</span>
+              </button>
+            {/if}
+
+            <button type="button" class="pet-menu-item" role="menuitem" onclick={toggleManualNap}>
+              <span class="pet-menu-icon">{petAsleep ? '☀️' : '💤'}</span>
+              <span class="pet-menu-label">{petAsleep ? '叫醒伙伴' : '打个小盹'}</span>
+            </button>
+          </div>
+        {:else if bubbleText}
           {#key bubbleKey}
             <div
               class="pet-bubble"
@@ -1653,6 +2170,17 @@
           </div>
         {/if}
 
+        <!-- Snack crumb burst (finite 1 iteration) -->
+        {#if showSnackCrumbs}
+          {#key snackBurstKey}
+            <div class="pet-snacks" aria-hidden="true">
+              <span class="pet-crumb is-c1"></span>
+              <span class="pet-crumb is-c2"></span>
+              <span class="pet-crumb is-c3"></span>
+            </div>
+          {/key}
+        {/if}
+
         <!-- Floating hearts -->
         {#if showHearts}
           {#key heartsKey}
@@ -1685,6 +2213,7 @@
           class:is-sticky-actor={context === 'sticky'}
           class:is-noninteractive={!interactive}
           class:is-dragging={isDragging}
+          class:is-departing={isShuttleDeparting}
           class:is-anim-hop={anim === 'hop'}
           class:is-anim-celebrate={anim === 'celebrate'}
           class:is-anim-tilt={anim === 'tilt'}
@@ -1692,7 +2221,7 @@
           class:is-anim-land={anim === 'land'}
           class:is-anim-nod={anim === 'nod'}
           class:is-anim-yawn={anim === 'yawn'}
-          aria-label="桌面伙伴，单击互动、双击丢毛球、拖动拎起、摸头撒娇"
+          aria-label="桌面伙伴，单击互动、双击丢毛球、拖动拎起、摸头撒娇、右键打开菜单"
           tabindex={interactive ? 0 : -1}
           onpointerdown={handleActorPointerDown}
           onpointermove={handleActorPointerMove}
@@ -1700,6 +2229,7 @@
           onpointercancel={handleActorPointerUp}
           onpointerleave={handleActorPointerLeave}
           onclick={handleActorClick}
+          oncontextmenu={handleActorContextMenu}
         >
           <span
             class="pet-tilt-wrap"
@@ -1728,7 +2258,10 @@
   /* Full-overlay promenade stage: strictly pointer-events: none outside pet body, below popovers */
   .pet-drawer-stage {
     position: absolute;
-    inset: 0;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
     z-index: 12;
     pointer-events: none;
     overflow: hidden;
@@ -1787,6 +2320,13 @@
     touch-action: none;
     outline: none;
     -webkit-tap-highlight-color: transparent;
+    filter: drop-shadow(0 2px 5px rgba(20, 30, 48, 0.16));
+    transition: opacity 260ms ease, transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .pet-actor.is-departing {
+    opacity: 0.25;
+    transform: translate3d(0, -10px, 0) scale(0.84);
   }
 
   .pet-actor.is-dragging {
@@ -1911,21 +2451,227 @@
   }
 
   .pet-bubble.is-align-left,
-  .pet-overdue-sign.is-align-left {
+  .pet-overdue-sign.is-align-left,
+  .pet-menu.is-align-left {
     left: 0;
     right: auto;
   }
 
   .pet-bubble.is-align-center,
-  .pet-overdue-sign.is-align-center {
+  .pet-overdue-sign.is-align-center,
+  .pet-menu.is-align-center {
     left: 50%;
     transform: translateX(-50%);
   }
 
   .pet-bubble.is-align-right,
-  .pet-overdue-sign.is-align-right {
+  .pet-overdue-sign.is-align-right,
+  .pet-menu.is-align-right {
     right: 0;
     left: auto;
+  }
+
+  /* Interactive In-Window Context Menu (Drawer & Sticky) */
+  .pet-menu {
+    position: absolute;
+    bottom: calc(100% + 8px);
+    z-index: 25;
+    width: 158px;
+    padding: 6px;
+    border-radius: 12px;
+    background: var(--bg-popover, rgba(255, 255, 255, 0.94));
+    color: var(--text-primary);
+    border: 1px solid var(--border-subtle, rgba(0, 0, 0, 0.1));
+    box-shadow: var(--shadow-popover, 0 10px 28px rgba(0, 0, 0, 0.16));
+    -webkit-backdrop-filter: blur(18px) saturate(150%);
+    backdrop-filter: blur(18px) saturate(150%);
+    pointer-events: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    animation: zm-pet-bubble-in 160ms cubic-bezier(0.22, 1, 0.36, 1) 1 both;
+  }
+
+  .pet-menu-header {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 3px 6px 4px;
+  }
+
+  .pet-menu-mood {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 10.5px;
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+
+  .pet-menu-score {
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+
+  .pet-menu-hearts {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    line-height: 1;
+  }
+
+  .pet-menu-heart {
+    font-size: 10px;
+    color: var(--border-strong, rgba(128, 128, 128, 0.3));
+  }
+
+  .pet-menu-heart.is-filled {
+    color: #ff6b93;
+  }
+
+  .pet-menu-divider {
+    height: 1px;
+    margin: 2px 4px;
+    background: var(--border-subtle, rgba(0, 0, 0, 0.08));
+  }
+
+  .pet-menu-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    padding: 5px 7px;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 11.5px;
+    font-weight: 500;
+    line-height: 1.2;
+    text-align: left;
+    cursor: pointer;
+    transition: background-color 120ms ease;
+  }
+
+  .pet-menu-item:hover {
+    background: var(--bg-surface-hover, rgba(0, 0, 0, 0.06));
+  }
+
+  .pet-menu-item.is-shuttle {
+    color: var(--accent, #0a84ff);
+    font-weight: 600;
+  }
+
+  .pet-menu-icon {
+    flex-shrink: 0;
+    font-size: 12px;
+    line-height: 1;
+  }
+
+  .pet-menu-label {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .pet-menu-badge {
+    flex-shrink: 0;
+    font-size: 9.5px;
+    font-weight: 700;
+    padding: 1px 5px;
+    border-radius: 999px;
+    background: var(--accent-soft, rgba(255, 107, 147, 0.14));
+    color: var(--accent, #ff6b93);
+  }
+
+  /* Compact Horizontal Pill Menu for 112px Quick Compose Capsule */
+  .pet-compose-menu {
+    position: absolute;
+    top: 3px;
+    right: calc(100% + 6px);
+    z-index: 25;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 3px 5px;
+    border-radius: 999px;
+    background: var(--bg-popover, rgba(255, 255, 255, 0.94));
+    border: 1px solid var(--border-subtle, rgba(0, 0, 0, 0.1));
+    box-shadow: var(--shadow-popover, 0 8px 20px rgba(0, 0, 0, 0.14));
+    -webkit-backdrop-filter: blur(16px) saturate(150%);
+    backdrop-filter: blur(16px) saturate(150%);
+    pointer-events: auto;
+    animation: zm-pet-bubble-in 150ms cubic-bezier(0.22, 1, 0.36, 1) 1 both;
+  }
+
+  .pet-compose-menu-btn {
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    font-size: 12px;
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background-color 120ms ease, transform 120ms ease;
+  }
+
+  .pet-compose-menu-btn:hover {
+    background: var(--bg-surface-hover, rgba(0, 0, 0, 0.08));
+    transform: scale(1.1);
+  }
+
+  .pet-compose-menu-btn.is-shuttle {
+    background: var(--accent-soft, rgba(10, 132, 255, 0.14));
+  }
+
+  /* Snack Crumb Particles (FINITE 1 iteration) */
+  .pet-snacks {
+    position: absolute;
+    top: 2px;
+    left: 50%;
+    width: 28px;
+    height: 18px;
+    margin-left: -14px;
+    pointer-events: none;
+  }
+
+  .pet-snacks.is-compose-snacks {
+    top: 4px;
+  }
+
+  .pet-crumb {
+    position: absolute;
+    bottom: 2px;
+    width: 4px;
+    height: 4px;
+    border-radius: 50%;
+    background: #e9a34e;
+    opacity: 0;
+  }
+
+  .pet-crumb.is-c1 {
+    left: 6px;
+    animation: zm-pet-crumb-l 780ms ease-out 1 forwards;
+  }
+
+  .pet-crumb.is-c2 {
+    left: 12px;
+    background: #f5c372;
+    animation: zm-pet-crumb-c 780ms ease-out 70ms 1 forwards;
+  }
+
+  .pet-crumb.is-c3 {
+    right: 5px;
+    background: #d9823c;
+    animation: zm-pet-crumb-r 780ms ease-out 120ms 1 forwards;
   }
 
   /* Overdue Mini Signboard */
@@ -2158,6 +2904,51 @@
     }
   }
 
+  @keyframes zm-pet-crumb-l {
+    0% {
+      opacity: 0;
+      transform: translate3d(0, 0, 0) scale(0.6);
+    }
+    25% {
+      opacity: 1;
+      transform: translate3d(-6px, -9px, 0) scale(1.1);
+    }
+    100% {
+      opacity: 0;
+      transform: translate3d(-12px, 4px, 0) scale(0.7);
+    }
+  }
+
+  @keyframes zm-pet-crumb-c {
+    0% {
+      opacity: 0;
+      transform: translate3d(0, 0, 0) scale(0.6);
+    }
+    25% {
+      opacity: 1;
+      transform: translate3d(0, -12px, 0) scale(1.15);
+    }
+    100% {
+      opacity: 0;
+      transform: translate3d(2px, 3px, 0) scale(0.7);
+    }
+  }
+
+  @keyframes zm-pet-crumb-r {
+    0% {
+      opacity: 0;
+      transform: translate3d(0, 0, 0) scale(0.6);
+    }
+    25% {
+      opacity: 1;
+      transform: translate3d(6px, -9px, 0) scale(1.1);
+    }
+    100% {
+      opacity: 0;
+      transform: translate3d(12px, 4px, 0) scale(0.7);
+    }
+  }
+
   @keyframes zm-pet-hop {
     0%,
     100% {
@@ -2271,6 +3062,9 @@
     }
 
     .pet-bubble,
+    .pet-menu,
+    .pet-compose-menu,
+    .pet-crumb,
     .pet-overdue-sign,
     .zzz-char,
     .pet-heart-item,

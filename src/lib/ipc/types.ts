@@ -202,6 +202,24 @@ export interface PetSignalEvent {
   count?: number;
 }
 
+export type InWindowPetTargetKind = 'drawer' | 'compose' | 'list' | 'group' | 'note';
+
+export interface InWindowPetTargetDto {
+  label: string;
+  kind: InWindowPetTargetKind;
+  title: string;
+}
+
+export interface InWindowPetHostDto {
+  hostLabel: string;
+  hostKind: InWindowPetTargetKind;
+  fromLabel: string | null;
+  fromKind: InWindowPetTargetKind | null;
+  reason: string;
+  transferSeq: number;
+  availableTargets: InWindowPetTargetDto[];
+}
+
 export type DesktopPetAction =
   | 'petted'
   | 'click'
@@ -246,6 +264,7 @@ export const EVENT_NATIVE_HOVER = 'zmemo://native-hover' as const;
 export const EVENT_DOCK_PROXIMITY = 'zmemo://dock-proximity' as const;
 export const EVENT_DESKTOP_PET_STATE = 'zmemo://desktop-pet-state' as const;
 export const EVENT_PET_SIGNAL = 'zmemo://pet-signal' as const;
+export const EVENT_INWINDOW_PET_HOST = 'zmemo://inwindow-pet-host' as const;
 export const EVENT_UPDATE_PROGRESS = 'zmemo://update-progress' as const;
 
 export type UnlistenFn = () => void;

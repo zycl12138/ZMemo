@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
+  mockBumpPetAffection,
   mockCheckForUpdate,
   mockCloseStickyWindow,
   mockCreateGroup,
@@ -20,6 +21,8 @@ import {
   mockGetAppVersion,
   mockGetDesktopPetState,
   mockGetDrawerState,
+  mockGetInWindowPetHost,
+  mockGetPetAffection,
   mockGetSettings,
   mockGetStickyWindow,
   mockGetSyncStatus,
@@ -42,6 +45,7 @@ import {
   mockSetStickyAlwaysOnTop,
   mockSetStickySkin,
   mockToggleNoteDone,
+  mockTransferInWindowPet,
   mockUpdateNote,
   mockUpdateSettings
 } from './mock';
@@ -50,6 +54,7 @@ import {
   EVENT_DOCK_PROXIMITY,
   EVENT_DRAWER_FOCUS,
   EVENT_DRAWER_STATE,
+  EVENT_INWINDOW_PET_HOST,
   EVENT_NATIVE_HOVER,
   EVENT_NOTES_CHANGED,
   EVENT_PET_SIGNAL,
@@ -68,6 +73,7 @@ import {
   type DrawerStateDto,
   type ExportFormat,
   type GroupDto,
+  type InWindowPetHostDto,
   type ListNotesQuery,
   type NativeHoverEvent,
   type NoteDto,
@@ -318,6 +324,32 @@ export async function emitPetSignal(signal: PetSignalKind, count?: number): Prom
   return invoke<void>('emit_pet_signal', count !== undefined ? { signal, count } : { signal });
 }
 
+export async function getInWindowPetHost(): Promise<InWindowPetHostDto> {
+  if (!isTauriRuntime()) return mockGetInWindowPetHost();
+  return invoke<InWindowPetHostDto>('get_inwindow_pet_host');
+}
+
+export async function transferInWindowPet(
+  targetLabel: string | null = null,
+  reason = 'summon'
+): Promise<InWindowPetHostDto> {
+  if (!isTauriRuntime()) return mockTransferInWindowPet(targetLabel, reason);
+  return invoke<InWindowPetHostDto>('transfer_inwindow_pet', {
+    targetLabel,
+    reason
+  });
+}
+
+export async function getPetAffection(): Promise<number> {
+  if (!isTauriRuntime()) return mockGetPetAffection();
+  return invoke<number>('get_pet_affection');
+}
+
+export async function bumpPetAffection(delta: number): Promise<number> {
+  if (!isTauriRuntime()) return mockBumpPetAffection(delta);
+  return invoke<number>('bump_pet_affection', { delta });
+}
+
 export async function getDesktopPetState(): Promise<DesktopPetStateDto> {
   if (!isTauriRuntime()) return mockGetDesktopPetState();
   return invoke<DesktopPetStateDto>('get_desktop_pet_state');
@@ -418,6 +450,13 @@ export async function onPetSignal(
 ): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return mockListen<PetSignalEvent>(EVENT_PET_SIGNAL, handler);
   return listen<PetSignalEvent>(EVENT_PET_SIGNAL, (event) => handler(event.payload));
+}
+
+export async function onInWindowPetHost(
+  handler: (payload: InWindowPetHostDto) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return mockListen<InWindowPetHostDto>(EVENT_INWINDOW_PET_HOST, handler);
+  return listen<InWindowPetHostDto>(EVENT_INWINDOW_PET_HOST, (event) => handler(event.payload));
 }
 
 export async function onUpdateProgress(

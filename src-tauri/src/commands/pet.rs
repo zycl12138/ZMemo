@@ -1,11 +1,35 @@
 use tauri::AppHandle;
 
-use crate::db::DesktopPetStateDto;
+use crate::db::{DesktopPetStateDto, InWindowPetHostDto};
 use crate::window::pet;
 
 #[tauri::command]
 pub fn emit_pet_signal(app: AppHandle, signal: String, count: Option<i64>) -> Result<(), String> {
     pet::emit_pet_signal(&app, &signal, count)
+}
+
+#[tauri::command]
+pub fn get_inwindow_pet_host(app: AppHandle) -> Result<InWindowPetHostDto, String> {
+    pet::get_inwindow_pet_host(&app)
+}
+
+#[tauri::command]
+pub fn transfer_inwindow_pet(
+    app: AppHandle,
+    target_label: Option<String>,
+    reason: Option<String>,
+) -> Result<InWindowPetHostDto, String> {
+    pet::transfer_inwindow_pet(&app, target_label, reason.as_deref().unwrap_or("summon"))
+}
+
+#[tauri::command]
+pub fn get_pet_affection(app: AppHandle) -> i64 {
+    pet::get_pet_affection(&app)
+}
+
+#[tauri::command]
+pub fn bump_pet_affection(app: AppHandle, delta: i64) -> Result<i64, String> {
+    pet::bump_pet_affection(&app, delta)
 }
 
 #[tauri::command]

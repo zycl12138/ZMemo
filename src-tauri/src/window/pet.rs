@@ -3,7 +3,10 @@ use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
-use crate::db::{DesktopPetStateDto, PetSignalPayload, UpdateSettingsInput};
+use crate::db::{
+    DesktopPetStateDto, InWindowPetHostDto, InWindowPetTargetDto, PetSignalPayload,
+    UpdateSettingsInput,
+};
 use crate::platform::{self, normalize_zmemo_perch_type, ExternalWindowRect};
 use crate::state::AppState;
 use crate::window::drawer::{collect_monitors, DRAWER_LABEL, EVENT_SETTINGS_CHANGED};
@@ -20,6 +23,7 @@ use crate::window::pet_physics::{
 pub const DESKTOP_PET_LABEL: &str = "desktop-pet";
 pub const EVENT_DESKTOP_PET_STATE: &str = "zmemo://desktop-pet-state";
 pub const EVENT_PET_SIGNAL: &str = "zmemo://pet-signal";
+pub const EVENT_INWINDOW_PET_HOST: &str = "zmemo://inwindow-pet-host";
 
 const MISCHIEF_STAGE1_IDLE: Duration = Duration::from_secs(360);
 const MISCHIEF_STAGE2_DELAY: Duration = Duration::from_secs(90);
@@ -687,6 +691,222 @@ fn persist_affection(app: &AppHandle, score: i64) {
     if let Some(state) = app.try_state::<AppState>() {
         let _ = state.repo.set_pet_affection(score);
     }
+}
+
+pub fn get_pet_affection(app: &AppHandle) -> i64 {
+    app.try_state::<AppState>()
+        .map(|s| s.repo.get_pet_affection())
+        .unwrap_or(20)
+}
+
+pub fn bump_pet_affection(app: &AppHandle, delta: i64) -> Result<i64, String> {
+    let clamped_delta = delta.clamp(-20, 20);
+    let next_score = if let Some(state) = app.try_state::<AppState>() {
+        let current = state.repo.get_pet_affection();
+        state.repo.set_pet_affection(current + clamped_delta)?
+    } else {
+        (20 + clamped_delta).clamp(0, 100)
+    };
+    if let Ok(mut rt) = engine().inner.lock() {
+        rt.body.affection = next_score;
+    }
+    Ok(next_score)
+}
+
+// ============================================================================
+// Single In-Window Pet Shuttling Coordinator (Zero Clones, 0% Idle CPU)
+// ============================================================================
+
+struct InWindowPetHostState {
+    host_label: String,
+    host_kind: String,
+    from_label: Option<String>,
+    from_kind: Option<String>,
+    reason: String,
+    transfer_seq: u64,
+}
+
+impl Default for InWindowPetHostState {
+    fn default() -> Self {
+        Self {
+            host_label: DRAWER_LABEL.to_string(),
+            host_kind: "drawer".to_string(),
+            from_label: None,
+            from_kind: None,
+            reason: "init".to_string(),
+            transfer_seq: 0,
+        }
+    }
+}
+
+fn inwindow_host_state() -> &'static Mutex<InWindowPetHostState> {
+    static HOST: OnceLock<Mutex<InWindowPetHostState>> = OnceLock::new();
+    HOST.get_or_init(|| Mutex::new(InWindowPetHostState::default()))
+}
+
+fn label_for_sticky_kind(kind: &str) -> &'static str {
+    match kind {
+        "compose" => "速记栏",
+        "list" => "桌面列表",
+        "group" => "分组便签",
+        "drawer" => "主列表",
+        _ => "桌面便签",
+    }
+}
+
+fn collect_inwindow_pet_targets(app: &AppHandle) -> Vec<InWindowPetTargetDto> {
+    let mut targets = Vec::new();
+    let Some(state) = app.try_state::<AppState>() else {
+        return targets;
+    };
+
+    let drawer_visible = state
+        .drawer_state
+        .lock()
+        .map(|g| !g.collapsed)
+        .unwrap_or(true);
+    if drawer_visible && app.get_webview_window(DRAWER_LABEL).is_some() {
+        targets.push(InWindowPetTargetDto {
+            label: DRAWER_LABEL.to_string(),
+            kind: "drawer".to_string(),
+            title: "主列表".to_string(),
+        });
+    }
+
+    if let Ok(stickies) = state.repo.list_open_sticky_windows() {
+        for sticky in stickies {
+            let label = format!("sticky-{}", sticky.id);
+            if app.get_webview_window(&label).is_none() {
+                continue;
+            }
+            let kind = sticky.target_type.trim().to_lowercase();
+            let title = label_for_sticky_kind(&kind).to_string();
+            targets.push(InWindowPetTargetDto { label, kind, title });
+        }
+    }
+
+    targets
+}
+
+fn resolve_next_inwindow_host(
+    current_label: &str,
+    targets: &[InWindowPetTargetDto],
+    requested_label: Option<&str>,
+    reason: &str,
+) -> (String, String, bool) {
+    if targets.is_empty() {
+        return (DRAWER_LABEL.to_string(), "drawer".to_string(), false);
+    }
+
+    if let Some(req) = requested_label.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(found) = targets.iter().find(|t| t.label == req) {
+            return (
+                found.label.clone(),
+                found.kind.clone(),
+                found.label != current_label,
+            );
+        }
+    }
+
+    if matches!(reason, "hop" | "autonomy") && targets.len() >= 2 {
+        let next_idx = targets
+            .iter()
+            .position(|t| t.label == current_label)
+            .map(|i| (i + 1) % targets.len())
+            .unwrap_or(0);
+        let picked = &targets[next_idx];
+        return (
+            picked.label.clone(),
+            picked.kind.clone(),
+            picked.label != current_label,
+        );
+    }
+
+    if let Some(existing) = targets.iter().find(|t| t.label == current_label) {
+        return (existing.label.clone(), existing.kind.clone(), false);
+    }
+
+    // Current host closed or collapsed -> evacuate to best visible window
+    let priority = ["drawer", "compose", "list", "group", "note"];
+    for kind in priority {
+        if let Some(found) = targets.iter().find(|t| t.kind == kind) {
+            return (
+                found.label.clone(),
+                found.kind.clone(),
+                found.label != current_label,
+            );
+        }
+    }
+
+    let first = &targets[0];
+    (
+        first.label.clone(),
+        first.kind.clone(),
+        first.label != current_label,
+    )
+}
+
+fn update_inwindow_host_and_emit(
+    app: &AppHandle,
+    requested_label: Option<&str>,
+    reason: &str,
+    always_emit: bool,
+) -> Result<InWindowPetHostDto, String> {
+    let targets = collect_inwindow_pet_targets(app);
+    let (dto, should_emit) = {
+        let mut st = inwindow_host_state()
+            .lock()
+            .map_err(|e| format!("in-window pet host lock poisoned: {e}"))?;
+        let (next_label, next_kind, changed) =
+            resolve_next_inwindow_host(&st.host_label, &targets, requested_label, reason);
+        if changed {
+            st.from_label = Some(st.host_label.clone());
+            st.from_kind = Some(st.host_kind.clone());
+            st.host_label = next_label;
+            st.host_kind = next_kind;
+            st.reason = reason.to_string();
+            st.transfer_seq = st.transfer_seq.saturating_add(1);
+        } else if st.host_kind != next_kind {
+            st.host_kind = next_kind;
+        }
+        let dto = InWindowPetHostDto {
+            host_label: st.host_label.clone(),
+            host_kind: st.host_kind.clone(),
+            from_label: st.from_label.clone(),
+            from_kind: st.from_kind.clone(),
+            reason: st.reason.clone(),
+            transfer_seq: st.transfer_seq,
+            available_targets: targets,
+        };
+        (dto, changed || always_emit)
+    };
+
+    if should_emit {
+        let _ = app.emit(EVENT_INWINDOW_PET_HOST, &dto);
+    }
+    Ok(dto)
+}
+
+pub fn get_inwindow_pet_host(app: &AppHandle) -> Result<InWindowPetHostDto, String> {
+    update_inwindow_host_and_emit(app, None, "init", false)
+}
+
+pub fn transfer_inwindow_pet(
+    app: &AppHandle,
+    target_label: Option<String>,
+    reason: &str,
+) -> Result<InWindowPetHostDto, String> {
+    let clean_reason = reason.trim();
+    let effective_reason = if clean_reason.is_empty() {
+        "summon"
+    } else {
+        clean_reason
+    };
+    update_inwindow_host_and_emit(app, target_label.as_deref(), effective_reason, true)
+}
+
+pub fn sync_inwindow_pet_host(app: &AppHandle, reason: &str) {
+    let _ = update_inwindow_host_and_emit(app, None, reason, true);
 }
 
 fn emit_state(app: &AppHandle, dto: &DesktopPetStateDto) {
@@ -2070,5 +2290,66 @@ mod tests {
         rt.trigger_care_reminder(t0, 23);
         assert_eq!(rt.body.mood, "sleepy");
         assert!(current_local_hour() < 24);
+    }
+
+    #[test]
+    fn inwindow_single_pet_host_shuttles_evacuates_and_never_duplicates() {
+        let drawer = InWindowPetTargetDto {
+            label: "drawer".to_string(),
+            kind: "drawer".to_string(),
+            title: "主列表".to_string(),
+        };
+        let compose = InWindowPetTargetDto {
+            label: "sticky-c1".to_string(),
+            kind: "compose".to_string(),
+            title: "速记栏".to_string(),
+        };
+        let note = InWindowPetTargetDto {
+            label: "sticky-n1".to_string(),
+            kind: "note".to_string(),
+            title: "桌面便签".to_string(),
+        };
+
+        // 1. Default stays on drawer when open
+        let (lbl, kind, changed) =
+            resolve_next_inwindow_host("drawer", &[drawer.clone(), compose.clone()], None, "init");
+        assert_eq!((lbl.as_str(), kind.as_str(), changed), ("drawer", "drawer", false));
+
+        // 2. Round-robin hop cycles cleanly across drawer -> compose -> note -> drawer
+        let all = vec![drawer.clone(), compose.clone(), note.clone()];
+        let (h1, k1, c1) = resolve_next_inwindow_host("drawer", &all, None, "hop");
+        assert_eq!((h1.as_str(), k1.as_str(), c1), ("sticky-c1", "compose", true));
+        let (h2, k2, c2) = resolve_next_inwindow_host(&h1, &all, None, "autonomy");
+        assert_eq!((h2.as_str(), k2.as_str(), c2), ("sticky-n1", "note", true));
+        let (h3, k3, c3) = resolve_next_inwindow_host(&h2, &all, None, "hop");
+        assert_eq!((h3.as_str(), k3.as_str(), c3), ("drawer", "drawer", true));
+
+        // 3. Drawer collapses while hosting -> immediately evacuates to compose
+        let (ev_lbl, ev_kind, ev_changed) = resolve_next_inwindow_host(
+            "drawer",
+            &[compose.clone(), note.clone()],
+            None,
+            "evacuate",
+        );
+        assert_eq!(
+            (ev_lbl.as_str(), ev_kind.as_str(), ev_changed),
+            ("sticky-c1", "compose", true)
+        );
+
+        // 4. Compose closes while hosting -> evacuates back to drawer
+        let (back_lbl, back_kind, back_changed) =
+            resolve_next_inwindow_host("sticky-c1", &[drawer.clone()], None, "evacuate");
+        assert_eq!(
+            (back_lbl.as_str(), back_kind.as_str(), back_changed),
+            ("drawer", "drawer", true)
+        );
+
+        // 5. Explicit summon moves directly to requested sticky
+        let (sum_lbl, sum_kind, sum_changed) =
+            resolve_next_inwindow_host("drawer", &all, Some("sticky-n1"), "summon");
+        assert_eq!(
+            (sum_lbl.as_str(), sum_kind.as_str(), sum_changed),
+            ("sticky-n1", "note", true)
+        );
     }
 }

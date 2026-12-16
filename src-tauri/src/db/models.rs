@@ -404,6 +404,26 @@ pub struct PetSignalPayload {
     pub count: Option<i64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InWindowPetTargetDto {
+    pub label: String,
+    pub kind: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InWindowPetHostDto {
+    pub host_label: String,
+    pub host_kind: String,
+    pub from_label: Option<String>,
+    pub from_kind: Option<String>,
+    pub reason: String,
+    pub transfer_seq: u64,
+    pub available_targets: Vec<InWindowPetTargetDto>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayBadgeInfo {
     pub pinned_title: Option<String>,

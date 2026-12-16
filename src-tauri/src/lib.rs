@@ -135,6 +135,10 @@ pub fn run() {
             commands::sticky::set_sticky_always_on_top,
             // Desktop pet & cross-window companion signals
             commands::pet::emit_pet_signal,
+            commands::pet::get_inwindow_pet_host,
+            commands::pet::transfer_inwindow_pet,
+            commands::pet::get_pet_affection,
+            commands::pet::bump_pet_affection,
             commands::pet::get_desktop_pet_state,
             commands::pet::pet_drag_start,
             commands::pet::pet_drag_move,

@@ -22,6 +22,7 @@
     drawerSetPinned,
     emitPetSignal,
     getDrawerState,
+    getInWindowPetHost,
     getSettings,
     getSyncStatus,
     isTauriRuntime,
@@ -30,6 +31,7 @@
     onDockProximity,
     onDrawerFocus,
     onDrawerState,
+    onInWindowPetHost,
     onNativeHover,
     onNotesChanged,
     onSettingsChanged,
@@ -39,6 +41,7 @@
     runAutoArchive,
     setNoteArchived,
     toggleNoteDone,
+    transferInWindowPet,
     updateNote,
     updateSettings
   } from '../../lib/ipc';
@@ -48,6 +51,7 @@
     DockSide,
     DrawerStateDto,
     GroupDto,
+    InWindowPetHostDto,
     NativeHoverEvent,
     NoteDto,
     SyncStatusDto,
@@ -223,6 +227,16 @@
   let isDroppingText = $state(false);
   let docHidden = $state(typeof document !== 'undefined' ? document.hidden : false);
   let winBlurred = $state(false);
+  let drawerHovered = $state(false);
+  let inWindowPetHost = $state<InWindowPetHostDto>({
+    hostLabel: 'drawer',
+    hostKind: 'drawer',
+    fromLabel: null,
+    fromKind: null,
+    reason: 'init',
+    transferSeq: 0,
+    availableTargets: [{ label: 'drawer', kind: 'drawer', title: '主列表' }]
+  });
   let toast = $state<ToastState | null>(null);
   let archiveRefreshToken = $state(0);
   let cascadeAnimating = $state(false);
@@ -292,13 +306,22 @@
   const runtimeKind = isTauriRuntime() ? 'tauri' : 'browser';
   const resolvedSkin = $derived(resolveSkinId(settings.skinId, settings.resolvedPlatform));
   const onboardingActive = $derived(!settings.onboardingDone);
-  const showInWindowPet = $derived(settings.petMode !== 'desktop');
-  const hideSkinMascot = $derived(settings.petMode === 'desktop' && settings.petId !== 'none');
+  const isInWindowPetEnabled = $derived(
+    settings.petMode !== 'desktop' && settings.petId !== 'none'
+  );
+  const isDrawerPetHost = $derived(
+    isInWindowPetEnabled && inWindowPetHost.hostLabel === 'drawer'
+  );
+  const showSummonPetBtn = $derived(
+    isInWindowPetEnabled && !isDrawerPetHost && inWindowPetHost.availableTargets.length > 0
+  );
+  const hideSkinMascot = $derived(settings.petId !== 'none');
   const isSleeping = $derived(
     (drawerState.sleeping && !stripPopping && !isPeeking) ||
       docHidden ||
       (!drawerState.collapsed &&
         winBlurred &&
+        !drawerHovered &&
         !dockSnapped &&
         dockProxStrength <= 0 &&
         !isDraggingDrawer)
@@ -601,14 +624,18 @@
 
     void (async () => {
       try {
-        const [initialDrawer, initialSettings] = await Promise.all([
+        const [initialDrawer, initialSettings, initialPetHost] = await Promise.all([
           getDrawerState(),
-          getSettings()
+          getSettings(),
+          getInWindowPetHost().catch(() => null)
         ]);
         if (!active) return;
         drawerState = initialDrawer;
         wasCollapsed = initialDrawer.collapsed;
         settings = initialSettings;
+        if (initialPetHost) {
+          inWindowPetHost = initialPetHost;
+        }
         if (!initialDrawer.collapsed) {
           heroDateText = formatHeroDate(new Date());
         }
@@ -673,6 +700,9 @@
             handleDrawerFocusLost();
           }
         });
+        const u7 = await onInWindowPetHost((host) => {
+          inWindowPetHost = host;
+        });
         if (!active) {
           u1();
           u2();
@@ -680,8 +710,9 @@
           u4();
           u5();
           u6();
+          u7();
         } else {
-          unlisteners.push(u1, u2, u3, u4, u5, u6);
+          unlisteners.push(u1, u2, u3, u4, u5, u6, u7);
         }
       } catch (err) {
         console.error('[ZMemo] drawer init failed:', err);
@@ -956,6 +987,7 @@
 
   // Expanded drawer hover/leave -> auto-collapse when unpinned & idle
   function handleDrawerEnter(): void {
+    drawerHovered = true;
     if (leaveTimer) {
       clearTimeout(leaveTimer);
       leaveTimer = null;
@@ -967,6 +999,7 @@
   }
 
   function handleDrawerLeave(): void {
+    drawerHovered = false;
     if (!drawerState.docked) {
       return;
     }
@@ -1237,6 +1270,9 @@
     await refreshData();
     emitPet({ type: 'note-added' });
     void emitPetSignal('note-added').catch(() => {});
+    if (isInWindowPetEnabled && !isDrawerPetHost) {
+      void transferInWindowPet('drawer', 'note-added').catch(() => {});
+    }
     if (onboardingActive && onboardingStep === 2) {
       emitPet({ type: 'onboarding', step: 2 });
       onboardingStep = 3;
@@ -1296,6 +1332,9 @@
     await refreshData();
     emitPet({ type: 'note-added' });
     void emitPetSignal('note-added').catch(() => {});
+    if (isInWindowPetEnabled && !isDrawerPetHost) {
+      void transferInWindowPet('drawer', 'note-added').catch(() => {});
+    }
     if (onboardingActive && onboardingStep === 2) {
       emitPet({ type: 'onboarding', step: 2 });
       onboardingStep = 3;
@@ -1333,6 +1372,9 @@
       const remaining = notes.filter((n) => !n.isArchived && !n.isDone).length;
       emitPet({ type: 'note-completed', remaining });
       void emitPetSignal('note-completed', remaining).catch(() => {});
+      if (isInWindowPetEnabled && !isDrawerPetHost) {
+        void transferInWindowPet('drawer', 'note-completed').catch(() => {});
+      }
       if (remaining === 0) {
         emitPet({ type: 'all-done' });
         void emitPetSignal('all-done').catch(() => {});
@@ -1586,6 +1628,20 @@
         </div>
 
         <div class="header-tools">
+          {#if showSummonPetBtn}
+            <button
+              type="button"
+              class="tool-btn is-pet-summon"
+              title="伙伴正在其他窗口串门 · 点击唤回主列表"
+              aria-label="唤回桌面伙伴到主列表"
+              onclick={() => void transferInWindowPet('drawer', 'summon').catch(() => {})}
+            >
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true">
+                <path d={ICONS.paw} />
+              </svg>
+            </button>
+          {/if}
+
           <button
             type="button"
             class="tool-btn"
@@ -1860,15 +1916,6 @@
         <main class="todo-list zm-scroll">
           {#if activeNotes.length === 0 && doneNotes.length === 0}
             <div class="empty-state">
-              {#if showInWindowPet}
-                <PetCompanion
-                  petId={settings.petId}
-                  skinId={resolvedSkin}
-                  context="empty"
-                  interactive={settings.petInteractive}
-                  sleeping={isSleeping}
-                />
-              {/if}
               <div class="empty-title">此刻轻装上阵</div>
               <div class="empty-sub">在上方输入后回车，或直接把文字 / 链接拖进抽屉</div>
             </div>
@@ -2185,14 +2232,23 @@
         </div>
       {/if}
 
-      <!-- Desktop Pet Companion (must remain last child inside .drawer-shell; hidden in full-desktop mode) -->
-      {#if showInWindowPet}
+      <!-- Desktop Pet Companion (single shared in-window pet; shuttles across open ZMemo windows) -->
+      {#if isDrawerPetHost}
         <PetCompanion
           petId={settings.petId}
           skinId={resolvedSkin}
           context="drawer"
           interactive={settings.petInteractive}
           sleeping={isSleeping}
+          windowLabel="drawer"
+          arrivalSeq={inWindowPetHost.transferSeq}
+          arrivalFromKind={inWindowPetHost.fromKind}
+          arrivalReason={inWindowPetHost.reason}
+          shuttleTargets={inWindowPetHost.availableTargets}
+          todoStats={{ active: totalActiveCount, done: totalDoneCount }}
+          onshuttle={(target, reason) => {
+            void transferInWindowPet(target, reason).catch(() => {});
+          }}
         />
       {/if}
     </div>
@@ -2592,6 +2648,16 @@
   .tool-btn.is-active {
     background: var(--accent-soft);
     color: var(--accent);
+  }
+
+  .tool-btn.is-pet-summon {
+    color: var(--accent);
+    background: var(--accent-soft);
+  }
+
+  .tool-btn.is-pet-summon:hover {
+    background: var(--accent);
+    color: var(--accent-contrast, #ffffff);
   }
 
   .update-dot {
@@ -3038,7 +3104,7 @@
     z-index: 2;
     flex: 1;
     min-height: 0;
-    padding: 4px 12px 12px;
+    padding: 4px 12px 52px;
     display: flex;
     flex-direction: column;
     gap: var(--row-gap, 0px);
