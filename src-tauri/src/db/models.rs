@@ -38,6 +38,7 @@ pub fn now_ms() -> i64 {
 
 pub const VALID_PET_IDS: &[&str] = &["auto", "none", "puppy", "cat", "pixel"];
 pub const VALID_PET_MODES: &[&str] = &["in-window", "desktop"];
+pub const VALID_PET_SIZES: &[&str] = &["auto", "small", "medium", "large", "xlarge"];
 pub const VALID_STICKY_TARGET_TYPES: &[&str] = &["note", "group", "list", "compose"];
 
 pub fn is_valid_skin_id(skin_id: &str) -> bool {
@@ -50,6 +51,36 @@ pub fn is_valid_pet_id(pet_id: &str) -> bool {
 
 pub fn is_valid_pet_mode(pet_mode: &str) -> bool {
     VALID_PET_MODES.contains(&pet_mode)
+}
+
+pub fn is_valid_pet_size(pet_size: &str) -> bool {
+    VALID_PET_SIZES.contains(&pet_size)
+}
+
+/// Default logical sprite width (px) when `petSize == "auto"`, resolved by pet ID.
+/// Keeps existing SVG pets at 68px while reserving 140px for future real-photo pets like `xiaoman`.
+pub fn auto_pet_width_for_id(pet_id: &str) -> f64 {
+    match pet_id.trim().to_lowercase().as_str() {
+        "xiaoman" => 140.0,
+        _ => 68.0,
+    }
+}
+
+/// Resolve the logical pet sprite width (`68 | 100 | 140 | 180`) from `petSize` and `petId`.
+pub fn resolve_pet_sprite_width(pet_size: &str, pet_id: &str) -> f64 {
+    match pet_size.trim().to_lowercase().as_str() {
+        "small" => 68.0,
+        "medium" => 100.0,
+        "large" => 140.0,
+        "xlarge" => 180.0,
+        _ => auto_pet_width_for_id(pet_id),
+    }
+}
+
+/// Resolve the square desktop-pet window dimension in logical px for a given sprite width.
+/// At 68px this equals the historical 156px so existing users see identical proportions.
+pub fn resolve_pet_window_size(sprite_width: f64) -> f64 {
+    (sprite_width.clamp(68.0, 220.0) + 88.0).round()
 }
 
 pub fn is_valid_sticky_target_type(target_type: &str) -> bool {
@@ -147,6 +178,8 @@ pub struct AppSettingsDto {
     pub pet_interactive: bool,
     #[serde(default = "default_pet_mode")]
     pub pet_mode: String,
+    #[serde(default = "default_pet_size")]
+    pub pet_size: String,
     #[serde(default = "default_true")]
     pub pet_mischief_enabled: bool,
     #[serde(default = "default_true")]
@@ -193,6 +226,10 @@ fn default_pet_mode() -> String {
     "in-window".to_string()
 }
 
+fn default_pet_size() -> String {
+    "auto".to_string()
+}
+
 impl Default for AppSettingsDto {
     fn default() -> Self {
         Self {
@@ -212,6 +249,7 @@ impl Default for AppSettingsDto {
             pet_id: default_pet_id(),
             pet_interactive: true,
             pet_mode: default_pet_mode(),
+            pet_size: default_pet_size(),
             pet_mischief_enabled: true,
             auto_check_updates: true,
         }
@@ -334,6 +372,8 @@ pub struct UpdateSettingsInput {
     pub pet_interactive: Option<bool>,
     #[serde(default)]
     pub pet_mode: Option<String>,
+    #[serde(default)]
+    pub pet_size: Option<String>,
     #[serde(default)]
     pub pet_mischief_enabled: Option<bool>,
     #[serde(default)]

@@ -14,12 +14,18 @@
     ExportFormat,
     PetId,
     PetMode,
+    PetSize,
     SyncStatusDto,
     UnlistenFn,
     UpdateCheckResultDto,
     UpdateProgressEvent
   } from '../../../lib/ipc/types';
-  import { PET_OPTIONS, normalizePetId } from '../../../lib/pet/species';
+  import {
+    PET_OPTIONS,
+    PET_SIZE_OPTIONS,
+    normalizePetId,
+    normalizePetSize
+  } from '../../../lib/pet/species';
   import {
     PET_AVATAR_AUTO_SVG,
     PET_AVATAR_CAT_SVG,
@@ -73,6 +79,7 @@
 
   const currentPetId = $derived<PetId>(normalizePetId(settings.petId));
   const currentPetMode = $derived<PetMode>(settings.petMode === 'desktop' ? 'desktop' : 'in-window');
+  const currentPetSize = $derived<PetSize>(normalizePetSize(settings.petSize));
 
   async function handleSelectPet(petId: PetId): Promise<void> {
     if (petId === currentPetId) return;
@@ -82,6 +89,11 @@
   async function handleSelectPetMode(petMode: PetMode): Promise<void> {
     if (petMode === currentPetMode) return;
     await onupdatesettings({ petMode });
+  }
+
+  async function handleSelectPetSize(petSize: PetSize): Promise<void> {
+    if (petSize === currentPetSize) return;
+    await onupdatesettings({ petSize });
   }
 
   async function handleReplayOnboarding(): Promise<void> {
@@ -303,6 +315,25 @@
       <p class="pet-mode-note">
         全桌面模式可自由跨屏漫步、拎起抛投并爬上其他软件窗口，切回窗口内立即释放内存
       </p>
+    </div>
+
+    <div class="pet-mode-box">
+      <div class="pet-mode-head">伙伴大小</div>
+      <div class="pet-size-segment" role="radiogroup" aria-label="伙伴大小">
+        {#each PET_SIZE_OPTIONS as sizeOpt (sizeOpt.id)}
+          <button
+            type="button"
+            role="radio"
+            aria-checked={currentPetSize === sizeOpt.id}
+            class="pet-mode-btn pet-size-btn"
+            class:is-selected={currentPetSize === sizeOpt.id}
+            title={sizeOpt.title}
+            onclick={() => void handleSelectPetSize(sizeOpt.id)}
+          >
+            {sizeOpt.label}
+          </button>
+        {/each}
+      </div>
     </div>
 
     <label class="toggle-row">
@@ -870,6 +901,21 @@
     border-radius: 8px;
     background: var(--bg-chip);
     border: 1px solid var(--border-subtle);
+  }
+
+  .pet-size-segment {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 3px;
+    padding: 3px;
+    border-radius: 8px;
+    background: var(--bg-chip);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .pet-size-btn {
+    padding: 4px 2px;
+    font-size: 10.5px;
   }
 
   .pet-mode-btn {

@@ -8,7 +8,8 @@ use serde_json::json;
 use ulid::Ulid;
 
 use crate::db::models::{
-    current_platform, is_valid_pet_id, is_valid_pet_mode, is_valid_skin_id, now_ms, AppSettingsDto,
+    current_platform, is_valid_pet_id, is_valid_pet_mode, is_valid_pet_size, is_valid_skin_id,
+    now_ms, AppSettingsDto,
     CreateGroupInput, CreateNoteInput, GroupDto, ListNotesQuery, NoteDto, StickyWindowDto,
     TrayBadgeInfo, UpdateNoteInput, UpdateSettingsInput,
 };
@@ -886,6 +887,12 @@ impl NoteRepository {
         } else {
             settings.pet_mode = "in-window".to_string();
         }
+        let normalized_pet_size = settings.pet_size.trim().to_lowercase();
+        if is_valid_pet_size(&normalized_pet_size) {
+            settings.pet_size = normalized_pet_size;
+        } else {
+            settings.pet_size = "auto".to_string();
+        }
         settings.resolved_platform = current_platform().to_string();
         Ok(settings)
     }
@@ -955,6 +962,13 @@ impl NoteRepository {
                 return Err(format!("invalid petMode: {pet_mode}"));
             }
             settings.pet_mode = trimmed;
+        }
+        if let Some(pet_size) = input.pet_size {
+            let trimmed = pet_size.trim().to_lowercase();
+            if !is_valid_pet_size(&trimmed) {
+                return Err(format!("invalid petSize: {pet_size}"));
+            }
+            settings.pet_size = trimmed;
         }
         if let Some(v) = input.pet_mischief_enabled {
             settings.pet_mischief_enabled = v;

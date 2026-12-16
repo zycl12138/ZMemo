@@ -837,3 +837,59 @@ fn auto_check_updates_setting_defaults_true_and_persists() {
         .expect("seed legacy");
     assert!(repo.get_settings().expect("legacy fallback").auto_check_updates);
 }
+
+#[test]
+fn pet_size_setting_defaults_persists_validates_and_resolves_auto_by_pet_id() {
+    use crate::db::{
+        auto_pet_width_for_id, resolve_pet_sprite_width, resolve_pet_window_size,
+    };
+
+    let repo = NoteRepository::open_in_memory().expect("in-memory repo");
+    assert_eq!(repo.get_settings().expect("defaults").pet_size, "auto");
+
+    for size in ["small", "medium", "large", "xlarge", "auto"] {
+        let patch: UpdateSettingsInput =
+            serde_json::from_str(&format!(r#"{{"petSize":"{size}"}}"#)).expect("deserialize");
+        let updated = repo.update_settings(patch).expect("update petSize");
+        assert_eq!(updated.pet_size, size);
+        assert_eq!(repo.get_settings().expect("reload").pet_size, size);
+    }
+
+    // Invalid petSize rejected
+    assert!(repo
+        .update_settings(UpdateSettingsInput {
+            pet_size: Some("giant".to_string()),
+            ..Default::default()
+        })
+        .is_err());
+
+    // Legacy settings JSON missing petSize defaults cleanly to "auto"
+    repo.set_meta(
+        META_APP_SETTINGS_JSON,
+        r#"{"skinId":"cloud-cat","petId":"cat","petMode":"desktop"}"#,
+    )
+    .expect("seed legacy json");
+    let legacy = repo.get_settings().expect("read legacy");
+    assert_eq!(legacy.pet_size, "auto");
+    assert_eq!(legacy.pet_id, "cat");
+    assert_eq!(legacy.pet_mode, "desktop");
+
+    // Auto width resolver keeps existing pets at 68px and reserves 140px for future photo pet `xiaoman`
+    assert_eq!(auto_pet_width_for_id("auto"), 68.0);
+    assert_eq!(auto_pet_width_for_id("puppy"), 68.0);
+    assert_eq!(auto_pet_width_for_id("cat"), 68.0);
+    assert_eq!(auto_pet_width_for_id("pixel"), 68.0);
+    assert_eq!(auto_pet_width_for_id("xiaoman"), 140.0);
+
+    assert_eq!(resolve_pet_sprite_width("auto", "cat"), 68.0);
+    assert_eq!(resolve_pet_sprite_width("auto", "xiaoman"), 140.0);
+    assert_eq!(resolve_pet_sprite_width("small", "xiaoman"), 68.0);
+    assert_eq!(resolve_pet_sprite_width("medium", "cat"), 100.0);
+    assert_eq!(resolve_pet_sprite_width("large", "cat"), 140.0);
+    assert_eq!(resolve_pet_sprite_width("xlarge", "cat"), 180.0);
+
+    assert_eq!(resolve_pet_window_size(68.0), 156.0);
+    assert_eq!(resolve_pet_window_size(100.0), 188.0);
+    assert_eq!(resolve_pet_window_size(140.0), 228.0);
+    assert_eq!(resolve_pet_window_size(180.0), 268.0);
+}

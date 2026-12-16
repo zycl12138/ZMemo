@@ -1,7 +1,7 @@
-import type { DesktopPetPose, PetId } from '../ipc/types';
+import type { DesktopPetPose, PetId, PetSize } from '../ipc/types';
 import type { ConcreteSkinId } from '../skins/types';
 
-export type { PetId };
+export type { PetId, PetSize };
 export type PetSpecies = 'puppy' | 'cat' | 'pixel';
 export type PetContext = 'drawer' | 'sticky' | 'compose' | 'empty' | 'desktop';
 export type PetPose = DesktopPetPose;
@@ -41,6 +41,96 @@ export const PET_OPTIONS: readonly PetOptionMeta[] = [
   { id: 'pixel', label: '像素', title: '元气像素宠物' },
   { id: 'none', label: '不要伙伴', title: '隐藏桌面伙伴，保留皮肤原有装饰' }
 ];
+
+export interface PetSizeOptionMeta {
+  id: PetSize;
+  label: string;
+  title: string;
+}
+
+export const PET_SIZE_OPTIONS: readonly PetSizeOptionMeta[] = [
+  { id: 'auto', label: '自动', title: '按伙伴形象匹配默认大小' },
+  { id: 'small', label: '小', title: '68px 精致小巧' },
+  { id: 'medium', label: '中', title: '100px 适中尺寸' },
+  { id: 'large', label: '大', title: '140px 清晰大号' },
+  { id: 'xlarge', label: '超大', title: '180px 醒目超大' }
+];
+
+export function normalizePetSize(petSize: string | null | undefined): PetSize {
+  const normalized = petSize?.trim().toLowerCase();
+  if (
+    normalized === 'auto' ||
+    normalized === 'small' ||
+    normalized === 'medium' ||
+    normalized === 'large' ||
+    normalized === 'xlarge'
+  ) {
+    return normalized;
+  }
+  return 'auto';
+}
+
+/**
+ * Default logical sprite width (px) when `petSize === 'auto'`, resolved by pet ID.
+ * Preserves 68px for existing SVG pets; reserves 140px for future photo pets like `xiaoman`.
+ */
+export function autoPetWidthForId(petId: string | null | undefined): number {
+  const normalized = petId?.trim().toLowerCase() ?? '';
+  if (normalized === 'xiaoman') return 140;
+  return 68;
+}
+
+export function resolvePetSpriteWidth(
+  petSize: string | null | undefined,
+  petId: string | null | undefined
+): number {
+  switch (normalizePetSize(petSize)) {
+    case 'small':
+      return 68;
+    case 'medium':
+      return 100;
+    case 'large':
+      return 140;
+    case 'xlarge':
+      return 180;
+    default:
+      return autoPetWidthForId(petId);
+  }
+}
+
+export function resolvePetWindowSize(spriteWidth: number): number {
+  const clamped = Math.max(68, Math.min(220, spriteWidth));
+  return Math.round(clamped + 88);
+}
+
+/**
+ * Resolve in-window sprite width proportionally so small/auto keep the exact legacy 52px/42px
+ * dimensions while medium/large/xlarge stay comfortably inside drawer/sticky/compose bounds.
+ */
+export function resolveInWindowPetWidth(
+  context: PetContext,
+  petSize: string | null | undefined,
+  petId: string | null | undefined
+): number {
+  const desktopWidth = resolvePetSpriteWidth(petSize, petId);
+  if (context === 'drawer') {
+    if (desktopWidth <= 68) return 52;
+    if (desktopWidth <= 100) return 64;
+    if (desktopWidth <= 140) return 78;
+    return 92;
+  }
+  if (context === 'compose') {
+    if (desktopWidth <= 68) return 42;
+    if (desktopWidth <= 100) return 48;
+    if (desktopWidth <= 140) return 54;
+    return 60;
+  }
+  // sticky
+  if (desktopWidth <= 68) return 42;
+  if (desktopWidth <= 100) return 50;
+  if (desktopWidth <= 140) return 60;
+  return 70;
+}
 
 export function normalizePetId(petId: string | null | undefined): PetId {
   if (

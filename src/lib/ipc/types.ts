@@ -4,6 +4,7 @@ export type StickyTargetType = 'note' | 'group' | 'list' | 'compose';
 export type ExportFormat = 'markdown' | 'json';
 export type PetId = 'auto' | 'none' | 'puppy' | 'cat' | 'pixel';
 export type PetMode = 'in-window' | 'desktop';
+export type PetSize = 'auto' | 'small' | 'medium' | 'large' | 'xlarge';
 
 export interface GroupDto {
   id: string;
@@ -64,6 +65,7 @@ export interface AppSettingsDto {
   petId: PetId;
   petInteractive: boolean;
   petMode: PetMode;
+  petSize?: PetSize;
   petMischiefEnabled: boolean;
   autoCheckUpdates: boolean;
 }

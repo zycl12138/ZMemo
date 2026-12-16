@@ -24,6 +24,7 @@ import {
   type PetId,
   type PetMode,
   type PetSignalKind,
+  type PetSize,
   type PlatformKind,
   type StickyTargetType,
   type StickyWindowDto,
@@ -50,6 +51,13 @@ const STORAGE_KEY = 'zmemo.preview.store.v1';
 const CHANNEL_NAME = 'zmemo-preview-bus';
 const VALID_PET_IDS: ReadonlySet<PetId> = new Set<PetId>(['auto', 'none', 'puppy', 'cat', 'pixel']);
 const VALID_PET_MODES: ReadonlySet<PetMode> = new Set<PetMode>(['in-window', 'desktop']);
+const VALID_PET_SIZES: ReadonlySet<PetSize> = new Set<PetSize>([
+  'auto',
+  'small',
+  'medium',
+  'large',
+  'xlarge'
+]);
 
 let mockDesktopPet: DesktopPetStateDto = {
   x: 320,
@@ -100,6 +108,13 @@ function normalizePetMode(raw: unknown): PetMode {
     return raw as PetMode;
   }
   return 'in-window';
+}
+
+function normalizePetSize(raw: unknown): PetSize {
+  if (typeof raw === 'string' && VALID_PET_SIZES.has(raw as PetSize)) {
+    return raw as PetSize;
+  }
+  return 'auto';
 }
 
 function defaultStickySize(targetType: StickyTargetType): { width: number; height: number } {
@@ -267,6 +282,7 @@ function createSeedStore(): MockStore {
       petId: 'auto',
       petInteractive: true,
       petMode: 'in-window',
+      petSize: 'auto',
       petMischiefEnabled: true,
       autoCheckUpdates: true
     },
@@ -300,6 +316,7 @@ function readStore(): MockStore {
                 ? parsed.settings.petInteractive
                 : true,
             petMode: normalizePetMode((parsed.settings as Partial<AppSettingsDto>).petMode),
+            petSize: normalizePetSize((parsed.settings as Partial<AppSettingsDto>).petSize),
             petMischiefEnabled:
               typeof (parsed.settings as Partial<AppSettingsDto>).petMischiefEnabled === 'boolean'
                 ? Boolean((parsed.settings as Partial<AppSettingsDto>).petMischiefEnabled)
@@ -794,6 +811,13 @@ export async function mockUpdateSettings(input: Partial<AppSettingsDto>): Promis
       throw new Error(`invalid petMode: ${trimmedMode}`);
     }
     next.petMode = trimmedMode as PetMode;
+  }
+  if (input.petSize !== undefined) {
+    const trimmedSize = String(input.petSize).trim().toLowerCase();
+    if (!VALID_PET_SIZES.has(trimmedSize as PetSize)) {
+      throw new Error(`invalid petSize: ${trimmedSize}`);
+    }
+    next.petSize = trimmedSize as PetSize;
   }
   if (input.onboardingDone !== undefined) {
     urlOnboardingOverride = false;
