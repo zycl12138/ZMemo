@@ -117,6 +117,25 @@ const FEED_LINES: &[&str] = &[
     "嚼嚼嚼…幸福感爆棚！",
 ];
 
+const XIAOMAN_WARM_LINES: &[&str] = &[
+    "小满巡逻完毕，桌面一切正常",
+    "小满的尾巴借你看一会儿，看完继续忙哦",
+    "忙累了就看看我，毛茸茸的很解压",
+    "事情做到小满就很好，不用大满",
+];
+
+const XIAOMAN_PURR_LINES: &[&str] = &[
+    "呼噜呼噜～小满的肚皮只给你摸",
+    "下巴这里，对，就是这里 💖",
+    "小满很满意，准许再摸一会儿",
+];
+
+const XIAOMAN_FEED_LINES: &[&str] = &[
+    "舔舔嘴，小满还能再吃一口 💖",
+    "罐头味的！你最懂小满了",
+    "吃饱了，等下要把毛理一理 ✨",
+];
+
 const HEALING_MINI_NOTES: &[&str] = &[
     "本喵颁布：现在立刻喝一口水！",
     "偷偷给你塞了一张今日好运券 🎫",
@@ -333,8 +352,14 @@ impl PetRuntime {
         pool[idx].to_string()
     }
 
+    fn is_xiaoman(&self) -> bool {
+        self.pet_id == "xiaoman"
+    }
+
     fn next_warm_bubble(&mut self) -> String {
-        let pool = if self.body.affection >= 75 {
+        let pool = if self.is_xiaoman() {
+            XIAOMAN_WARM_LINES
+        } else if self.body.affection >= 75 {
             WARM_LINES_TIER_2
         } else if self.body.affection >= 40 {
             WARM_LINES_TIER_1
@@ -345,9 +370,14 @@ impl PetRuntime {
     }
 
     fn next_feed_bubble(&mut self) -> String {
-        let idx = self.feed_line_index % FEED_LINES.len();
+        let pool = if self.is_xiaoman() {
+            XIAOMAN_FEED_LINES
+        } else {
+            FEED_LINES
+        };
+        let idx = self.feed_line_index % pool.len();
         self.feed_line_index = self.feed_line_index.wrapping_add(1);
-        FEED_LINES[idx].to_string()
+        pool[idx].to_string()
     }
 
     fn next_mini_note(&mut self) -> String {
@@ -689,7 +719,11 @@ impl PetRuntime {
                     self.pose_reset_at = Some(now + Duration::from_millis(1600));
                     1
                 } else {
-                    let line = self.pick_from(CAT_PURR_LINES);
+                    let line = self.pick_from(if self.is_xiaoman() {
+                        XIAOMAN_PURR_LINES
+                    } else {
+                        CAT_PURR_LINES
+                    });
                     self.body.mood = "happy".to_string();
                     self.body.pose = "petted".to_string();
                     self.body.anim = "pat".to_string();

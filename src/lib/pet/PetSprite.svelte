@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { PetAnim, PetPose, PetSpecies } from './species';
+  import XiaomanSprite from './xiaoman/XiaomanSprite.svelte';
 
   interface Props {
     species: PetSpecies;
@@ -13,6 +14,8 @@
     sleeping?: boolean;
     walkCycles?: number;
     typingPace?: 'normal' | 'fast';
+    /** Perched behind an edge: photo pets show only head and chest. */
+    peek?: boolean;
   }
 
   let {
@@ -26,7 +29,8 @@
     size,
     sleeping = false,
     walkCycles = 8,
-    typingPace = 'normal'
+    typingPace = 'normal',
+    peek = false
   }: Props = $props();
 
   const renderWidth = $derived(size ?? (compact ? 42 : 52));
@@ -164,7 +168,16 @@
   });
 </script>
 
-{#if mode === 'empty'}
+{#if species === 'xiaoman'}
+  <XiaomanSprite
+    pose={mode === 'empty' ? 'sleep' : pose}
+    anim={mode === 'empty' ? 'none' : anim}
+    width={mode === 'empty' ? 88 : renderWidth}
+    height={mode === 'empty' ? 76 : renderHeight}
+    paused={sleeping}
+    {peek}
+  />
+{:else if mode === 'empty'}
   {#if species === 'puppy'}
     <svg
       class="pet-svg pet-empty-svg"

@@ -2,7 +2,7 @@ export type PlatformKind = 'macos' | 'windows' | 'linux';
 export type DockSide = 'left' | 'right';
 export type StickyTargetType = 'note' | 'group' | 'list' | 'compose';
 export type ExportFormat = 'markdown' | 'json';
-export type PetId = 'auto' | 'none' | 'puppy' | 'cat' | 'pixel';
+export type PetId = 'auto' | 'none' | 'puppy' | 'cat' | 'pixel' | 'xiaoman';
 export type PetMode = 'in-window' | 'desktop';
 export type PetSize = 'auto' | 'small' | 'medium' | 'large' | 'xlarge';
 

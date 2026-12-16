@@ -2444,7 +2444,7 @@ pub mod habits {
     }
 
     /// Map any `petId` + `skinId` to a species habit table.
-    /// Future real-photo pet `xiaoman` automatically reuses `HabitProfile::Cat`.
+    /// The real-photo pet `xiaoman` shares `HabitProfile::Cat`.
     pub fn resolve_habit_profile(pet_id: &str, skin_id: &str) -> HabitProfile {
         match pet_id.trim().to_lowercase().as_str() {
             "cat" | "xiaoman" => HabitProfile::Cat,
@@ -2542,7 +2542,7 @@ pub mod habits {
     }
 
     pub const HABIT_TABLE: &[HabitSpec] = &[
-        // ==================== CAT (also reused by future `xiaoman`) ====================
+        // ==================== CAT (also used by `xiaoman`) ====================
         HabitSpec {
             id: "cat_lick_paw",
             profile: HabitProfile::Cat,

@@ -46,7 +46,7 @@ const STAGE_ONLY: readonly PetContext[] = ['drawer', 'sticky'];
 
 /**
  * Species-specific habit table for in-window companions (mirrors Rust `pet_physics::habits::HABIT_TABLE`).
- * Future real-photo pet `xiaoman` automatically maps to `profile: 'cat'` via `resolveHabitProfile`.
+ * The real-photo pet `xiaoman` maps to `profile: 'cat'` via `resolveHabitProfile`.
  */
 export const SPECIES_HABIT_TABLE: readonly SpeciesHabitDef[] = [
   // ---- Cat (also reused by xiaoman) ----

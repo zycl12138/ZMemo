@@ -36,7 +36,7 @@ pub fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
-pub const VALID_PET_IDS: &[&str] = &["auto", "none", "puppy", "cat", "pixel"];
+pub const VALID_PET_IDS: &[&str] = &["auto", "none", "puppy", "cat", "pixel", "xiaoman"];
 pub const VALID_PET_MODES: &[&str] = &["in-window", "desktop"];
 pub const VALID_PET_SIZES: &[&str] = &["auto", "small", "medium", "large", "xlarge"];
 pub const VALID_STICKY_TARGET_TYPES: &[&str] = &["note", "group", "list", "compose"];
@@ -58,7 +58,7 @@ pub fn is_valid_pet_size(pet_size: &str) -> bool {
 }
 
 /// Default logical sprite width (px) when `petSize == "auto"`, resolved by pet ID.
-/// Keeps existing SVG pets at 68px while reserving 140px for future real-photo pets like `xiaoman`.
+/// SVG pets stay at 68px; the real-photo pet `xiaoman` needs 140px for its fur to read.
 pub fn auto_pet_width_for_id(pet_id: &str) -> f64 {
     match pet_id.trim().to_lowercase().as_str() {
         "xiaoman" => 140.0,

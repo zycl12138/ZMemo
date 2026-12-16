@@ -851,7 +851,7 @@ fn auto_check_updates_setting_defaults_true_and_persists() {
 #[test]
 fn pet_size_setting_defaults_persists_validates_and_resolves_auto_by_pet_id() {
     use crate::db::{
-        auto_pet_width_for_id, resolve_pet_sprite_width, resolve_pet_window_size,
+        auto_pet_width_for_id, is_valid_pet_id, resolve_pet_sprite_width, resolve_pet_window_size,
     };
 
     let repo = NoteRepository::open_in_memory().expect("in-memory repo");
@@ -884,7 +884,11 @@ fn pet_size_setting_defaults_persists_validates_and_resolves_auto_by_pet_id() {
     assert_eq!(legacy.pet_id, "cat");
     assert_eq!(legacy.pet_mode, "desktop");
 
-    // Auto width resolver keeps existing pets at 68px and reserves 140px for future photo pet `xiaoman`
+    // The photo pet is a first-class, persisted choice; unknown ids are still rejected
+    assert!(is_valid_pet_id("xiaoman"));
+    assert!(!is_valid_pet_id("dragon"));
+
+    // Auto width resolver keeps existing pets at 68px and gives the photo pet `xiaoman` 140px
     assert_eq!(auto_pet_width_for_id("auto"), 68.0);
     assert_eq!(auto_pet_width_for_id("puppy"), 68.0);
     assert_eq!(auto_pet_width_for_id("cat"), 68.0);

@@ -33,6 +33,7 @@
     PET_AVATAR_PIXEL_SVG,
     PET_AVATAR_PUPPY_SVG
   } from '../../../lib/skins/mascots';
+  import xiaomanAvatar from '../../../lib/pet/xiaoman/assets/avatar.webp';
   import { shortDeviceId } from '../../../lib/utils/format';
 
   const PET_AVATARS: Record<PetId, string> = {
@@ -40,6 +41,7 @@
     puppy: PET_AVATAR_PUPPY_SVG,
     cat: PET_AVATAR_CAT_SVG,
     pixel: PET_AVATAR_PIXEL_SVG,
+    xiaoman: `<img src="${xiaomanAvatar}" width="24" height="24" alt="" draggable="false" />`,
     none: PET_AVATAR_NONE_SVG
   };
 
@@ -832,7 +834,7 @@
 
   .pet-option-grid {
     display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 5px;
   }
 

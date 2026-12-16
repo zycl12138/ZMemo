@@ -45,13 +45,14 @@
   import { applySkinAttributes, resolveSkinId } from '../../lib/skins/registry';
 
   const STROKE_TRIGGER_PX = 24;
-  const SPECIES_CYCLE: readonly PetSpecies[] = ['puppy', 'cat', 'pixel'];
+  const SPECIES_CYCLE: readonly PetSpecies[] = ['puppy', 'cat', 'pixel', 'xiaoman'];
   const HEART_SLOTS = [1, 2, 3, 4, 5] as const;
 
   const SPECIES_SHORT_LABELS: Readonly<Record<PetSpecies, string>> = {
     puppy: '小狗',
     cat: '奶猫',
-    pixel: '像素'
+    pixel: '像素',
+    xiaoman: '小满'
   };
 
   type MenuActionId =
@@ -942,7 +943,7 @@
               anim={effectiveAnim}
               size={spriteWidth}
               typingPace={petState.typingPace ?? 'normal'}
-              sleeping={isSleeping}
+              sleeping={isSleeping && effectivePose !== 'sleep'}
             />
           </span>
         </span>

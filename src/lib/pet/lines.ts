@@ -64,6 +64,27 @@ export const NEEDY_LINES: readonly string[] = [
   '我就在鼠标旁边乖乖等你理我'
 ];
 
+export const XIAOMAN_WARM_LINES: readonly string[] = [
+  '小满巡逻完毕，家里一切正常',
+  '小满的尾巴借你看一会儿，看完继续忙哦',
+  '忙累了就看看我，毛茸茸的很解压',
+  '小满今天也在，慢慢来就好',
+  '事情做到小满就很好，不用大满'
+];
+
+export const XIAOMAN_PETTED_LINES: readonly string[] = [
+  '呼噜呼噜～小满的肚皮只给你摸',
+  '下巴这里，对，就是这里',
+  '毛会粘你一身，不许嫌弃我',
+  '小满很满意，准许再摸一会儿'
+];
+
+export const XIAOMAN_FEED_LINES: readonly string[] = [
+  '舔舔嘴，小满还能再吃一口',
+  '罐头味的！你最懂小满了',
+  '吃饱了，等下要把毛理一理'
+];
+
 export const LATE_NIGHT_LINE = '夜深啦，早点休息哦';
 export const OVERDUE_SIGN_TEXT = '有事过期啦';
 export const EMPTY_STATE_TEXT = '清单空空，去喝杯水吧';

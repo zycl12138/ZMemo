@@ -31,6 +31,9 @@
     OVERDUE_SIGN_TEXT,
     PETTED_LINES,
     WARM_LINES,
+    XIAOMAN_FEED_LINES,
+    XIAOMAN_PETTED_LINES,
+    XIAOMAN_WARM_LINES,
     getAffectionHearts,
     getAffectionTierLabel,
     pickRandomLine
@@ -704,7 +707,7 @@
     anim = 'eat';
     triggerSnackBurst();
     triggerHearts();
-    const picked = pickRandomLine(FEED_LINES, lastFeedLineIdx);
+    const picked = pickRandomLine(species === 'xiaoman' ? XIAOMAN_FEED_LINES : FEED_LINES, lastFeedLineIdx);
     lastFeedLineIdx = picked.index;
     showSpeechBubble(`${picked.text} (+4 💖)`, 3200);
     actionTimer = scheduleTimer(() => {
@@ -751,7 +754,7 @@
       lastCareLineIdx = picked.index;
       line = picked.text;
     } else {
-      const picked = pickRandomLine(WARM_LINES, lastWarmLineIdx);
+      const picked = pickRandomLine(species === 'xiaoman' ? XIAOMAN_WARM_LINES : WARM_LINES, lastWarmLineIdx);
       lastWarmLineIdx = picked.index;
       line = picked.text;
     }
@@ -1545,7 +1548,7 @@
             anim = 'pixel-charge';
             showSpeechBubble('⚡ 电量 +10%，同步率上升！', 2600);
           } else {
-            const picked = pickRandomLine(PETTED_LINES, lastPettedLineIdx);
+            const picked = pickRandomLine(species === 'xiaoman' ? XIAOMAN_PETTED_LINES : PETTED_LINES, lastPettedLineIdx);
             lastPettedLineIdx = picked.index;
             showSpeechBubble(picked.text, 2800);
           }
@@ -2258,6 +2261,7 @@
           {typingPace}
           compact={true}
           sleeping={effectiveSleeping}
+          peek={true}
         />
       </button>
     </div>
@@ -2662,7 +2666,7 @@
   }
 
   .pet-compose-stage.is-compose-compact {
-    transform: translate3d(0, 24px, 0);
+    transform: translate3d(0, 35px, 0);
   }
 
   .pet-actor.is-compose-actor {

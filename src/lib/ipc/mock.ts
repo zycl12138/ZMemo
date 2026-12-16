@@ -49,7 +49,7 @@ interface MockStore {
 
 const STORAGE_KEY = 'zmemo.preview.store.v1';
 const CHANNEL_NAME = 'zmemo-preview-bus';
-const VALID_PET_IDS: ReadonlySet<PetId> = new Set<PetId>(['auto', 'none', 'puppy', 'cat', 'pixel']);
+const VALID_PET_IDS: ReadonlySet<PetId> = new Set<PetId>(['auto', 'none', 'puppy', 'cat', 'pixel', 'xiaoman']);
 const VALID_PET_MODES: ReadonlySet<PetMode> = new Set<PetMode>(['in-window', 'desktop']);
 const VALID_PET_SIZES: ReadonlySet<PetSize> = new Set<PetSize>([
   'auto',

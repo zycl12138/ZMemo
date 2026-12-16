@@ -2,7 +2,7 @@ import type { DesktopPetPose, PetId, PetSize } from '../ipc/types';
 import type { ConcreteSkinId } from '../skins/types';
 
 export type { PetId, PetSize };
-export type PetSpecies = 'puppy' | 'cat' | 'pixel';
+export type PetSpecies = 'puppy' | 'cat' | 'pixel' | 'xiaoman';
 export type HabitProfile = 'cat' | 'puppy' | 'pixel';
 export type PetContext = 'drawer' | 'sticky' | 'compose' | 'empty' | 'desktop';
 export type PetPose = DesktopPetPose;
@@ -60,6 +60,7 @@ export const PET_OPTIONS: readonly PetOptionMeta[] = [
   { id: 'puppy', label: '小狗', title: '奶油线条小狗' },
   { id: 'cat', label: '奶猫', title: '云朵绘本奶猫' },
   { id: 'pixel', label: '像素', title: '元气像素宠物' },
+  { id: 'xiaoman', label: '小满', title: '小满本猫，真实照片做的长毛金渐层' },
   { id: 'none', label: '不要伙伴', title: '隐藏桌面伙伴，保留皮肤原有装饰' }
 ];
 
@@ -93,7 +94,7 @@ export function normalizePetSize(petSize: string | null | undefined): PetSize {
 
 /**
  * Default logical sprite width (px) when `petSize === 'auto'`, resolved by pet ID.
- * Preserves 68px for existing SVG pets; reserves 140px for future photo pets like `xiaoman`.
+ * Preserves 68px for the SVG pets; the photo pet `xiaoman` needs 140px for its fur to read.
  */
 export function autoPetWidthForId(petId: string | null | undefined): number {
   const normalized = petId?.trim().toLowerCase() ?? '';
@@ -159,7 +160,8 @@ export function normalizePetId(petId: string | null | undefined): PetId {
     petId === 'none' ||
     petId === 'puppy' ||
     petId === 'cat' ||
-    petId === 'pixel'
+    petId === 'pixel' ||
+    petId === 'xiaoman'
   ) {
     return petId;
   }
@@ -172,7 +174,12 @@ export function resolvePetSpecies(
 ): PetSpecies | null {
   const normalized = normalizePetId(petId);
   if (normalized === 'none') return null;
-  if (normalized === 'puppy' || normalized === 'cat' || normalized === 'pixel') {
+  if (
+    normalized === 'puppy' ||
+    normalized === 'cat' ||
+    normalized === 'pixel' ||
+    normalized === 'xiaoman'
+  ) {
     return normalized;
   }
   switch (skinId) {
@@ -191,7 +198,7 @@ export function resolvePetSpecies(
 
 /**
  * Map any `petId` + `skinId` to a species habit table.
- * Future real-photo pet `xiaoman` automatically reuses the `cat` habit table.
+ * The real-photo pet `xiaoman` shares the `cat` habit table.
  */
 export function resolveHabitProfile(
   petId: string | null | undefined,
@@ -201,7 +208,8 @@ export function resolveHabitProfile(
   if (normalized === 'cat' || normalized === 'xiaoman') return 'cat';
   if (normalized === 'puppy') return 'puppy';
   if (normalized === 'pixel') return 'pixel';
-  return resolvePetSpecies(petId, skinId) ?? 'puppy';
+  const species = resolvePetSpecies(petId, skinId);
+  return species === 'xiaoman' ? 'cat' : species ?? 'puppy';
 }
 
 export function normalizePetAnim(raw: string | null | undefined): PetAnim {
