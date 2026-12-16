@@ -943,7 +943,7 @@
               anim={effectiveAnim}
               size={spriteWidth}
               typingPace={petState.typingPace ?? 'normal'}
-              sleeping={isSleeping && effectivePose !== 'sleep'}
+              sleeping={isSleeping}
             />
           </span>
         </span>
@@ -1374,7 +1374,7 @@
   .desktop-pet-anchor {
     position: absolute;
     left: 50%;
-    bottom: 8px;
+    bottom: 0px;
     transform: translateX(-50%);
     z-index: 5;
     display: flex;
@@ -1413,7 +1413,7 @@
     display: inline-flex;
     align-items: flex-end;
     justify-content: center;
-    padding: 4px;
+    padding: 4px 4px 1px;
     margin: 0;
     border: 0;
     background: transparent;

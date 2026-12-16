@@ -1289,7 +1289,7 @@
   }
 
   .sticky-viewport.is-compose-viewport {
-    padding: 28px 6px 8px;
+    padding: 48px 6px 8px;
     align-items: stretch;
     justify-content: stretch;
   }
@@ -1301,7 +1301,7 @@
   }
 
   :global(html[data-runtime="browser"]) .sticky-viewport.is-compose-viewport {
-    padding: 36px 16px 16px;
+    padding: 54px 16px 16px;
   }
 
   :global(html[data-runtime="browser"]) .sticky-card {

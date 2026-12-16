@@ -2004,7 +2004,9 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
         if let Some((rx, ry, rsize)) = resized_move {
             move_pet_window(&win, &monitors, rx, ry, rsize);
         }
-        let _ = win.show();
+        if !win.is_visible().unwrap_or(false) {
+            let _ = win.show();
+        }
     }
 
     emit_state(app, &dto);

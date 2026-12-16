@@ -337,7 +337,7 @@ fn spawn_sticky_webview(app: &AppHandle, dto: &StickyWindowDto) -> Result<Webvie
     }
 
     if is_compose {
-        // Keep the top 28px perch genuinely transparent so the peeking pet floats above the capsule
+        // Keep the top 48px perch genuinely transparent so peeking pets (up to xlarge/xiaoman) float above the capsule unclipped
         platform::configure_transparent_floating_window(&win, dto.always_on_top);
     } else {
         let effective_skin = dto

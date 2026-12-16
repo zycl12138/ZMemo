@@ -89,16 +89,15 @@
 
   /** Between settles the loop is fully stopped; one timer wakes it for a blink or a tail flick. */
   function scheduleIdle(current: SceneInput): void {
-    if (document.hidden || paused) return;
-    const asleep = current.pose === 'sleep';
+    if (document.hidden || paused || current.pose === 'sleep') return;
     const token = run;
     timer = setTimeout(
       () => {
-        if (token !== run || document.hidden) return;
+        if (token !== run || document.hidden || paused) return;
         const roll = Math.random();
-        play(current, asleep ? 'breathe' : roll < 0.5 ? 'blink' : roll < 0.75 ? 'ear' : 'tail');
+        play(current, roll < 0.5 ? 'blink' : roll < 0.75 ? 'ear' : 'tail');
       },
-      asleep ? 8000 : 4500 + Math.random() * 6500
+      4500 + Math.random() * 6500
     );
   }
 

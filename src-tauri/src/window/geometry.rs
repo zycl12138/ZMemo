@@ -21,7 +21,7 @@ pub fn sticky_size_spec(target_type: &str) -> (f64, f64, f64, f64) {
     match target_type.trim().to_lowercase().as_str() {
         "group" => (292.0, 348.0, 240.0, 220.0),
         "list" => (300.0, 380.0, 250.0, 240.0),
-        "compose" => (336.0, 112.0, 260.0, 92.0),
+        "compose" => (336.0, 134.0, 260.0, 132.0),
         _ => (280.0, 300.0, 220.0, 200.0),
     }
 }
@@ -1235,7 +1235,7 @@ mod tests {
         assert_eq!(sticky_size_spec("note"), (280.0, 300.0, 220.0, 200.0));
         assert_eq!(sticky_size_spec("group"), (292.0, 348.0, 240.0, 220.0));
         assert_eq!(sticky_size_spec("list"), (300.0, 380.0, 250.0, 240.0));
-        assert_eq!(sticky_size_spec("compose"), (336.0, 112.0, 260.0, 92.0));
+        assert_eq!(sticky_size_spec("compose"), (336.0, 134.0, 260.0, 132.0));
 
         let left_external = MonitorRect::simple(-2560.0, 0.0, 2560.0, 1440.0, false);
         let right_retina = MonitorRect {
@@ -1261,10 +1261,15 @@ mod tests {
             height: 580.0,
         };
         let (sx, sy) =
-            compute_sticky_initial_position_near_drawer(&dual, Some(drawer_on_left), 336.0, 112.0, 0);
+            compute_sticky_initial_position_near_drawer(&dual, Some(drawer_on_left), 336.0, 134.0, 0);
         assert!(sx >= -2560.0 + 348.0, "must clear left-docked drawer, got {sx}");
         assert!(sx + 336.0 <= 0.0, "must remain on left external monitor, got {sx}");
-        assert!(sy >= 0.0 && sy + 112.0 <= 1440.0);
+        assert!(sy >= 0.0 && sy + 134.0 <= 1440.0);
+
+        // Legacy 112/113px compose sticky records upgrade cleanly to min_h=132 without clipping
+        let (_, _, min_cw, min_ch) = sticky_size_spec("compose");
+        let (lx, ly, lw, lh) = clamp_window_to_monitors(&dual, -810.0, 80.0, 336.0, 113.0, min_cw, min_ch);
+        assert_eq!((lx, ly, lw, lh), (-810.0, 80.0, 336.0, 132.0));
 
         // Drawer is docked Right on Retina laptop -> new 'list' sticky spawns on Retina laptop
         // to the left of drawer [ 1710 - 348, 1710 ]

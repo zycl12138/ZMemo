@@ -323,10 +323,12 @@
       const floorBottom = skinId === 'pixel-pet' ? 8 : 4;
       return { width, height, floorBottom };
     }
-    const footer = stageEl?.parentElement?.querySelector('.drawer-footer') as HTMLElement | null;
-    const footerH = footer ? footer.offsetHeight : 24;
+    const shell =
+      stageEl?.closest<HTMLElement>('.drawer-shell, .sticky-card') ?? stageEl?.parentElement;
+    const footer = shell?.querySelector('.drawer-footer') as HTMLElement | null;
+    const footerH = footer ? footer.offsetHeight : 0;
     const bezelOffset = skinId === 'pixel-pet' ? 8 : 2;
-    const floorBottom = Math.max(footerH, 6) + bezelOffset;
+    const floorBottom = Math.max(footerH, 4) + bezelOffset;
     return { width, height, floorBottom };
   }
 
@@ -2003,7 +2005,8 @@
   // Shell listeners: eye tracking + Oneko promenade cursor tease & trot (only when awake!)
   $effect(() => {
     if (!isStageContext || !species || effectiveSleeping || !stageEl) return;
-    const shell = stageEl.parentElement;
+    const shell =
+      stageEl.closest<HTMLElement>('.drawer-shell, .sticky-card') ?? stageEl.parentElement;
     if (!shell) return;
 
     const handleMouseMove = (event: MouseEvent): void => {
