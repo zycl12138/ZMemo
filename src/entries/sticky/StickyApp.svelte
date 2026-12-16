@@ -119,7 +119,9 @@
   const isSleeping = $derived(
     remoteSleeping || docHidden || (windowBlurred && !composeHovered)
   );
-  const composeChromeVisible = $derived(composeHovered || composeFocused || skinPickerOpen);
+  const composeChromeVisible = $derived(
+    composeHovered || skinPickerOpen || (composeFocused && !windowBlurred && !remoteSleeping)
+  );
   const effectiveSkinSetting = $derived(sticky?.skinId ?? settings.skinId);
   const resolvedSkin = $derived(resolveSkinId(effectiveSkinSetting, settings.resolvedPlatform));
   const isComposeMode = $derived(sticky?.targetType === 'compose');
@@ -309,7 +311,11 @@
         if (loadedSticky) {
           await refreshContent();
           if (active && loadedSticky.targetType === 'compose') {
-            queueMicrotask(() => composeInputEl?.focus());
+            queueMicrotask(() => {
+              if (typeof document !== 'undefined' && document.hasFocus()) {
+                composeInputEl?.focus();
+              }
+            });
           }
         }
 
@@ -322,6 +328,10 @@
         const u3 = await onStickySleep((evt) => {
           if (!evt.label || evt.label === windowLabel || evt.label === `sticky-${stickyId}`) {
             remoteSleeping = evt.sleeping;
+            if (evt.sleeping) {
+              composeFocused = false;
+              skinPickerOpen = false;
+            }
           }
         });
 
@@ -1168,12 +1178,12 @@
   }
 
   .sticky-card.is-compose-card.is-frameless {
-    background: transparent;
-    background-image: none;
-    border-color: transparent;
-    box-shadow: none;
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
+    background: transparent !important;
+    background-image: none !important;
+    border-color: transparent !important;
+    box-shadow: none !important;
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
     overflow: visible;
   }
 

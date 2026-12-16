@@ -1399,17 +1399,31 @@ pub fn emit_pet_signal(app: &AppHandle, signal: &str, count: Option<i64>) -> Res
                     rt.pose_reset_at = Some(now + Duration::from_millis(2600));
                 }
                 "overdue" => {
-                    rt.body.mood = "needy".to_string();
-                    rt.body.pose = "worried".to_string();
-                    rt.body.anim = "worried-shake".to_string();
-                    rt.body.bubble_kind = "care".to_string();
-                    let text = match count {
-                        Some(n) if n > 0 => format!("有 {n} 条待办过期啦"),
-                        _ => "有事过期啦".to_string(),
-                    };
-                    rt.body.bubble_text = Some(text);
-                    rt.bubble_clear_at = Some(now + Duration::from_millis(3400));
-                    rt.pose_reset_at = Some(now + Duration::from_millis(2600));
+                    if matches!(count, Some(n) if n <= 0) {
+                        if rt.body.pose == "worried" {
+                            rt.body.pose = "sit".to_string();
+                            rt.body.anim = "none".to_string();
+                            rt.body.mood = "cozy".to_string();
+                            rt.body.bubble_text = None;
+                            rt.body.bubble_kind = "chat".to_string();
+                            rt.bubble_clear_at = None;
+                            rt.pose_reset_at = None;
+                        } else {
+                            return Ok(());
+                        }
+                    } else {
+                        rt.body.mood = "needy".to_string();
+                        rt.body.pose = "worried".to_string();
+                        rt.body.anim = "worried-shake".to_string();
+                        rt.body.bubble_kind = "care".to_string();
+                        let text = match count {
+                            Some(n) if n > 0 => format!("有 {n} 条待办过期啦"),
+                            _ => "有事过期啦".to_string(),
+                        };
+                        rt.body.bubble_text = Some(text);
+                        rt.bubble_clear_at = Some(now + Duration::from_millis(3400));
+                        rt.pose_reset_at = Some(now + Duration::from_millis(2600));
+                    }
                 }
                 _ => {}
             }
