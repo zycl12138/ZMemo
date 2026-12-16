@@ -8,23 +8,66 @@ use tauri::{AppHandle, Manager, WebviewWindow};
 
 use crate::state::AppState;
 
-/// Visible third-party application window rectangle in unified virtual desktop coordinates
-/// (top-left logical points on macOS; virtual desktop coordinates on Windows).
+/// Visible window rectangle (either ZMemo's own windows or third-party app windows)
+/// in unified virtual desktop coordinates (top-left logical points on macOS; virtual desktop
+/// physical coordinates on Windows).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ExternalWindowRect {
     pub x: f64,
     pub y: f64,
     pub width: f64,
     pub height: f64,
+    pub zmemo_type: Option<&'static str>,
+    pub window_key: u64,
 }
 
 impl ExternalWindowRect {
+    pub fn external(x: f64, y: f64, width: f64, height: f64) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+            zmemo_type: None,
+            window_key: 0,
+        }
+    }
+
+    pub fn zmemo(
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        zmemo_type: &'static str,
+        window_key: u64,
+    ) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+            zmemo_type: Some(zmemo_type),
+            window_key,
+        }
+    }
+
     pub fn right(&self) -> f64 {
         self.x + self.width
     }
 
     pub fn bottom(&self) -> f64 {
         self.y + self.height
+    }
+}
+
+pub fn normalize_zmemo_perch_type(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_lowercase().as_str() {
+        "compose" => Some("compose"),
+        "list" => Some("list"),
+        "note" => Some("note"),
+        "group" => Some("group"),
+        "drawer" => Some("drawer"),
+        _ => None,
     }
 }
 

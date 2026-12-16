@@ -8,8 +8,8 @@ use objc2::{class, define_class, msg_send, AnyThread, DefinedClass, MainThreadOn
 use objc2_app_kit::{
     NSAnimationContext, NSEvent, NSFloatingWindowLevel, NSHapticFeedbackManager,
     NSHapticFeedbackPattern, NSHapticFeedbackPerformanceTime, NSHapticFeedbackPerformer,
-    NSNormalWindowLevel, NSScreen, NSTrackingArea, NSTrackingAreaOptions, NSWindow,
-    NSWindowCollectionBehavior,
+    NSNormalWindowLevel, NSScreen, NSStatusWindowLevel, NSTrackingArea, NSTrackingAreaOptions,
+    NSWindow, NSWindowCollectionBehavior,
 };
 use objc2_core_foundation::{CFDictionary, CFNumber, CFNumberType, CFString, CGRect};
 use objc2_core_graphics::{
@@ -278,12 +278,12 @@ pub fn list_visible_external_windows() -> Vec<ExternalWindowRect> {
             }
 
             if rect.size.width >= 180.0 && rect.size.height >= 100.0 {
-                windows.push(ExternalWindowRect {
-                    x: rect.origin.x,
-                    y: rect.origin.y,
-                    width: rect.size.width,
-                    height: rect.size.height,
-                });
+                windows.push(ExternalWindowRect::external(
+                    rect.origin.x,
+                    rect.origin.y,
+                    rect.size.width,
+                    rect.size.height,
+                ));
             }
         }
     }
@@ -657,10 +657,34 @@ pub fn configure_transparent_floating_window(window: &WebviewWindow, always_on_t
     });
 }
 
-/// Configure the standalone desktop pet window as a transparent, shadowless floating overlay
-/// across all Spaces and fullscreen apps.
+/// Configure the standalone desktop pet window as a transparent, shadowless overlay at
+/// `NSStatusWindowLevel` (above floating stickies and fullscreen app bars) across all Spaces.
 pub fn configure_desktop_pet_window(window: &WebviewWindow) {
-    configure_transparent_floating_window(window, true);
+    let win = window.clone();
+    let _ = window.run_on_main_thread(move || {
+        let _ = clear_vibrancy(&win);
+        let Ok(raw_ptr) = win.ns_window() else {
+            return;
+        };
+        if raw_ptr.is_null() {
+            return;
+        }
+        // SAFETY: `raw_ptr` is a valid, live `NSWindow *` managed by Tauri/tao,
+        // and we are executing on the macOS main thread inside `run_on_main_thread`.
+        unsafe {
+            let ns_window = &*(raw_ptr as *const NSWindow);
+            let behavior = NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary
+                | NSWindowCollectionBehavior::Stationary
+                | NSWindowCollectionBehavior::IgnoresCycle;
+            ns_window.setCollectionBehavior(behavior);
+            ns_window.setLevel(NSStatusWindowLevel);
+            ns_window.setHidesOnDeactivate(false);
+            ns_window.setExcludedFromWindowsMenu(true);
+            ns_window.setHasShadow(false);
+            ns_window.setOpaque(false);
+        }
+    });
 }
 
 pub fn set_window_floating_level(window: &WebviewWindow, always_on_top: bool) {

@@ -10,9 +10,9 @@ use crate::platform;
 use crate::state::AppState;
 use crate::window::geometry::{
     compute_dock_proximity, compute_drawer_rect_for_mode, compute_drawer_rect_on_monitor,
-    resolve_cursor_expand_dock, resolve_drag_drop_dock, DockSide, DrawerSizeMode, MonitorRect,
-    ResolvedDrawerPlacement, WindowRect, DOCK_PROXIMITY_THRESHOLD, DRAWER_EXPANDED_HEIGHT,
-    DRAWER_EXPANDED_WIDTH,
+    resolve_cursor_expand_dock, resolve_drag_drop_dock, resolve_edge_only_drag_drop, DockSide,
+    DragDropResolution, DrawerSizeMode, MonitorRect, ResolvedDrawerPlacement, WindowRect,
+    DOCK_PROXIMITY_THRESHOLD, DRAWER_EXPANDED_HEIGHT, DRAWER_EXPANDED_WIDTH,
 };
 
 pub const DRAWER_LABEL: &str = "drawer";
@@ -223,18 +223,24 @@ pub fn get_drawer_state(app: &AppHandle) -> Result<DrawerStateDto, String> {
 }
 
 /// Expand the drawer on its current monitor (used when hovering the collapsed edge strip).
+/// When the drawer is already expanded and freely floating (`!collapsed && !docked`), shows and
+/// focuses it in place without snapping to an edge.
 pub fn drawer_expand(app: &AppHandle) -> Result<DrawerStateDto, String> {
     DRAWER_PEEKING.store(false, Ordering::SeqCst);
     let state = app.state::<AppState>();
-    let (snapshot, was_collapsed) = {
+    let (snapshot, was_collapsed, stay_floating) = {
         let mut guard = state
             .drawer_state
             .lock()
             .map_err(|e| format!("drawer_state lock poisoned: {e}"))?;
         let was_collapsed = guard.collapsed;
+        let stay_floating = !was_collapsed && !guard.docked;
         guard.collapsed = false;
         guard.sleeping = false;
-        (guard.clone(), was_collapsed)
+        if was_collapsed {
+            guard.docked = true;
+        }
+        (guard.clone(), was_collapsed, stay_floating)
     };
 
     let skin_id = state
@@ -244,7 +250,9 @@ pub fn drawer_expand(app: &AppHandle) -> Result<DrawerStateDto, String> {
         .unwrap_or_else(|_| "auto".to_string());
     let side = DockSide::parse(&snapshot.dock_side).unwrap_or(DockSide::Right);
     if let Some(window) = app.get_webview_window(DRAWER_LABEL) {
-        let _ = snap_drawer_window_mode(&window, side, DrawerSizeMode::Expanded);
+        if !stay_floating {
+            let _ = snap_drawer_window_mode(&window, side, DrawerSizeMode::Expanded);
+        }
         if was_collapsed {
             reveal_drawer_vibrancy(&window, &skin_id);
         } else {
@@ -261,7 +269,25 @@ pub fn drawer_expand(app: &AppHandle) -> Result<DrawerStateDto, String> {
 
 /// Strategy A: expand the drawer onto the monitor currently containing the OS cursor
 /// (used by global hotkey and tray toggle/click when expanding from collapsed).
+/// If already expanded and freely floating (`!collapsed && !docked`), focuses in place without snapping.
 pub fn drawer_expand_at_cursor(app: &AppHandle) -> Result<DrawerStateDto, String> {
+    let state = app.state::<AppState>();
+    let (previous_side, was_collapsed, was_docked) = {
+        let guard = state
+            .drawer_state
+            .lock()
+            .map_err(|e| format!("drawer_state lock poisoned: {e}"))?;
+        (
+            DockSide::parse(&guard.dock_side).unwrap_or(DockSide::Right),
+            guard.collapsed,
+            guard.docked,
+        )
+    };
+
+    if !was_collapsed && !was_docked {
+        return drawer_expand(app);
+    }
+
     let Some(cursor) = platform::get_cursor_logical_position() else {
         return drawer_expand(app);
     };
@@ -274,18 +300,6 @@ pub fn drawer_expand_at_cursor(app: &AppHandle) -> Result<DrawerStateDto, String
     }
 
     DRAWER_PEEKING.store(false, Ordering::SeqCst);
-    let state = app.state::<AppState>();
-
-    let (previous_side, was_collapsed) = {
-        let guard = state
-            .drawer_state
-            .lock()
-            .map_err(|e| format!("drawer_state lock poisoned: {e}"))?;
-        (
-            DockSide::parse(&guard.dock_side).unwrap_or(DockSide::Right),
-            guard.collapsed,
-        )
-    };
 
     let (target_idx, resolved_side) =
         match resolve_cursor_expand_dock(&monitors, cursor, previous_side) {
@@ -300,6 +314,7 @@ pub fn drawer_expand_at_cursor(app: &AppHandle) -> Result<DrawerStateDto, String
             .map_err(|e| format!("drawer_state lock poisoned: {e}"))?;
         guard.dock_side = resolved_side.as_str().to_string();
         guard.collapsed = false;
+        guard.docked = true;
         guard.sleeping = false;
         guard.clone()
     };
@@ -363,24 +378,65 @@ pub fn drawer_collapse(app: &AppHandle) -> Result<DrawerStateDto, String> {
     }
     DRAWER_PEEKING.store(false, Ordering::SeqCst);
     let state = app.state::<AppState>();
+    let previous_side = {
+        let guard = state
+            .drawer_state
+            .lock()
+            .map_err(|e| format!("drawer_state lock poisoned: {e}"))?;
+        DockSide::parse(&guard.dock_side).unwrap_or(DockSide::Right)
+    };
+
+    let mut resolved_side = previous_side;
+    let mut resolved_placement: Option<ResolvedDrawerPlacement> = None;
+
+    if let Some(window) = app.get_webview_window(DRAWER_LABEL) {
+        let monitors = collect_monitors(&window);
+        if let Some(current_rect) = read_current_window_rect(&window) {
+            if let Some((target_idx, side)) =
+                resolve_drag_drop_dock(&monitors, current_rect, previous_side)
+            {
+                resolved_side = side;
+                resolved_placement = compute_drawer_rect_on_monitor(
+                    &monitors,
+                    target_idx,
+                    side,
+                    DrawerSizeMode::Collapsed,
+                    Some(current_rect),
+                );
+            }
+        }
+        set_drawer_vibrancy_enabled(&window, false, "");
+        if let Some(placement) = resolved_placement {
+            let _ = apply_drawer_placement(&window, placement, None);
+        } else {
+            let _ = snap_drawer_window_mode(&window, resolved_side, DrawerSizeMode::Collapsed);
+        }
+        let _ = window.show();
+    }
+
     let snapshot = {
         let mut guard = state
             .drawer_state
             .lock()
             .map_err(|e| format!("drawer_state lock poisoned: {e}"))?;
         guard.collapsed = true;
+        guard.docked = true;
+        guard.dock_side = resolved_side.as_str().to_string();
         guard.sleeping = true;
         guard.clone()
     };
 
-    let side = DockSide::parse(&snapshot.dock_side).unwrap_or(DockSide::Right);
-    if let Some(window) = app.get_webview_window(DRAWER_LABEL) {
-        set_drawer_vibrancy_enabled(&window, false, "");
-        let _ = snap_drawer_window_mode(&window, side, DrawerSizeMode::Collapsed);
-        let _ = window.show();
+    if resolved_side != previous_side {
+        if let Ok(updated_settings) = state.repo.update_settings(UpdateSettingsInput {
+            dock_side: Some(resolved_side.as_str().to_string()),
+            ..Default::default()
+        }) {
+            let _ = app.emit(EVENT_SETTINGS_CHANGED, &updated_settings);
+        }
     }
 
     let _ = app.emit(EVENT_DRAWER_STATE, &snapshot);
+    crate::window::pet::notify_zmemo_window_changed();
     Ok(snapshot)
 }
 
@@ -444,6 +500,7 @@ pub fn drawer_set_dock_side(app: &AppHandle, side_str: &str) -> Result<DrawerSta
             .drawer_state
             .lock()
             .map_err(|e| format!("drawer_state lock poisoned: {e}"))?;
+        guard.docked = true;
         guard.dock_side = side.as_str().to_string();
         guard.clone()
     };
@@ -578,11 +635,13 @@ pub fn drawer_drag_move(app: &AppHandle) -> Result<(), String> {
 
     let monitors = collect_monitors(&window);
     emit_dock_proximity_for_rect(app, &monitors, rect);
+    crate::window::pet::notify_zmemo_window_changed();
     Ok(())
 }
 
 /// Called on `"drawer"` `WindowEvent::Moved`. Active only while dragging (0% idle cost).
 pub fn on_drawer_moved(app: &AppHandle) {
+    crate::window::pet::notify_zmemo_window_changed();
     if !DRAWER_DRAGGING.load(Ordering::Relaxed) {
         return;
     }
@@ -645,9 +704,12 @@ fn emit_dock_proximity_for_rect(app: &AppHandle, monitors: &[MonitorRect], rect:
     }
 }
 
-/// Complete drawer drag: detect current monitor, choose that monitor's safe outer edge (never
-/// teleporting back to a previous monitor), persist `dock_side`, animate atomic snap, and
-/// broadcast proximity, settings, and drawer state events.
+/// Complete drawer drag under V3 edge-only magnetic docking:
+/// - Within `<= 56.0` logical px of a safe outer edge: magnetically snaps flush (`0.18s`), sets
+///   `docked = true`, persists `dock_side`, emits proximity `{ snapped: true }`, settings, & state.
+/// - Farther than `56.0` logical px from every safe outer edge: enters Free-floating mode
+///   (`docked = false`), gently clamping inside the current monitor's work area only if partially
+///   offscreen so the drawer stays right where the user dropped it without ever jumping to an edge.
 pub fn drawer_drag_end(app: &AppHandle) -> Result<DrawerStateDto, String> {
     if !DRAWER_DRAGGING.swap(false, Ordering::SeqCst) {
         return get_drawer_state(app);
@@ -669,8 +731,9 @@ pub fn drawer_drag_end(app: &AppHandle) -> Result<DrawerStateDto, String> {
         )
     };
 
+    let mut snapped = false;
     let mut resolved_side = previous_side;
-    let mut resolved_placement: Option<ResolvedDrawerPlacement> = None;
+    let mut proximity_side = previous_side;
 
     if let Some(window) = app.get_webview_window(DRAWER_LABEL) {
         platform::on_drawer_drag_end(&window);
@@ -681,23 +744,47 @@ pub fn drawer_drag_end(app: &AppHandle) -> Result<DrawerStateDto, String> {
             } else {
                 DrawerSizeMode::Expanded
             };
-            if let Some((target_idx, side)) =
-                resolve_drag_drop_dock(&monitors, current_rect, previous_side)
-            {
-                resolved_side = side;
-                resolved_placement = compute_drawer_rect_on_monitor(
-                    &monitors,
-                    target_idx,
+            match resolve_edge_only_drag_drop(
+                &monitors,
+                current_rect,
+                previous_side,
+                DOCK_PROXIMITY_THRESHOLD,
+            ) {
+                DragDropResolution::Docked {
+                    monitor_index,
                     side,
-                    mode,
-                    Some(current_rect),
-                );
+                } => {
+                    snapped = true;
+                    resolved_side = side;
+                    proximity_side = side;
+                    if let Some(placement) = compute_drawer_rect_on_monitor(
+                        &monitors,
+                        monitor_index,
+                        side,
+                        mode,
+                        Some(current_rect),
+                    ) {
+                        let _ =
+                            apply_drawer_placement(&window, placement, Some(DRAG_SNAP_ANIMATION_SECS));
+                    } else {
+                        let _ = snap_drawer_window(&window, side, collapsed);
+                    }
+                }
+                DragDropResolution::Floating { x, y, nearest_side } => {
+                    snapped = false;
+                    proximity_side = nearest_side;
+                    if (x - current_rect.x).abs() > 0.5 || (y - current_rect.y).abs() > 0.5 {
+                        let _ = platform::set_window_frame_desktop(
+                            &window,
+                            x,
+                            y,
+                            current_rect.width,
+                            current_rect.height,
+                            Some(DRAG_SNAP_ANIMATION_SECS),
+                        );
+                    }
+                }
             }
-        }
-        if let Some(placement) = resolved_placement {
-            let _ = apply_drawer_placement(&window, placement, Some(DRAG_SNAP_ANIMATION_SECS));
-        } else {
-            let _ = snap_drawer_window(&window, resolved_side, collapsed);
         }
     }
 
@@ -706,26 +793,41 @@ pub fn drawer_drag_end(app: &AppHandle) -> Result<DrawerStateDto, String> {
             .drawer_state
             .lock()
             .map_err(|e| format!("drawer_state lock poisoned: {e}"))?;
-        guard.dock_side = resolved_side.as_str().to_string();
+        guard.docked = snapped;
+        if snapped {
+            guard.dock_side = resolved_side.as_str().to_string();
+        }
         guard.clone()
     };
 
-    if let Ok(updated_settings) = state.repo.update_settings(UpdateSettingsInput {
-        dock_side: Some(resolved_side.as_str().to_string()),
-        ..Default::default()
-    }) {
-        let _ = app.emit(EVENT_SETTINGS_CHANGED, &updated_settings);
+    if snapped {
+        if let Ok(updated_settings) = state.repo.update_settings(UpdateSettingsInput {
+            dock_side: Some(resolved_side.as_str().to_string()),
+            ..Default::default()
+        }) {
+            let _ = app.emit(EVENT_SETTINGS_CHANGED, &updated_settings);
+        }
+        let _ = app.emit(
+            EVENT_DOCK_PROXIMITY,
+            DockProximityPayload {
+                side: resolved_side.as_str().to_string(),
+                strength: 1.0,
+                snapped: true,
+            },
+        );
+    } else {
+        let _ = app.emit(
+            EVENT_DOCK_PROXIMITY,
+            DockProximityPayload {
+                side: proximity_side.as_str().to_string(),
+                strength: 0.0,
+                snapped: false,
+            },
+        );
     }
 
-    let _ = app.emit(
-        EVENT_DOCK_PROXIMITY,
-        DockProximityPayload {
-            side: resolved_side.as_str().to_string(),
-            strength: 1.0,
-            snapped: true,
-        },
-    );
     let _ = app.emit(EVENT_DRAWER_STATE, &snapshot);
+    crate::window::pet::notify_zmemo_window_changed();
     Ok(snapshot)
 }
 
@@ -740,9 +842,10 @@ pub fn sync_drawer_dock_side_from_settings(app: &AppHandle, side_str: &str) {
         let Ok(mut guard) = state.drawer_state.lock() else {
             return;
         };
-        if guard.dock_side == side.as_str() {
+        if guard.dock_side == side.as_str() && guard.docked {
             return;
         }
+        guard.docked = true;
         guard.dock_side = side.as_str().to_string();
         guard.clone()
     };

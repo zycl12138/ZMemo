@@ -147,6 +147,8 @@ pub struct AppSettingsDto {
     pub pet_interactive: bool,
     #[serde(default = "default_pet_mode")]
     pub pet_mode: String,
+    #[serde(default = "default_true")]
+    pub pet_mischief_enabled: bool,
 }
 
 fn default_skin_id() -> String {
@@ -208,6 +210,7 @@ impl Default for AppSettingsDto {
             pet_id: default_pet_id(),
             pet_interactive: true,
             pet_mode: default_pet_mode(),
+            pet_mischief_enabled: true,
         }
     }
 }
@@ -217,6 +220,8 @@ impl Default for AppSettingsDto {
 pub struct DrawerStateDto {
     pub collapsed: bool,
     pub pinned: bool,
+    #[serde(default = "default_true")]
+    pub docked: bool,
     pub dock_side: String,
     pub sleeping: bool,
 }
@@ -326,6 +331,8 @@ pub struct UpdateSettingsInput {
     pub pet_interactive: Option<bool>,
     #[serde(default)]
     pub pet_mode: Option<String>,
+    #[serde(default)]
+    pub pet_mischief_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -372,6 +379,10 @@ pub struct DesktopPetStateDto {
     pub ball_active: bool,
     pub ball_x: f64,
     pub ball_y: f64,
+    pub mood: String,
+    pub affection: i64,
+    pub bubble_kind: String,
+    pub anchored_zmemo_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

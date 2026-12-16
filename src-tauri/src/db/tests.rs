@@ -684,6 +684,10 @@ fn v2_event_payloads_serialize_in_exact_contract_camel_case() {
         ball_active: false,
         ball_x: 78.0,
         ball_y: 120.0,
+        mood: "cozy".to_string(),
+        affection: 36,
+        bubble_kind: "chat".to_string(),
+        anchored_zmemo_type: Some("compose".to_string()),
     })
     .unwrap();
     assert_eq!(pet["chasingCursor"], false);
@@ -691,6 +695,10 @@ fn v2_event_payloads_serialize_in_exact_contract_camel_case() {
     assert_eq!(pet["ballActive"], false);
     assert_eq!(pet["ballX"], 78.0);
     assert_eq!(pet["ballY"], 120.0);
+    assert_eq!(pet["mood"], "cozy");
+    assert_eq!(pet["affection"], 36);
+    assert_eq!(pet["bubbleKind"], "chat");
+    assert_eq!(pet["anchoredZmemoType"], "compose");
 
     let sig = serde_json::to_value(PetSignalPayload {
         signal: "overdue".to_string(),
@@ -699,4 +707,116 @@ fn v2_event_payloads_serialize_in_exact_contract_camel_case() {
     .unwrap();
     assert_eq!(sig["signal"], "overdue");
     assert_eq!(sig["count"], 3);
+
+    // DrawerStateDto includes `docked` in camelCase and defaults to true when missing
+    let drawer_json = serde_json::to_value(crate::db::DrawerStateDto {
+        collapsed: false,
+        pinned: false,
+        docked: false,
+        dock_side: "right".to_string(),
+        sleeping: false,
+    })
+    .unwrap();
+    assert_eq!(drawer_json["docked"], false);
+    let legacy_drawer: crate::db::DrawerStateDto = serde_json::from_str(
+        r#"{"collapsed":false,"pinned":false,"dockSide":"left","sleeping":false}"#,
+    )
+    .expect("deserialize legacy drawer without docked");
+    assert!(legacy_drawer.docked);
+}
+
+#[test]
+fn pet_mischief_enabled_and_affection_persistence_work_and_clamp() {
+    use crate::db::schema::META_PET_AFFECTION_SCORE;
+
+    let repo = NoteRepository::open_in_memory().expect("in-memory repo");
+
+    // Defaults: pet_mischief_enabled = true, pet_affection_score = 20
+    let defaults = repo.get_settings().expect("default settings");
+    assert!(defaults.pet_mischief_enabled);
+    assert_eq!(repo.get_pet_affection(), 20);
+
+    // Partial JSON update disables mischief
+    let patch: UpdateSettingsInput =
+        serde_json::from_str(r#"{"petMischiefEnabled": false}"#).expect("deserialize mischief");
+    let updated = repo.update_settings(patch).expect("update mischief");
+    assert!(!updated.pet_mischief_enabled);
+    assert!(!repo.get_settings().expect("reload").pet_mischief_enabled);
+
+    // Legacy settings JSON missing petMischiefEnabled defaults to true
+    repo.set_meta(META_APP_SETTINGS_JSON, r#"{"skinId":"aurora-glass"}"#)
+        .expect("seed legacy json");
+    assert!(repo.get_settings().expect("legacy default").pet_mischief_enabled);
+
+    // Affection persists in sync_meta under 'pet_affection_score' and clamps 0..=100
+    assert_eq!(repo.set_pet_affection(64).expect("set 64"), 64);
+    assert_eq!(repo.get_pet_affection(), 64);
+    assert_eq!(
+        repo.get_meta(META_PET_AFFECTION_SCORE)
+            .expect("read meta")
+            .as_deref(),
+        Some("64")
+    );
+
+    assert_eq!(repo.set_pet_affection(-25).expect("clamp low"), 0);
+    assert_eq!(repo.get_pet_affection(), 0);
+
+    assert_eq!(repo.set_pet_affection(240).expect("clamp high"), 100);
+    assert_eq!(repo.get_pet_affection(), 100);
+
+    // Corrupted meta value falls back to 20 safely
+    repo.set_meta(META_PET_AFFECTION_SCORE, "not-a-number")
+        .expect("seed corrupt");
+    assert_eq!(repo.get_pet_affection(), 20);
+}
+
+#[test]
+fn rich_text_html_exports_clean_markdown_while_json_preserves_raw_html() {
+    use crate::db::repository::html_to_markdown;
+
+    // 1. Plain text without HTML tags passes through cleanly
+    assert_eq!(html_to_markdown("检查 macOS 12 兼容"), "检查 macOS 12 兼容");
+    assert_eq!(html_to_markdown("1 < 2 && 3 > 2\n第二行"), "1 < 2 && 3 > 2\n第二行");
+
+    // 2. Full rich-text formatting conversion
+    let rich_html = concat!(
+        "<p><b>加粗</b> <strong>强强调</strong> <i>斜体</i> <em>强调</em> ",
+        "<s>删除</s> <del>划线</del> <code>let x = 1;</code></p>",
+        "<div><span style=\"color:#e11d48;font-size:15px\">彩色</span> ",
+        "<mark style=\"background-color:#fef08a\">高亮</mark> <u>下划线</u></div>",
+        "<blockquote>引用一<br>引用二</blockquote>",
+        "<ul><li>苹果 &amp; 香蕉</li><li>A &lt; B &gt; C &quot;ok&quot; &#39;hi&#39;&nbsp;!</li></ul>",
+        "<ol><li>第一步</li><li>第二步</li></ol>"
+    );
+    let md_body = html_to_markdown(rich_html);
+    assert!(md_body.contains("**加粗** **强强调** *斜体* *强调* ~~删除~~ ~~划线~~ `let x = 1;`"));
+    assert!(md_body.contains("彩色 高亮 下划线"));
+    assert!(md_body.contains("> 引用一\n> 引用二"));
+    assert!(md_body.contains("- 苹果 & 香蕉"));
+    assert!(md_body.contains("- A < B > C \"ok\" 'hi' !"));
+    assert!(md_body.contains("1. 第一步\n2. 第二步"));
+    assert!(!md_body.contains("<span"));
+    assert!(!md_body.contains("<mark"));
+    assert!(!md_body.contains("<u>"));
+
+    // 3. End-to-end export_notes: Markdown converts rich HTML, JSON keeps raw HTML verbatim
+    let repo = NoteRepository::open_in_memory().expect("in-memory repo");
+    repo.create_note(CreateNoteInput {
+        title: "富文本便签".to_string(),
+        content: Some(rich_html.to_string()),
+        group_id: None,
+        remind_at: None,
+    })
+    .expect("create rich note");
+
+    let exported_md = repo.export_notes("markdown").expect("markdown export");
+    assert!(exported_md.contains("- [ ] **富文本便签**"));
+    assert!(exported_md.contains("  **加粗** **强强调**"));
+    assert!(exported_md.contains("  > 引用一"));
+    assert!(exported_md.contains("  1. 第一步"));
+    assert!(!exported_md.contains("<strong>"));
+
+    let exported_json = repo.export_notes("json").expect("json export");
+    let parsed: Value = serde_json::from_str(&exported_json).expect("valid json");
+    assert_eq!(parsed["notes"][0]["content"].as_str(), Some(rich_html));
 }

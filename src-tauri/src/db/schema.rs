@@ -8,6 +8,7 @@ pub const META_LAST_SYNC_CURSOR: &str = "last_sync_cursor";
 pub const META_SYNC_PROVIDER: &str = "sync_provider";
 pub const META_APP_SETTINGS_JSON: &str = "app_settings_json";
 pub const META_ONBOARDING_PENDING: &str = "onboarding_pending";
+pub const META_PET_AFFECTION_SCORE: &str = "pet_affection_score";
 const META_INITIAL_SEED_DONE: &str = "initial_seed_done";
 
 const DEFAULT_GROUPS: &[(&str, &str, f64)] = &[

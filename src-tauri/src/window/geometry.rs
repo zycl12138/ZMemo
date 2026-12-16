@@ -358,6 +358,63 @@ pub fn compute_dock_proximity(
     })
 }
 
+/// Outcome of completing a drawer drag under V3 edge-only magnetic docking.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DragDropResolution {
+    Docked {
+        monitor_index: usize,
+        side: DockSide,
+    },
+    Floating {
+        x: f64,
+        y: f64,
+        nearest_side: DockSide,
+    },
+}
+
+/// Gently clamp a freely dropped floating drawer `(x, y)` inside its current monitor's work area
+/// without ever snapping or jumping to a screen edge.
+pub fn clamp_floating_drawer_to_monitor(monitors: &[MonitorRect], rect: WindowRect) -> (f64, f64) {
+    let Some(idx) = find_preferred_monitor(monitors, Some(rect.center())) else {
+        return (rect.x, rect.y);
+    };
+    let mon = &monitors[idx];
+    let max_x = (mon.work_x + mon.work_width - rect.width).max(mon.work_x);
+    let max_y = (mon.work_y + mon.work_height - rect.height).max(mon.work_y);
+    (rect.x.clamp(mon.work_x, max_x), rect.y.clamp(mon.work_y, max_y))
+}
+
+/// Decide on `drawer_drag_end` whether the drawer magnetically snaps to a safe outer edge
+/// (`distance <= threshold`) or stays freely floating right where the user dropped it.
+pub fn resolve_edge_only_drag_drop(
+    monitors: &[MonitorRect],
+    current_rect: WindowRect,
+    previous_side: DockSide,
+    threshold: f64,
+) -> DragDropResolution {
+    if let Some(prox) = compute_dock_proximity(monitors, current_rect, threshold) {
+        if prox.distance <= threshold {
+            return DragDropResolution::Docked {
+                monitor_index: prox.monitor_index,
+                side: prox.side,
+            };
+        }
+        let (x, y) = clamp_floating_drawer_to_monitor(monitors, current_rect);
+        return DragDropResolution::Floating {
+            x,
+            y,
+            nearest_side: prox.side,
+        };
+    }
+
+    let (x, y) = clamp_floating_drawer_to_monitor(monitors, current_rect);
+    DragDropResolution::Floating {
+        x,
+        y,
+        nearest_side: previous_side,
+    }
+}
+
 /// Resolve the final `(monitor_index, side)` when the user finishes dragging the drawer.
 /// Always keeps the drawer on the monitor where it was dropped whenever that monitor has at least
 /// one safe outer edge (e.g., dropping onto the left external monitor docks Left and NEVER
@@ -1223,5 +1280,132 @@ mod tests {
         .expect("re-expanded");
         assert_eq!(re_expanded.monitor_index, 1);
         assert_eq!(re_expanded.physical_x, -2560);
+    }
+
+    #[test]
+    fn edge_only_magnetic_docking_vs_free_floating_on_primary_and_external_monitors() {
+        let right_retina = MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1710.0,
+            height: 1107.0,
+            work_x: 0.0,
+            work_y: 34.0,
+            work_width: 1710.0,
+            work_height: 1073.0,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let left_external = MonitorRect::simple(-2560.0, 0.0, 2560.0, 1440.0, false);
+        let dual = vec![right_retina, left_external];
+
+        // 1. Dropped in middle of primary monitor (> 56px from outer right edge) -> free-floating in place
+        let mid_primary = WindowRect {
+            x: 620.0,
+            y: 220.0,
+            width: DRAWER_EXPANDED_WIDTH,
+            height: DRAWER_EXPANDED_HEIGHT,
+        };
+        assert_eq!(
+            resolve_edge_only_drag_drop(&dual, mid_primary, DockSide::Right, DOCK_PROXIMITY_THRESHOLD),
+            DragDropResolution::Floating {
+                x: 620.0,
+                y: 220.0,
+                nearest_side: DockSide::Right,
+            }
+        );
+
+        // 2. Dropped in middle of external monitor (> 56px from outer left edge) -> free-floating on external
+        let mid_external = WindowRect {
+            x: -1400.0,
+            y: 300.0,
+            width: DRAWER_EXPANDED_WIDTH,
+            height: DRAWER_EXPANDED_HEIGHT,
+        };
+        assert_eq!(
+            resolve_edge_only_drag_drop(&dual, mid_external, DockSide::Right, DOCK_PROXIMITY_THRESHOLD),
+            DragDropResolution::Floating {
+                x: -1400.0,
+                y: 300.0,
+                nearest_side: DockSide::Left,
+            }
+        );
+
+        // 3. Dropped right against the inter-monitor seam at x = 8 -> NEVER snaps to seam, stays floating
+        let near_seam = WindowRect {
+            x: 8.0,
+            y: 240.0,
+            width: DRAWER_EXPANDED_WIDTH,
+            height: DRAWER_EXPANDED_HEIGHT,
+        };
+        assert_eq!(
+            resolve_edge_only_drag_drop(&dual, near_seam, DockSide::Right, DOCK_PROXIMITY_THRESHOLD),
+            DragDropResolution::Floating {
+                x: 8.0,
+                y: 240.0,
+                nearest_side: DockSide::Right,
+            }
+        );
+
+        // 4. Dropped within <= 56px of external left outer edge -> snaps Left on external monitor
+        let near_external_outer = WindowRect {
+            x: -2560.0 + 44.0,
+            y: 260.0,
+            width: DRAWER_EXPANDED_WIDTH,
+            height: DRAWER_EXPANDED_HEIGHT,
+        };
+        assert_eq!(
+            resolve_edge_only_drag_drop(
+                &dual,
+                near_external_outer,
+                DockSide::Right,
+                DOCK_PROXIMITY_THRESHOLD
+            ),
+            DragDropResolution::Docked {
+                monitor_index: 1,
+                side: DockSide::Left,
+            }
+        );
+
+        // 5. Dropped within <= 56px of primary right outer edge -> snaps Right on primary monitor
+        let near_primary_outer = WindowRect {
+            x: 1710.0 - DRAWER_EXPANDED_WIDTH - 56.0,
+            y: 260.0,
+            width: DRAWER_EXPANDED_WIDTH,
+            height: DRAWER_EXPANDED_HEIGHT,
+        };
+        assert_eq!(
+            resolve_edge_only_drag_drop(
+                &dual,
+                near_primary_outer,
+                DockSide::Left,
+                DOCK_PROXIMITY_THRESHOLD
+            ),
+            DragDropResolution::Docked {
+                monitor_index: 0,
+                side: DockSide::Right,
+            }
+        );
+
+        // 6. Partially offscreen free-floating drop clamps softly into current monitor work area
+        let offscreen_top = WindowRect {
+            x: 500.0,
+            y: -40.0,
+            width: DRAWER_EXPANDED_WIDTH,
+            height: DRAWER_EXPANDED_HEIGHT,
+        };
+        let (cx, cy) = clamp_floating_drawer_to_monitor(&dual, offscreen_top);
+        assert_eq!(cx, 500.0);
+        assert_eq!(cy, 34.0); // clamped below menu bar, X untouched!
+
+        let offscreen_bottom_ext = WindowRect {
+            x: -1200.0,
+            y: 1100.0,
+            width: DRAWER_EXPANDED_WIDTH,
+            height: DRAWER_EXPANDED_HEIGHT,
+        };
+        let (ex, ey) = clamp_floating_drawer_to_monitor(&dual, offscreen_bottom_ext);
+        assert_eq!(ex, -1200.0);
+        assert_eq!(ey, 1440.0 - DRAWER_EXPANDED_HEIGHT);
     }
 }
