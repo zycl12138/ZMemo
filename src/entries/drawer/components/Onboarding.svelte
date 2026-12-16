@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { AppSettingsDto, DockSide, PetId, PlatformKind } from '../../../lib/ipc/types';
+  import { resolvePetSpecies } from '../../../lib/pet/species';
   import {
     CLOUD_CAT_SVG,
     CREAMY_PUPPY_SVG,
@@ -94,13 +95,7 @@
   ]);
 
   const effectivePartner = $derived.by((): Exclude<PetId, 'auto'> => {
-    if (settings.petId !== 'auto') {
-      return settings.petId;
-    }
-    if (skinId === 'creamy-puppy') return 'puppy';
-    if (skinId === 'cloud-cat') return 'cat';
-    if (skinId === 'pixel-pet') return 'pixel';
-    return 'none';
+    return resolvePetSpecies(settings.petId, skinId) ?? 'none';
   });
 
   // Static mascot illustration on left of every step; fallback to creamy puppy when 'none'

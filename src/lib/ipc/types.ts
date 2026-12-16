@@ -136,6 +136,10 @@ export interface NativeHoverEvent {
   windowHeight: number | null;
 }
 
+export interface DrawerFocusEvent {
+  focused: boolean;
+}
+
 export interface DockProximityEvent {
   side: 'left' | 'right';
   strength: number;
@@ -235,6 +239,7 @@ export interface UpdateProgressEvent {
 
 export const EVENT_NOTES_CHANGED = 'zmemo://notes-changed' as const;
 export const EVENT_DRAWER_STATE = 'zmemo://drawer-state' as const;
+export const EVENT_DRAWER_FOCUS = 'zmemo://drawer-focus' as const;
 export const EVENT_SETTINGS_CHANGED = 'zmemo://settings-changed' as const;
 export const EVENT_STICKY_SLEEP = 'zmemo://sticky-sleep' as const;
 export const EVENT_NATIVE_HOVER = 'zmemo://native-hover' as const;

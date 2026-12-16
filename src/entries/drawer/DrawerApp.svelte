@@ -28,6 +28,7 @@
     listGroups,
     listNotes,
     onDockProximity,
+    onDrawerFocus,
     onDrawerState,
     onNativeHover,
     onNotesChanged,
@@ -210,6 +211,7 @@
   let viewMode = $state<'list' | 'archive'>('list');
   let activePopover = $state<'none' | 'more' | 'skins' | 'settings' | 'new-group'>('none');
   let expandedNoteId = $state<string | null>(null);
+  let expandedNoteDirty = $state(false);
   let doneCollapsed = $state(false);
   let quickInput = $state('');
   let isComposingInput = $state(false);
@@ -257,6 +259,7 @@
 
   let hoverTimer: ReturnType<typeof setTimeout> | null = null;
   let leaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let blurCollapseTimer: ReturnType<typeof setTimeout> | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   let celebrateTimer: ReturnType<typeof setTimeout> | null = null;
   let cascadeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -534,7 +537,7 @@
         heroDateText = formatHeroDate(new Date());
       }
     };
-    const handleWindowBlur = (): void => {
+    const handleDrawerFocusLost = (): void => {
       winBlurred = true;
       if (isDraggingDrawer) {
         void finishHeaderDrag();
@@ -542,9 +545,55 @@
       if (isPeeking && !nativeHoverInside) {
         leaveStripPeek();
       }
+      if (blurCollapseTimer) {
+        clearTimeout(blurCollapseTimer);
+        blurCollapseTimer = null;
+      }
+      if (
+        drawerState.docked &&
+        !drawerState.collapsed &&
+        !drawerState.pinned &&
+        !isDraggingDrawer &&
+        !onboardingActive &&
+        activePopover !== 'skins' &&
+        !isComposingInput &&
+        !expandedNoteDirty &&
+        expandPhase !== 'collapsing'
+      ) {
+        blurCollapseTimer = setTimeout(() => {
+          blurCollapseTimer = null;
+          if (
+            !winBlurred ||
+            !drawerState.docked ||
+            drawerState.collapsed ||
+            drawerState.pinned ||
+            isDraggingDrawer ||
+            onboardingActive ||
+            activePopover === 'skins' ||
+            isComposingInput ||
+            expandedNoteDirty ||
+            expandPhase === 'collapsing'
+          ) {
+            return;
+          }
+          expandedNoteId = null;
+          activePopover = 'none';
+          void collapseWithAnimation();
+        }, 120);
+      }
+    };
+    const handleDrawerFocusGained = (): void => {
+      winBlurred = false;
+      if (blurCollapseTimer) {
+        clearTimeout(blurCollapseTimer);
+        blurCollapseTimer = null;
+      }
+    };
+    const handleWindowBlur = (): void => {
+      handleDrawerFocusLost();
     };
     const handleWindowFocus = (): void => {
-      winBlurred = false;
+      handleDrawerFocusGained();
     };
     document.addEventListener('visibilitychange', handleVisibility);
     window.addEventListener('blur', handleWindowBlur);
@@ -617,14 +666,22 @@
         const u5 = await onDockProximity((evt) => {
           handleDockProximity(evt);
         });
+        const u6 = await onDrawerFocus((evt) => {
+          if (evt.focused) {
+            handleDrawerFocusGained();
+          } else {
+            handleDrawerFocusLost();
+          }
+        });
         if (!active) {
           u1();
           u2();
           u3();
           u4();
           u5();
+          u6();
         } else {
-          unlisteners.push(u1, u2, u3, u4, u5);
+          unlisteners.push(u1, u2, u3, u4, u5, u6);
         }
       } catch (err) {
         console.error('[ZMemo] drawer init failed:', err);
@@ -644,6 +701,7 @@
   function clearAllTimers(): void {
     if (hoverTimer) clearTimeout(hoverTimer);
     if (leaveTimer) clearTimeout(leaveTimer);
+    if (blurCollapseTimer) clearTimeout(blurCollapseTimer);
     if (toastTimer) clearTimeout(toastTimer);
     if (celebrateTimer) clearTimeout(celebrateTimer);
     if (updateCheckTimer) clearTimeout(updateCheckTimer);
@@ -659,6 +717,7 @@
     if (dragRaf !== null) cancelAnimationFrame(dragRaf);
     hoverTimer = null;
     leaveTimer = null;
+    blurCollapseTimer = null;
     toastTimer = null;
     celebrateTimer = null;
     cascadeTimer = null;
@@ -901,6 +960,10 @@
       clearTimeout(leaveTimer);
       leaveTimer = null;
     }
+    if (blurCollapseTimer && !winBlurred) {
+      clearTimeout(blurCollapseTimer);
+      blurCollapseTimer = null;
+    }
   }
 
   function handleDrawerLeave(): void {
@@ -909,7 +972,6 @@
     }
     if (
       isDraggingDrawer ||
-      Date.now() < dragGraceUntil ||
       onboardingActive ||
       drawerState.pinned ||
       activePopover !== 'none' ||
@@ -921,9 +983,25 @@
       return;
     }
     if (leaveTimer !== null) return;
-    const delay = Math.max(100, settings.leaveCollapseDelayMs);
+    const baseDelay = Math.max(100, settings.leaveCollapseDelayMs);
+    const graceRemaining = Math.max(0, dragGraceUntil - Date.now());
+    const delay = graceRemaining > 0 ? Math.max(baseDelay, graceRemaining + 80) : baseDelay;
     leaveTimer = setTimeout(() => {
       leaveTimer = null;
+      if (
+        !drawerState.docked ||
+        drawerState.collapsed ||
+        drawerState.pinned ||
+        isDraggingDrawer ||
+        onboardingActive ||
+        activePopover !== 'none' ||
+        expandedNoteId !== null ||
+        isComposingInput ||
+        quickInput.trim().length > 0 ||
+        expandPhase === 'collapsing'
+      ) {
+        return;
+      }
       void collapseWithAnimation();
     }, delay);
   }
@@ -1066,6 +1144,10 @@
     if (leaveTimer) {
       clearTimeout(leaveTimer);
       leaveTimer = null;
+    }
+    if (blurCollapseTimer) {
+      clearTimeout(blurCollapseTimer);
+      blurCollapseTimer = null;
     }
     if (expandAnimTimer) {
       clearTimeout(expandAnimTimer);
@@ -1814,6 +1896,10 @@
                   expanded={expandedNoteId === note.id}
                   onexpand={(id) => {
                     expandedNoteId = id;
+                    if (id === null) expandedNoteDirty = false;
+                  }}
+                  ondirtychange={(dirty) => {
+                    if (expandedNoteId === note.id) expandedNoteDirty = dirty;
                   }}
                   ontoggle={(n) => void handleToggleDone(n)}
                   onupdate={handleUpdateNote}
@@ -1879,6 +1965,10 @@
                           expanded={expandedNoteId === note.id}
                           onexpand={(id) => {
                             expandedNoteId = id;
+                            if (id === null) expandedNoteDirty = false;
+                          }}
+                          ondirtychange={(dirty) => {
+                            if (expandedNoteId === note.id) expandedNoteDirty = dirty;
                           }}
                           ontoggle={(n) => void handleToggleDone(n)}
                           onupdate={handleUpdateNote}

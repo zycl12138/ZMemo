@@ -1291,13 +1291,15 @@
     return onPet(handlePetEvent);
   });
 
-  // React to sleeping, interactive, species, empty-state takeover, and skin layout changes
+  // React to sleeping, interactive, species, empty-state takeover, stage mount, and skin layout changes
   $effect(() => {
     const curSpecies = species;
     const curSleeping = effectiveSleeping;
     const curInteractive = interactive;
     const curSkin = skinId;
     const curHiddenByEmpty = hiddenByEmpty;
+    const curStageEl = stageEl;
+    void curStageEl;
 
     if (context === 'empty') return;
 

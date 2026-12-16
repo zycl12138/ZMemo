@@ -48,6 +48,7 @@ import {
 import {
   EVENT_DESKTOP_PET_STATE,
   EVENT_DOCK_PROXIMITY,
+  EVENT_DRAWER_FOCUS,
   EVENT_DRAWER_STATE,
   EVENT_NATIVE_HOVER,
   EVENT_NOTES_CHANGED,
@@ -63,6 +64,7 @@ import {
   type DiagnosticsExportDto,
   type DockProximityEvent,
   type DockSide,
+  type DrawerFocusEvent,
   type DrawerStateDto,
   type ExportFormat,
   type GroupDto,
@@ -367,6 +369,13 @@ export async function onDrawerState(
 ): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return mockListen<DrawerStateDto>(EVENT_DRAWER_STATE, handler);
   return listen<DrawerStateDto>(EVENT_DRAWER_STATE, (event) => handler(event.payload));
+}
+
+export async function onDrawerFocus(
+  handler: (payload: DrawerFocusEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return mockListen<DrawerFocusEvent>(EVENT_DRAWER_FOCUS, handler);
+  return listen<DrawerFocusEvent>(EVENT_DRAWER_FOCUS, (event) => handler(event.payload));
 }
 
 export async function onSettingsChanged(

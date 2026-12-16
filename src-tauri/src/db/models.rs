@@ -361,6 +361,12 @@ pub struct NativeHoverPayload {
     pub window_height: Option<f64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DrawerFocusPayload {
+    pub focused: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DockProximityPayload {

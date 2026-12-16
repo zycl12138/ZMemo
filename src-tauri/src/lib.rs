@@ -6,7 +6,7 @@ pub mod state;
 pub mod sync;
 pub mod window;
 
-use tauri::{Manager, WindowEvent};
+use tauri::{Emitter, Manager, WindowEvent};
 
 use crate::db::NoteRepository;
 use crate::state::AppState;
@@ -73,6 +73,12 @@ pub fn run() {
                     }
                     WindowEvent::Moved(_) => {
                         drawer::on_drawer_moved(&event_handle);
+                    }
+                    WindowEvent::Focused(focused) => {
+                        let _ = event_handle.emit(
+                            drawer::EVENT_DRAWER_FOCUS,
+                            crate::db::DrawerFocusPayload { focused: *focused },
+                        );
                     }
                     _ => {}
                 });

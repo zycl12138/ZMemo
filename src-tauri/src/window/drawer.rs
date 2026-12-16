@@ -17,6 +17,7 @@ use crate::window::geometry::{
 
 pub const DRAWER_LABEL: &str = "drawer";
 pub const EVENT_DRAWER_STATE: &str = "zmemo://drawer-state";
+pub const EVENT_DRAWER_FOCUS: &str = "zmemo://drawer-focus";
 pub const EVENT_SETTINGS_CHANGED: &str = "zmemo://settings-changed";
 pub const EVENT_DOCK_PROXIMITY: &str = "zmemo://dock-proximity";
 

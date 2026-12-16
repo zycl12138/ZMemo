@@ -53,6 +53,7 @@
     onarchive?: (note: NoteDto) => void;
     ondelete: (note: NoteDto) => void;
     onrowhover?: (rowEl: HTMLElement) => void;
+    ondirtychange?: (dirty: boolean) => void;
     suppressTearoffTip?: boolean;
   }
 
@@ -71,6 +72,7 @@
     onarchive,
     ondelete,
     onrowhover,
+    ondirtychange,
     suppressTearoffTip = false
   }: Props = $props();
 
@@ -121,6 +123,28 @@
       draftContent = note.content;
       draftGroupId = note.groupId ?? '';
       draftRemind = toDatetimeLocalValue(note.remindAt);
+    }
+  });
+
+  const hasUnsavedChanges = $derived.by(() => {
+    if (!expanded) return false;
+    const cleanTitle = draftTitle.trim() || note.title;
+    const nextGroupId = draftGroupId || null;
+    const nextRemindAt = fromDatetimeLocalValue(draftRemind);
+    return (
+      cleanTitle !== note.title ||
+      draftContent !== note.content ||
+      nextGroupId !== note.groupId ||
+      nextRemindAt !== note.remindAt
+    );
+  });
+
+  $effect(() => {
+    if (expanded) {
+      ondirtychange?.(hasUnsavedChanges);
+      return () => {
+        ondirtychange?.(false);
+      };
     }
   });
 
