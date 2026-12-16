@@ -63,8 +63,8 @@ html[data-sleeping="true"] .todo-title-text.is-done {
    ========================================================================== */
 
 :root {
-  --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Helvetica Neue',
-    sans-serif;
+  --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Segoe UI',
+    'Microsoft YaHei UI', 'Microsoft YaHei', 'Helvetica Neue', sans-serif;
   --bg-shell: rgba(249, 250, 252, 0.76);
   --bg-shell-image: none;
   --bg-card: rgba(255, 255, 255, 0.62);
@@ -160,10 +160,10 @@ html[data-sleeping="true"] .todo-title-text.is-done {
 
 html[data-skin="macos-native"],
 [data-skin-preview="macos-native"] {
-  --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Helvetica Neue',
-    sans-serif;
-  --font-display: -apple-system, 'SF Pro Display', 'SF Pro Text', 'PingFang SC', 'Helvetica Neue',
-    sans-serif;
+  --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Segoe UI',
+    'Microsoft YaHei UI', 'Microsoft YaHei', 'Helvetica Neue', sans-serif;
+  --font-display: -apple-system, 'SF Pro Display', 'SF Pro Text', 'PingFang SC', 'Segoe UI',
+    'Microsoft YaHei UI', 'Microsoft YaHei', 'Helvetica Neue', sans-serif;
   --bg-shell: rgba(247, 248, 251, 0.78);
   --bg-shell-image: linear-gradient(
     180deg,
@@ -1145,9 +1145,9 @@ html[data-skin="cloud-cat"] .drawer-footer,
 html[data-skin="aurora-glass"],
 [data-skin-preview="aurora-glass"] {
   --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Segoe UI',
-    sans-serif;
+    'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
   --font-display: -apple-system, 'SF Pro Display', 'SF Pro Text', 'PingFang SC', 'Segoe UI',
-    sans-serif;
+    'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
   --bg-shell: rgba(12, 18, 36, 0.8);
   --bg-shell-image: radial-gradient(
       circle at 18% 14%,
@@ -1360,9 +1360,9 @@ html[data-skin="craft-paper"] .quick-compose:focus-within,
 html[data-skin="cyber-neon"],
 [data-skin-preview="cyber-neon"] {
   --font-sans: 'SF Mono', 'JetBrains Mono', 'Cascadia Code', ui-monospace, Menlo, Consolas,
-    monospace;
+    'PingFang SC', 'Microsoft YaHei UI', 'Microsoft YaHei', monospace;
   --font-display: 'SF Mono', 'JetBrains Mono', 'Cascadia Code', ui-monospace, Menlo, Consolas,
-    monospace;
+    'PingFang SC', 'Microsoft YaHei UI', 'Microsoft YaHei', monospace;
   --bg-shell: rgba(8, 12, 21, 0.9);
   --bg-shell-image: repeating-linear-gradient(
       0deg,

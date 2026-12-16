@@ -6,6 +6,7 @@ pub mod windows;
 
 use tauri::{AppHandle, Manager, WebviewWindow};
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::state::AppState;
 
 /// Visible window rectangle (either ZMemo's own windows or third-party app windows)
@@ -71,6 +72,15 @@ pub fn normalize_zmemo_perch_type(raw: &str) -> Option<&'static str> {
     }
 }
 
+/// Returns whether a skin uses OS-level Mica/Acrylic glass translucency on Windows.
+/// Opaque rounded skins disable Mica/Acrylic and Win11 DWM border so CSS border-radius renders cleanly.
+pub fn is_windows_translucent_skin(skin_id: &str) -> bool {
+    matches!(
+        skin_id.trim(),
+        "auto" | "windows-native" | "macos-native" | "aurora-glass"
+    )
+}
+
 pub fn apply_window_effects(
     window: &WebviewWindow,
     always_on_top: bool,
@@ -84,8 +94,8 @@ pub fn apply_window_effects(
 
     #[cfg(target_os = "windows")]
     {
-        let _ = (always_on_top, skin_id);
-        windows::apply_window_effects(window, is_sticky);
+        let _ = always_on_top;
+        windows::apply_window_effects(window, is_sticky, skin_id);
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -135,14 +145,19 @@ pub fn apply_skin_vibrancy(window: &WebviewWindow, skin_id: Option<&str>) {
         macos::apply_vibrancy_for_skin(window, skin_id);
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::apply_vibrancy_for_skin(window, skin_id);
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = (window, skin_id);
     }
 }
 
 pub fn sync_skin_vibrancy_all(app: &AppHandle, global_skin_id: &str) {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         let collapsed = app
             .try_state::<AppState>()
@@ -151,7 +166,7 @@ pub fn sync_skin_vibrancy_all(app: &AppHandle, global_skin_id: &str) {
 
         if !collapsed {
             if let Some(drawer) = app.get_webview_window("drawer") {
-                macos::apply_vibrancy_for_skin(&drawer, Some(global_skin_id));
+                apply_skin_vibrancy(&drawer, Some(global_skin_id));
             }
         }
 
@@ -161,7 +176,7 @@ pub fn sync_skin_vibrancy_all(app: &AppHandle, global_skin_id: &str) {
                     if sticky.skin_id.is_none() && sticky.target_type != "compose" {
                         let label = format!("sticky-{}", sticky.id);
                         if let Some(win) = app.get_webview_window(&label) {
-                            macos::apply_vibrancy_for_skin(&win, Some(global_skin_id));
+                            apply_skin_vibrancy(&win, Some(global_skin_id));
                         }
                     }
                 }
@@ -169,7 +184,7 @@ pub fn sync_skin_vibrancy_all(app: &AppHandle, global_skin_id: &str) {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = (app, global_skin_id);
     }
@@ -388,6 +403,35 @@ pub fn apply_content_protection_all(app: &AppHandle, enabled: bool) {
     for (label, window) in app.webview_windows() {
         if label == "drawer" || label.starts_with("sticky-") {
             let _ = window.set_content_protected(enabled);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_translucent_skin_classification_matches_glass_skins() {
+        for glass in ["auto", "windows-native", "macos-native", "aurora-glass"] {
+            assert!(
+                is_windows_translucent_skin(glass),
+                "expected '{glass}' to enable Windows vibrancy"
+            );
+        }
+        for opaque in [
+            "creamy-puppy",
+            "cloud-cat",
+            "pixel-pet",
+            "morandi-pastel",
+            "craft-paper",
+            "cyber-neon",
+            "",
+        ] {
+            assert!(
+                !is_windows_translucent_skin(opaque),
+                "expected '{opaque}' to stay opaque on Windows"
+            );
         }
     }
 }

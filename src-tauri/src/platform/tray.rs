@@ -10,6 +10,8 @@ pub const TRAY_ID: &str = "zmemo-tray";
 const MENU_TOGGLE_ID: &str = "toggle-drawer";
 const MENU_QUIT_ID: &str = "quit";
 const MAX_MENUBAR_TITLE_CHARS: usize = 18;
+// Win32 NOTIFYICONDATAW.szTip holds at most 128 UTF-16 code units (including NUL).
+const MAX_TRAY_TOOLTIP_CHARS: usize = 100;
 
 pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
     let toggle_item = MenuItem::with_id(app, MENU_TOGGLE_ID, "展开/收起 ZMemo", true, None::<&str>)
@@ -20,8 +22,12 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
     let menu = Menu::with_items(app, &[&toggle_item, &quit_item])
         .map_err(|e| format!("failed to build tray menu: {e}"))?;
 
+    #[cfg(target_os = "macos")]
     let icon = Image::from_bytes(include_bytes!("../../icons/tray-template.png"))
         .map_err(|e| format!("failed to load tray-template.png: {e}"))?;
+    #[cfg(not(target_os = "macos"))]
+    let icon = Image::from_bytes(include_bytes!("../../icons/32x32.png"))
+        .map_err(|e| format!("failed to load 32x32.png: {e}"))?;
 
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
@@ -87,7 +93,11 @@ pub fn format_tray_badge(pinned_title: &Option<String>, active_undone_count: i64
         let trimmed = raw_title.trim();
         if !trimmed.is_empty() {
             let truncated = truncate_chars(trimmed, MAX_MENUBAR_TITLE_CHARS);
-            return (format!(" {truncated}"), format!("ZMemo — {trimmed}"));
+            let full_tooltip = format!("ZMemo — {trimmed}");
+            return (
+                format!(" {truncated}"),
+                truncate_chars(&full_tooltip, MAX_TRAY_TOOLTIP_CHARS),
+            );
         }
     }
 
@@ -131,5 +141,10 @@ mod tests {
         let (empty_title, empty_tip) = format_tray_badge(&None, 0);
         assert_eq!(empty_title, "");
         assert_eq!(empty_tip, "ZMemo");
+
+        let huge_title = Some("超长备忘标题".repeat(30));
+        let (_, capped_tip) = format_tray_badge(&huge_title, 1);
+        assert!(capped_tip.chars().count() <= MAX_TRAY_TOOLTIP_CHARS + 1);
+        assert!(capped_tip.ends_with('…'));
     }
 }
