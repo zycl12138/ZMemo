@@ -1,0 +1,1575 @@
+<script lang="ts">
+  import { ICONS } from './icons';
+  import {
+    RICH_FONT_SIZES,
+    RICH_HIGHLIGHT_COLORS,
+    RICH_TEXT_COLORS,
+    normalizeNoteHtml,
+    richHtmlToPlainText,
+    sanitizeHighlightColor,
+    sanitizeRichHtml,
+    sanitizeTextColor,
+    type RichFontSize
+  } from '../utils/richtext';
+
+  interface Props {
+    value: string;
+    placeholder?: string;
+    compact?: boolean;
+    autoHideToolbar?: boolean;
+    onchange: (html: string) => void;
+    onfocuschange?: (focused: boolean) => void;
+    ontyping?: () => void;
+  }
+
+  let {
+    value,
+    placeholder = '输入备注内容…',
+    compact = false,
+    autoHideToolbar = false,
+    onchange,
+    onfocuschange,
+    ontyping
+  }: Props = $props();
+
+  const SENTINEL_COLOR_HEX = '#010203';
+  const SENTINEL_BG_RGB = 'rgb(1, 2, 4)';
+
+  let rootEl = $state<HTMLDivElement | null>(null);
+  let editorEl = $state<HTMLDivElement | null>(null);
+  let focused = $state(false);
+  let isEmpty = $state(true);
+  let openPopover = $state<'none' | 'color' | 'highlight'>('none');
+
+  // Active formatting states for toolbar button feedback
+  let activeBold = $state(false);
+  let activeItalic = $state(false);
+  let activeUnderline = $state(false);
+  let activeStrike = $state(false);
+  let activeCode = $state(false);
+  let activeUl = $state(false);
+  let activeOl = $state(false);
+  let activeQuote = $state(false);
+  let activeFontSize = $state<RichFontSize>('12.5px');
+  let activeColor = $state<string | null>(null);
+  let activeHighlight = $state<string | null>(null);
+
+  let initialized = false;
+  let lastEmittedHtml = '';
+  let isComposing = false;
+  let blurRaf: number | null = null;
+
+  const toolbarVisible = $derived(!autoHideToolbar || focused || openPopover !== 'none');
+
+  // Sync external `value` into contenteditable without cursor-jumping while editing
+  $effect(() => {
+    const el = editorEl;
+    const incomingRaw = value;
+    if (!el) return;
+
+    const incoming = normalizeNoteHtml(incomingRaw);
+    if (!initialized) {
+      el.innerHTML = incoming;
+      lastEmittedHtml = incoming;
+      isEmpty = incoming === '';
+      initialized = true;
+      return;
+    }
+
+    if (incoming === lastEmittedHtml) {
+      return;
+    }
+
+    const currentNormalized = normalizeNoteHtml(el.innerHTML);
+    if (focused && incoming === currentNormalized) {
+      lastEmittedHtml = incoming;
+      return;
+    }
+
+    el.innerHTML = incoming;
+    lastEmittedHtml = incoming;
+    isEmpty = incoming === '';
+  });
+
+  // Track selection changes ONLY while focused (0% idle CPU when unfocused)
+  $effect(() => {
+    if (!focused || typeof document === 'undefined') return;
+    const handleSelectionChange = (): void => {
+      updateToolbarState();
+    };
+    document.addEventListener('selectionchange', handleSelectionChange);
+    return () => {
+      document.removeEventListener('selectionchange', handleSelectionChange);
+    };
+  });
+
+  $effect(() => {
+    return () => {
+      if (blurRaf !== null) {
+        cancelAnimationFrame(blurRaf);
+        blurRaf = null;
+      }
+    };
+  });
+
+  function isSelectionInsideEditor(): boolean {
+    if (!editorEl || typeof window === 'undefined') return false;
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0) return false;
+    const anchor = sel.anchorNode;
+    return anchor !== null && editorEl.contains(anchor);
+  }
+
+  function findClosestTag(node: Node | null, tagNames: string[]): HTMLElement | null {
+    if (!editorEl) return null;
+    const set = new Set(tagNames.map((t) => t.toLowerCase()));
+    let cur: Node | null = node;
+    while (cur && cur !== editorEl) {
+      if (cur.nodeType === 1) {
+        const el = cur as HTMLElement;
+        if (set.has(el.tagName.toLowerCase())) {
+          return el;
+        }
+      }
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+
+  function findClosestStyledSpan(
+    node: Node | null,
+    prop: 'color' | 'fontSize' | 'backgroundColor'
+  ): HTMLElement | null {
+    if (!editorEl) return null;
+    let cur: Node | null = node;
+    while (cur && cur !== editorEl) {
+      if (cur.nodeType === 1) {
+        const el = cur as HTMLElement;
+        const tag = el.tagName.toLowerCase();
+        if ((tag === 'span' || tag === 'mark') && el.style[prop]) {
+          return el;
+        }
+      }
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+
+  function normalizeColorString(raw: string): string {
+    return raw.trim().toLowerCase().replace(/\s+/g, '');
+  }
+
+  function colorToCanonicalHex(raw: string | null): string | null {
+    if (!raw) return null;
+    const trimmed = raw.trim();
+    if (/^#[0-9a-fA-F]{6}$/.test(trimmed)) return trimmed.toUpperCase();
+    if (/^#[0-9a-fA-F]{3}$/.test(trimmed)) {
+      const r = trimmed[1];
+      const g = trimmed[2];
+      const b = trimmed[3];
+      return `#${r}${r}${g}${g}${b}${b}`.toUpperCase();
+    }
+    const rgb = /^rgb\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*\)$/i.exec(trimmed);
+    if (rgb) {
+      const toHex = (v: string): string => Number(v).toString(16).padStart(2, '0').toUpperCase();
+      return `#${toHex(rgb[1])}${toHex(rgb[2])}${toHex(rgb[3])}`;
+    }
+    return trimmed.toUpperCase();
+  }
+
+  function colorsMatch(a: string | null, b: string | null): boolean {
+    if (!a || !b) return a === b;
+    return colorToCanonicalHex(a) === colorToCanonicalHex(b);
+  }
+
+  function isSentinelColor(raw: string | null | undefined): boolean {
+    if (!raw) return false;
+    const norm = normalizeColorString(raw);
+    return norm === SENTINEL_COLOR_HEX || norm === 'rgb(1,2,3)';
+  }
+
+  function isSentinelBg(raw: string | null | undefined): boolean {
+    if (!raw) return false;
+    const norm = normalizeColorString(raw);
+    return norm === '#010204' || norm === 'rgb(1,2,4)' || norm === 'rgba(1,2,4,1)';
+  }
+
+  function unwrapElement(el: Element): Node[] {
+    const parent = el.parentNode;
+    if (!parent) return [];
+    const moved: Node[] = [];
+    while (el.firstChild) {
+      const child = el.firstChild;
+      parent.insertBefore(child, el);
+      moved.push(child);
+    }
+    parent.removeChild(el);
+    return moved;
+  }
+
+  function unwrapStylelessSpan(el: HTMLElement): void {
+    if (el.tagName.toLowerCase() !== 'span') return;
+    if (!el.getAttribute('style')?.trim()) {
+      unwrapElement(el);
+    }
+  }
+
+  function selectNodes(nodes: Node[]): void {
+    if (nodes.length === 0 || typeof window === 'undefined') return;
+    const sel = window.getSelection();
+    if (!sel) return;
+    const range = document.createRange();
+    try {
+      range.setStartBefore(nodes[0]);
+      range.setEndAfter(nodes[nodes.length - 1]);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    } catch {
+      // Ignore detached node range errors
+    }
+  }
+
+  function placeCaretInside(el: HTMLElement): void {
+    if (typeof window === 'undefined') return;
+    const sel = window.getSelection();
+    if (!sel) return;
+    const range = document.createRange();
+    if (el.firstChild && el.firstChild.nodeType === 3) {
+      const len = (el.firstChild.textContent ?? '').length;
+      range.setStart(el.firstChild, len);
+      range.setEnd(el.firstChild, len);
+    } else {
+      range.selectNodeContents(el);
+      range.collapse(false);
+    }
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+
+  function ensureEditorSelection(): Selection | null {
+    if (!editorEl || typeof window === 'undefined') return null;
+    if (document.activeElement !== editorEl) {
+      editorEl.focus();
+    }
+    const sel = window.getSelection();
+    if (!sel) return null;
+    if (sel.rangeCount === 0 || !editorEl.contains(sel.anchorNode)) {
+      const range = document.createRange();
+      range.selectNodeContents(editorEl);
+      range.collapse(false);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
+    return sel;
+  }
+
+  function queryCmdState(cmd: string): boolean {
+    try {
+      return document.queryCommandState(cmd);
+    } catch {
+      return false;
+    }
+  }
+
+  function updateToolbarState(): void {
+    if (!editorEl || !isSelectionInsideEditor()) {
+      return;
+    }
+    const sel = window.getSelection();
+    const anchor = sel?.anchorNode ?? null;
+
+    activeBold = queryCmdState('bold');
+    activeItalic = queryCmdState('italic');
+    activeUnderline = queryCmdState('underline');
+    activeStrike = queryCmdState('strikeThrough') || findClosestTag(anchor, ['s', 'del', 'strike']) !== null;
+    activeCode = findClosestTag(anchor, ['code']) !== null;
+    activeUl = queryCmdState('insertUnorderedList');
+    activeOl = queryCmdState('insertOrderedList');
+    activeQuote = findClosestTag(anchor, ['blockquote']) !== null;
+
+    const sizeEl = findClosestStyledSpan(anchor, 'fontSize');
+    const rawSize = sizeEl?.style.fontSize ?? '';
+    activeFontSize =
+      rawSize === '11px' || rawSize === '12.5px' || rawSize === '15px' ? rawSize : '12.5px';
+
+    const colorEl = findClosestStyledSpan(anchor, 'color');
+    activeColor = colorEl?.style.color ? sanitizeTextColor(colorEl.style.color) : null;
+
+    const markEl = findClosestTag(anchor, ['mark']) ?? findClosestStyledSpan(anchor, 'backgroundColor');
+    activeHighlight = markEl?.style.backgroundColor
+      ? sanitizeHighlightColor(markEl.style.backgroundColor)
+      : null;
+  }
+
+  function emitCurrentHtml(): void {
+    if (!editorEl) return;
+    const normalized = normalizeNoteHtml(editorEl.innerHTML);
+    isEmpty = normalized === '';
+    if (normalized !== lastEmittedHtml) {
+      lastEmittedHtml = normalized;
+      onchange(normalized);
+    }
+  }
+
+  function execSimple(cmd: string): void {
+    const sel = ensureEditorSelection();
+    if (!sel) return;
+    openPopover = 'none';
+    try {
+      document.execCommand(cmd, false);
+    } catch {
+      // Ignore unsupported execCommand failures
+    }
+    // Normalize any <strike> created by WebKit strikeThrough into clean <s>
+    if (cmd === 'strikeThrough' && editorEl) {
+      const strikes = Array.from(editorEl.querySelectorAll('strike'));
+      for (const strikeEl of strikes) {
+        const sEl = document.createElement('s');
+        while (strikeEl.firstChild) {
+          sEl.appendChild(strikeEl.firstChild);
+        }
+        strikeEl.parentNode?.replaceChild(sEl, strikeEl);
+      }
+    }
+    emitCurrentHtml();
+    updateToolbarState();
+  }
+
+  function toggleInlineCode(): void {
+    const sel = ensureEditorSelection();
+    if (!sel || !editorEl || sel.rangeCount === 0) return;
+    openPopover = 'none';
+
+    const range = sel.getRangeAt(0);
+    const existingCode = findClosestTag(range.commonAncestorContainer, ['code']);
+
+    if (existingCode) {
+      const moved = unwrapElement(existingCode);
+      if (moved.length > 0) {
+        selectNodes(moved);
+      }
+      emitCurrentHtml();
+      updateToolbarState();
+      return;
+    }
+
+    if (range.collapsed) {
+      const codeEl = document.createElement('code');
+      codeEl.textContent = '\u200B';
+      range.insertNode(codeEl);
+      placeCaretInside(codeEl);
+      isEmpty = false;
+      updateToolbarState();
+      return;
+    }
+
+    const fragment = range.extractContents();
+    // Flatten any nested <code> inside selection
+    const nestedCodes = Array.from(fragment.querySelectorAll('code'));
+    for (const nc of nestedCodes) {
+      unwrapElement(nc);
+    }
+
+    const hasBlocks = fragment.querySelector('div, p, li, blockquote, ul, ol') !== null;
+    if (hasBlocks) {
+      const walker = document.createTreeWalker(fragment, NodeFilter.SHOW_TEXT);
+      const textNodes: Text[] = [];
+      let current = walker.nextNode();
+      while (current) {
+        if ((current.textContent ?? '').trim().length > 0) {
+          textNodes.push(current as Text);
+        }
+        current = walker.nextNode();
+      }
+      for (const tn of textNodes) {
+        const codeEl = document.createElement('code');
+        tn.parentNode?.insertBefore(codeEl, tn);
+        codeEl.appendChild(tn);
+      }
+      const inserted = Array.from(fragment.childNodes);
+      range.insertNode(fragment);
+      selectNodes(inserted);
+    } else {
+      const codeEl = document.createElement('code');
+      codeEl.appendChild(fragment);
+      range.insertNode(codeEl);
+      selectNodes([codeEl]);
+    }
+
+    emitCurrentHtml();
+    updateToolbarState();
+  }
+
+  function applyFontSize(size: RichFontSize): void {
+    const sel = ensureEditorSelection();
+    if (!sel || !editorEl || sel.rangeCount === 0) return;
+    openPopover = 'none';
+
+    const range = sel.getRangeAt(0);
+    if (range.collapsed) {
+      const existing = findClosestStyledSpan(range.startContainer, 'fontSize');
+      if (existing) {
+        if (size === '12.5px') {
+          existing.style.removeProperty('font-size');
+          unwrapStylelessSpan(existing);
+        } else {
+          existing.style.fontSize = size;
+        }
+        emitCurrentHtml();
+        updateToolbarState();
+        return;
+      }
+
+      if (size !== '12.5px') {
+        const span = document.createElement('span');
+        span.style.fontSize = size;
+        span.textContent = '\u200B';
+        range.insertNode(span);
+        placeCaretInside(span);
+        isEmpty = false;
+        updateToolbarState();
+      }
+      return;
+    }
+
+    try {
+      document.execCommand('fontSize', false, '7');
+    } catch {
+      return;
+    }
+
+    const markerFonts = Array.from(editorEl.querySelectorAll('font[size="7"]'));
+    const createdNodes: Node[] = [];
+
+    for (const fontEl of markerFonts) {
+      // Strip nested font-size styles inside this selection slice
+      const nestedSpans = Array.from(fontEl.querySelectorAll('span'));
+      for (const ns of nestedSpans) {
+        ns.style.removeProperty('font-size');
+        unwrapStylelessSpan(ns);
+      }
+
+      if (size === '12.5px') {
+        const moved = unwrapElement(fontEl);
+        createdNodes.push(...moved);
+      } else {
+        const span = document.createElement('span');
+        span.style.fontSize = size;
+        while (fontEl.firstChild) {
+          span.appendChild(fontEl.firstChild);
+        }
+        fontEl.parentNode?.replaceChild(span, fontEl);
+        createdNodes.push(span);
+      }
+    }
+
+    // If resetting to normal size while entirely inside an outer font-size span, also clear outer span
+    if (size === '12.5px' && createdNodes.length > 0) {
+      const outer = findClosestStyledSpan(createdNodes[0].parentNode, 'fontSize');
+      if (outer && (outer.textContent ?? '').trim() === createdNodes.map((n) => n.textContent ?? '').join('').trim()) {
+        outer.style.removeProperty('font-size');
+        unwrapStylelessSpan(outer);
+      }
+    }
+
+    selectNodes(createdNodes);
+    emitCurrentHtml();
+    updateToolbarState();
+  }
+
+  function applyTextColor(color: string | null): void {
+    const sel = ensureEditorSelection();
+    if (!sel || !editorEl || sel.rangeCount === 0) return;
+    openPopover = 'none';
+
+    const range = sel.getRangeAt(0);
+    if (range.collapsed) {
+      const existing = findClosestStyledSpan(range.startContainer, 'color');
+      if (existing) {
+        if (color === null) {
+          existing.style.removeProperty('color');
+          unwrapStylelessSpan(existing);
+        } else {
+          existing.style.color = color;
+        }
+        emitCurrentHtml();
+        updateToolbarState();
+        return;
+      }
+      if (color !== null) {
+        const span = document.createElement('span');
+        span.style.color = color;
+        span.textContent = '\u200B';
+        range.insertNode(span);
+        placeCaretInside(span);
+        isEmpty = false;
+        updateToolbarState();
+      }
+      return;
+    }
+
+    try {
+      document.execCommand('foreColor', false, SENTINEL_COLOR_HEX);
+    } catch {
+      return;
+    }
+
+    const candidates = Array.from(editorEl.querySelectorAll('font, span'));
+    const targets = candidates.filter((el) => {
+      const htmlEl = el as HTMLElement;
+      return isSentinelColor(htmlEl.getAttribute('color')) || isSentinelColor(htmlEl.style.color);
+    });
+
+    const createdNodes: Node[] = [];
+    for (const target of targets) {
+      const nested = Array.from(target.querySelectorAll('span, font'));
+      for (const n of nested) {
+        const nh = n as HTMLElement;
+        nh.removeAttribute('color');
+        nh.style.removeProperty('color');
+        if (nh.tagName.toLowerCase() === 'font') {
+          unwrapElement(nh);
+        } else {
+          unwrapStylelessSpan(nh);
+        }
+      }
+
+      if (color === null) {
+        const htmlEl = target as HTMLElement;
+        htmlEl.removeAttribute('color');
+        htmlEl.style.removeProperty('color');
+        if (htmlEl.tagName.toLowerCase() === 'font' || !htmlEl.getAttribute('style')?.trim()) {
+          createdNodes.push(...unwrapElement(htmlEl));
+        } else {
+          createdNodes.push(htmlEl);
+        }
+      } else {
+        const span = document.createElement('span');
+        const htmlEl = target as HTMLElement;
+        if (htmlEl.style.fontSize) {
+          span.style.fontSize = htmlEl.style.fontSize;
+        }
+        if (htmlEl.style.backgroundColor) {
+          span.style.backgroundColor = htmlEl.style.backgroundColor;
+        }
+        span.style.color = color;
+        while (target.firstChild) {
+          span.appendChild(target.firstChild);
+        }
+        target.parentNode?.replaceChild(span, target);
+        createdNodes.push(span);
+      }
+    }
+
+    selectNodes(createdNodes);
+    emitCurrentHtml();
+    updateToolbarState();
+  }
+
+  function applyHighlightColor(bg: string | null): void {
+    const sel = ensureEditorSelection();
+    if (!sel || !editorEl || sel.rangeCount === 0) return;
+    openPopover = 'none';
+
+    const range = sel.getRangeAt(0);
+    if (range.collapsed) {
+      const existingMark = findClosestTag(range.startContainer, ['mark']);
+      if (existingMark) {
+        if (bg === null) {
+          const moved = unwrapElement(existingMark);
+          if (moved.length > 0) selectNodes(moved);
+        } else {
+          existingMark.style.backgroundColor = bg;
+        }
+        emitCurrentHtml();
+        updateToolbarState();
+        return;
+      }
+
+      const existingSpan = findClosestStyledSpan(range.startContainer, 'backgroundColor');
+      if (existingSpan) {
+        if (bg === null) {
+          existingSpan.style.removeProperty('background-color');
+          unwrapStylelessSpan(existingSpan);
+        } else {
+          existingSpan.style.backgroundColor = bg;
+        }
+        emitCurrentHtml();
+        updateToolbarState();
+        return;
+      }
+
+      if (bg !== null) {
+        const mark = document.createElement('mark');
+        mark.style.backgroundColor = bg;
+        mark.textContent = '\u200B';
+        range.insertNode(mark);
+        placeCaretInside(mark);
+        isEmpty = false;
+        updateToolbarState();
+      }
+      return;
+    }
+
+    let ok = false;
+    try {
+      ok = document.execCommand('hiliteColor', false, SENTINEL_BG_RGB);
+    } catch {
+      ok = false;
+    }
+    if (!ok) {
+      try {
+        document.execCommand('backColor', false, SENTINEL_BG_RGB);
+      } catch {
+        return;
+      }
+    }
+
+    const candidates = Array.from(editorEl.querySelectorAll('span, mark, font'));
+    const targets = candidates.filter((el) => isSentinelBg((el as HTMLElement).style.backgroundColor));
+    const createdNodes: Node[] = [];
+
+    for (const target of targets) {
+      const htmlEl = target as HTMLElement;
+      const nestedMarks = Array.from(htmlEl.querySelectorAll('mark'));
+      for (const nm of nestedMarks) {
+        unwrapElement(nm);
+      }
+      const nestedSpans = Array.from(htmlEl.querySelectorAll('span'));
+      for (const ns of nestedSpans) {
+        ns.style.removeProperty('background-color');
+        unwrapStylelessSpan(ns);
+      }
+
+      if (bg === null) {
+        htmlEl.style.removeProperty('background-color');
+        if (htmlEl.tagName.toLowerCase() === 'mark' || !htmlEl.getAttribute('style')?.trim()) {
+          createdNodes.push(...unwrapElement(htmlEl));
+        } else {
+          createdNodes.push(htmlEl);
+        }
+      } else {
+        const mark = document.createElement('mark');
+        mark.style.backgroundColor = bg;
+
+        const preservedColor = htmlEl.style.color;
+        const preservedSize = htmlEl.style.fontSize;
+        if (preservedColor || preservedSize) {
+          const innerSpan = document.createElement('span');
+          if (preservedColor) innerSpan.style.color = preservedColor;
+          if (preservedSize) innerSpan.style.fontSize = preservedSize;
+          while (htmlEl.firstChild) {
+            innerSpan.appendChild(htmlEl.firstChild);
+          }
+          mark.appendChild(innerSpan);
+        } else {
+          while (htmlEl.firstChild) {
+            mark.appendChild(htmlEl.firstChild);
+          }
+        }
+        htmlEl.parentNode?.replaceChild(mark, htmlEl);
+        createdNodes.push(mark);
+      }
+    }
+
+    // If clearing highlight while still nested inside an outer <mark>, unwrap the outer mark
+    if (bg === null && createdNodes.length > 0) {
+      const outerMark = findClosestTag(createdNodes[0].parentNode, ['mark']);
+      if (outerMark) {
+        unwrapElement(outerMark);
+      }
+    }
+
+    selectNodes(createdNodes);
+    emitCurrentHtml();
+    updateToolbarState();
+  }
+
+  function toggleBlockquote(): void {
+    const sel = ensureEditorSelection();
+    if (!sel || !editorEl || sel.rangeCount === 0) return;
+    openPopover = 'none';
+
+    const existingQuote = findClosestTag(sel.anchorNode, ['blockquote']);
+    if (existingQuote) {
+      const moved = unwrapElement(existingQuote);
+      if (moved.length > 0) {
+        selectNodes(moved);
+      }
+      emitCurrentHtml();
+      updateToolbarState();
+      return;
+    }
+
+    let executed = false;
+    try {
+      executed = document.execCommand('formatBlock', false, 'blockquote');
+    } catch {
+      executed = false;
+    }
+
+    if (!executed || !findClosestTag(sel.anchorNode, ['blockquote'])) {
+      const range = sel.getRangeAt(0);
+      const quote = document.createElement('blockquote');
+      if (range.collapsed) {
+        quote.appendChild(document.createElement('br'));
+        range.insertNode(quote);
+        placeCaretInside(quote);
+      } else {
+        quote.appendChild(range.extractContents());
+        range.insertNode(quote);
+        selectNodes([quote]);
+      }
+    }
+
+    emitCurrentHtml();
+    updateToolbarState();
+  }
+
+  function clearFormatting(): void {
+    const sel = ensureEditorSelection();
+    if (!sel || !editorEl || sel.rangeCount === 0) return;
+    openPopover = 'none';
+
+    try {
+      document.execCommand('removeFormat', false);
+    } catch {
+      // Ignore
+    }
+
+    const range = sel.getRangeAt(0);
+    // Unwrap enclosing inline/quote tags around selection
+    for (const tag of ['code', 'mark', 's', 'del', 'strike', 'blockquote']) {
+      const ancestor = findClosestTag(range.commonAncestorContainer, [tag]);
+      if (ancestor) {
+        unwrapElement(ancestor);
+      }
+    }
+
+    // Strip inline styles/tags inside selected range
+    if (!range.collapsed) {
+      const plain = richHtmlToPlainText(sanitizeRichHtml(range.cloneContents().textContent ?? ''));
+      const frag = range.extractContents();
+      const targets = Array.from(
+        frag.querySelectorAll('b, strong, i, em, u, s, del, strike, code, mark, span, font')
+      );
+      for (const el of targets) {
+        unwrapElement(el);
+      }
+      if (frag.childNodes.length > 0) {
+        const inserted = Array.from(frag.childNodes);
+        range.insertNode(frag);
+        selectNodes(inserted);
+      } else if (plain) {
+        const tn = document.createTextNode(plain);
+        range.insertNode(tn);
+        selectNodes([tn]);
+      }
+    } else {
+      const styledSpan =
+        findClosestStyledSpan(range.startContainer, 'color') ??
+        findClosestStyledSpan(range.startContainer, 'fontSize') ??
+        findClosestStyledSpan(range.startContainer, 'backgroundColor');
+      if (styledSpan) {
+        unwrapElement(styledSpan);
+      }
+    }
+
+    emitCurrentHtml();
+    updateToolbarState();
+  }
+
+  function handlePaste(event: ClipboardEvent): void {
+    event.preventDefault();
+    if (!editorEl) return;
+    openPopover = 'none';
+
+    const htmlData = event.clipboardData?.getData('text/html') ?? '';
+    const textData = event.clipboardData?.getData('text/plain') ?? '';
+
+    let cleanHtml = '';
+    if (htmlData.trim()) {
+      cleanHtml = sanitizeRichHtml(htmlData, { fromPaste: true });
+    }
+    if (!cleanHtml && textData) {
+      cleanHtml = normalizeNoteHtml(textData);
+    }
+    if (!cleanHtml) return;
+
+    let inserted = false;
+    try {
+      inserted = document.execCommand('insertHTML', false, cleanHtml);
+    } catch {
+      inserted = false;
+    }
+
+    if (!inserted) {
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount > 0) {
+        const range = sel.getRangeAt(0);
+        range.deleteContents();
+        const temp = document.createElement('div');
+        temp.innerHTML = cleanHtml;
+        const frag = document.createDocumentFragment();
+        let lastNode: Node | null = null;
+        while (temp.firstChild) {
+          lastNode = temp.firstChild;
+          frag.appendChild(lastNode);
+        }
+        range.insertNode(frag);
+        if (lastNode) {
+          const after = document.createRange();
+          after.setStartAfter(lastNode);
+          after.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(after);
+        }
+      }
+    }
+
+    emitCurrentHtml();
+    updateToolbarState();
+  }
+
+  function handleEditorInput(): void {
+    ontyping?.();
+    if (!editorEl) return;
+    if (isComposing) {
+      isEmpty = (editorEl.textContent ?? '').replace(/\u200B/g, '').trim() === '';
+      return;
+    }
+    emitCurrentHtml();
+  }
+
+  function handleEditorKeydown(event: KeyboardEvent): void {
+    if (isComposing || event.isComposing) return;
+
+    if (event.key === 'Escape' && openPopover !== 'none') {
+      event.preventDefault();
+      event.stopPropagation();
+      openPopover = 'none';
+      return;
+    }
+
+    if (event.metaKey || event.ctrlKey) {
+      const key = event.key.toLowerCase();
+      if (key === 'b') {
+        event.preventDefault();
+        execSimple('bold');
+      } else if (key === 'i') {
+        event.preventDefault();
+        execSimple('italic');
+      } else if (key === 'u') {
+        event.preventDefault();
+        execSimple('underline');
+      } else if (key === 'e') {
+        event.preventDefault();
+        toggleInlineCode();
+      } else if (event.shiftKey && key === 'x') {
+        event.preventDefault();
+        execSimple('strikeThrough');
+      }
+    }
+  }
+
+  function handleRootFocusIn(): void {
+    if (blurRaf !== null) {
+      cancelAnimationFrame(blurRaf);
+      blurRaf = null;
+    }
+    if (!focused) {
+      focused = true;
+      onfocuschange?.(true);
+    }
+    updateToolbarState();
+  }
+
+  function handleRootFocusOut(event: FocusEvent): void {
+    const next = event.relatedTarget as Node | null;
+    if (next && rootEl?.contains(next)) {
+      return;
+    }
+    if (blurRaf !== null) cancelAnimationFrame(blurRaf);
+    blurRaf = requestAnimationFrame(() => {
+      blurRaf = null;
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+      if (!activeEl || !rootEl?.contains(activeEl)) {
+        focused = false;
+        openPopover = 'none';
+        emitCurrentHtml();
+        onfocuschange?.(false);
+      }
+    });
+  }
+
+  function preventToolbarFocusLoss(event: MouseEvent): void {
+    event.preventDefault();
+  }
+</script>
+
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div
+  bind:this={rootEl}
+  class="rich-editor"
+  class:is-compact={compact}
+  class:is-auto-hide={autoHideToolbar}
+  class:is-focused={focused}
+  onfocusin={handleRootFocusIn}
+  onfocusout={handleRootFocusOut}
+>
+  <div
+    class="rich-toolbar-wrap"
+    class:is-hidden={!toolbarVisible}
+  >
+    <div class="rich-toolbar" role="toolbar" aria-label="富文本格式工具栏">
+      <!-- Text formatting group -->
+      <button
+        type="button"
+        class="rt-btn is-typo"
+        class:is-active={activeBold}
+        title="加粗 (⌘/Ctrl+B)"
+        aria-label="加粗"
+        aria-pressed={activeBold}
+        onmousedown={preventToolbarFocusLoss}
+        onclick={() => execSimple('bold')}
+      >
+        <strong>B</strong>
+      </button>
+
+      <button
+        type="button"
+        class="rt-btn is-typo"
+        class:is-active={activeItalic}
+        title="斜体 (⌘/Ctrl+I)"
+        aria-label="斜体"
+        aria-pressed={activeItalic}
+        onmousedown={preventToolbarFocusLoss}
+        onclick={() => execSimple('italic')}
+      >
+        <em>I</em>
+      </button>
+
+      <button
+        type="button"
+        class="rt-btn is-typo"
+        class:is-active={activeUnderline}
+        title="下划线 (⌘/Ctrl+U)"
+        aria-label="下划线"
+        aria-pressed={activeUnderline}
+        onmousedown={preventToolbarFocusLoss}
+        onclick={() => execSimple('underline')}
+      >
+        <span class="rt-underline">U</span>
+      </button>
+
+      <button
+        type="button"
+        class="rt-btn is-typo"
+        class:is-active={activeStrike}
+        title="删除线"
+        aria-label="删除线"
+        aria-pressed={activeStrike}
+        onmousedown={preventToolbarFocusLoss}
+        onclick={() => execSimple('strikeThrough')}
+      >
+        <span class="rt-strike">S</span>
+      </button>
+
+      <button
+        type="button"
+        class="rt-btn"
+        class:is-active={activeCode}
+        title="行内代码 (⌘/Ctrl+E)"
+        aria-label="行内代码"
+        aria-pressed={activeCode}
+        onmousedown={preventToolbarFocusLoss}
+        onclick={toggleInlineCode}
+      >
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d={ICONS.inlineCode} />
+        </svg>
+      </button>
+
+      <span class="rt-sep" aria-hidden="true"></span>
+
+      <!-- 3-Level Font Size Toggle -->
+      <div class="rt-size-group" role="group" aria-label="字号">
+        {#each RICH_FONT_SIZES as item (item.id)}
+          <button
+            type="button"
+            class="rt-size-btn"
+            class:is-active={activeFontSize === item.size}
+            title={`字号：${item.label} (${item.size})`}
+            aria-label={`字号 ${item.label}`}
+            aria-pressed={activeFontSize === item.size}
+            onmousedown={preventToolbarFocusLoss}
+            onclick={() => applyFontSize(item.size)}
+          >
+            {item.label}
+          </button>
+        {/each}
+      </div>
+
+      <span class="rt-sep" aria-hidden="true"></span>
+
+      <!-- Text Color Popover Trigger -->
+      <button
+        type="button"
+        class="rt-btn is-color-trigger"
+        class:is-active={openPopover === 'color' || activeColor !== null}
+        title="文字颜色"
+        aria-label="文字颜色"
+        aria-expanded={openPopover === 'color'}
+        onmousedown={preventToolbarFocusLoss}
+        onclick={() => {
+          openPopover = openPopover === 'color' ? 'none' : 'color';
+        }}
+      >
+        <span class="rt-color-letter">A</span>
+        <span
+          class="rt-color-bar"
+          style={activeColor ? `background:${activeColor}` : undefined}
+        ></span>
+      </button>
+
+      <!-- Highlight Marker Popover Trigger -->
+      <button
+        type="button"
+        class="rt-btn is-color-trigger"
+        class:is-active={openPopover === 'highlight' || activeHighlight !== null}
+        title="荧光高亮"
+        aria-label="荧光高亮"
+        aria-expanded={openPopover === 'highlight'}
+        onmousedown={preventToolbarFocusLoss}
+        onclick={() => {
+          openPopover = openPopover === 'highlight' ? 'none' : 'highlight';
+        }}
+      >
+        <svg viewBox="0 0 16 16" width="11.5" height="11.5" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d={ICONS.highlight} />
+        </svg>
+        <span
+          class="rt-color-bar is-highlight-bar"
+          style={activeHighlight ? `background:${activeHighlight}` : undefined}
+        ></span>
+      </button>
+
+      <span class="rt-sep" aria-hidden="true"></span>
+
+      <!-- Block & List Formatting -->
+      <button
+        type="button"
+        class="rt-btn"
+        class:is-active={activeUl}
+        title="无序列表"
+        aria-label="无序列表"
+        aria-pressed={activeUl}
+        onmousedown={preventToolbarFocusLoss}
+        onclick={() => execSimple('insertUnorderedList')}
+      >
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d={ICONS.bulletList} />
+        </svg>
+      </button>
+
+      <button
+        type="button"
+        class="rt-btn"
+        class:is-active={activeOl}
+        title="有序列表"
+        aria-label="有序列表"
+        aria-pressed={activeOl}
+        onmousedown={preventToolbarFocusLoss}
+        onclick={() => execSimple('insertOrderedList')}
+      >
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d={ICONS.orderedList} />
+        </svg>
+      </button>
+
+      <button
+        type="button"
+        class="rt-btn"
+        class:is-active={activeQuote}
+        title="引用块"
+        aria-label="引用块"
+        aria-pressed={activeQuote}
+        onmousedown={preventToolbarFocusLoss}
+        onclick={toggleBlockquote}
+      >
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d={ICONS.quote} />
+        </svg>
+      </button>
+
+      <button
+        type="button"
+        class="rt-btn"
+        title="清除格式"
+        aria-label="清除格式"
+        onmousedown={preventToolbarFocusLoss}
+        onclick={clearFormatting}
+      >
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d={ICONS.clearFormat} />
+        </svg>
+      </button>
+
+      <!-- Floating Text Color Popover -->
+      {#if openPopover === 'color'}
+        <div class="rt-popover" role="menu" aria-label="选择文字颜色">
+          <button
+            type="button"
+            class="rt-popover-reset"
+            class:is-selected={activeColor === null}
+            onmousedown={preventToolbarFocusLoss}
+            onclick={() => applyTextColor(null)}
+          >
+            默认
+          </button>
+          {#each RICH_TEXT_COLORS as swatch (swatch.value)}
+            <button
+              type="button"
+              class="rt-swatch-btn"
+              class:is-selected={colorsMatch(activeColor, swatch.value)}
+              title={swatch.label}
+              aria-label={`文字颜色 ${swatch.label}`}
+              onmousedown={preventToolbarFocusLoss}
+              onclick={() => applyTextColor(swatch.value)}
+            >
+              <span class="rt-swatch-dot" style={`background:${swatch.value}`}></span>
+            </button>
+          {/each}
+        </div>
+      {/if}
+
+      <!-- Floating Highlight Marker Popover -->
+      {#if openPopover === 'highlight'}
+        <div class="rt-popover" role="menu" aria-label="选择高亮颜色">
+          <button
+            type="button"
+            class="rt-popover-reset"
+            class:is-selected={activeHighlight === null}
+            onmousedown={preventToolbarFocusLoss}
+            onclick={() => applyHighlightColor(null)}
+          >
+            无高亮
+          </button>
+          {#each RICH_HIGHLIGHT_COLORS as marker (marker.value)}
+            <button
+              type="button"
+              class="rt-swatch-btn"
+              class:is-selected={activeHighlight === marker.value}
+              title={marker.label}
+              aria-label={`高亮 ${marker.label}`}
+              onmousedown={preventToolbarFocusLoss}
+              onclick={() => applyHighlightColor(marker.value)}
+            >
+              <span class="rt-swatch-pill" style={`background:${marker.value}`}></span>
+            </button>
+          {/each}
+        </div>
+      {/if}
+    </div>
+  </div>
+
+  <!-- Native ContentEditable Rich Body -->
+  <div
+    bind:this={editorEl}
+    class="rich-editor-body zm-scroll"
+    class:is-empty={isEmpty}
+    contenteditable="true"
+    role="textbox"
+    tabindex="0"
+    aria-multiline="true"
+    aria-label={placeholder}
+    data-placeholder={placeholder}
+    spellcheck="false"
+    onmousedown={() => {
+      if (openPopover !== 'none') {
+        openPopover = 'none';
+      }
+    }}
+    oncompositionstart={() => {
+      isComposing = true;
+    }}
+    oncompositionend={() => {
+      isComposing = false;
+      emitCurrentHtml();
+    }}
+    oninput={handleEditorInput}
+    onpaste={handlePaste}
+    onkeydown={handleEditorKeydown}
+    onkeyup={updateToolbarState}
+    onmouseup={updateToolbarState}
+  ></div>
+</div>
+
+<style>
+  .rich-editor {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+    width: 100%;
+    position: relative;
+  }
+
+  .rich-editor.is-compact {
+    flex: 0 0 auto;
+    border: 1px solid var(--border-subtle);
+    border-radius: 7px;
+    background: var(--bg-input);
+    transition: border-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+      box-shadow 150ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .rich-editor.is-compact.is-focused {
+    border-color: var(--border-subtle);
+    box-shadow: var(--focus-ring, 0 0 0 3px var(--accent-soft));
+  }
+
+  .rich-toolbar-wrap {
+    position: relative;
+    z-index: 8;
+    flex-shrink: 0;
+    max-height: 76px;
+    opacity: 1;
+    overflow: visible;
+    transition: max-height 160ms ease, opacity 150ms ease, margin-bottom 160ms ease;
+  }
+
+  .rich-toolbar-wrap.is-hidden {
+    max-height: 0;
+    opacity: 0;
+    overflow: hidden;
+    pointer-events: none;
+    margin-bottom: 0;
+  }
+
+  .rich-toolbar {
+    position: relative;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px;
+    padding: 3px 4px;
+    border-radius: 7px;
+    background: var(--bg-chip);
+    border: 1px solid var(--border-subtle);
+    margin-bottom: 5px;
+  }
+
+  .rich-editor.is-compact .rich-toolbar {
+    margin-bottom: 0;
+    border: 0;
+    border-bottom: 1px solid var(--border-subtle);
+    border-radius: 6px 6px 0 0;
+    background: transparent;
+    padding: 4px 5px;
+  }
+
+  .rt-btn {
+    width: 21px;
+    height: 21px;
+    padding: 0;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11px;
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+
+  .rt-btn:hover {
+    background: var(--bg-card-hover, var(--bg-chip));
+    color: var(--text-primary);
+  }
+
+  .rt-btn.is-active {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .rt-btn.is-typo {
+    font-family: Georgia, 'Times New Roman', serif;
+    font-size: 11.5px;
+  }
+
+  .rt-underline {
+    text-decoration: underline;
+    text-underline-offset: 1px;
+  }
+
+  .rt-strike {
+    text-decoration: line-through;
+  }
+
+  .rt-btn.is-color-trigger {
+    flex-direction: column;
+    gap: 1px;
+    padding-top: 1px;
+  }
+
+  .rt-color-letter {
+    font-size: 10.5px;
+    font-weight: 700;
+    line-height: 1;
+  }
+
+  .rt-color-bar {
+    width: 11px;
+    height: 2.5px;
+    border-radius: 999px;
+    background: var(--text-secondary);
+  }
+
+  .rt-color-bar.is-highlight-bar {
+    background: rgba(255, 224, 102, 0.85);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .rt-sep {
+    width: 1px;
+    height: 12px;
+    background: var(--border-subtle);
+    margin: 0 2px;
+    flex-shrink: 0;
+  }
+
+  .rt-size-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 1px;
+    padding: 1px;
+    border-radius: 5px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+  }
+
+  .rt-size-btn {
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 10px;
+    line-height: 1;
+    padding: 3px 4px;
+    cursor: pointer;
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+
+  .rt-size-btn:hover {
+    color: var(--text-primary);
+  }
+
+  .rt-size-btn.is-active {
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .rt-popover {
+    position: absolute;
+    top: calc(100% + 4px);
+    left: 0;
+    z-index: 24;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 5px 7px;
+    max-width: 100%;
+    border-radius: 9px;
+    background: var(--bg-popover);
+    -webkit-backdrop-filter: blur(22px);
+    backdrop-filter: blur(22px);
+    border: 1px solid var(--border-subtle);
+    box-shadow: var(--shadow-popover);
+  }
+
+  .rt-popover-reset {
+    border: 1px solid var(--border-subtle);
+    border-radius: 5px;
+    background: var(--bg-chip);
+    color: var(--text-secondary);
+    font-size: 10.5px;
+    line-height: 1.2;
+    padding: 3px 6px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: border-color 120ms ease, color 120ms ease, background-color 120ms ease;
+  }
+
+  .rt-popover-reset:hover {
+    color: var(--text-primary);
+    border-color: var(--accent);
+  }
+
+  .rt-popover-reset.is-selected {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .rt-swatch-btn {
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    border: 1.5px solid transparent;
+    border-radius: 50%;
+    background: transparent;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: transform 120ms ease, border-color 120ms ease;
+  }
+
+  .rt-swatch-btn:hover {
+    transform: scale(1.12);
+  }
+
+  .rt-swatch-btn.is-selected {
+    border-color: var(--accent);
+  }
+
+  .rt-swatch-dot {
+    width: 13px;
+    height: 13px;
+    border-radius: 50%;
+    border: 1px solid rgba(0, 0, 0, 0.14);
+  }
+
+  .rt-swatch-pill {
+    width: 14px;
+    height: 12px;
+    border-radius: 4px;
+    border: 1px solid rgba(0, 0, 0, 0.14);
+  }
+
+  /* Editable Rich Body */
+  .rich-editor-body {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    width: 100%;
+    padding: 2px 1px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12.5px;
+    line-height: 1.55;
+    outline: none;
+    word-break: break-word;
+    overflow-wrap: break-word;
+    user-select: text;
+    -webkit-user-select: text;
+    cursor: text;
+  }
+
+  .rich-editor.is-compact .rich-editor-body {
+    flex: 0 0 auto;
+    min-height: 62px;
+    max-height: 168px;
+    padding: 6px 8px;
+    color: var(--text-primary);
+    font-size: 12px;
+    line-height: 1.48;
+  }
+
+  .rich-editor-body.is-empty::before {
+    content: attr(data-placeholder);
+    position: absolute;
+    top: 2px;
+    left: 1px;
+    right: 1px;
+    color: var(--text-muted);
+    pointer-events: none;
+    white-space: pre-wrap;
+  }
+
+  .rich-editor.is-compact .rich-editor-body.is-empty::before {
+    top: 6px;
+    left: 8px;
+    right: 8px;
+  }
+
+  /* Rich Element Styling (Safari 15 compliant, no nesting) */
+  .rich-editor-body :global(*) {
+    user-select: text;
+    -webkit-user-select: text;
+  }
+
+  .rich-editor-body :global(b),
+  .rich-editor-body :global(strong) {
+    font-weight: 650;
+    color: var(--text-primary);
+  }
+
+  .rich-editor-body :global(s),
+  .rich-editor-body :global(del),
+  .rich-editor-body :global(strike) {
+    text-decoration: line-through;
+    opacity: 0.78;
+  }
+
+  .rich-editor-body :global(code) {
+    font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+    font-size: 0.9em;
+    padding: 1px 4px;
+    border-radius: 4px;
+    background: var(--bg-chip);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+  }
+
+  .rich-editor-body :global(blockquote) {
+    margin: 4px 0;
+    padding: 2px 0 2px 9px;
+    border-left: 2.5px solid var(--accent);
+    color: var(--text-muted);
+  }
+
+  .rich-editor-body :global(ul),
+  .rich-editor-body :global(ol) {
+    margin: 3px 0;
+    padding-left: 18px;
+  }
+
+  .rich-editor-body :global(li) {
+    margin: 1px 0;
+  }
+
+  .rich-editor-body :global(mark) {
+    padding: 0 3px;
+    border-radius: 3px;
+    color: inherit;
+  }
+
+  .rich-editor-body :global(p) {
+    margin: 0 0 3px;
+  }
+
+  .rich-editor-body :global(p:last-child) {
+    margin-bottom: 0;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .rich-editor.is-compact,
+    .rich-toolbar-wrap,
+    .rt-btn,
+    .rt-size-btn,
+    .rt-popover-reset,
+    .rt-swatch-btn {
+      transition-duration: 0ms;
+    }
+  }
+</style>

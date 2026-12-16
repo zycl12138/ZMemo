@@ -32,9 +32,17 @@
     context: PetContext;
     interactive: boolean;
     sleeping: boolean;
+    composeCompact?: boolean;
   }
 
-  let { petId, skinId, context, interactive, sleeping }: Props = $props();
+  let {
+    petId,
+    skinId,
+    context,
+    interactive,
+    sleeping,
+    composeCompact = false
+  }: Props = $props();
 
   const MISCHIEF_COOLDOWN_MS = 20_000;
   const MISCHIEF_CHANCE = 0.3;
@@ -1514,6 +1522,7 @@
     <!-- Dedicated peeking-edge perch on top of pinned quick-compose capsule -->
     <div
       class="pet-compose-stage"
+      class:is-compose-compact={composeCompact}
       data-pet={petId}
       data-species={species}
       data-ctx="compose"
@@ -1828,6 +1837,12 @@
     width: 42px;
     height: 36px;
     pointer-events: none;
+    transform: translate3d(0, 0, 0);
+    transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .pet-compose-stage.is-compose-compact {
+    transform: translate3d(0, 24px, 0);
   }
 
   .pet-actor.is-compose-actor {
@@ -2248,7 +2263,8 @@
   @media (prefers-reduced-motion: reduce) {
     .pet-mover,
     .pet-flip,
-    .pet-tilt-wrap {
+    .pet-tilt-wrap,
+    .pet-compose-stage {
       transition-duration: 0ms !important;
     }
 
