@@ -167,7 +167,7 @@ export const SPECIES_HABIT_TABLE: readonly SpeciesHabitDef[] = [
     profile: 'cat',
     anim: 'push-ball',
     pose: 'happy',
-    durationMs: 2100,
+    durationMs: 1950,
     weight: 15,
     cooldownMs: 85_000,
     minIdleMs: 32_000,
@@ -175,7 +175,7 @@ export const SPECIES_HABIT_TABLE: readonly SpeciesHabitDef[] = [
     allowedTimes: ['morning', 'daytime', 'evening'],
     allowedContexts: STAGE_ONLY,
     isMischief: true,
-    effect: 'toss-ball',
+    effect: 'animate',
     lines: ['嘿！把这颗毛球推下去看看～', '毛球滚走啦！本喵绝对不是故意的 🧶']
   },
 
@@ -250,7 +250,7 @@ export const SPECIES_HABIT_TABLE: readonly SpeciesHabitDef[] = [
     profile: 'puppy',
     anim: 'fetch-ball',
     pose: 'happy',
-    durationMs: 2200,
+    durationMs: 2050,
     weight: 20,
     cooldownMs: 65_000,
     minIdleMs: 26_000,
@@ -258,7 +258,7 @@ export const SPECIES_HABIT_TABLE: readonly SpeciesHabitDef[] = [
     allowedTimes: ['morning', 'daytime', 'evening'],
     allowedContexts: STAGE_ONLY,
     isMischief: false,
-    effect: 'toss-ball',
+    effect: 'animate',
     lines: ['汪！我把球球叼回来啦，再来一局嘛 🧶', '冲刺接球！满分交差～']
   },
   {

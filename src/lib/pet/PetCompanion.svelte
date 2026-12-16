@@ -2240,7 +2240,7 @@
         class:is-departing={isShuttleDeparting}
         class:is-anim-hop={anim === 'hop'}
         class:is-anim-celebrate={anim === 'celebrate'}
-        class:is-anim-tilt={anim === 'tilt'}
+        class:is-anim-tilt={anim === 'tilt' && species !== 'puppy'}
         class:is-anim-shy={anim === 'shy'}
         class:is-anim-nod={anim === 'nod'}
         aria-label="桌面伙伴，单击互动、摸头撒娇、右键打开互动菜单"
@@ -2276,7 +2276,7 @@
       data-interactive={interactive ? 'true' : 'false'}
       data-active-timers={activeTimerCount}
     >
-      {#if ballActive}
+      {#if ballActive && anim !== 'push-ball' && anim !== 'fetch-ball'}
         <div
           class="pet-wool-ball"
           style={`transform:translate3d(${ballX}px, ${-ballBottom}px, 0) rotate(${ballRot}deg);`}
@@ -2492,7 +2492,7 @@
           class:is-departing={isShuttleDeparting}
           class:is-anim-hop={anim === 'hop'}
           class:is-anim-celebrate={anim === 'celebrate'}
-          class:is-anim-tilt={anim === 'tilt'}
+          class:is-anim-tilt={anim === 'tilt' && species !== 'puppy'}
           class:is-anim-shy={anim === 'shy'}
           class:is-anim-land={anim === 'land'}
           class:is-anim-nod={anim === 'nod'}

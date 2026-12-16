@@ -920,11 +920,33 @@ impl PetRuntime {
                 if !self.mischief_enabled || user_typing {
                     return false;
                 }
-                self.start_ball_play(now, line, habit.anim, false);
+                self.body.ball_active = false;
+                self.body.mood = habit.mood.to_string();
+                self.body.pose = habit.pose.to_string();
+                self.body.anim = habit.anim.to_string();
+                if let Some(txt) = line {
+                    self.body.bubble_kind = "mischief".to_string();
+                    self.body.bubble_text = Some(txt.to_string());
+                    self.bubble_clear_at = Some(now + Duration::from_millis(3200));
+                }
+                self.pose_reset_at = Some(now + Duration::from_millis(habit.duration_ms));
+                let delay = self.next_autonomy_delay();
+                self.next_autonomy_at = now + delay;
                 true
             }
             HabitEffect::FetchBallVisual => {
-                self.start_ball_play(now, line, habit.anim, false);
+                self.body.ball_active = false;
+                self.body.mood = habit.mood.to_string();
+                self.body.pose = habit.pose.to_string();
+                self.body.anim = habit.anim.to_string();
+                if let Some(txt) = line {
+                    self.body.bubble_kind = "chat".to_string();
+                    self.body.bubble_text = Some(txt.to_string());
+                    self.bubble_clear_at = Some(now + Duration::from_millis(3200));
+                }
+                self.pose_reset_at = Some(now + Duration::from_millis(habit.duration_ms));
+                let delay = self.next_autonomy_delay();
+                self.next_autonomy_at = now + delay;
                 true
             }
             HabitEffect::NapSleep => {
@@ -2339,9 +2361,8 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
             "ball" => {
                 rt.forgive_and_calm(now);
                 let anim = match rt.habit_profile {
-                    HabitProfile::Puppy => "fetch-ball",
-                    HabitProfile::Cat => "bat-edge",
-                    HabitProfile::Pixel => "hop",
+                    HabitProfile::Cat => "pat",
+                    HabitProfile::Puppy | HabitProfile::Pixel => "hop",
                 };
                 rt.start_ball_play(now, Some("接球！"), anim, true);
             }
@@ -3308,9 +3329,8 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         rt.body.ball_vy = -265.0;
                         rt.body.ball_vx = dir * (120.0 + (rt.next_rand() % 55) as f64);
                         rt.body.anim = match rt.habit_profile {
-                            HabitProfile::Puppy => "fetch-ball",
-                            HabitProfile::Cat => "bat-edge",
-                            HabitProfile::Pixel => "hop",
+                            HabitProfile::Cat => "pat",
+                            HabitProfile::Puppy | HabitProfile::Pixel => "hop",
                         }
                         .to_string();
                         rt.activity = PetActivity::PlayingBall {

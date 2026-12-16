@@ -225,10 +225,11 @@
     !isSleeping &&
       !menuOpen &&
       !effectiveDragging &&
-      (isOnekoAlert || safeMood === 'needy' || safeMood === 'mischief')
+      !isOnekoAlert &&
+      (safeMood === 'needy' || safeMood === 'mischief')
   );
   const emoteSymbol = $derived(
-    isOnekoAlert || safeMood === 'mischief' ? '!' : '?'
+    safeMood === 'mischief' ? '!' : '?'
   );
 
   const showPerchTooltip = $derived(
@@ -754,8 +755,8 @@
   oncontextmenu={handleContextMenu}
 >
   {#if species}
-    <!-- Bouncing Wool Ball -->
-    {#if petState.ballActive}
+    <!-- Bouncing Wool Ball (hidden when sprite renders its own bespoke ball habit) -->
+    {#if petState.ballActive && effectiveAnim !== 'push-ball' && effectiveAnim !== 'fetch-ball'}
       <div
         class="desktop-ball"
         style={`transform:translate3d(${clampedBallX}px, ${clampedBallY}px, 0);`}
@@ -914,7 +915,7 @@
         class:is-anim-hop={effectiveAnim === 'hop'}
         class:is-anim-celebrate={effectiveAnim === 'celebrate'}
         class:is-anim-land={effectiveAnim === 'land'}
-        class:is-anim-tilt={effectiveAnim === 'tilt'}
+        class:is-anim-tilt={effectiveAnim === 'tilt' && species !== 'puppy'}
         class:is-anim-shy={effectiveAnim === 'shy'}
         style={landImpactVars}
         title={actorTitle}
@@ -1386,16 +1387,24 @@
 
   .desktop-pet-anchor.is-climb-right {
     left: auto;
-    right: 2px;
+    right: 0px;
     bottom: 24px;
     transform: none;
   }
 
   .desktop-pet-anchor.is-climb-left {
-    left: 2px;
+    left: 0px;
     right: auto;
     bottom: 24px;
     transform: none;
+  }
+
+  .desktop-pet-anchor.is-climb-right .desktop-actor {
+    padding-right: 0;
+  }
+
+  .desktop-pet-anchor.is-climb-left .desktop-actor {
+    padding-left: 0;
   }
 
   .desktop-actor {
