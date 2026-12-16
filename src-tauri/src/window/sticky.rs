@@ -160,6 +160,11 @@ pub fn restore_open_stickies(app: &AppHandle) {
             }
 
             if let Err(err) = spawn_sticky_webview(app, &sticky) {
+                crate::diagnostics::record_log(
+                    "WARN",
+                    "sticky",
+                    format!("failed to restore sticky '{}': {err}", sticky.id),
+                );
                 eprintln!("[ZMemo] failed to restore sticky '{}': {err}", sticky.id);
                 let _ = state.repo.set_sticky_open(&sticky.id, false);
             }

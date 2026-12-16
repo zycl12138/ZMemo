@@ -6,7 +6,7 @@ use tauri::WebviewWindow;
 use window_vibrancy::{apply_acrylic, apply_mica, clear_acrylic};
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Dwm::{
-    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetCursorPos, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
@@ -18,6 +18,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::platform::ExternalWindowRect;
 
 const WIN10_ACRYLIC_TINT: (u8, u8, u8, u8) = (24, 24, 28, 180);
+// Windows 11 DWM attributes (harmlessly ignored on Windows 10).
+const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+const DWMWCP_DONOTROUND: u32 = 1;
+const DWMWA_BORDER_COLOR: u32 = 34;
+const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
 
 static USING_WIN10_ACRYLIC: AtomicBool = AtomicBool::new(false);
 
@@ -36,6 +41,12 @@ pub fn apply_window_effects(window: &WebviewWindow, is_sticky: bool) {
 
 pub fn configure_transparent_floating_window(window: &WebviewWindow) {
     configure_anti_win_d(window);
+    if let Ok(raw_hwnd) = window.hwnd() {
+        let hwnd = raw_hwnd.0 as HWND;
+        if !hwnd.is_null() {
+            disable_win11_dwm_border_and_rounding(hwnd);
+        }
+    }
 }
 
 /// Configure standalone desktop pet as a non-activating topmost tool window so it floats cleanly
@@ -61,6 +72,28 @@ pub fn configure_desktop_pet_window(window: &WebviewWindow) {
             0,
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+    disable_win11_dwm_border_and_rounding(hwnd);
+}
+
+/// Disable Windows 11 automatic rounded corners and 1px accent/gray DWM border on transparent
+/// frameless windows (`compose` sticky and `desktop-pet`). Safe no-op on Windows 10.
+fn disable_win11_dwm_border_and_rounding(hwnd: HWND) {
+    unsafe {
+        let corner_pref: u32 = DWMWCP_DONOTROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&corner_pref as *const u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        );
+        let no_border: u32 = DWMWA_COLOR_NONE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&no_border as *const u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
         );
     }
 }

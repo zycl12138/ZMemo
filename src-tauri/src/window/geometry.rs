@@ -1408,4 +1408,127 @@ mod tests {
         assert_eq!(ex, -1200.0);
         assert_eq!(ey, 1440.0 - DRAWER_EXPANDED_HEIGHT);
     }
+
+    #[test]
+    fn windows_mixed_dpi_edge_dock_and_free_float() {
+        // Windows physical desktop: primary laptop 150% (2560x1600, taskbar 60px) on left [0, 2560],
+        // external 1080p 100% monitor on right [2560, 4480] (taskbar 40px).
+        let primary_150 = MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 2560.0,
+            height: 1600.0,
+            work_x: 0.0,
+            work_y: 0.0,
+            work_width: 2560.0,
+            work_height: 1540.0,
+            scale_factor: 1.5,
+            is_primary: true,
+        };
+        let external_100 = MonitorRect {
+            x: 2560.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+            work_x: 2560.0,
+            work_y: 0.0,
+            work_width: 1920.0,
+            work_height: 1040.0,
+            scale_factor: 1.0,
+            is_primary: false,
+        };
+        let monitors = vec![primary_150, external_100];
+
+        // 1. On 150% primary monitor, 60px physical from left edge == 40 logical px (<= 56) -> docks Left!
+        let near_left_150 = WindowRect {
+            x: 60.0,
+            y: 200.0,
+            width: DRAWER_EXPANDED_WIDTH * 1.5,
+            height: DRAWER_EXPANDED_HEIGHT * 1.5,
+        };
+        assert_eq!(
+            resolve_edge_only_drag_drop(
+                &monitors,
+                near_left_150,
+                DockSide::Right,
+                DOCK_PROXIMITY_THRESHOLD
+            ),
+            DragDropResolution::Docked {
+                monitor_index: 0,
+                side: DockSide::Left,
+            }
+        );
+
+        // 2. On 150% primary monitor, 120px physical from left edge == 80 logical px (> 56) -> free-floats!
+        let mid_150 = WindowRect {
+            x: 120.0,
+            y: 200.0,
+            width: DRAWER_EXPANDED_WIDTH * 1.5,
+            height: DRAWER_EXPANDED_HEIGHT * 1.5,
+        };
+        assert_eq!(
+            resolve_edge_only_drag_drop(
+                &monitors,
+                mid_150,
+                DockSide::Right,
+                DOCK_PROXIMITY_THRESHOLD
+            ),
+            DragDropResolution::Floating {
+                x: 120.0,
+                y: 200.0,
+                nearest_side: DockSide::Left,
+            }
+        );
+
+        // 3. On 100% external monitor right next to seam (x = 2570) -> NEVER snaps to seam, stays floating
+        let seam_ext = WindowRect {
+            x: 2570.0,
+            y: 180.0,
+            width: DRAWER_EXPANDED_WIDTH,
+            height: DRAWER_EXPANDED_HEIGHT,
+        };
+        assert_eq!(
+            resolve_edge_only_drag_drop(
+                &monitors,
+                seam_ext,
+                DockSide::Left,
+                DOCK_PROXIMITY_THRESHOLD
+            ),
+            DragDropResolution::Floating {
+                x: 2570.0,
+                y: 180.0,
+                nearest_side: DockSide::Right,
+            }
+        );
+
+        // 4. On 100% external monitor within 40px of outer right edge (4480) -> docks Right flush
+        let near_right_ext = WindowRect {
+            x: 4480.0 - DRAWER_EXPANDED_WIDTH - 40.0,
+            y: 180.0,
+            width: DRAWER_EXPANDED_WIDTH,
+            height: DRAWER_EXPANDED_HEIGHT,
+        };
+        assert_eq!(
+            resolve_edge_only_drag_drop(
+                &monitors,
+                near_right_ext,
+                DockSide::Left,
+                DOCK_PROXIMITY_THRESHOLD
+            ),
+            DragDropResolution::Docked {
+                monitor_index: 1,
+                side: DockSide::Right,
+            }
+        );
+        let placed = compute_drawer_rect_on_monitor(
+            &monitors,
+            1,
+            DockSide::Right,
+            DrawerSizeMode::Expanded,
+            Some(near_right_ext),
+        )
+        .expect("placed on 100% external");
+        assert_eq!(placed.physical_x, (4480.0 - DRAWER_EXPANDED_WIDTH) as i32);
+        assert_eq!(placed.physical_width, DRAWER_EXPANDED_WIDTH as u32);
+    }
 }

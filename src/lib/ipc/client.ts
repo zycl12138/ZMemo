@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
+  mockCheckForUpdate,
   mockCloseStickyWindow,
   mockCreateGroup,
   mockCreateNote,
@@ -14,12 +15,15 @@ import {
   mockDrawerSetPeek,
   mockDrawerSetPinned,
   mockEmitPetSignal,
+  mockExportDiagnostics,
   mockExportNotes,
+  mockGetAppVersion,
   mockGetDesktopPetState,
   mockGetDrawerState,
   mockGetSettings,
   mockGetStickyWindow,
   mockGetSyncStatus,
+  mockInstallUpdate,
   mockListGroups,
   mockListNotes,
   mockListStickyWindows,
@@ -50,11 +54,13 @@ import {
   EVENT_PET_SIGNAL,
   EVENT_SETTINGS_CHANGED,
   EVENT_STICKY_SLEEP,
+  EVENT_UPDATE_PROGRESS,
   type AppSettingsDto,
   type CreateGroupInput,
   type CreateNoteInput,
   type DesktopPetAction,
   type DesktopPetStateDto,
+  type DiagnosticsExportDto,
   type DockProximityEvent,
   type DockSide,
   type DrawerStateDto,
@@ -71,7 +77,9 @@ import {
   type StickyWindowDto,
   type SyncStatusDto,
   type UnlistenFn,
+  type UpdateCheckResultDto,
   type UpdateNoteInput,
+  type UpdateProgressEvent,
   type UpdateSettingsInput
 } from './types';
 
@@ -401,4 +409,67 @@ export async function onPetSignal(
 ): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return mockListen<PetSignalEvent>(EVENT_PET_SIGNAL, handler);
   return listen<PetSignalEvent>(EVENT_PET_SIGNAL, (event) => handler(event.payload));
+}
+
+export async function onUpdateProgress(
+  handler: (payload: UpdateProgressEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return mockListen<UpdateProgressEvent>(EVENT_UPDATE_PROGRESS, handler);
+  return listen<UpdateProgressEvent>(EVENT_UPDATE_PROGRESS, (event) => handler(event.payload));
+}
+
+// ============================================================
+// Zero-SSD-Wear Memory Diagnostics & Official Updater
+// ============================================================
+
+export function logFrontendEvent(
+  level: 'ERROR' | 'WARN' | 'INFO' | 'DEBUG',
+  source: string,
+  message: string
+): void {
+  if (!isTauriRuntime()) return;
+  void invoke<void>('log_frontend_event', { level, source, message }).catch(() => {});
+}
+
+let diagnosticsBridgeInstalled = false;
+
+export function installFrontendDiagnostics(entryName: string): void {
+  if (diagnosticsBridgeInstalled || typeof window === 'undefined') return;
+  diagnosticsBridgeInstalled = true;
+  const source = `ui/${entryName}`;
+  window.addEventListener('error', (event: ErrorEvent) => {
+    const loc = event.filename ? ` (${event.filename}:${event.lineno}:${event.colno})` : '';
+    const msg = `${event.message || 'Uncaught window error'}${loc}`;
+    logFrontendEvent('ERROR', source, msg);
+  });
+  window.addEventListener('unhandledrejection', (event: PromiseRejectionEvent) => {
+    const reason = event.reason;
+    const msg =
+      reason instanceof Error
+        ? `${reason.name}: ${reason.message}`
+        : typeof reason === 'string'
+          ? reason
+          : 'Unhandled promise rejection';
+    logFrontendEvent('ERROR', source, msg);
+  });
+}
+
+export async function exportDiagnostics(): Promise<DiagnosticsExportDto> {
+  if (!isTauriRuntime()) return mockExportDiagnostics();
+  return invoke<DiagnosticsExportDto>('export_diagnostics');
+}
+
+export async function getAppVersion(): Promise<string> {
+  if (!isTauriRuntime()) return mockGetAppVersion();
+  return invoke<string>('get_app_version');
+}
+
+export async function checkForUpdate(): Promise<UpdateCheckResultDto> {
+  if (!isTauriRuntime()) return mockCheckForUpdate();
+  return invoke<UpdateCheckResultDto>('check_for_update');
+}
+
+export async function installUpdate(): Promise<void> {
+  if (!isTauriRuntime()) return mockInstallUpdate();
+  return invoke<void>('install_update');
 }

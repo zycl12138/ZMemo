@@ -9,6 +9,7 @@ import {
   type CreateNoteInput,
   type DesktopPetAction,
   type DesktopPetStateDto,
+  type DiagnosticsExportDto,
   type DockSide,
   type DrawerStateDto,
   type ExportFormat,
@@ -24,6 +25,7 @@ import {
   type StickyWindowDto,
   type SyncStatusDto,
   type UnlistenFn,
+  type UpdateCheckResultDto,
   type UpdateNoteInput
 } from './types';
 
@@ -261,7 +263,8 @@ function createSeedStore(): MockStore {
       petId: 'auto',
       petInteractive: true,
       petMode: 'in-window',
-      petMischiefEnabled: true
+      petMischiefEnabled: true,
+      autoCheckUpdates: true
     },
     drawer: {
       collapsed: false,
@@ -296,6 +299,10 @@ function readStore(): MockStore {
             petMischiefEnabled:
               typeof (parsed.settings as Partial<AppSettingsDto>).petMischiefEnabled === 'boolean'
                 ? Boolean((parsed.settings as Partial<AppSettingsDto>).petMischiefEnabled)
+                : true,
+            autoCheckUpdates:
+              typeof (parsed.settings as Partial<AppSettingsDto>).autoCheckUpdates === 'boolean'
+                ? Boolean((parsed.settings as Partial<AppSettingsDto>).autoCheckUpdates)
                 : true
           };
           parsed.drawer = {
@@ -1109,5 +1116,32 @@ export async function mockPetTriggerAction(
 }
 
 export async function mockPetSetClickThrough(_enabled: boolean): Promise<void> {
+  // No-op in browser preview
+}
+
+export async function mockExportDiagnostics(): Promise<DiagnosticsExportDto> {
+  return {
+    filePath: '~/Downloads/zmemo-diagnostics-preview.txt',
+    entryCount: 1,
+    hasCrashLog: false
+  };
+}
+
+export async function mockGetAppVersion(): Promise<string> {
+  return '0.1.0';
+}
+
+export async function mockCheckForUpdate(): Promise<UpdateCheckResultDto> {
+  return {
+    currentVersion: '0.1.0',
+    available: false,
+    version: null,
+    date: null,
+    body: null,
+    error: null
+  };
+}
+
+export async function mockInstallUpdate(): Promise<void> {
   // No-op in browser preview
 }

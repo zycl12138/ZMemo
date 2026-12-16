@@ -1,12 +1,23 @@
 <script lang="ts">
   import { ICONS } from '../../../lib/components/icons';
-  import { exportNotes, runAutoArchive } from '../../../lib/ipc';
+  import {
+    checkForUpdate,
+    exportDiagnostics,
+    exportNotes,
+    getAppVersion,
+    installUpdate,
+    onUpdateProgress,
+    runAutoArchive
+  } from '../../../lib/ipc';
   import type {
     AppSettingsDto,
     ExportFormat,
     PetId,
     PetMode,
-    SyncStatusDto
+    SyncStatusDto,
+    UnlistenFn,
+    UpdateCheckResultDto,
+    UpdateProgressEvent
   } from '../../../lib/ipc/types';
   import { PET_OPTIONS, normalizePetId } from '../../../lib/pet/species';
   import {
@@ -29,6 +40,8 @@
   interface Props {
     settings: AppSettingsDto;
     syncStatus: SyncStatusDto;
+    updateResult: UpdateCheckResultDto | null;
+    onupdatechecked: (result: UpdateCheckResultDto) => void;
     onupdatesettings: (patch: Partial<AppSettingsDto>) => Promise<void>;
     onarchived: () => Promise<void>;
     onnotify: (message: string) => void;
@@ -38,6 +51,8 @@
   let {
     settings,
     syncStatus,
+    updateResult,
+    onupdatechecked,
     onupdatesettings,
     onarchived,
     onnotify,
@@ -49,6 +64,12 @@
   let archiveHours = $state(24);
   let shortcutText = $state('Alt+Space');
   let busy = $state(false);
+  let appVersion = $state('0.1.0');
+  let checkingUpdate = $state(false);
+  let installingUpdate = $state(false);
+  let updateProgress = $state<UpdateProgressEvent | null>(null);
+  let exportingDiag = $state(false);
+  let manualCheckedOnce = $state(false);
 
   const currentPetId = $derived<PetId>(normalizePetId(settings.petId));
   const currentPetMode = $derived<PetMode>(settings.petMode === 'desktop' ? 'desktop' : 'in-window');
@@ -74,6 +95,80 @@
     archiveHours = settings.autoArchiveDoneHours;
     shortcutText = settings.globalShortcut;
   });
+
+  $effect(() => {
+    let alive = true;
+    let unlisten: UnlistenFn | null = null;
+    void getAppVersion()
+      .then((ver) => {
+        if (alive && ver) appVersion = ver;
+      })
+      .catch(() => {});
+    void onUpdateProgress((evt) => {
+      if (alive) updateProgress = evt;
+    })
+      .then((fn) => {
+        if (alive) {
+          unlisten = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+      if (unlisten) unlisten();
+    };
+  });
+
+  async function handleCheckUpdate(): Promise<void> {
+    if (checkingUpdate || installingUpdate) return;
+    checkingUpdate = true;
+    manualCheckedOnce = true;
+    try {
+      const res = await checkForUpdate();
+      if (res.currentVersion) appVersion = res.currentVersion;
+      onupdatechecked(res);
+      if (res.available && res.version) {
+        onnotify(`发现新版本 v${res.version}`);
+      } else if (res.error) {
+        onnotify(res.error);
+      } else {
+        onnotify(`当前已是最新版本 v${res.currentVersion || appVersion}`);
+      }
+    } catch (err) {
+      onnotify(err instanceof Error ? err.message : '检查更新失败');
+    } finally {
+      checkingUpdate = false;
+    }
+  }
+
+  async function handleInstallUpdate(): Promise<void> {
+    if (installingUpdate) return;
+    installingUpdate = true;
+    updateProgress = { phase: 'downloading', downloaded: 0, total: null, percent: 0 };
+    try {
+      await installUpdate();
+    } catch (err) {
+      installingUpdate = false;
+      updateProgress = null;
+      onnotify(err instanceof Error ? err.message : '下载或安装更新失败');
+    }
+  }
+
+  async function handleExportDiagnostics(): Promise<void> {
+    if (exportingDiag) return;
+    exportingDiag = true;
+    try {
+      const res = await exportDiagnostics();
+      const crashHint = res.hasCrashLog ? '（含上次崩溃报告）' : '';
+      onnotify(`已导出脱敏诊断日志（${res.entryCount} 条${crashHint}）`);
+    } catch (err) {
+      onnotify(err instanceof Error ? err.message : '导出诊断日志失败');
+    } finally {
+      exportingDiag = false;
+    }
+  }
 
   async function commitNumber(
     field: 'hoverExpandDelayMs' | 'leaveCollapseDelayMs' | 'autoArchiveDoneHours',
@@ -401,6 +496,98 @@
         </svg>
         下载 JSON
       </button>
+    </div>
+  </div>
+
+  <!-- About, Auto-Updates & Zero-SSD-Wear Diagnostics -->
+  <div class="setting-group">
+    <div class="group-heading-row">
+      <span class="group-heading">关于与更新</span>
+      <span class="version-pill">v{updateResult?.currentVersion || appVersion}</span>
+    </div>
+
+    <div class="about-card">
+      <label class="toggle-row">
+        <span>启动时静默检查更新</span>
+        <input
+          type="checkbox"
+          checked={settings.autoCheckUpdates}
+          onchange={(e) =>
+            void onupdatesettings({
+              autoCheckUpdates: (e.currentTarget as HTMLInputElement).checked
+            })}
+        />
+      </label>
+
+      <div class="export-grid">
+        <button
+          type="button"
+          class="export-btn"
+          disabled={checkingUpdate || installingUpdate}
+          onclick={() => void handleCheckUpdate()}
+        >
+          {checkingUpdate ? '检查中…' : '检查更新'}
+        </button>
+        <button
+          type="button"
+          class="export-btn"
+          disabled={exportingDiag}
+          onclick={() => void handleExportDiagnostics()}
+        >
+          {exportingDiag ? '导出中…' : '导出诊断日志'}
+        </button>
+      </div>
+
+      {#if updateResult?.available && updateResult.version}
+        <div class="update-banner">
+          <div class="update-banner-head">
+            <span class="update-banner-title">发现新版本 v{updateResult.version}</span>
+            {#if updateResult.date}
+              <span class="update-banner-date">{updateResult.date.slice(0, 10)}</span>
+            {/if}
+          </div>
+          {#if updateResult.body}
+            <div class="update-notes zm-scroll">{updateResult.body}</div>
+          {/if}
+          {#if installingUpdate && updateProgress}
+            <div class="update-progress-wrap">
+              <div class="update-progress-track">
+                <div
+                  class="update-progress-fill"
+                  style={`width:${updateProgress.percent ?? 15}%`}
+                ></div>
+              </div>
+              <span class="update-progress-label">
+                {#if updateProgress.phase === 'restarting'}
+                  正在重启应用…
+                {:else if updateProgress.phase === 'installing'}
+                  正在校验并安装…
+                {:else if updateProgress.percent !== null}
+                  正在下载更新 {updateProgress.percent}%
+                {:else}
+                  正在下载更新…
+                {/if}
+              </span>
+            </div>
+          {:else}
+            <button
+              type="button"
+              class="update-install-btn"
+              onclick={() => void handleInstallUpdate()}
+            >
+              立即更新并重启
+            </button>
+          {/if}
+        </div>
+      {:else if updateResult?.error}
+        <p class="update-status is-error">{updateResult.error}</p>
+      {:else if manualCheckedOnce && updateResult && !updateResult.available}
+        <p class="update-status is-ok">当前已是最新版本 v{updateResult.currentVersion || appVersion}</p>
+      {/if}
+
+      <p class="privacy-note">
+        诊断日志仅保存在内存环形缓冲区（平时零写盘、不损伤硬盘）；点击导出时才生成一份脱敏文本，绝不包含任何便签标题、正文或自定义贴纸。
+      </p>
     </div>
   </div>
 </div>
@@ -738,10 +925,135 @@
     color: var(--accent);
   }
 
+  .group-heading-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .version-pill {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    background: var(--bg-chip);
+    border: 1px solid var(--border-subtle);
+    border-radius: 999px;
+    padding: 1px 7px;
+  }
+
+  .about-card {
+    padding: 9px 10px;
+    border-radius: 9px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .update-banner {
+    padding: 8px 9px;
+    border-radius: 8px;
+    background: var(--accent-soft);
+    border: 1px solid var(--accent);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .update-banner-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .update-banner-title {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--accent);
+  }
+
+  .update-banner-date {
+    font-size: 10px;
+    color: var(--text-muted);
+  }
+
+  .update-notes {
+    max-height: 76px;
+    overflow-y: auto;
+    font-size: 11px;
+    line-height: 1.45;
+    color: var(--text-primary);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .update-install-btn {
+    width: 100%;
+    border: 0;
+    border-radius: 7px;
+    background: var(--accent);
+    color: #ffffff;
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 6px 10px;
+    cursor: pointer;
+    transition: opacity 140ms ease;
+  }
+
+  .update-install-btn:hover {
+    opacity: 0.92;
+  }
+
+  .update-progress-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .update-progress-track {
+    width: 100%;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--bg-chip);
+    overflow: hidden;
+  }
+
+  .update-progress-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--accent);
+    transition: width 160ms ease;
+  }
+
+  .update-progress-label {
+    font-size: 10.5px;
+    color: var(--text-secondary);
+    text-align: center;
+  }
+
+  .update-status {
+    margin: 0;
+    font-size: 11px;
+    line-height: 1.4;
+  }
+
+  .update-status.is-ok {
+    color: #34c759;
+  }
+
+  .update-status.is-error {
+    color: #ff6b6b;
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .pet-option-card,
     .pet-mode-btn,
-    .guide-replay-btn {
+    .guide-replay-btn,
+    .update-install-btn,
+    .update-progress-fill {
       transition-duration: 0ms;
     }
   }

@@ -820,3 +820,20 @@ fn rich_text_html_exports_clean_markdown_while_json_preserves_raw_html() {
     let parsed: Value = serde_json::from_str(&exported_json).expect("valid json");
     assert_eq!(parsed["notes"][0]["content"].as_str(), Some(rich_html));
 }
+
+#[test]
+fn auto_check_updates_setting_defaults_true_and_persists() {
+    let repo = NoteRepository::open_in_memory().expect("in-memory repo");
+    assert!(repo.get_settings().expect("defaults").auto_check_updates);
+
+    let patch: UpdateSettingsInput =
+        serde_json::from_str(r#"{"autoCheckUpdates": false}"#).expect("deserialize");
+    let updated = repo.update_settings(patch).expect("disable auto check");
+    assert!(!updated.auto_check_updates);
+    assert!(!repo.get_settings().expect("reload").auto_check_updates);
+
+    // Legacy settings JSON missing autoCheckUpdates defaults safely to true
+    repo.set_meta(META_APP_SETTINGS_JSON, r#"{"skinId":"macos-native"}"#)
+        .expect("seed legacy");
+    assert!(repo.get_settings().expect("legacy fallback").auto_check_updates);
+}

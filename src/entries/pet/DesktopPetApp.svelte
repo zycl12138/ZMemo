@@ -75,7 +75,8 @@
     petId: 'auto',
     petInteractive: true,
     petMode: 'desktop',
-    petMischiefEnabled: true
+    petMischiefEnabled: true,
+    autoCheckUpdates: true
   });
 
   let petState = $state<DesktopPetStateDto>({

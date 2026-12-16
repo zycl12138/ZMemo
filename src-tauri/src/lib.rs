@@ -1,5 +1,6 @@
 pub mod commands;
 pub mod db;
+pub mod diagnostics;
 pub mod platform;
 pub mod state;
 pub mod sync;
@@ -18,11 +19,28 @@ use crate::window::sticky;
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let app_data_dir = app
                 .path()
                 .app_data_dir()
                 .map_err(|e| format!("failed to resolve app_data_dir: {e}"))?;
+            let crash_dir = app
+                .path()
+                .app_log_dir()
+                .unwrap_or_else(|_| app_data_dir.clone());
+            diagnostics::install_panic_hook(crash_dir);
+            diagnostics::record_log(
+                "INFO",
+                "boot",
+                format!(
+                    "ZMemo v{} starting on {}/{}",
+                    app.package_info().version,
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                ),
+            );
+
             let db_path = app_data_dir.join("zmemo.db");
 
             let repo = NoteRepository::open(&db_path)?;
@@ -36,6 +54,7 @@ pub fn run() {
             let handle = app.handle().clone();
 
             if let Err(err) = platform::tray::setup_tray(&handle) {
+                diagnostics::record_log("WARN", "tray", format!("tray initialization failed: {err}"));
                 eprintln!("[ZMemo] warning: tray initialization failed: {err}");
             }
 
@@ -62,6 +81,11 @@ pub fn run() {
             platform::set_dock_or_taskbar_visibility(&handle, settings.show_in_dock_or_taskbar);
 
             if let Err(err) = drawer::apply_global_shortcut(&handle, &settings.global_shortcut) {
+                diagnostics::record_log(
+                    "WARN",
+                    "shortcut",
+                    format!("global shortcut registration skipped: {err}"),
+                );
                 eprintln!("[ZMemo] warning: global shortcut registration skipped: {err}");
             }
 
@@ -116,6 +140,13 @@ pub fn run() {
             commands::settings::get_settings,
             commands::settings::update_settings,
             commands::settings::get_sync_status,
+            // Zero-SSD-wear diagnostics & sanitized export
+            commands::diagnostics::log_frontend_event,
+            commands::diagnostics::export_diagnostics,
+            // Official Tauri v2 updater
+            commands::updater::get_app_version,
+            commands::updater::check_for_update,
+            commands::updater::install_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ZMemo Tauri application");

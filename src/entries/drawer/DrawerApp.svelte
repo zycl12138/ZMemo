@@ -6,6 +6,7 @@
   import SkinHeaderAccent from '../../lib/components/SkinHeaderAccent.svelte';
   import { ICONS } from '../../lib/components/icons';
   import {
+    checkForUpdate,
     createGroup,
     createNote,
     deleteGroup,
@@ -50,6 +51,7 @@
     NoteDto,
     SyncStatusDto,
     UnlistenFn,
+    UpdateCheckResultDto,
     UpdateNoteInput
   } from '../../lib/ipc/types';
   import { emitPet } from '../../lib/pet/bus';
@@ -188,8 +190,11 @@
     petId: 'auto',
     petInteractive: true,
     petMode: 'in-window',
-    petMischiefEnabled: true
+    petMischiefEnabled: true,
+    autoCheckUpdates: true
   });
+
+  let updateCheck = $state<UpdateCheckResultDto | null>(null);
 
   let syncStatus = $state<SyncStatusDto>({
     enabled: false,
@@ -258,6 +263,7 @@
   let completingTimer: ReturnType<typeof setTimeout> | null = null;
   let expandAnimTimer: ReturnType<typeof setTimeout> | null = null;
   let collapseAnimTimer: ReturnType<typeof setTimeout> | null = null;
+  let updateCheckTimer: ReturnType<typeof setTimeout> | null = null;
   let stripPopTimer: ReturnType<typeof setTimeout> | null = null;
   let onboardingFinishTimer: ReturnType<typeof setTimeout> | null = null;
   let dockSnapTimer: ReturnType<typeof setTimeout> | null = null;
@@ -571,6 +577,18 @@
           }
         }
 
+        if (active && initialSettings.autoCheckUpdates && isTauriRuntime()) {
+          updateCheckTimer = setTimeout(() => {
+            updateCheckTimer = null;
+            if (!active) return;
+            void checkForUpdate()
+              .then((res) => {
+                if (active) updateCheck = res;
+              })
+              .catch(() => {});
+          }, 8000);
+        }
+
         const u1 = await onNotesChanged(() => {
           void refreshData();
         });
@@ -628,6 +646,7 @@
     if (leaveTimer) clearTimeout(leaveTimer);
     if (toastTimer) clearTimeout(toastTimer);
     if (celebrateTimer) clearTimeout(celebrateTimer);
+    if (updateCheckTimer) clearTimeout(updateCheckTimer);
     if (cascadeTimer) clearTimeout(cascadeTimer);
     if (completingTimer) clearTimeout(completingTimer);
     if (expandAnimTimer) clearTimeout(expandAnimTimer);
@@ -1521,7 +1540,9 @@
             type="button"
             class="tool-btn"
             class:is-active={activePopover === 'more'}
-            title="更多"
+            title={updateCheck?.available && updateCheck.version
+              ? `更多（发现新版本 v${updateCheck.version}）`
+              : '更多'}
             aria-label="更多"
             aria-haspopup="menu"
             aria-expanded={activePopover === 'more'}
@@ -1532,6 +1553,9 @@
             <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true">
               <path d={ICONS.more} />
             </svg>
+            {#if updateCheck?.available}
+              <span class="update-dot" aria-hidden="true"></span>
+            {/if}
           </button>
         </div>
       </header>
@@ -1974,6 +1998,9 @@
               <path d={ICONS.settings} />
             </svg>
             <span>偏好设置</span>
+            {#if updateCheck?.available}
+              <span class="menu-update-badge">新版本</span>
+            {/if}
           </button>
         </div>
       {/if}
@@ -2007,6 +2034,10 @@
         <SettingsPopover
           {settings}
           {syncStatus}
+          updateResult={updateCheck}
+          onupdatechecked={(res) => {
+            updateCheck = res;
+          }}
           onupdatesettings={handleUpdateSettings}
           onarchived={refreshData}
           onnotify={(msg) => showToast(msg)}
@@ -2447,6 +2478,7 @@
   }
 
   .tool-btn {
+    position: relative;
     width: 26px;
     height: 26px;
     padding: 0;
@@ -2470,6 +2502,29 @@
   .tool-btn.is-active {
     background: var(--accent-soft);
     color: var(--accent);
+  }
+
+  .update-dot {
+    position: absolute;
+    top: 3px;
+    right: 3px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #ff5c5c;
+    box-shadow: 0 0 0 1.5px var(--bg-popover);
+    pointer-events: none;
+  }
+
+  .menu-update-badge {
+    margin-left: auto;
+    font-size: 10px;
+    font-weight: 600;
+    color: #ffffff;
+    background: var(--accent);
+    border-radius: 999px;
+    padding: 1px 6px;
+    line-height: 1.4;
   }
 
   /* More Menu Popover */

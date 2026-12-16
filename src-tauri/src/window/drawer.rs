@@ -597,6 +597,8 @@ pub fn drawer_drag_move(app: &AppHandle) -> Result<(), String> {
         .map(|g| *g)
         .unwrap_or((DRAWER_EXPANDED_WIDTH * 0.5, 24.0));
 
+    let monitors = collect_monitors(&window);
+
     #[cfg(target_os = "macos")]
     let rect = {
         let new_x = cursor_x - anchor_x;
@@ -619,7 +621,11 @@ pub fn drawer_drag_move(app: &AppHandle) -> Result<(), String> {
 
     #[cfg(not(target_os = "macos"))]
     let rect = {
-        let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+        let scale = monitors
+            .iter()
+            .find(|m| m.contains_point(cursor_x, cursor_y))
+            .map(|m| m.scale_factor.max(0.5))
+            .unwrap_or_else(|| window.scale_factor().unwrap_or(1.0).max(0.5));
         let phys_w = DRAWER_EXPANDED_WIDTH * scale;
         let phys_h = DRAWER_EXPANDED_HEIGHT * scale;
         let new_x = cursor_x - anchor_x * scale;
@@ -633,7 +639,6 @@ pub fn drawer_drag_move(app: &AppHandle) -> Result<(), String> {
         }
     };
 
-    let monitors = collect_monitors(&window);
     emit_dock_proximity_for_rect(app, &monitors, rect);
     crate::window::pet::notify_zmemo_window_changed();
     Ok(())

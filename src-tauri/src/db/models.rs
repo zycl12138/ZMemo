@@ -149,6 +149,8 @@ pub struct AppSettingsDto {
     pub pet_mode: String,
     #[serde(default = "default_true")]
     pub pet_mischief_enabled: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
 }
 
 fn default_skin_id() -> String {
@@ -211,6 +213,7 @@ impl Default for AppSettingsDto {
             pet_interactive: true,
             pet_mode: default_pet_mode(),
             pet_mischief_enabled: true,
+            auto_check_updates: true,
         }
     }
 }
@@ -333,6 +336,8 @@ pub struct UpdateSettingsInput {
     pub pet_mode: Option<String>,
     #[serde(default)]
     pub pet_mischief_enabled: Option<bool>,
+    #[serde(default)]
+    pub auto_check_updates: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -397,4 +402,32 @@ pub struct PetSignalPayload {
 pub struct TrayBadgeInfo {
     pub pinned_title: Option<String>,
     pub active_undone_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticsExportDto {
+    pub file_path: String,
+    pub entry_count: usize,
+    pub has_crash_log: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCheckResultDto {
+    pub current_version: String,
+    pub available: bool,
+    pub version: Option<String>,
+    pub date: Option<String>,
+    pub body: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProgressPayload {
+    pub phase: String,
+    pub downloaded: u64,
+    pub total: Option<u64>,
+    pub percent: Option<u8>,
 }

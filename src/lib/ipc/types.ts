@@ -65,6 +65,7 @@ export interface AppSettingsDto {
   petInteractive: boolean;
   petMode: PetMode;
   petMischiefEnabled: boolean;
+  autoCheckUpdates: boolean;
 }
 
 export type UpdateSettingsInput = Partial<AppSettingsDto>;
@@ -210,6 +211,28 @@ export type DesktopPetAction =
   | 'mischief-now'
   | 'climb-edge';
 
+export interface DiagnosticsExportDto {
+  filePath: string;
+  entryCount: number;
+  hasCrashLog: boolean;
+}
+
+export interface UpdateCheckResultDto {
+  currentVersion: string;
+  available: boolean;
+  version: string | null;
+  date: string | null;
+  body: string | null;
+  error: string | null;
+}
+
+export interface UpdateProgressEvent {
+  phase: 'downloading' | 'installing' | 'restarting';
+  downloaded: number;
+  total: number | null;
+  percent: number | null;
+}
+
 export const EVENT_NOTES_CHANGED = 'zmemo://notes-changed' as const;
 export const EVENT_DRAWER_STATE = 'zmemo://drawer-state' as const;
 export const EVENT_SETTINGS_CHANGED = 'zmemo://settings-changed' as const;
@@ -218,5 +241,6 @@ export const EVENT_NATIVE_HOVER = 'zmemo://native-hover' as const;
 export const EVENT_DOCK_PROXIMITY = 'zmemo://dock-proximity' as const;
 export const EVENT_DESKTOP_PET_STATE = 'zmemo://desktop-pet-state' as const;
 export const EVENT_PET_SIGNAL = 'zmemo://pet-signal' as const;
+export const EVENT_UPDATE_PROGRESS = 'zmemo://update-progress' as const;
 
 export type UnlistenFn = () => void;

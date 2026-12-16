@@ -157,15 +157,50 @@ impl PetBody {
     }
 }
 
+/// Effective coordinate scale factor at `(cx, cy)` (`1.0` on macOS unified logical space;
+/// `1.25`/`1.5`/`2.0` on Windows HiDPI physical coordinate space).
+pub fn monitor_scale_at(monitors: &[MonitorRect], cx: f64, cy: f64) -> f64 {
+    let Some(idx) = find_nearest_monitor_index(monitors, cx, cy) else {
+        return 1.0;
+    };
+    let s = monitors[idx].scale_factor;
+    if s > 0.1 {
+        s
+    } else {
+        1.0
+    }
+}
+
+/// Pet window square dimension in monitor coordinate units (`156.0` on macOS / 100% Win,
+/// `234.0` on 150% Win, `312.0` on 200% Win).
+pub fn pet_window_size_at(monitors: &[MonitorRect], cx: f64, cy: f64) -> f64 {
+    PET_WINDOW_SIZE * monitor_scale_at(monitors, cx, cy)
+}
+
+fn body_scale(body: &PetBody, monitors: &[MonitorRect]) -> f64 {
+    monitor_scale_at(
+        monitors,
+        body.x + PET_WINDOW_SIZE * 0.5,
+        body.y + PET_WINDOW_SIZE * 0.5,
+    )
+}
+
 /// Choose a clean initial floor spawn point on the cursor's (or primary) monitor.
 pub fn initial_pet_position(monitors: &[MonitorRect], cursor: Option<(f64, f64)>) -> (f64, f64) {
     let Some(idx) = find_preferred_monitor(monitors, cursor) else {
         return (200.0, 200.0);
     };
     let mon = &monitors[idx];
-    let max_x = (mon.work_x + mon.work_width - PET_WINDOW_SIZE).max(mon.work_x);
-    let x = (mon.work_x + mon.work_width - PET_WINDOW_SIZE - 96.0).clamp(mon.work_x, max_x);
-    let y = (mon.work_y + mon.work_height - PET_WINDOW_SIZE).max(mon.work_y);
+    let scale = if mon.scale_factor > 0.1 {
+        mon.scale_factor
+    } else {
+        1.0
+    };
+    let pet_size = PET_WINDOW_SIZE * scale;
+    let margin = 96.0 * scale;
+    let max_x = (mon.work_x + mon.work_width - pet_size).max(mon.work_x);
+    let x = (mon.work_x + mon.work_width - pet_size - margin).clamp(mon.work_x, max_x);
+    let y = (mon.work_y + mon.work_height - pet_size).max(mon.work_y);
     (x, y)
 }
 
@@ -243,17 +278,29 @@ fn desktop_horizontal_bounds(monitors: &[MonitorRect], ref_y: f64) -> (f64, f64)
 /// monitor's top work area for a perched pet to stay visible.
 /// ZMemo's own windows (including compact frameless compose pills) use tailored lower minimums.
 pub fn is_window_perchable(monitors: &[MonitorRect], win: &ExternalWindowRect) -> bool {
+    let cx = win.x + win.width * 0.5;
+    let mon_idx = find_nearest_monitor_index(monitors, cx, win.y + 10.0);
+    let scale = mon_idx
+        .map(|i| {
+            let s = monitors[i].scale_factor;
+            if s > 0.1 { s } else { 1.0 }
+        })
+        .unwrap_or(1.0);
     let is_zmemo = win.zmemo_type.is_some();
     let (min_w, min_h, top_clearance, bottom_margin) = if is_zmemo {
-        (140.0, 24.0, 28.0, 20.0)
+        (140.0 * scale, 24.0 * scale, 28.0 * scale, 20.0 * scale)
     } else {
-        (180.0, 100.0, WINDOW_TOP_CLEARANCE, 32.0)
+        (
+            180.0 * scale,
+            100.0 * scale,
+            WINDOW_TOP_CLEARANCE * scale,
+            32.0 * scale,
+        )
     };
     if win.width < min_w || win.height < min_h {
         return false;
     }
-    let cx = win.x + win.width * 0.5;
-    let Some(idx) = find_nearest_monitor_index(monitors, cx, win.y + 10.0) else {
+    let Some(idx) = mon_idx else {
         return true;
     };
     let mon = &monitors[idx];
@@ -318,40 +365,47 @@ pub fn step_air(
     external_windows: &[ExternalWindowRect],
 ) -> bool {
     let dt = dt.clamp(0.001, 0.05);
-    let prev_feet = body.feet_y();
+    let scale = body_scale(body, monitors);
+    let pet_size = PET_WINDOW_SIZE * scale;
+    let prev_feet = body.y + pet_size;
 
-    body.vy = (body.vy + PET_GRAVITY * dt).min(1800.0);
+    body.vy = (body.vy + (PET_GRAVITY * scale) * dt).min(1800.0 * scale);
     body.vx *= 0.992_f64.powf(dt * 60.0);
 
     let mut next_x = body.x + body.vx * dt;
     let mut next_y = body.y + body.vy * dt;
 
-    if body.vx > 25.0 {
+    if body.vx > 25.0 * scale {
         body.facing = PetFacing::Right;
-    } else if body.vx < -25.0 {
+    } else if body.vx < -25.0 * scale {
         body.facing = PetFacing::Left;
     }
 
     // Bounce off extreme outer desktop horizontal walls
-    let (min_x, max_x) = desktop_horizontal_bounds(monitors, next_y + PET_WINDOW_SIZE * 0.5);
+    let (min_x, max_x) = desktop_horizontal_bounds(monitors, next_y + pet_size * 0.5);
     if next_x < min_x {
         next_x = min_x;
         body.vx = body.vx.abs() * 0.55;
         body.facing = PetFacing::Right;
-    } else if next_x + PET_WINDOW_SIZE > max_x {
-        next_x = (max_x - PET_WINDOW_SIZE).max(min_x);
+    } else if next_x + pet_size > max_x {
+        next_x = (max_x - pet_size).max(min_x);
         body.vx = -body.vx.abs() * 0.55;
         body.facing = PetFacing::Left;
     }
 
-    let cx = next_x + PET_WINDOW_SIZE * 0.5;
-    let next_feet = next_y + PET_WINDOW_SIZE;
+    let cx = next_x + pet_size * 0.5;
+    let next_feet = next_y + pet_size;
 
     // Prevent bouncing above top of visible work area while still letting feet clear high perches
-    if let Some(mon_idx) = find_nearest_monitor_index(monitors, cx, next_y + PET_WINDOW_SIZE * 0.5)
-    {
+    if let Some(mon_idx) = find_nearest_monitor_index(monitors, cx, next_y + pet_size * 0.5) {
         let mon = &monitors[mon_idx];
-        let min_y = mon.work_y - (PET_WINDOW_SIZE - 28.0);
+        let mon_scale = if mon.scale_factor > 0.1 {
+            mon.scale_factor
+        } else {
+            1.0
+        };
+        let mon_pet_size = PET_WINDOW_SIZE * mon_scale;
+        let min_y = mon.work_y - (mon_pet_size - 28.0 * mon_scale);
         if next_y < min_y {
             next_y = min_y;
             if body.vy < 0.0 {
@@ -366,15 +420,18 @@ pub fn step_air(
             if !is_window_perchable(monitors, win) {
                 continue;
             }
-            if cx < win.x + 24.0 || cx > win.right() - 24.0 {
+            let win_scale = monitor_scale_at(monitors, cx, win.y);
+            let win_pet_size = PET_WINDOW_SIZE * win_scale;
+            let edge_margin = 24.0 * win_scale;
+            if cx < win.x + edge_margin || cx > win.right() - edge_margin {
                 continue;
             }
-            if prev_feet <= win.y + 18.0 && next_feet >= win.y {
+            if prev_feet <= win.y + 18.0 * win_scale && next_feet >= win.y {
                 if is_window_top_occluded(external_windows, idx, cx, win.y) {
                     continue;
                 }
                 body.x = next_x;
-                body.y = win.y - PET_WINDOW_SIZE;
+                body.y = win.y - win_pet_size;
                 body.vx = 0.0;
                 body.vy = 0.0;
                 body.surface = PetSurface::WindowTop;
@@ -391,11 +448,17 @@ pub fn step_air(
     if body.vy >= 0.0 {
         if let Some(mon_idx) = find_nearest_monitor_index(monitors, cx, next_feet) {
             let mon = &monitors[mon_idx];
+            let mon_scale = if mon.scale_factor > 0.1 {
+                mon.scale_factor
+            } else {
+                1.0
+            };
+            let mon_pet_size = PET_WINDOW_SIZE * mon_scale;
             let floor_y = mon.work_y + mon.work_height;
-            if next_feet >= floor_y {
-                let max_win_x = (mon.work_x + mon.work_width - PET_WINDOW_SIZE).max(mon.work_x);
+            if next_y + mon_pet_size >= floor_y {
+                let max_win_x = (mon.work_x + mon.work_width - mon_pet_size).max(mon.work_x);
                 body.x = next_x.clamp(mon.work_x, max_win_x);
-                body.y = floor_y - PET_WINDOW_SIZE;
+                body.y = floor_y - mon_pet_size;
                 body.vx = 0.0;
                 body.vy = 0.0;
                 body.surface = PetSurface::Floor;
@@ -429,34 +492,39 @@ pub fn compute_jump_to_perch(
         return None;
     }
 
-    let start_cx = body.center_x();
-    let start_feet = body.feet_y();
+    let start_scale = body_scale(body, monitors);
+    let start_pet_size = PET_WINDOW_SIZE * start_scale;
+    let start_cx = body.x + start_pet_size * 0.5;
+    let start_feet = body.y + start_pet_size;
     let target_cx = target.x + target.width * 0.5;
     let target_feet = target.y;
+    let target_scale = monitor_scale_at(monitors, target_cx, target_feet);
     let dx = target_cx - start_cx;
 
     let min_apex_feet = find_nearest_monitor_index(monitors, target_cx, target_feet)
-        .map(|i| monitors[i].work_y + 30.0)
-        .unwrap_or(30.0);
+        .map(|i| monitors[i].work_y + 30.0 * target_scale)
+        .unwrap_or(30.0 * target_scale);
 
+    let g = PET_GRAVITY * start_scale;
     let highest_feet = start_feet.min(target_feet);
-    let mut rise = (86.0 + dx.abs() * 0.12).clamp(76.0, 220.0);
+    let mut rise = (86.0 * start_scale + dx.abs() * 0.12)
+        .clamp(76.0 * start_scale, 220.0 * start_scale);
     // Air drag decay constant per second matching `0.992_f64.powf(dt * 60.0)` in `step_air`.
     let drag_k = -60.0 * 0.992_f64.ln();
     // Programmatic jumps can span the full vertical height of a 1440p/4K display.
-    let max_jump_up_vy = 2800.0_f64;
-    let max_jump_vx = 2200.0_f64;
-    let max_h_up = (max_jump_up_vy * max_jump_up_vy) / (2.0 * PET_GRAVITY);
+    let max_jump_up_vy = 2800.0_f64 * start_scale;
+    let max_jump_vx = 2200.0_f64 * start_scale;
+    let max_h_up = (max_jump_up_vy * max_jump_up_vy) / (2.0 * g);
 
     let solve = |arc_rise: f64| -> (f64, f64) {
         let desired_apex = (highest_feet - arc_rise).max(min_apex_feet);
-        let apex_feet = desired_apex.min(target_feet - 20.0);
-        // Add small discrete semi-implicit Euler margin (+18px) so apex clears `target_feet` cleanly.
-        let h_up = (start_feet - apex_feet + 18.0).clamp(24.0, max_h_up);
-        let h_down = (target_feet - apex_feet).max(18.0);
-        let vy = -(2.0 * PET_GRAVITY * h_up).sqrt();
-        let t_up = -vy / PET_GRAVITY;
-        let t_down = (2.0 * h_down / PET_GRAVITY).sqrt();
+        let apex_feet = desired_apex.min(target_feet - 20.0 * target_scale);
+        // Add small discrete semi-implicit Euler margin (+18pt) so apex clears `target_feet` cleanly.
+        let h_up = (start_feet - apex_feet + 18.0 * start_scale).clamp(24.0 * start_scale, max_h_up);
+        let h_down = (target_feet - apex_feet).max(18.0 * start_scale);
+        let vy = -(2.0 * g * h_up).sqrt();
+        let t_up = -vy / g;
+        let t_down = (2.0 * h_down / g).sqrt();
         let total_t = (t_up + t_down).max(0.18);
         let drag_factor = (1.0 - (-drag_k * total_t).exp()) / drag_k;
         let vx = if drag_factor > 1e-4 {
@@ -469,13 +537,13 @@ pub fn compute_jump_to_perch(
 
     let (mut vx, mut vy) = solve(rise);
     if vx.abs() > max_jump_vx * 0.92 {
-        rise = (rise + 140.0).min(360.0);
+        rise = (rise + 140.0 * start_scale).min(360.0 * start_scale);
         (vx, vy) = solve(rise);
     }
 
     Some((
         vx.clamp(-max_jump_vx, max_jump_vx),
-        vy.clamp(-max_jump_up_vy, -180.0),
+        vy.clamp(-max_jump_up_vy, -180.0 * start_scale),
     ))
 }
 
@@ -487,6 +555,9 @@ pub fn validate_supporting_surface(
     monitors: &[MonitorRect],
     external_windows: &[ExternalWindowRect],
 ) -> bool {
+    let scale = body_scale(body, monitors);
+    let pet_size = PET_WINDOW_SIZE * scale;
+
     match body.surface {
         PetSurface::WindowTop => {
             // 1. Track anchored ZMemo window smoothly by stable `window_key`
@@ -498,14 +569,18 @@ pub fn validate_supporting_surface(
                         .find(|(_, w)| w.window_key == prev.window_key)
                     {
                         if is_window_perchable(monitors, win) {
+                            let win_scale =
+                                monitor_scale_at(monitors, win.x + win.width * 0.5, win.y);
+                            let win_pet_size = PET_WINDOW_SIZE * win_scale;
                             let dx = win.x - prev.x;
-                            let min_x = win.x + 20.0 - PET_WINDOW_SIZE * 0.5;
-                            let max_x = (win.right() - 20.0 - PET_WINDOW_SIZE * 0.5).max(min_x);
+                            let min_x = win.x + 20.0 * win_scale - win_pet_size * 0.5;
+                            let max_x =
+                                (win.right() - 20.0 * win_scale - win_pet_size * 0.5).max(min_x);
                             let next_x = (body.x + dx).clamp(min_x, max_x);
-                            let next_cx = next_x + PET_WINDOW_SIZE * 0.5;
+                            let next_cx = next_x + win_pet_size * 0.5;
                             if !is_window_top_occluded(external_windows, idx, next_cx, win.y) {
                                 body.x = next_x;
-                                body.y = win.y - PET_WINDOW_SIZE;
+                                body.y = win.y - win_pet_size;
                                 body.anchored_window = Some(*win);
                                 return false;
                             }
@@ -515,33 +590,37 @@ pub fn validate_supporting_surface(
             }
 
             // 2. Match any visible perchable window directly beneath feet
-            let cx = body.center_x();
-            let feet_y = body.feet_y();
+            let cx = body.x + pet_size * 0.5;
+            let feet_y = body.y + pet_size;
             for (idx, win) in external_windows.iter().enumerate() {
                 if !is_window_perchable(monitors, win) {
                     continue;
                 }
-                if (win.y - feet_y).abs() <= 20.0
-                    && cx >= win.x + 16.0
-                    && cx <= win.right() - 16.0
+                let win_scale = monitor_scale_at(monitors, cx, win.y);
+                let win_pet_size = PET_WINDOW_SIZE * win_scale;
+                if (win.y - feet_y).abs() <= 20.0 * win_scale
+                    && cx >= win.x + 16.0 * win_scale
+                    && cx <= win.right() - 16.0 * win_scale
                     && !is_window_top_occluded(external_windows, idx, cx, win.y)
                 {
                     body.anchored_window = Some(*win);
-                    body.y = win.y - PET_WINDOW_SIZE;
+                    body.y = win.y - win_pet_size;
                     return false;
                 }
             }
             body.surface = PetSurface::Air;
             body.anchored_window = None;
             body.screen_edge_climb = None;
-            body.vy = 40.0;
+            body.vy = 40.0 * scale;
             body.pose = "fall".to_string();
             body.anim = "fall".to_string();
             true
         }
         PetSurface::ClimbLeft => {
             if let Some(edge) = body.screen_edge_climb {
-                if edge.side == DockSide::Left && is_outer_edge(monitors, edge.monitor_index, DockSide::Left) {
+                if edge.side == DockSide::Left
+                    && is_outer_edge(monitors, edge.monitor_index, DockSide::Left)
+                {
                     if let Some(mon) = monitors.get(edge.monitor_index) {
                         body.x = mon.work_x;
                         return false;
@@ -550,67 +629,77 @@ pub fn validate_supporting_surface(
                 body.surface = PetSurface::Air;
                 body.screen_edge_climb = None;
                 body.anchored_window = None;
-                body.vy = 40.0;
+                body.vy = 40.0 * scale;
                 body.pose = "fall".to_string();
                 body.anim = "fall".to_string();
                 return true;
             }
 
-            let cling_x = body.x + 108.0;
-            let feet_y = body.feet_y();
+            let cling_offset = 108.0 * scale;
+            let cling_x = body.x + cling_offset;
+            let feet_y = body.y + pet_size;
             for win in external_windows {
                 if is_window_perchable(monitors, win)
-                    && (win.x - cling_x).abs() <= 24.0
-                    && feet_y >= win.y - 12.0
-                    && body.y <= win.bottom() + 24.0
+                    && (win.x - cling_x).abs() <= 24.0 * scale
+                    && feet_y >= win.y - 12.0 * scale
+                    && body.y <= win.bottom() + 24.0 * scale
                 {
                     body.anchored_window = Some(*win);
-                    body.x = win.x - 108.0;
+                    body.x = win.x - cling_offset;
                     return false;
                 }
             }
             body.surface = PetSurface::Air;
             body.anchored_window = None;
             body.screen_edge_climb = None;
-            body.vy = 40.0;
+            body.vy = 40.0 * scale;
             body.pose = "fall".to_string();
             body.anim = "fall".to_string();
             true
         }
         PetSurface::ClimbRight => {
             if let Some(edge) = body.screen_edge_climb {
-                if edge.side == DockSide::Right && is_outer_edge(monitors, edge.monitor_index, DockSide::Right) {
+                if edge.side == DockSide::Right
+                    && is_outer_edge(monitors, edge.monitor_index, DockSide::Right)
+                {
                     if let Some(mon) = monitors.get(edge.monitor_index) {
-                        body.x = (mon.work_x + mon.work_width - PET_WINDOW_SIZE).max(mon.work_x);
+                        let mon_scale = if mon.scale_factor > 0.1 {
+                            mon.scale_factor
+                        } else {
+                            1.0
+                        };
+                        let mon_pet_size = PET_WINDOW_SIZE * mon_scale;
+                        body.x = (mon.work_x + mon.work_width - mon_pet_size).max(mon.work_x);
                         return false;
                     }
                 }
                 body.surface = PetSurface::Air;
                 body.screen_edge_climb = None;
                 body.anchored_window = None;
-                body.vy = 40.0;
+                body.vy = 40.0 * scale;
                 body.pose = "fall".to_string();
                 body.anim = "fall".to_string();
                 return true;
             }
 
-            let cling_x = body.x + 48.0;
-            let feet_y = body.feet_y();
+            let cling_offset = 48.0 * scale;
+            let cling_x = body.x + cling_offset;
+            let feet_y = body.y + pet_size;
             for win in external_windows {
                 if is_window_perchable(monitors, win)
-                    && (win.right() - cling_x).abs() <= 24.0
-                    && feet_y >= win.y - 12.0
-                    && body.y <= win.bottom() + 24.0
+                    && (win.right() - cling_x).abs() <= 24.0 * scale
+                    && feet_y >= win.y - 12.0 * scale
+                    && body.y <= win.bottom() + 24.0 * scale
                 {
                     body.anchored_window = Some(*win);
-                    body.x = win.right() - 48.0;
+                    body.x = win.right() - cling_offset;
                     return false;
                 }
             }
             body.surface = PetSurface::Air;
             body.anchored_window = None;
             body.screen_edge_climb = None;
-            body.vy = 40.0;
+            body.vy = 40.0 * scale;
             body.pose = "fall".to_string();
             body.anim = "fall".to_string();
             true
@@ -623,30 +712,48 @@ pub fn validate_supporting_surface(
 /// Returns `true` if the pet hit an extreme desktop edge (reversing direction) or dropped into `Air`.
 pub fn step_floor_walk(body: &mut PetBody, dt: f64, monitors: &[MonitorRect]) -> bool {
     let dt = dt.clamp(0.001, 0.05);
+    let cur_scale = body_scale(body, monitors);
+    let cur_pet_size = PET_WINDOW_SIZE * cur_scale;
     let dir = match body.facing {
         PetFacing::Left => -1.0,
         PetFacing::Right => 1.0,
     };
-    let next_x = body.x + dir * PET_WALK_SPEED * dt;
-    let cx = next_x + PET_WINDOW_SIZE * 0.5;
-    let cur_feet = body.feet_y();
+    let next_x = body.x + dir * (PET_WALK_SPEED * cur_scale) * dt;
+    let cx = next_x + cur_pet_size * 0.5;
+    let cur_feet = body.y + cur_pet_size;
 
-    let Some(mon_idx) = find_monitor_for_x(monitors, cx, cur_feet - 12.0) else {
+    let Some(mon_idx) = find_monitor_for_x(monitors, cx, cur_feet - 12.0 * cur_scale) else {
         body.facing = body.facing.flipped();
-        if let Some(nearest) = find_nearest_monitor_index(monitors, body.center_x(), cur_feet - 12.0)
-        {
+        if let Some(nearest) = find_nearest_monitor_index(
+            monitors,
+            body.x + cur_pet_size * 0.5,
+            cur_feet - 12.0 * cur_scale,
+        ) {
             let m = &monitors[nearest];
-            let max_x = (m.work_x + m.work_width - PET_WINDOW_SIZE).max(m.work_x);
+            let m_scale = if m.scale_factor > 0.1 {
+                m.scale_factor
+            } else {
+                1.0
+            };
+            let m_pet_size = PET_WINDOW_SIZE * m_scale;
+            let max_x = (m.work_x + m.work_width - m_pet_size).max(m.work_x);
             body.x = body.x.clamp(m.work_x, max_x);
-            body.y = m.work_y + m.work_height - PET_WINDOW_SIZE;
+            body.y = m.work_y + m.work_height - m_pet_size;
         }
         return true;
     };
 
     let mon = &monitors[mon_idx];
-    let has_left_neighbor = find_monitor_for_x(monitors, mon.x - 10.0, cur_feet - 12.0).is_some();
+    let mon_scale = if mon.scale_factor > 0.1 {
+        mon.scale_factor
+    } else {
+        1.0
+    };
+    let mon_pet_size = PET_WINDOW_SIZE * mon_scale;
+    let has_left_neighbor =
+        find_monitor_for_x(monitors, mon.x - 10.0, cur_feet - 12.0 * mon_scale).is_some();
     let has_right_neighbor =
-        find_monitor_for_x(monitors, mon.right() + 10.0, cur_feet - 12.0).is_some();
+        find_monitor_for_x(monitors, mon.right() + 10.0, cur_feet - 12.0 * mon_scale).is_some();
 
     if !has_left_neighbor && next_x < mon.work_x {
         body.x = mon.work_x;
@@ -655,8 +762,8 @@ pub fn step_floor_walk(body: &mut PetBody, dt: f64, monitors: &[MonitorRect]) ->
         body.anim = "walk".to_string();
         return true;
     }
-    if !has_right_neighbor && next_x + PET_WINDOW_SIZE > mon.work_x + mon.work_width {
-        body.x = (mon.work_x + mon.work_width - PET_WINDOW_SIZE).max(mon.work_x);
+    if !has_right_neighbor && next_x + mon_pet_size > mon.work_x + mon.work_width {
+        body.x = (mon.work_x + mon.work_width - mon_pet_size).max(mon.work_x);
         body.facing = PetFacing::Left;
         body.pose = "walk".to_string();
         body.anim = "walk".to_string();
@@ -665,14 +772,14 @@ pub fn step_floor_walk(body: &mut PetBody, dt: f64, monitors: &[MonitorRect]) ->
 
     body.x = next_x;
     let target_floor = mon.work_y + mon.work_height;
-    if target_floor > cur_feet + 36.0 {
+    if target_floor > cur_feet + 36.0 * mon_scale {
         body.surface = PetSurface::Air;
-        body.vy = 30.0;
+        body.vy = 30.0 * mon_scale;
         body.pose = "fall".to_string();
         body.anim = "fall".to_string();
         return true;
     }
-    body.y = target_floor - PET_WINDOW_SIZE;
+    body.y = target_floor - mon_pet_size;
     body.surface = PetSurface::Floor;
     body.pose = "walk".to_string();
     body.anim = "walk".to_string();
@@ -696,17 +803,19 @@ pub fn step_window_top_walk(
     };
 
     let dt = dt.clamp(0.001, 0.05);
+    let scale = monitor_scale_at(monitors, win.x + win.width * 0.5, win.y);
+    let pet_size = PET_WINDOW_SIZE * scale;
     let dir = match body.facing {
         PetFacing::Left => -1.0,
         PetFacing::Right => 1.0,
     };
-    let min_x = win.x + 28.0 - PET_WINDOW_SIZE * 0.5;
-    let max_x = (win.right() - 28.0 - PET_WINDOW_SIZE * 0.5).max(min_x);
-    let next_x = body.x + dir * (PET_WALK_SPEED * 0.85) * dt;
+    let min_x = win.x + 28.0 * scale - pet_size * 0.5;
+    let max_x = (win.right() - 28.0 * scale - pet_size * 0.5).max(min_x);
+    let next_x = body.x + dir * (PET_WALK_SPEED * 0.85 * scale) * dt;
 
     body.pose = "walk".to_string();
     body.anim = "walk".to_string();
-    body.y = win.y - PET_WINDOW_SIZE;
+    body.y = win.y - pet_size;
 
     if next_x <= min_x {
         body.x = min_x;
@@ -732,8 +841,11 @@ pub fn try_attach_window_climb(
     max_horizontal_dist: f64,
     require_vertical_overlap: bool,
 ) -> bool {
-    let cx = body.center_x();
-    let cy = body.y + PET_WINDOW_SIZE * 0.5;
+    let cur_scale = body_scale(body, monitors);
+    let cur_pet_size = PET_WINDOW_SIZE * cur_scale;
+    let cx = body.x + cur_pet_size * 0.5;
+    let cy = body.y + cur_pet_size * 0.5;
+    let eff_max_dist = max_horizontal_dist * cur_scale;
     let mut best: Option<(ExternalWindowRect, PetSurface, f64)> = None;
 
     for win in external_windows {
@@ -745,14 +857,14 @@ pub fn try_attach_window_climb(
         }
 
         let left_dist = (cx - win.x).abs();
-        if left_dist <= max_horizontal_dist
+        if left_dist <= eff_max_dist
             && best.map(|(_, _, d)| left_dist < d).unwrap_or(true)
         {
             best = Some((*win, PetSurface::ClimbLeft, left_dist));
         }
 
         let right_dist = (cx - win.right()).abs();
-        if right_dist <= max_horizontal_dist
+        if right_dist <= eff_max_dist
             && best.map(|(_, _, d)| right_dist < d).unwrap_or(true)
         {
             best = Some((*win, PetSurface::ClimbRight, right_dist));
@@ -763,8 +875,10 @@ pub fn try_attach_window_climb(
         return false;
     };
 
-    let min_y = win.y - PET_WINDOW_SIZE + 28.0;
-    let max_y = (win.bottom() - PET_WINDOW_SIZE).max(min_y);
+    let win_scale = monitor_scale_at(monitors, win.x + win.width * 0.5, win.y);
+    let win_pet_size = PET_WINDOW_SIZE * win_scale;
+    let min_y = win.y - win_pet_size + 28.0 * win_scale;
+    let max_y = (win.bottom() - win_pet_size).max(min_y);
     body.y = body.y.clamp(min_y, max_y);
     body.vx = 0.0;
     body.vy = 0.0;
@@ -773,11 +887,11 @@ pub fn try_attach_window_climb(
     body.surface = climb_surface;
     match climb_surface {
         PetSurface::ClimbLeft => {
-            body.x = win.x - 108.0;
+            body.x = win.x - 108.0 * win_scale;
             body.facing = PetFacing::Right;
         }
         PetSurface::ClimbRight => {
-            body.x = win.right() - 48.0;
+            body.x = win.right() - 48.0 * win_scale;
             body.facing = PetFacing::Left;
         }
         _ => {}
@@ -790,8 +904,10 @@ pub fn try_attach_window_climb(
 /// Latch the pet onto the nearest monitor's outer vertical edge for Shimeji-style fullscreen
 /// screen-edge climbing (works cleanly in Fullscreen Spaces with zero floating windows).
 pub fn try_attach_screen_edge_climb(body: &mut PetBody, monitors: &[MonitorRect]) -> bool {
-    let cx = body.center_x();
-    let cy = body.y + PET_WINDOW_SIZE * 0.5;
+    let cur_scale = body_scale(body, monitors);
+    let cur_pet_size = PET_WINDOW_SIZE * cur_scale;
+    let cx = body.x + cur_pet_size * 0.5;
+    let cy = body.y + cur_pet_size * 0.5;
     let Some(cur_idx) = find_nearest_monitor_index(monitors, cx, cy) else {
         return false;
     };
@@ -835,17 +951,24 @@ pub fn try_attach_screen_edge_climb(body: &mut PetBody, monitors: &[MonitorRect]
         return false;
     };
     let mon = &monitors[mon_idx];
-    let max_y = (mon.work_y + mon.work_height - PET_WINDOW_SIZE).max(mon.work_y);
-    let mut target_y = (mon.work_y + mon.work_height * 0.30).clamp(mon.work_y + 16.0, max_y);
-    let mut start_y = body.y.clamp(mon.work_y + 16.0, max_y);
+    let mon_scale = if mon.scale_factor > 0.1 {
+        mon.scale_factor
+    } else {
+        1.0
+    };
+    let mon_pet_size = PET_WINDOW_SIZE * mon_scale;
+    let top_pad = 16.0 * mon_scale;
+    let max_y = (mon.work_y + mon.work_height - mon_pet_size).max(mon.work_y);
+    let mut target_y = (mon.work_y + mon.work_height * 0.30).clamp(mon.work_y + top_pad, max_y);
+    let mut start_y = body.y.clamp(mon.work_y + top_pad, max_y);
 
-    if start_y <= target_y + 48.0 {
-        let higher_target = (start_y - 110.0).max(mon.work_y + 16.0);
-        if start_y > higher_target + 32.0 {
+    if start_y <= target_y + 48.0 * mon_scale {
+        let higher_target = (start_y - 110.0 * mon_scale).max(mon.work_y + top_pad);
+        if start_y > higher_target + 32.0 * mon_scale {
             target_y = higher_target;
         } else {
-            start_y = (mon.work_y + mon.work_height * 0.68).clamp(mon.work_y + 16.0, max_y);
-            target_y = (mon.work_y + mon.work_height * 0.30).clamp(mon.work_y + 16.0, start_y);
+            start_y = (mon.work_y + mon.work_height * 0.68).clamp(mon.work_y + top_pad, max_y);
+            target_y = (mon.work_y + mon.work_height * 0.30).clamp(mon.work_y + top_pad, start_y);
         }
     }
 
@@ -866,7 +989,7 @@ pub fn try_attach_screen_edge_climb(body: &mut PetBody, monitors: &[MonitorRect]
         }
         DockSide::Right => {
             body.surface = PetSurface::ClimbRight;
-            body.x = (mon.work_x + mon.work_width - PET_WINDOW_SIZE).max(mon.work_x);
+            body.x = (mon.work_x + mon.work_width - mon_pet_size).max(mon.work_x);
             body.facing = PetFacing::Right;
         }
     }
@@ -888,9 +1011,11 @@ pub fn step_climb(
     }
 
     let dt = dt.clamp(0.001, 0.05);
+    let scale = body_scale(body, monitors);
+    let pet_size = PET_WINDOW_SIZE * scale;
 
     if let Some(edge) = body.screen_edge_climb {
-        body.y -= PET_CLIMB_SPEED * dt;
+        body.y -= (PET_CLIMB_SPEED * scale) * dt;
         body.pose = "climb".to_string();
         body.anim = "climb".to_string();
         if body.y <= edge.target_y {
@@ -908,22 +1033,22 @@ pub fn step_climb(
     };
 
     let prev_surface = body.surface;
-    body.y -= PET_CLIMB_SPEED * dt;
+    body.y -= (PET_CLIMB_SPEED * scale) * dt;
     body.pose = "climb".to_string();
     body.anim = "climb".to_string();
 
-    if body.feet_y() <= win.y + 6.0 {
+    if body.y + pet_size <= win.y + 6.0 * scale {
         body.surface = PetSurface::WindowTop;
-        body.y = win.y - PET_WINDOW_SIZE;
-        let min_x = win.x + 28.0 - PET_WINDOW_SIZE * 0.5;
-        let max_x = (win.right() - 28.0 - PET_WINDOW_SIZE * 0.5).max(min_x);
+        body.y = win.y - pet_size;
+        let min_x = win.x + 28.0 * scale - pet_size * 0.5;
+        let max_x = (win.right() - 28.0 * scale - pet_size * 0.5).max(min_x);
         match prev_surface {
             PetSurface::ClimbLeft => {
-                body.x = (win.x + 36.0 - PET_WINDOW_SIZE * 0.5).clamp(min_x, max_x);
+                body.x = (win.x + 36.0 * scale - pet_size * 0.5).clamp(min_x, max_x);
                 body.facing = PetFacing::Right;
             }
             PetSurface::ClimbRight => {
-                body.x = (win.right() - 36.0 - PET_WINDOW_SIZE * 0.5).clamp(min_x, max_x);
+                body.x = (win.right() - 36.0 * scale - pet_size * 0.5).clamp(min_x, max_x);
                 body.facing = PetFacing::Left;
             }
             _ => {}
@@ -956,9 +1081,11 @@ pub fn step_chase_cursor_with_stop_dist(
     stop_dist: f64,
 ) -> bool {
     let dt = dt.clamp(0.001, 0.05);
-    let stop_dist = stop_dist.max(24.0);
-    let cx = body.center_x();
-    let cy = body.y + PET_WINDOW_SIZE * 0.65;
+    let scale = body_scale(body, monitors);
+    let pet_size = PET_WINDOW_SIZE * scale;
+    let stop_dist = stop_dist.max(24.0) * scale;
+    let cx = body.x + pet_size * 0.5;
+    let cy = body.y + pet_size * 0.65;
     let dx = cursor.0 - cx;
     let dy = cursor.1 - cy;
     let dist = dx.hypot(dy);
@@ -969,7 +1096,7 @@ pub fn step_chase_cursor_with_stop_dist(
         return false;
     }
 
-    let step = (PET_CHASE_SPEED * dt).min((dist - stop_dist + 4.0).max(0.0));
+    let step = (PET_CHASE_SPEED * scale * dt).min((dist - stop_dist + 4.0 * scale).max(0.0));
     let nx = body.x + (dx / dist) * step;
     let ny = body.y + (dy / dist) * step;
 
@@ -979,15 +1106,23 @@ pub fn step_chase_cursor_with_stop_dist(
         body.facing = PetFacing::Right;
     }
 
-    let (min_x, max_x) = desktop_horizontal_bounds(monitors, ny + PET_WINDOW_SIZE * 0.5);
-    body.x = nx.clamp(min_x, (max_x - PET_WINDOW_SIZE).max(min_x));
+    let (min_x, max_x) = desktop_horizontal_bounds(monitors, ny + pet_size * 0.5);
+    body.x = nx.clamp(min_x, (max_x - pet_size).max(min_x));
     body.y = ny;
 
-    if let Some(mon_idx) = find_nearest_monitor_index(monitors, body.center_x(), body.feet_y()) {
+    if let Some(mon_idx) =
+        find_nearest_monitor_index(monitors, body.x + pet_size * 0.5, body.y + pet_size)
+    {
         let mon = &monitors[mon_idx];
-        let max_y = (mon.work_y + mon.work_height - PET_WINDOW_SIZE).max(mon.work_y);
+        let mon_scale = if mon.scale_factor > 0.1 {
+            mon.scale_factor
+        } else {
+            1.0
+        };
+        let mon_pet_size = PET_WINDOW_SIZE * mon_scale;
+        let max_y = (mon.work_y + mon.work_height - mon_pet_size).max(mon.work_y);
         body.y = body.y.clamp(mon.work_y, max_y);
-        if (body.feet_y() - (mon.work_y + mon.work_height)).abs() <= 4.0 {
+        if ((body.y + mon_pet_size) - (mon.work_y + mon.work_height)).abs() <= 4.0 * mon_scale {
             body.surface = PetSurface::Floor;
         } else {
             body.surface = PetSurface::Air;
@@ -1398,5 +1533,84 @@ mod tests {
         assert_eq!(body.pose, "happy");
         assert_eq!(body.anim, "hop");
         assert!(body.screen_edge_climb.is_some());
+    }
+
+    #[test]
+    fn windows_hidpi_150_percent_pet_lands_and_perches_flush() {
+        // Windows 150% DPI laptop: 2560x1600 physical pixels, 60px taskbar at bottom -> work_height = 1540
+        let win_hidpi = MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 2560.0,
+            height: 1600.0,
+            work_x: 0.0,
+            work_y: 0.0,
+            work_width: 2560.0,
+            work_height: 1540.0,
+            scale_factor: 1.5,
+            is_primary: true,
+        };
+        let monitors = vec![win_hidpi];
+        let scaled_pet = PET_WINDOW_SIZE * 1.5; // 234.0 physical px
+
+        // 1. Initial spawn rests flush on the taskbar top edge without sinking
+        let (init_x, init_y) = initial_pet_position(&monitors, Some((1000.0, 800.0)));
+        assert_eq!(init_y, 1540.0 - scaled_pet);
+        assert!(init_x + scaled_pet <= 2560.0);
+        assert_eq!(pet_window_size_at(&monitors, init_x, init_y), scaled_pet);
+
+        // 2. Gravity landing sits flush at work_height - 234.0 (never sinking 78px into taskbar)
+        let mut body = PetBody {
+            x: 600.0,
+            y: 300.0,
+            vx: 0.0,
+            vy: 0.0,
+            surface: PetSurface::Air,
+            ..Default::default()
+        };
+        let mut landed_floor = false;
+        for _ in 0..240 {
+            if step_air(&mut body, 1.0 / 60.0, &monitors, &[]) {
+                landed_floor = true;
+                break;
+            }
+        }
+        assert!(landed_floor, "HiDPI pet must land on monitor floor");
+        assert_eq!(body.surface, PetSurface::Floor);
+        assert_eq!(body.y, 1540.0 - scaled_pet);
+
+        // 3. Parabolic jump onto a 150%-scaled ZMemo compose pill lands flush at compose.y - 234.0
+        let compose_phys = ExternalWindowRect::zmemo(
+            1200.0,
+            620.0,
+            336.0 * 1.5,
+            60.0 * 1.5,
+            "compose",
+            77,
+        );
+        let (vx, vy) = compute_jump_to_perch(&body, &compose_phys, &monitors)
+            .expect("HiDPI jump velocity onto compose pill");
+        body.vx = vx;
+        body.vy = vy;
+        body.surface = PetSurface::Air;
+        let mut landed_compose = false;
+        for _ in 0..300 {
+            if step_air(&mut body, 1.0 / 60.0, &monitors, &[compose_phys]) {
+                landed_compose = true;
+                break;
+            }
+        }
+        assert!(landed_compose, "HiDPI pet must land squarely on scaled compose pill");
+        assert_eq!(body.surface, PetSurface::WindowTop);
+        assert_eq!(body.anchored_zmemo_type(), Some("compose"));
+        assert_eq!(body.y, compose_phys.y - scaled_pet);
+
+        // 4. Fullscreen right outer screen-edge climb aligns flush against right border at 2560 - 234
+        body.surface = PetSurface::Floor;
+        body.y = 1540.0 - scaled_pet;
+        body.x = 2000.0;
+        assert!(try_attach_screen_edge_climb(&mut body, &monitors));
+        assert_eq!(body.surface, PetSurface::ClimbRight);
+        assert_eq!(body.x, 2560.0 - scaled_pet);
     }
 }

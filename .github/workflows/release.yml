@@ -1,0 +1,82 @@
+name: Release ZMemo
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish-tauri:
+    name: Build & Release (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS Universal
+            os: macos-latest
+            rustTargets: 'aarch64-apple-darwin,x86_64-apple-darwin'
+            args: '--target universal-apple-darwin'
+          - label: Windows x64
+            os: windows-latest
+            rustTargets: 'x86_64-pc-windows-msvc'
+            args: ''
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rustTargets }}
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Type-check & verify Rust tests before bundling
+        env:
+          RUSTFLAGS: -D warnings
+        run: |
+          pnpm check
+          pnpm build
+          cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build signed bundles & publish GitHub Release with latest.json
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: v__VERSION__
+          releaseName: 'ZMemo v__VERSION__'
+          releaseBody: |
+            ## ZMemo 更新内容
+
+            - 支持应用内自动检测并一键更新（校验 Ed25519 官方签名）
+            - macOS：下载 `ZMemo_*_universal.dmg` 安装包（支持 Apple Silicon & Intel，macOS 12+）
+            - Windows：下载 `ZMemo_*_x64-setup.exe` 安装程序（支持 Windows 10 / 11）
+          releaseDraft: false
+          prerelease: false
+          args: ${{ matrix.args }}

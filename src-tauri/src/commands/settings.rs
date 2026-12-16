@@ -38,6 +38,11 @@ pub fn update_settings(
 
     if updated.global_shortcut != previous.global_shortcut {
         if let Err(err) = drawer::apply_global_shortcut(&app, &updated.global_shortcut) {
+            crate::diagnostics::record_log(
+                "WARN",
+                "settings",
+                format!("failed to update global shortcut: {err}"),
+            );
             eprintln!("[ZMemo] warning: failed to update global shortcut: {err}");
         }
     }

@@ -8,6 +8,8 @@ use crate::platform::{self, normalize_zmemo_perch_type, ExternalWindowRect};
 use crate::state::AppState;
 use crate::window::drawer::{collect_monitors, DRAWER_LABEL, EVENT_SETTINGS_CHANGED};
 use crate::window::geometry::{DockSide, MonitorRect};
+#[cfg(not(target_os = "macos"))]
+use crate::window::pet_physics::monitor_scale_at;
 use crate::window::pet_physics::{
     compute_jump_to_perch, compute_release_velocity, initial_pet_position, step_air, step_ball,
     step_chase_cursor, step_chase_cursor_with_stop_dist, step_climb, step_floor_walk,
@@ -660,14 +662,22 @@ fn collect_desktop_monitors(app: &AppHandle) -> Vec<MonitorRect> {
     Vec::new()
 }
 
-fn move_pet_window(win: &WebviewWindow, x: f64, y: f64) {
+fn move_pet_window(win: &WebviewWindow, _monitors: &[MonitorRect], x: f64, y: f64) {
     #[cfg(target_os = "macos")]
     {
         let _ = platform::set_window_frame_logical(win, x, y, PET_WINDOW_SIZE, PET_WINDOW_SIZE, None);
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let scale = win.scale_factor().unwrap_or(1.0).max(0.5);
+        let scale = if !_monitors.is_empty() {
+            monitor_scale_at(
+                _monitors,
+                x + PET_WINDOW_SIZE * 0.5,
+                y + PET_WINDOW_SIZE * 0.5,
+            )
+        } else {
+            win.scale_factor().unwrap_or(1.0).max(0.5)
+        };
         let size = PET_WINDOW_SIZE * scale;
         let _ = platform::set_window_frame_desktop(win, x, y, size, size, None);
     }
@@ -861,7 +871,7 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
         {
             Ok(win) => {
                 platform::configure_desktop_pet_window(&win);
-                move_pet_window(&win, dto.x, dto.y);
+                move_pet_window(&win, &monitors, dto.x, dto.y);
                 let destroyed_gen = generation;
                 win.on_window_event(move |event| {
                     if let tauri::WindowEvent::Destroyed = event {
@@ -877,6 +887,11 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
                 });
             }
             Err(err) => {
+                crate::diagnostics::record_log(
+                    "ERROR",
+                    "desktop-pet",
+                    format!("failed to create desktop-pet window: {err}"),
+                );
                 eprintln!("[ZMemo] failed to create desktop-pet window: {err}");
                 destroy_desktop_pet(app);
                 return;
@@ -957,9 +972,17 @@ pub fn pet_drag_move(app: &AppHandle) -> Result<(), String> {
     };
 
     #[cfg(target_os = "macos")]
-    let anchor_scale = 1.0;
+    let (monitors, anchor_scale) = (Vec::<MonitorRect>::new(), 1.0);
     #[cfg(not(target_os = "macos"))]
-    let anchor_scale = win.scale_factor().unwrap_or(1.0).max(0.5);
+    let (monitors, anchor_scale) = {
+        let mons = collect_desktop_monitors(app);
+        let scale = if !mons.is_empty() {
+            monitor_scale_at(&mons, cursor_x, cursor_y)
+        } else {
+            win.scale_factor().unwrap_or(1.0).max(0.5)
+        };
+        (mons, scale)
+    };
 
     let (new_x, new_y, maybe_emit) = {
         let mut rt = engine()
@@ -1003,7 +1026,7 @@ pub fn pet_drag_move(app: &AppHandle) -> Result<(), String> {
         (next_x, next_y, emit_dto)
     };
 
-    move_pet_window(&win, new_x, new_y);
+    move_pet_window(&win, &monitors, new_x, new_y);
     if let Some(dto) = maybe_emit {
         emit_state(app, &dto);
     }
@@ -1047,7 +1070,7 @@ pub fn pet_drag_end(app: &AppHandle) -> Result<DesktopPetStateDto, String> {
     };
 
     if let (Some(win), Some((x, y))) = (app.get_webview_window(DESKTOP_PET_LABEL), snap_pos) {
-        move_pet_window(&win, x, y);
+        move_pet_window(&win, &monitors, x, y);
     }
     engine().wake.notify_all();
     emit_state(app, &dto);
@@ -1306,7 +1329,7 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
         persist_affection(app, score);
     }
     if let (Some(win), Some((x, y))) = (app.get_webview_window(DESKTOP_PET_LABEL), move_to) {
-        move_pet_window(&win, x, y);
+        move_pet_window(&win, &monitors, x, y);
     }
     engine().wake.notify_all();
     emit_state(app, &dto);
@@ -1901,7 +1924,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
         }
 
         if let (Some(win), Some((x, y))) = (app.get_webview_window(DESKTOP_PET_LABEL), moved_to) {
-            move_pet_window(&win, x, y);
+            move_pet_window(&win, &monitors, x, y);
         }
         if let Some(dto) = emit_dto {
             emit_state(&app, &dto);

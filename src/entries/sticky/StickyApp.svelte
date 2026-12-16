@@ -74,7 +74,8 @@
     petId: 'auto',
     petInteractive: true,
     petMode: 'in-window',
-    petMischiefEnabled: true
+    petMischiefEnabled: true,
+    autoCheckUpdates: true
   });
 
   let groups = $state<GroupDto[]>([]);
