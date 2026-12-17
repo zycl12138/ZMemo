@@ -751,13 +751,13 @@
                 class="mini-tool is-compact-tool"
                 class:is-active={isStickyPetHost && petVisible}
                 title={!isStickyPetHost
-                  ? '伙伴正在其他窗口 · 点击唤到这里来'
+                  ? '宠物正在其他窗口 · 点击唤到这里来'
                   : hasOtherShuttleTargets
-                    ? '让伙伴穿梭去其他窗口'
+                    ? '让宠物穿梭去其他窗口'
                     : petVisible
-                      ? '隐藏此窗口伙伴'
-                      : '显示此窗口伙伴'}
-                aria-label={!isStickyPetHost ? '唤回伙伴到此窗口' : '切换或穿梭伙伴'}
+                      ? '隐藏此窗口宠物'
+                      : '显示此窗口宠物'}
+                aria-label={!isStickyPetHost ? '唤回宠物到此窗口' : '切换或穿梭宠物'}
                 onclick={handlePawButtonClick}
               >
                 <svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor">
@@ -941,13 +941,13 @@
               class="mini-tool"
               class:is-active={isStickyPetHost && petVisible}
               title={!isStickyPetHost
-                ? '伙伴正在其他窗口 · 点击唤到这里来'
+                ? '宠物正在其他窗口 · 点击唤到这里来'
                 : hasOtherShuttleTargets
-                  ? '让伙伴穿梭去其他窗口'
+                  ? '让宠物穿梭去其他窗口'
                   : petVisible
-                    ? '隐藏此窗口伙伴'
-                    : '显示此窗口伙伴'}
-              aria-label={!isStickyPetHost ? '唤回伙伴到此窗口' : '切换或穿梭伙伴'}
+                    ? '隐藏此窗口宠物'
+                    : '显示此窗口宠物'}
+              aria-label={!isStickyPetHost ? '唤回宠物到此窗口' : '切换或穿梭宠物'}
               onclick={handlePawButtonClick}
             >
               <svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor">

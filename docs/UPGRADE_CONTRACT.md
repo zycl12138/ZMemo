@@ -15,7 +15,7 @@
 - `'note'`：单条便签（默认 `280×300`，最小 `220×200`）
 - `'group'`：指定分组便签（默认 `292×348`，最小 `240×220`）
 - `'list'`：独立钉住待办列表（`targetId = 'all'` 或 `<groupId>`，默认 `300×380`，最小 `250×240`）
-- `'compose'`：独立钉住极速输入框胶囊（`targetId = 'quick'`，默认 `336×112`，最小 `260×92`，上方预留伙伴趴边探头空间）
+- `'compose'`：独立钉住极速输入框胶囊（`targetId = 'quick'`，默认 `336×112`，最小 `260×92`，上方预留宠物趴边探头空间）
 
 ## 3. 窗口与入口契约
 
@@ -33,7 +33,7 @@
 - `drawer_drag_start() -> void`（标记拖动中，启用磁吸靠近检测与 Win10 亚克力保护）
 - `drawer_drag_end() -> DrawerStateDto`（结束拖动：识别当前所在屏幕，若靠近安全外边缘或跨到新屏，自动更新 `dockSide` 并用平滑原生动画吸贴该屏外边缘，持久化设置并广播 `zmemo://drawer-state` 与 `zmemo://settings-changed`）
 
-### 4.2 跨窗伙伴信号广播
+### 4.2 跨窗宠物信号广播
 - `emit_pet_signal({ signal: string, count?: number }) -> void`
   - `signal`: `'note-added' | 'note-completed' | 'all-done' | 'typing' | 'overdue' | 'celebrate'`
   - Rust 向所有窗口广播 `zmemo://pet-signal`，并同步触发 `desktop-pet` 引擎做出相应动作/气泡。

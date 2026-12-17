@@ -270,8 +270,8 @@
 
   <!-- Desktop Pet Companion -->
   <div class="setting-group">
-    <div class="group-heading">桌面伙伴</div>
-    <div class="pet-option-grid" role="radiogroup" aria-label="选择桌面伙伴">
+    <div class="group-heading">桌面宠物</div>
+    <div class="pet-option-grid" role="radiogroup" aria-label="选择桌面宠物">
       {#each PET_OPTIONS as opt (opt.id)}
         <button
           type="button"
@@ -292,7 +292,7 @@
 
     <div class="pet-mode-box">
       <div class="pet-mode-head">栖息模式</div>
-      <div class="pet-mode-segment" role="radiogroup" aria-label="伙伴栖息模式">
+      <div class="pet-mode-segment" role="radiogroup" aria-label="宠物栖息模式">
         <button
           type="button"
           role="radio"
@@ -320,8 +320,8 @@
     </div>
 
     <div class="pet-mode-box">
-      <div class="pet-mode-head">伙伴大小</div>
-      <div class="pet-size-segment" role="radiogroup" aria-label="伙伴大小">
+      <div class="pet-mode-head">宠物大小</div>
+      <div class="pet-size-segment" role="radiogroup" aria-label="宠物大小">
         {#each PET_SIZE_OPTIONS as sizeOpt (sizeOpt.id)}
           <button
             type="button"
@@ -339,7 +339,7 @@
     </div>
 
     <label class="toggle-row">
-      <span>伙伴互动</span>
+      <span>宠物互动</span>
       <input
         type="checkbox"
         checked={settings.petInteractive}

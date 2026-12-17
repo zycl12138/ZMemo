@@ -57,12 +57,12 @@ export interface PetOptionMeta {
 }
 
 export const PET_OPTIONS: readonly PetOptionMeta[] = [
-  { id: 'auto', label: '跟随皮肤', title: '根据当前皮肤自动匹配伙伴形象' },
+  { id: 'auto', label: '跟随皮肤', title: '根据当前皮肤自动匹配宠物形象' },
   { id: 'puppy', label: '小狗', title: '奶油线条小狗' },
   { id: 'cat', label: '奶猫', title: '云朵绘本奶猫' },
   { id: 'pixel', label: '像素', title: '元气像素宠物' },
   { id: 'xiaoman', label: '小满', title: '小满本猫，真实照片做的长毛金渐层' },
-  { id: 'none', label: '不要伙伴', title: '隐藏桌面伙伴，保留皮肤原有装饰' }
+  { id: 'none', label: '不要宠物', title: '隐藏桌面宠物，保留皮肤原有装饰' }
 ];
 
 export interface PetSizeOptionMeta {
@@ -72,7 +72,7 @@ export interface PetSizeOptionMeta {
 }
 
 export const PET_SIZE_OPTIONS: readonly PetSizeOptionMeta[] = [
-  { id: 'auto', label: '自动', title: '按伙伴形象匹配默认大小' },
+  { id: 'auto', label: '自动', title: '按宠物形象匹配默认大小' },
   { id: 'small', label: '小', title: '68px 精致小巧' },
   { id: 'medium', label: '中', title: '100px 适中尺寸' },
   { id: 'large', label: '大', title: '140px 清晰大号' },

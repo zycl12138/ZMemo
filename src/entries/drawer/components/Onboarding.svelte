@@ -387,9 +387,9 @@
               </svg>
             </span>
             <div class="summary-copy">
-              <strong>桌面伙伴</strong>：{hasPetVisible
+              <strong>桌面宠物</strong>：{hasPetVisible
                 ? '就在底部陪你，点击可互动，偏好设置里可换或关闭'
-                : '在「偏好设置 → 桌面伙伴」可随时开启或挑选喜欢的伙伴'}
+                : '在「偏好设置 → 桌面宠物」可随时开启或挑选喜欢的宠物'}
             </div>
           </div>
         </div>
@@ -484,7 +484,7 @@
         : undefined}
       aria-hidden="true"
     >
-      伙伴在这儿 ↓
+      宠物在这儿 ↓
     </div>
   {/if}
 </div>

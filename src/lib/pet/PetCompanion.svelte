@@ -2679,7 +2679,7 @@
           bind:this={menuEl}
           class="pet-compose-menu"
           role="menu"
-          aria-label="桌面伙伴快捷互动"
+          aria-label="桌面宠物快捷互动"
         >
           <button
             type="button"
@@ -2766,7 +2766,7 @@
         class:is-arriving={isShuttleArriving}
         class:is-anim-hop={anim === 'hop' && species === 'xiaoman'}
         class:is-anim-celebrate={anim === 'celebrate' && species === 'xiaoman'}
-        aria-label="桌面伙伴，单击互动、摸头撒娇、右键打开互动菜单"
+        aria-label="桌面宠物，单击互动、摸头撒娇、右键打开互动菜单"
         tabindex={interactive ? 0 : -1}
         onpointermove={handleActorPointerMove}
         onpointerleave={handleActorPointerLeave}
@@ -2832,7 +2832,7 @@
             class:is-align-center={bubbleAlign === 'center'}
             class:is-align-right={bubbleAlign === 'right'}
             role="menu"
-            aria-label="桌面伙伴互动菜单"
+            aria-label="桌面宠物互动菜单"
           >
             <div class="pet-menu-header">
               <div class="pet-menu-mood">
@@ -2901,8 +2901,8 @@
               </button>
             {/if}
 
-            <div class="pet-menu-size-box" role="group" aria-label="伙伴大小">
-              <span class="pet-menu-size-title">伙伴大小</span>
+            <div class="pet-menu-size-box" role="group" aria-label="宠物大小">
+              <span class="pet-menu-size-title">宠物大小</span>
               <div class="pet-menu-size-row">
                 {#each PET_SIZE_OPTIONS as opt (opt.id)}
                   <button
@@ -2931,7 +2931,7 @@
 
             <button type="button" class="pet-menu-item" role="menuitem" onclick={toggleManualNap}>
               <span class="pet-menu-icon">{petAsleep ? '☀️' : '💤'}</span>
-              <span class="pet-menu-label">{petAsleep ? '叫醒伙伴' : '打个小盹'}</span>
+              <span class="pet-menu-label">{petAsleep ? '叫醒宠物' : '打个小盹'}</span>
             </button>
           </div>
         {:else if bubbleText}
@@ -3023,7 +3023,7 @@
           class:is-anim-celebrate={anim === 'celebrate' && species === 'xiaoman'}
           class:is-anim-land={anim === 'land' && !isShuttleArriving}
           class:is-anim-yawn={anim === 'yawn'}
-          aria-label="桌面伙伴，单击互动、双击丢毛球、拖动拎起、摸头撒娇、右键打开菜单"
+          aria-label="桌面宠物，单击互动、双击丢毛球、拖动拎起、摸头撒娇、右键打开菜单"
           tabindex={interactive ? 0 : -1}
           onpointerdown={handleActorPointerDown}
           onpointermove={handleActorPointerMove}

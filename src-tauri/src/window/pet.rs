@@ -110,7 +110,7 @@ const PUPPY_PAT_LINES: &[&str] = &[
 const PIXEL_CLICK_LINES: &[&str] = &[
     "BEEP! 像素核心在线 [HP 100%]",
     "扫描完成：今日专注 buff 已加载 ✨",
-    "8-BIT 伙伴待命中，随时响应指令！",
+    "8-BIT 宠物待命中，随时响应指令！",
 ];
 
 const PIXEL_PAT_LINES: &[&str] = &[

@@ -1051,7 +1051,7 @@
             title={renderedBubbleKind === 'note' ? '点一下收起小纸条并摸摸头' : '点一下安抚并摸摸头'}
             aria-label={renderedBubbleKind === 'note'
               ? `小纸条：${renderedBubbleText}，点击收起并摸摸头`
-              : `${renderedBubbleText}，点击安抚伙伴`}
+              : `${renderedBubbleText}，点击安抚宠物`}
             onclick={handleInteractiveBubbleClick}
           >
             {#if renderedBubbleKind === 'note'}
@@ -1169,7 +1169,7 @@
         class:is-anim-land={effectiveAnim === 'land'}
         style={landImpactVars}
         title={actorTitle}
-        aria-label="ZMemo 全桌面伙伴，拖拽抛投、单击互动、双击丢毛球、右键打开菜单"
+        aria-label="ZMemo 全桌面宠物，拖拽抛投、单击互动、双击丢毛球、右键打开菜单"
         onpointerenter={handleActorPointerEnter}
         onpointerdown={handleActorPointerDown}
         onpointermove={handleActorPointerMove}
@@ -1211,7 +1211,7 @@
         class="pet-mini-menu"
         style={`width:${menuBoxWidth}px;max-height:${menuBoxMaxHeight}px;`}
         role="menu"
-        aria-label="桌面伙伴快捷菜单"
+        aria-label="桌面宠物快捷菜单"
       >
         <div class="pet-menu-header">
           <div class="pet-menu-header-top">
@@ -1331,8 +1331,8 @@
             <span class="menu-label">躲到角落不挡路</span>
           </button>
 
-          <div class="pet-size-section" role="group" aria-label="伙伴大小">
-            <span class="pet-size-title">伙伴大小</span>
+          <div class="pet-size-section" role="group" aria-label="宠物大小">
+            <span class="pet-size-title">宠物大小</span>
             <div class="pet-size-pills">
               {#each PET_SIZE_OPTIONS as opt (opt.id)}
                 <button
@@ -1372,7 +1372,7 @@
             onclick={() => void runMenuAction('switch-pet')}
           >
             <span class="menu-dot is-switch" aria-hidden="true"></span>
-            <span class="menu-label">切换伙伴</span>
+            <span class="menu-label">切换宠物</span>
             <span class="menu-meta-tag">{speciesLabel}</span>
           </button>
 

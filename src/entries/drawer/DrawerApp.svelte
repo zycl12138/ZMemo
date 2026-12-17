@@ -2175,8 +2175,8 @@
             <button
               type="button"
               class="tool-btn is-pet-summon"
-              title="伙伴正在其他窗口串门 · 点击唤回主列表"
-              aria-label="唤回桌面伙伴到主列表"
+              title="宠物正在其他窗口串门 · 点击唤回主列表"
+              aria-label="唤回桌面宠物到主列表"
               onclick={() => void transferInWindowPet('drawer', 'summon').catch(() => {})}
             >
               <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true">
