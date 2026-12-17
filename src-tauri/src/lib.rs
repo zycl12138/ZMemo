@@ -2,6 +2,7 @@ pub mod commands;
 pub mod db;
 pub mod diagnostics;
 pub mod platform;
+pub mod reminder;
 pub mod state;
 pub mod sync;
 pub mod window;
@@ -97,6 +98,7 @@ pub fn run() {
 
             sticky::restore_open_stickies(&handle);
             pet::sync_desktop_pet_window(&handle);
+            reminder::start(&handle);
 
             Ok(())
         })
@@ -146,6 +148,11 @@ pub fn run() {
             commands::pet::pet_set_chase_cursor,
             commands::pet::pet_trigger_action,
             commands::pet::pet_set_click_through,
+            // Note reminder card & background scheduler
+            commands::reminder::get_reminder_state,
+            commands::reminder::complete_reminder_note,
+            commands::reminder::dismiss_reminder,
+            commands::reminder::resize_reminder_window,
             // Settings & Sync seam
             commands::settings::get_settings,
             commands::settings::update_settings,

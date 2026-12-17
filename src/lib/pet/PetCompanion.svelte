@@ -5,6 +5,7 @@
     getPetAffection,
     getSettings,
     isTauriRuntime,
+    onPetSignal,
     onSettingsChanged,
     updateSettings
   } from '../ipc';
@@ -69,6 +70,10 @@
     isBigActionAnim,
     resolveAnimDurationMs
   } from './clickReaction';
+  import {
+    formatReminderBubble,
+    shouldSuppressOverdueAfterReminder
+  } from './reminderReaction';
 
   interface Props {
     petId: string;
@@ -254,6 +259,8 @@
   let yawnedThisOpen = false;
   let stickyInitialized = false;
   let lastHandledArrivalSeq = -1;
+  let lastReminderSignalAt = 0;
+  let pendingReminder: { count: number; expiresAt: number } | null = null;
 
   // Pointer drag tracking
   let pointerDownActive = false;
@@ -365,6 +372,7 @@
     turnAnimClass = '';
     clickState.bigActionUntil = 0;
     clickState.smallLockUntil = 0;
+    pendingReminder = null;
     activeTimerCount = 0;
   }
 
@@ -617,7 +625,12 @@
     isBeingPetted = false;
     clickState.bigActionUntil = 0;
     clickState.smallLockUntil = 0;
-    if (overdueCount > 0 && interactive && context === 'drawer') {
+    if (
+      overdueCount > 0 &&
+      interactive &&
+      context === 'drawer' &&
+      !shouldSuppressOverdueAfterReminder(lastReminderSignalAt, Date.now())
+    ) {
       pose = 'worried';
       pendingSitAfterMove = false;
       restPoseTimer = cancelTimer(restPoseTimer);
@@ -657,6 +670,15 @@
     } else if (restPoseDeferred && canRotateRestPoseNow()) {
       restPoseDeferred = false;
       scheduleRestPoseRotation(false);
+    }
+    if (pendingReminder && !isDragging && !isAirborne && !ballActive && !isBeingPetted) {
+      const queued = pendingReminder;
+      pendingReminder = null;
+      if (Date.now() <= queued.expiresAt) {
+        scheduleTimer(() => {
+          triggerReminderReaction(queued.count);
+        }, 80);
+      }
     }
   }
 
@@ -1466,6 +1488,7 @@
     }
 
     if (!interactive || effectiveSleeping) return;
+    if (shouldSuppressOverdueAfterReminder(lastReminderSignalAt, Date.now())) return;
 
     wakeIfAsleep();
     if (mischiefActive || isDragging || isAirborne || ballActive || anim === 'walk' || anim === 'run') return;
@@ -1482,6 +1505,39 @@
         }
       }, 1250);
     }
+  }
+
+  function triggerReminderReaction(count: number): void {
+    if (!species || context === 'empty' || !interactive || effectiveSleeping) return;
+    const now = Date.now();
+    lastReminderSignalAt = now;
+    if (
+      isDragging ||
+      isAirborne ||
+      ballActive ||
+      isBeingPetted ||
+      now < clickState.bigActionUntil
+    ) {
+      pendingReminder = { count, expiresAt: now + 25_000 };
+      return;
+    }
+
+    pendingReminder = null;
+    wakeIfAsleep();
+    actionTimer = cancelTimer(actionTimer);
+    restPoseTimer = cancelTimer(restPoseTimer);
+    stepTimer = cancelTimer(stepTimer);
+    moveDurationMs = 0;
+
+    pose = 'happy';
+    anim = 'perk';
+    showSpeechBubble(formatReminderBubble(count), 4800);
+    actionTimer = scheduleTimer(() => {
+      actionTimer = null;
+      if (!petAsleep) {
+        settleToRestPose('natural');
+      }
+    }, 1600);
   }
 
   function pickClickBubbleLine(isBig: boolean, actionAnim: PetAnim): string {
@@ -2388,6 +2444,29 @@
   $effect(() => {
     if (context === 'empty' || !species) return;
     return onPet(handlePetEvent);
+  });
+
+  // Subscribe to cross-window reminder signals for drawer/sticky/compose pets
+  $effect(() => {
+    if (context === 'empty' || !species) return;
+    let active = true;
+    let unlisten: UnlistenFn | null = null;
+    void onPetSignal((evt) => {
+      if (!active || evt.signal !== 'reminder') return;
+      triggerReminderReaction(evt.count ?? 1);
+    })
+      .then((fn) => {
+        if (active) {
+          unlisten = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      unlisten?.();
+    };
   });
 
   // React to sleeping, interactive, species, petWidth, stage mount, shuttle targets, and skin layout changes

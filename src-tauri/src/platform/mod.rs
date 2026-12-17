@@ -266,6 +266,40 @@ pub fn configure_desktop_pet_window(window: &WebviewWindow) {
     }
 }
 
+pub fn configure_reminder_window(window: &WebviewWindow, skin_id: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        macos::configure_reminder_window(window, skin_id);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        windows::configure_reminder_window(window, skin_id);
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (window, skin_id);
+    }
+}
+
+pub fn show_window_no_activate(window: &WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    {
+        macos::show_window_no_activate(window);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        windows::show_window_no_activate(window);
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = window.show();
+    }
+}
+
 pub fn apply_skin_vibrancy(window: &WebviewWindow, skin_id: Option<&str>) {
     #[cfg(target_os = "macos")]
     {
@@ -295,6 +329,10 @@ pub fn sync_skin_vibrancy_all(app: &AppHandle, global_skin_id: &str) {
             if let Some(drawer) = app.get_webview_window("drawer") {
                 apply_skin_vibrancy(&drawer, Some(global_skin_id));
             }
+        }
+
+        if let Some(reminder_win) = app.get_webview_window("reminder-card") {
+            apply_skin_vibrancy(&reminder_win, Some(global_skin_id));
         }
 
         if let Some(state) = app.try_state::<AppState>() {
@@ -547,7 +585,7 @@ pub fn set_dock_or_taskbar_visibility(app: &AppHandle, visible: bool) {
 
 pub fn apply_content_protection_all(app: &AppHandle, enabled: bool) {
     for (label, window) in app.webview_windows() {
-        if label == "drawer" || label.starts_with("sticky-") {
+        if label == "drawer" || label.starts_with("sticky-") || label == "reminder-card" {
             let _ = window.set_content_protected(enabled);
         }
     }

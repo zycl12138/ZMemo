@@ -5,10 +5,12 @@ import {
   mockBumpPetAffection,
   mockCheckForUpdate,
   mockCloseStickyWindow,
+  mockCompleteReminderNote,
   mockCreateGroup,
   mockCreateNote,
   mockDeleteGroup,
   mockDeleteNote,
+  mockDismissReminder,
   mockDrawerCollapse,
   mockDrawerDragEnd,
   mockDrawerExpand,
@@ -23,6 +25,7 @@ import {
   mockGetDrawerState,
   mockGetInWindowPetHost,
   mockGetPetAffection,
+  mockGetReminderState,
   mockGetSettings,
   mockGetStickyWindow,
   mockGetSyncStatus,
@@ -39,6 +42,7 @@ import {
   mockPetSetClickThrough,
   mockPetTriggerAction,
   mockPinNoteToMenubar,
+  mockResizeReminderWindow,
   mockRestoreNote,
   mockRunAutoArchive,
   mockSetNoteArchived,
@@ -58,6 +62,7 @@ import {
   EVENT_NATIVE_HOVER,
   EVENT_NOTES_CHANGED,
   EVENT_PET_SIGNAL,
+  EVENT_REMINDER_STATE,
   EVENT_SETTINGS_CHANGED,
   EVENT_STICKY_SLEEP,
   EVENT_UPDATE_PROGRESS,
@@ -81,6 +86,7 @@ import {
   type OpenStickyInput,
   type PetSignalEvent,
   type PetSignalKind,
+  type ReminderCardStateDto,
   type StickySleepEvent,
   type StickyWindowDto,
   type SyncStatusDto,
@@ -106,6 +112,9 @@ export function getCurrentWindowLabel(): string {
   if (typeof window !== 'undefined') {
     if (window.location.pathname.endsWith('pet.html')) {
       return 'desktop-pet';
+    }
+    if (window.location.pathname.endsWith('reminder.html')) {
+      return 'reminder-card';
     }
     const params = new URLSearchParams(window.location.search);
     const id = params.get('id');
@@ -386,6 +395,35 @@ export async function petSetClickThrough(enabled: boolean): Promise<void> {
 }
 
 // ============================================================
+// Due Note Reminder Card
+// ============================================================
+
+export async function getReminderState(): Promise<ReminderCardStateDto> {
+  if (!isTauriRuntime()) return mockGetReminderState();
+  return invoke<ReminderCardStateDto>('get_reminder_state');
+}
+
+export async function completeReminderNote(id: string): Promise<NoteDto | null> {
+  if (!isTauriRuntime()) return mockCompleteReminderNote(id);
+  return invoke<NoteDto | null>('complete_reminder_note', { id });
+}
+
+export async function dismissReminder(): Promise<void> {
+  if (!isTauriRuntime()) return mockDismissReminder();
+  return invoke<void>('dismiss_reminder');
+}
+
+export async function resizeReminderWindow(height: number): Promise<void> {
+  if (!isTauriRuntime()) return mockResizeReminderWindow(height);
+  return invoke<void>('resize_reminder_window', { height });
+}
+
+export async function startReminderDrag(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await getCurrentWindow().startDragging();
+}
+
+// ============================================================
 // Event Subscriptions
 // ============================================================
 
@@ -464,6 +502,13 @@ export async function onUpdateProgress(
 ): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return mockListen<UpdateProgressEvent>(EVENT_UPDATE_PROGRESS, handler);
   return listen<UpdateProgressEvent>(EVENT_UPDATE_PROGRESS, (event) => handler(event.payload));
+}
+
+export async function onReminderState(
+  handler: (payload: ReminderCardStateDto) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return mockListen<ReminderCardStateDto>(EVENT_REMINDER_STATE, handler);
+  return listen<ReminderCardStateDto>(EVENT_REMINDER_STATE, (event) => handler(event.payload));
 }
 
 // ============================================================

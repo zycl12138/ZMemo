@@ -798,6 +798,63 @@ pub fn set_window_floating_level(window: &WebviewWindow, always_on_top: bool) {
     });
 }
 
+/// Configure the standalone reminder card window: skin-matched vibrancy, always-on-top floating
+/// across all Spaces and fullscreen apps, excluded from Cmd+Tab / Window menu, stays visible when
+/// ZMemo is in the background.
+pub fn configure_reminder_window(window: &WebviewWindow, skin_id: &str) {
+    let radius = vibrancy_corner_radius_for_skin(skin_id);
+    let win = window.clone();
+    let _ = window.run_on_main_thread(move || {
+        let _ = clear_vibrancy(&win);
+        if let Some(corner_radius) = radius {
+            if let Err(err) = apply_vibrancy(
+                &win,
+                NSVisualEffectMaterial::HudWindow,
+                None,
+                Some(corner_radius),
+            ) {
+                eprintln!("[ZMemo][macOS] reminder apply_vibrancy skipped: {err}");
+            }
+        }
+        let Ok(raw_ptr) = win.ns_window() else {
+            return;
+        };
+        if raw_ptr.is_null() {
+            return;
+        }
+        // SAFETY: `raw_ptr` is a live `NSWindow *` on the macOS main thread.
+        unsafe {
+            let ns_window = &*(raw_ptr as *const NSWindow);
+            let behavior = NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary
+                | NSWindowCollectionBehavior::IgnoresCycle;
+            ns_window.setCollectionBehavior(behavior);
+            ns_window.setLevel(NSFloatingWindowLevel);
+            ns_window.setHidesOnDeactivate(false);
+            ns_window.setExcludedFromWindowsMenu(true);
+        }
+    });
+}
+
+/// Reveal a floating window without activating ZMemo or stealing keyboard focus from the user's
+/// active application (`orderFrontRegardless`).
+pub fn show_window_no_activate(window: &WebviewWindow) {
+    let win = window.clone();
+    let _ = window.run_on_main_thread(move || {
+        let Ok(raw_ptr) = win.ns_window() else {
+            return;
+        };
+        if raw_ptr.is_null() {
+            return;
+        }
+        // SAFETY: `raw_ptr` is a live `NSWindow *` on the macOS main thread.
+        unsafe {
+            let ns_window = &*(raw_ptr as *const NSWindow);
+            ns_window.orderFrontRegardless();
+        }
+    });
+}
+
 fn configure_ns_window(window: &WebviewWindow, always_on_top: bool) {
     let Ok(raw_ptr) = window.ns_window() else {
         return;

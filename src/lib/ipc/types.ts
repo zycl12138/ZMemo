@@ -203,7 +203,8 @@ export type PetSignalKind =
   | 'all-done'
   | 'typing'
   | 'overdue'
-  | 'celebrate';
+  | 'celebrate'
+  | 'reminder';
 
 export interface PetSignalEvent {
   signal: PetSignalKind;
@@ -264,6 +265,19 @@ export interface UpdateProgressEvent {
   percent: number | null;
 }
 
+export interface ReminderCardItemDto {
+  id: string;
+  title: string;
+  remindAt: number;
+  groupColor: string | null;
+  groupName: string | null;
+}
+
+export interface ReminderCardStateDto {
+  items: ReminderCardItemDto[];
+  revision: number;
+}
+
 export const EVENT_NOTES_CHANGED = 'zmemo://notes-changed' as const;
 export const EVENT_DRAWER_STATE = 'zmemo://drawer-state' as const;
 export const EVENT_DRAWER_FOCUS = 'zmemo://drawer-focus' as const;
@@ -275,5 +289,6 @@ export const EVENT_DESKTOP_PET_STATE = 'zmemo://desktop-pet-state' as const;
 export const EVENT_PET_SIGNAL = 'zmemo://pet-signal' as const;
 export const EVENT_INWINDOW_PET_HOST = 'zmemo://inwindow-pet-host' as const;
 export const EVENT_UPDATE_PROGRESS = 'zmemo://update-progress' as const;
+export const EVENT_REMINDER_STATE = 'zmemo://reminder-state' as const;
 
 export type UnlistenFn = () => void;
