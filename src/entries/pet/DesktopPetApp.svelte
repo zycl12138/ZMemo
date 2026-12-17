@@ -733,7 +733,6 @@
         const u2 = await onSettingsChanged((nextSettings) => {
           settings = nextSettings;
           if (nextSettings.petInteractive === false) {
-            menuOpen = false;
             actorHovered = false;
           }
         });
@@ -778,7 +777,8 @@
   }
 
   function handleActorPointerDown(event: PointerEvent): void {
-    if (event.button !== 0 || !petInteractive) return;
+    // Dragging stays available with interaction off so the pet can always be moved out of the way.
+    if (event.button !== 0) return;
     if (menuOpen) {
       menuOpen = false;
       return;
@@ -1007,7 +1007,8 @@
 
   function handleContextMenu(event: MouseEvent): void {
     event.preventDefault();
-    if (isDragging || !petInteractive) return;
+    // The right-click menu stays available with interaction off (explicit user commands).
+    if (isDragging) return;
     menuOpen = !menuOpen;
   }
 
