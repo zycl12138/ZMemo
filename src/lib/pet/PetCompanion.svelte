@@ -136,6 +136,7 @@
 
   // Core presentation state
   let pose = $state<PetPose>('sit');
+  let visualPose = $state<PetPose>('sit');
   let anim = $state<PetAnim>('none');
   let facing = $state<'left' | 'right'>('right');
   let petX = $state(244);
@@ -2763,8 +2764,8 @@
         class:is-noninteractive={!interactive}
         class:is-departing={isShuttleDeparting}
         class:is-arriving={isShuttleArriving}
-        class:is-anim-hop={anim === 'hop'}
-        class:is-anim-celebrate={anim === 'celebrate'}
+        class:is-anim-hop={anim === 'hop' && species === 'xiaoman'}
+        class:is-anim-celebrate={anim === 'celebrate' && species === 'xiaoman'}
         aria-label="桌面伙伴，单击互动、摸头撒娇、右键打开互动菜单"
         tabindex={interactive ? 0 : -1}
         onpointermove={handleActorPointerMove}
@@ -2819,7 +2820,7 @@
         class="pet-mover"
         class:is-sticky-mover={context === 'sticky'}
         class:is-dragging={isDragging}
-        class:is-pose-lie={pose === 'lie'}
+        class:is-pose-lie={visualPose === 'lie'}
         style={`width:${petWidth}px;height:${petHeight}px;transform:translate3d(${petX}px, ${-petBottom}px, 0);transition-duration:${moveDurationMs}ms, 180ms, 180ms;`}
       >
         <!-- Speech bubble or interactive context menu (outside flipped container so text stays readable) -->
@@ -3018,8 +3019,8 @@
           class:is-dragging={isDragging}
           class:is-departing={isShuttleDeparting}
           class:is-arriving={isShuttleArriving}
-          class:is-anim-hop={anim === 'hop'}
-          class:is-anim-celebrate={anim === 'celebrate'}
+          class:is-anim-hop={anim === 'hop' && species === 'xiaoman'}
+          class:is-anim-celebrate={anim === 'celebrate' && species === 'xiaoman'}
           class:is-anim-land={anim === 'land' && !isShuttleArriving}
           class:is-anim-yawn={anim === 'yawn'}
           aria-label="桌面伙伴，单击互动、双击丢毛球、拖动拎起、摸头撒娇、右键打开菜单"
@@ -3049,6 +3050,9 @@
                   {eyeY}
                   {walkCycles}
                   sleeping={effectiveSleeping}
+                  onvisualpose={(p) => {
+                    visualPose = p;
+                  }}
                 />
               </span>
             </span>
@@ -3281,6 +3285,7 @@
     white-space: normal;
     word-break: break-word;
     pointer-events: none;
+    transition: bottom 220ms cubic-bezier(0.22, 1, 0.36, 1);
     animation: zm-pet-bubble-in 200ms cubic-bezier(0.22, 1, 0.36, 1) 1 both;
   }
 
@@ -3553,6 +3558,7 @@
     height: 18px;
     margin-left: -14px;
     pointer-events: none;
+    transition: top 220ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .pet-snacks.is-compose-snacks {
@@ -3605,6 +3611,7 @@
     line-height: 1.3;
     white-space: nowrap;
     pointer-events: none;
+    transition: bottom 220ms cubic-bezier(0.22, 1, 0.36, 1);
     animation: zm-pet-bubble-in 220ms cubic-bezier(0.22, 1, 0.36, 1) 1 both;
   }
 
@@ -3687,6 +3694,7 @@
     height: 22px;
     margin-left: -15px;
     pointer-events: none;
+    transition: top 220ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .pet-hearts.is-compose-hearts {
@@ -4035,6 +4043,10 @@
     .pet-actor,
     .pet-flip,
     .pet-tilt-wrap,
+    .pet-bubble,
+    .pet-overdue-sign,
+    .pet-hearts,
+    .pet-snacks,
     .pet-compose-stage {
       transition-duration: 0ms !important;
     }

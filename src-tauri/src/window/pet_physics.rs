@@ -2617,7 +2617,7 @@ pub mod habits {
             lines: &["伸个大大大懒腰～骨头都松快啦", "抻一下背，舒服～"],
             weight: 22,
             cooldown_secs: 60,
-            duration_ms: 1800,
+            duration_ms: 2000,
             condition: HabitTriggerCondition {
                 min_idle_secs: 20,
                 min_affection: 0,
@@ -2880,7 +2880,7 @@ pub mod habits {
             lines: &["尾巴摇成小风扇啦！随时待命 🐾", "汪！看我看我，我超乖的！"],
             weight: 26,
             cooldown_secs: 40,
-            duration_ms: 1550,
+            duration_ms: 1800,
             condition: HabitTriggerCondition {
                 min_idle_secs: 14,
                 min_affection: 0,
@@ -2963,7 +2963,7 @@ pub mod habits {
             lines: &["转圈圈——咦，我的尾巴怎么跑这么快！", "再转一圈就能咬到尾巴啦！"],
             weight: 18,
             cooldown_secs: 75,
-            duration_ms: 1700,
+            duration_ms: 1950,
             condition: HabitTriggerCondition {
                 min_idle_secs: 20,
                 min_affection: 0,
@@ -3055,7 +3055,7 @@ pub mod habits {
             lines: &["♪ BEEP-BOOP! 像素元气 +1", "8-bit 待机巡航中 ▸"],
             weight: 28,
             cooldown_secs: 45,
-            duration_ms: 1500,
+            duration_ms: 1750,
             condition: HabitTriggerCondition {
                 min_idle_secs: 15,
                 min_affection: 0,
@@ -3080,7 +3080,7 @@ pub mod habits {
             lines: &["SCANNING... 今日待办雷达状态正常 ✓", "滴——像素扫描完毕，一切安好"],
             weight: 24,
             cooldown_secs: 60,
-            duration_ms: 1650,
+            duration_ms: 1800,
             condition: HabitTriggerCondition {
                 min_idle_secs: 20,
                 min_affection: 0,

@@ -38,7 +38,7 @@ export function resolveAnimDurationMs(anim: PetAnim, species: PetSpecies): numbe
     case 'alert':
       return 580;
     case 'stretch':
-      return 1800;
+      return 2000;
     case 'lick-paw':
       return 2000;
     case 'knead':
@@ -54,7 +54,7 @@ export function resolveAnimDurationMs(anim: PetAnim, species: PetSpecies): numbe
     case 'snub':
       return 1750;
     case 'chase-tail':
-      return 1700;
+      return 1950;
     case 'dig':
       return 1550;
     case 'wait-lie':
@@ -64,11 +64,11 @@ export function resolveAnimDurationMs(anim: PetAnim, species: PetSpecies): numbe
     case 'greet':
       return 1850;
     case 'wag':
-      return 1550;
+      return 1800;
     case 'pixel-beep':
-      return 1500;
+      return 1750;
     case 'pixel-scan':
-      return 1600;
+      return 1800;
     case 'pixel-charge':
       return 1850;
     case 'roll':

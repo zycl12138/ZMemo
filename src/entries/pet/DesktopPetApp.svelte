@@ -123,6 +123,7 @@
   let emoteKey = $state(0);
   let localTypingActive = $state(false);
   let localPerkActive = $state(false);
+  let visualPose = $state<PetPose>('sit');
 
   // Smooth exit / transition states (finite, zero idle CPU)
   let turnAnimClass = $state('');
@@ -1092,7 +1093,7 @@
       class:is-climb-left={wallOnLeft}
       class:is-climb-right={wallOnRight}
       class:is-perched={isPerchedOnZmemo}
-      class:is-pose-lie={effectivePose === 'lie'}
+      class:is-pose-lie={visualPose === 'lie'}
     >
       {#if zzzVisible}
         <div class="desktop-zzz" class:is-leaving={zzzLeaving} aria-hidden="true">
@@ -1163,8 +1164,8 @@
         class="desktop-actor"
         class:is-dragging={effectiveDragging}
         class:is-perched={isPerchedOnZmemo}
-        class:is-anim-hop={effectiveAnim === 'hop'}
-        class:is-anim-celebrate={effectiveAnim === 'celebrate'}
+        class:is-anim-hop={effectiveAnim === 'hop' && species === 'xiaoman'}
+        class:is-anim-celebrate={effectiveAnim === 'celebrate' && species === 'xiaoman'}
         class:is-anim-land={effectiveAnim === 'land'}
         style={landImpactVars}
         title={actorTitle}
@@ -1193,6 +1194,9 @@
                 size={spriteWidth}
                 typingPace={petState.typingPace ?? 'normal'}
                 sleeping={isSleeping}
+                onvisualpose={(p) => {
+                  visualPose = p;
+                }}
               />
             </span>
           </span>
@@ -2073,6 +2077,7 @@
     pointer-events: none;
     z-index: 9;
     box-shadow: 0 2px 6px rgba(15, 23, 42, 0.18);
+    transition: top 220ms cubic-bezier(0.22, 1, 0.36, 1);
     animation: zm-dp-emote-pop 460ms cubic-bezier(0.34, 1.56, 0.64, 1) 1 backwards;
   }
 
@@ -2141,6 +2146,7 @@
     margin-left: -17px;
     pointer-events: none;
     z-index: 10;
+    transition: top 220ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .heart-item {
@@ -2169,6 +2175,7 @@
     margin-left: -24px;
     pointer-events: none;
     z-index: 10;
+    transition: top 220ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .snack-crumb {
@@ -2601,6 +2608,9 @@
     .desktop-flip,
     .desktop-tilt-wrap,
     .desktop-actor,
+    .desktop-emote,
+    .desktop-hearts,
+    .pet-snack-burst,
     .desktop-bubble.is-interactive,
     .pet-menu-btn {
       transition-duration: 0ms !important;

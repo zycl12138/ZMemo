@@ -15,7 +15,6 @@
     sleeping?: boolean;
     walkCycles?: number;
     typingPace?: 'normal' | 'fast';
-    frozen?: boolean;
   }
 
   let {
@@ -29,8 +28,7 @@
     size,
     sleeping = false,
     walkCycles = 8,
-    typingPace = 'normal',
-    frozen = false
+    typingPace = 'normal'
   }: Props = $props();
 
   const renderWidth = $derived(size ?? (compact ? 42 : 52));
@@ -108,16 +106,14 @@
   const isRolling = $derived(!hasCustomHabitPose && anim === 'roll');
   const isWaving = $derived(!hasCustomHabitPose && anim === 'wave');
   const isBreathing = $derived(
-    !frozen &&
-      !sleeping &&
+    !sleeping &&
       !hasCustomHabitPose &&
       mode === 'normal' &&
       (pose === 'sit' || pose === 'stand' || pose === 'lie') &&
       anim === 'none'
   );
   const isBlinking = $derived(
-    !frozen &&
-      !sleeping &&
+    !sleeping &&
       !hasCustomHabitPose &&
       mode === 'normal' &&
       !isYawning &&
@@ -146,7 +142,6 @@
 
   const animClassSuffix = $derived.by(() => {
     const classes: string[] = [];
-    if (frozen) classes.push('is-frozen');
     if (isTypingFast) classes.push('is-typing-fast');
     if (isPickup) classes.push('is-pickup');
     if (isMantling) classes.push('is-mantling');
@@ -375,10 +370,10 @@
         style="transform-origin: 30px 48.5px;"
         cx="30"
         cy="48.5"
-        rx={pose === 'lie' ? 23 : pose === 'sleep' ? 21 : pose === 'happy' ? 12 : pose === 'petted' ? 18 : 16}
+        rx={pose === 'lie' ? 21.5 : pose === 'sleep' ? 21 : pose === 'happy' ? 14 : pose === 'petted' ? 18 : 17}
         ry="2.6"
         fill="var(--text-primary, #46372a)"
-        opacity={pose === 'happy' ? 0.08 : 0.13}
+        opacity={pose === 'happy' ? 0.11 : 0.13}
       />
     {/if}
 
@@ -1180,10 +1175,10 @@
         style="transform-origin: 30px 48.5px;"
         cx="30"
         cy="48.5"
-        rx={pose === 'lie' ? 22.5 : pose === 'sleep' ? 21 : pose === 'happy' ? 12 : pose === 'petted' ? 18 : 16}
+        rx={pose === 'lie' ? 21.5 : pose === 'sleep' ? 21 : pose === 'happy' ? 14 : pose === 'petted' ? 18 : 17}
         ry="2.6"
         fill="var(--text-primary, #354a66)"
-        opacity={pose === 'happy' ? 0.08 : 0.13}
+        opacity={pose === 'happy' ? 0.11 : 0.13}
       />
     {/if}
 
@@ -2586,11 +2581,8 @@
     height: 100%;
   }
 
-  /* Frozen snapshot used during outgoing crossfade: guarantees zero motion jump or CPU */
-  .pet-svg.is-frozen,
-  .pet-svg.is-frozen * {
-    animation: none !important;
-    transition: none !important;
+  .pet-shadow {
+    transition: opacity 160ms ease-out;
   }
 
   /* High-contrast crisp rim on dark skins so outlines & ears remain clear */

@@ -1,7 +1,16 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import type { PetAnim, PetPose, PetSpecies } from './species';
-  import PetSvgLayer, { type SvgPetSpecies } from './PetSvgLayer.svelte';
+  import PetSvgLayer from './PetSvgLayer.svelte';
+  import {
+    buildMorphQueue,
+    computeSwapEnvelope,
+    getSilhouetteBox,
+    isSvgSpecies,
+    resolveSvgBranchKey,
+    type SwapEnvelope,
+    type VisualSnap
+  } from './spriteMorph';
   import XiaomanSprite from './xiaoman/XiaomanSprite.svelte';
 
   interface Props {
@@ -18,6 +27,8 @@
     typingPace?: 'normal' | 'fast';
     /** Perched behind an edge: photo pets show only head and chest. */
     peek?: boolean;
+    /** Optional callback reporting the currently displayed pose so bubbles/hearts track visual height smoothly. */
+    onvisualpose?: (visualPose: PetPose) => void;
   }
 
   let {
@@ -32,7 +43,8 @@
     sleeping = false,
     walkCycles = 8,
     typingPace = 'normal',
-    peek = false
+    peek = false,
+    onvisualpose
   }: Props = $props();
 
   const renderWidth = $derived(size ?? (compact ? 42 : 52));
@@ -40,86 +52,59 @@
     size ? Math.round((size * 52) / 60) : compact ? 36 : 45
   );
 
-  function hasCustomSvgHabit(sp: SvgPetSpecies, p: PetPose, a: PetAnim): boolean {
-    if (a === 'alert' || a === 'scratch') return true;
-    if (sp === 'cat') {
-      return (
-        a === 'lick-paw' ||
-        a === 'knead' ||
-        a === 'loaf' ||
-        a === 'stretch' ||
-        a === 'pounce' ||
-        a === 'push-ball' ||
-        a === 'bat-edge' ||
-        a === 'snub'
-      );
+  // Strictly SINGLE-LAYER displayed visual state for SVG pets (ZERO dual-layer ghosting!)
+  let shownOverride = $state<VisualSnap | null>(null);
+  const shown = $derived<VisualSnap>(
+    shownOverride ?? {
+      species: isSvgSpecies(species) ? species : 'cat',
+      pose,
+      anim
     }
-    if (sp === 'puppy') {
-      return (
-        a === 'chase-tail' ||
-        a === 'dig' ||
-        a === 'wait-lie' ||
-        a === 'fetch-ball' ||
-        a === 'greet' ||
-        (a === 'wag' && p === 'happy')
-      );
-    }
-    return a === 'pixel-beep' || a === 'pixel-scan' || a === 'pixel-charge';
-  }
-
-  /**
-   * Stable visual branch key identifying WHICH rendered SVG subtree is active.
-   * - `stand`, `walk`, and `run` share one standing/walking body subtree (no ghosting when starting/stopping walk or sprinting).
-   * - In-place small reactions (`tilt`/`perk`/`nod`/`shy`/`pat`) keep the current `stand`/`sit`/`lie` branch intact.
-   * - Entering OR leaving any custom habit SVG (`lick-paw`, `stretch`, `loaf`, `chase-tail`, etc.), changing `pose`,
-   *   entering/waking `sleep`, or switching species changes the key and triggers a finite ~220ms crossfade + morph.
-   */
-  function resolveVisualBranchKey(
-    sp: PetSpecies,
-    p: PetPose,
-    a: PetAnim,
-    m: 'normal' | 'empty'
-  ): string {
-    if (m === 'empty') return `${sp}:empty`;
-    if (sp === 'xiaoman') return 'xiaoman';
-    if (hasCustomSvgHabit(sp, p, a)) return `${sp}:habit:${a}`;
-    if (p === 'sleep') return `${sp}:sleep`;
-    if (p === 'stand' || p === 'walk') return `${sp}:stand-walk`;
-    return `${sp}:${p}`;
-  }
-
-  function visualHeightRank(p: PetPose, a: PetAnim): number {
-    if (p === 'lie' || p === 'sleep' || a === 'loaf' || a === 'wait-lie') return 0;
-    if (p === 'sit' || p === 'petted' || p === 'worried' || a === 'lick-paw' || a === 'knead') {
-      return 1;
-    }
-    return 2;
-  }
-
-  const visualBranchKey = $derived(resolveVisualBranchKey(species, pose, anim, mode));
-
-  interface OutgoingSnapshot {
-    species: SvgPetSpecies;
-    pose: PetPose;
-    anim: PetAnim;
-    seq: number;
-  }
-
-  let outgoingSnap = $state<OutgoingSnapshot | null>(null);
-  let incomingClass = $state('');
+  );
+  let morphSx = $state(1);
+  let morphSy = $state(1);
+  let morphY = $state(0);
+  let morphRot = $state(0);
+  let morphOpacity = $state(1);
   let speciesFadeClass = $state('');
 
-  // Plain non-reactive tracking fields so `$effect` never self-loops (Svelte 5 safe)
-  let prevState: {
+  // Plain non-reactive animation engine state (0% idle CPU: rAF ONLY runs during finite morph/hop!)
+  type DriverMode =
+    | 'idle'
+    | 'land'
+    | 'squash'
+    | 'rebound'
+    | 'reduced-out'
+    | 'reduced-in'
+    | 'hop'
+    | 'celebrate';
+
+  let driverMode: DriverMode = 'idle';
+  let rafId: number | null = null;
+  let phaseStartTs = 0;
+  let phaseDurationMs = 100;
+  let startSx = 1;
+  let startSy = 1;
+  let startY = 0;
+  let startRot = 0;
+  let startOpacity = 1;
+  let activeEnv: SwapEnvelope = {
+    sxOut: 1.14,
+    syOut: 0.78,
+    sxIn: 1.1,
+    syIn: 0.82,
+    overSx: 0.96,
+    overSy: 1.05
+  };
+  let morphQueue: VisualSnap[] = [];
+  let prevTarget: {
     species: PetSpecies;
     pose: PetPose;
     anim: PetAnim;
     mode: 'normal' | 'empty';
-    branchKey: string;
   } | null = null;
-  let crossSeq = 0;
-  let morphToggle = false;
-  let clearOutgoingTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastReportedPose: PetPose | null = null;
+  let fadeToggle = false;
   let clearSpeciesTimer: ReturnType<typeof setTimeout> | null = null;
 
   function prefersReducedMotion(): boolean {
@@ -127,24 +112,357 @@
     return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   }
 
-  function clearCrossTimers(): void {
-    if (clearOutgoingTimer !== null) {
-      clearTimeout(clearOutgoingTimer);
-      clearOutgoingTimer = null;
+  function lerp(a: number, b: number, t: number): number {
+    return a + (b - a) * t;
+  }
+
+  function easeInQuad(t: number): number {
+    return t * t;
+  }
+
+  function easeOutCubic(t: number): number {
+    const inv = 1 - t;
+    return 1 - inv * inv * inv;
+  }
+
+  function easeInOutQuad(t: number): number {
+    return t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+  }
+
+  function reportVisualPose(p: PetPose): void {
+    if (p !== lastReportedPose) {
+      lastReportedPose = p;
+      onvisualpose?.(p);
     }
+  }
+
+  function stopRaf(): void {
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+  }
+
+  function clearAllPending(): void {
+    stopRaf();
     if (clearSpeciesTimer !== null) {
       clearTimeout(clearSpeciesTimer);
       clearSpeciesTimer = null;
     }
+    driverMode = 'idle';
+    morphQueue = [];
   }
 
-  function finishOutgoing(seq: number): void {
-    if (outgoingSnap && outgoingSnap.seq === seq) {
-      outgoingSnap = null;
+  function resetTransformImmediate(): void {
+    morphSx = 1;
+    morphSy = 1;
+    morphY = 0;
+    morphRot = 0;
+    morphOpacity = 1;
+  }
+
+  function ensureRafRunning(): void {
+    if (rafId === null) {
+      rafId = requestAnimationFrame(stepFrame);
     }
-    if (clearOutgoingTimer !== null) {
-      clearTimeout(clearOutgoingTimer);
-      clearOutgoingTimer = null;
+  }
+
+  function startLandBeforeMorph(ts: number): void {
+    driverMode = 'land';
+    phaseStartTs = ts;
+    // Fast natural drop to floor before squashing into next pose (never morph in mid-air!)
+    phaseDurationMs = Math.max(50, Math.min(90, Math.round(Math.abs(morphY) * 6 + 42)));
+    startSx = morphSx;
+    startSy = morphSy;
+    startY = morphY;
+    startRot = morphRot;
+    ensureRafRunning();
+  }
+
+  function beginSquashTowardNext(ts: number): void {
+    if (morphQueue.length === 0) {
+      beginSettleToRest(ts);
+      return;
+    }
+    const next = morphQueue[0];
+    const fromBox = getSilhouetteBox(shown.species, shown.pose, shown.anim);
+    const toBox = getSilhouetteBox(next.species, next.pose, next.anim);
+    activeEnv = computeSwapEnvelope(fromBox, toBox);
+
+    driverMode = 'squash';
+    phaseStartTs = ts;
+    startSx = morphSx;
+    startSy = morphSy;
+    startY = morphY;
+    startRot = morphRot;
+
+    // Scale remaining squash duration smoothly if interrupting mid-squash (no jump back to 1.0!)
+    const totalDrop = Math.max(0.08, Math.abs(1 - activeEnv.syOut));
+    const remainingDrop = Math.abs(morphSy - activeEnv.syOut);
+    const frac = Math.max(0.45, Math.min(1, remainingDrop / totalDrop));
+    const baseMs = morphQueue.length > 1 ? 95 : 105;
+    phaseDurationMs = Math.round(baseMs * frac);
+    ensureRafRunning();
+  }
+
+  function beginReboundAfterSwap(ts: number, hasMoreSteps: boolean): void {
+    driverMode = 'rebound';
+    phaseStartTs = ts;
+    startSx = morphSx;
+    startSy = morphSy;
+    startY = 0;
+    startRot = 0;
+    // Pass-through `sit` waypoint rebounds crisply (~115ms) so it stays clearly readable without dragging;
+    // final destination rebounds with gentle cartoon overshoot (~185ms).
+    phaseDurationMs = hasMoreSteps ? 115 : 185;
+    ensureRafRunning();
+  }
+
+  function beginSettleToRest(ts: number): void {
+    if (
+      Math.abs(morphSx - 1) < 0.005 &&
+      Math.abs(morphSy - 1) < 0.005 &&
+      Math.abs(morphY) < 0.2 &&
+      Math.abs(morphRot) < 0.2 &&
+      Math.abs(morphOpacity - 1) < 0.01
+    ) {
+      resetTransformImmediate();
+      driverMode = 'idle';
+      stopRaf();
+      return;
+    }
+    activeEnv = {
+      sxOut: 1,
+      syOut: 1,
+      sxIn: morphSx,
+      syIn: morphSy,
+      overSx: 1,
+      overSy: 1
+    };
+    driverMode = 'rebound';
+    phaseStartTs = ts;
+    startSx = morphSx;
+    startSy = morphSy;
+    startY = morphY;
+    startRot = morphRot;
+    phaseDurationMs = 140;
+    ensureRafRunning();
+  }
+
+  function maybeStartGroundBounce(ts: number): boolean {
+    if (prefersReducedMotion()) return false;
+    if (shown.anim === 'hop') {
+      driverMode = 'hop';
+      phaseStartTs = ts;
+      // 2 brisk finite hops (230ms x 2 = 460ms): always finishes planted on floor BEFORE 1050ms reset!
+      phaseDurationMs = 460;
+      ensureRafRunning();
+      return true;
+    }
+    if (shown.anim === 'celebrate') {
+      driverMode = 'celebrate';
+      phaseStartTs = ts;
+      // 1 joyful finite leap + wiggle (680ms): always lands cleanly BEFORE 1150ms reset!
+      phaseDurationMs = 680;
+      ensureRafRunning();
+      return true;
+    }
+    return false;
+  }
+
+  function stepFrame(ts: number): void {
+    rafId = null;
+
+    if (driverMode === 'idle') {
+      return;
+    }
+
+    const elapsed = Math.max(0, ts - phaseStartTs);
+    const t = Math.min(1, elapsed / Math.max(1, phaseDurationMs));
+
+    if (driverMode === 'reduced-out') {
+      // Single-layer fade out (0..48ms) -> swap -> single-layer fade in (48..100ms), 0 ghosting!
+      morphOpacity = Number(lerp(startOpacity, 0.08, t).toFixed(3));
+      if (t >= 1) {
+        const dest = morphQueue[morphQueue.length - 1];
+        morphQueue = [];
+        if (dest) {
+          shownOverride = dest;
+          reportVisualPose(dest.pose);
+        }
+        driverMode = 'reduced-in';
+        phaseStartTs = ts;
+        phaseDurationMs = 52;
+        startOpacity = morphOpacity;
+        ensureRafRunning();
+        return;
+      }
+      ensureRafRunning();
+      return;
+    }
+
+    if (driverMode === 'reduced-in') {
+      morphOpacity = Number(lerp(startOpacity, 1, t).toFixed(3));
+      if (t >= 1) {
+        resetTransformImmediate();
+        driverMode = 'idle';
+        return;
+      }
+      ensureRafRunning();
+      return;
+    }
+
+    if (driverMode === 'land') {
+      // Bring airborne pet smoothly down to ground y=0 with soft landing compression before morphing
+      const e = easeInQuad(t);
+      morphY = Number(lerp(startY, 0, e).toFixed(2));
+      morphRot = Number(lerp(startRot, 0, e).toFixed(2));
+      morphSx = Number(lerp(startSx, 1.08, e).toFixed(3));
+      morphSy = Number(lerp(startSy, 0.9, e).toFixed(3));
+      if (t >= 1) {
+        morphY = 0;
+        morphRot = 0;
+        beginSquashTowardNext(ts);
+        return;
+      }
+      ensureRafRunning();
+      return;
+    }
+
+    if (driverMode === 'squash') {
+      const e = easeInQuad(t);
+      morphSx = Number(lerp(startSx, activeEnv.sxOut, e).toFixed(3));
+      morphSy = Number(lerp(startSy, activeEnv.syOut, e).toFixed(3));
+      morphY = Number(lerp(startY, 0, e).toFixed(2));
+      morphRot = Number(lerp(startRot, 0, e).toFixed(2));
+      morphOpacity = 1;
+
+      if (t >= 1) {
+        const next = morphQueue.shift();
+        if (next) {
+          shownOverride = next;
+          reportVisualPose(next.pose);
+          // Match compressed height & width closely on the exact swap frame!
+          morphSx = Number(activeEnv.sxIn.toFixed(3));
+          morphSy = Number(activeEnv.syIn.toFixed(3));
+          morphY = 0;
+          morphRot = 0;
+          beginReboundAfterSwap(ts, morphQueue.length > 0);
+        } else {
+          beginSettleToRest(ts);
+        }
+        return;
+      }
+      ensureRafRunning();
+      return;
+    }
+
+    if (driverMode === 'rebound') {
+      const hasMore = morphQueue.length > 0;
+      if (hasMore) {
+        // Crisp pass-through into intermediate `sit` pose
+        const e = easeOutCubic(t);
+        morphSx = Number(lerp(startSx, 1, e).toFixed(3));
+        morphSy = Number(lerp(startSy, 1, e).toFixed(3));
+        morphY = Number(lerp(startY, 0, e).toFixed(2));
+        morphRot = Number(lerp(startRot, 0, e).toFixed(2));
+        if (t >= 1) {
+          morphSx = 1;
+          morphSy = 1;
+          morphY = 0;
+          morphRot = 0;
+          beginSquashTowardNext(ts);
+          return;
+        }
+      } else {
+        // Two-part cartoon rebound: spring to gentle overshoot (0..0.55) -> settle calmly to (1,1) (0.55..1)
+        if (t < 0.55) {
+          const u = easeOutCubic(t / 0.55);
+          morphSx = Number(lerp(startSx, activeEnv.overSx, u).toFixed(3));
+          morphSy = Number(lerp(startSy, activeEnv.overSy, u).toFixed(3));
+        } else {
+          const u = easeInOutQuad((t - 0.55) / 0.45);
+          morphSx = Number(lerp(activeEnv.overSx, 1, u).toFixed(3));
+          morphSy = Number(lerp(activeEnv.overSy, 1, u).toFixed(3));
+        }
+        morphY = Number(lerp(startY, 0, easeOutCubic(t)).toFixed(2));
+        morphRot = Number(lerp(startRot, 0, easeOutCubic(t)).toFixed(2));
+        if (t >= 1) {
+          resetTransformImmediate();
+          if (!maybeStartGroundBounce(ts)) {
+            driverMode = 'idle';
+          }
+          return;
+        }
+      }
+      ensureRafRunning();
+      return;
+    }
+
+    if (driverMode === 'hop') {
+      // 2 organic hops (280ms each): crouch -> leap -9px -> cushioned land at y=0
+      const cycle = (t * 2) % 1;
+      if (t >= 1) {
+        resetTransformImmediate();
+        driverMode = 'idle';
+        return;
+      }
+      if (cycle < 0.2) {
+        const u = cycle / 0.2;
+        morphSx = Number(lerp(1, 1.09, u).toFixed(3));
+        morphSy = Number(lerp(1, 0.91, u).toFixed(3));
+        morphY = Number(lerp(0, 1, u).toFixed(2));
+      } else if (cycle < 0.56) {
+        const u = (cycle - 0.2) / 0.36;
+        const arc = Math.sin(u * Math.PI);
+        morphSx = Number(lerp(1.02, 0.94, arc).toFixed(3));
+        morphSy = Number(lerp(0.98, 1.07, arc).toFixed(3));
+        morphY = Number((-9.5 * arc).toFixed(2));
+      } else if (cycle < 0.82) {
+        const u = (cycle - 0.56) / 0.26;
+        const c = Math.sin(u * Math.PI);
+        morphSx = Number((1 + 0.07 * c).toFixed(3));
+        morphSy = Number((1 - 0.07 * c).toFixed(3));
+        morphY = Number((0.8 * c).toFixed(2));
+      } else {
+        const u = (cycle - 0.82) / 0.18;
+        morphSx = Number(lerp(1.02, 1, u).toFixed(3));
+        morphSy = Number(lerp(0.98, 1, u).toFixed(3));
+        morphY = 0;
+      }
+      morphRot = 0;
+      ensureRafRunning();
+      return;
+    }
+
+    if (driverMode === 'celebrate') {
+      if (t >= 1) {
+        resetTransformImmediate();
+        driverMode = 'idle';
+        return;
+      }
+      if (t < 0.18) {
+        const u = t / 0.18;
+        morphSx = Number(lerp(1, 1.11, u).toFixed(3));
+        morphSy = Number(lerp(1, 0.89, u).toFixed(3));
+        morphY = Number(lerp(0, 1.5, u).toFixed(2));
+        morphRot = Number(lerp(0, -3.5, u).toFixed(2));
+      } else if (t < 0.74) {
+        const u = (t - 0.18) / 0.56;
+        const arc = Math.sin(u * Math.PI);
+        morphSx = Number((1 - 0.05 * arc).toFixed(3));
+        morphSy = Number((1 + 0.07 * arc).toFixed(3));
+        morphY = Number((-12.5 * arc).toFixed(2));
+        morphRot = Number((Math.sin(u * Math.PI * 2) * -8).toFixed(2));
+      } else {
+        const u = (t - 0.74) / 0.26;
+        const c = Math.sin(u * Math.PI);
+        morphSx = Number((1 + 0.07 * c).toFixed(3));
+        morphSy = Number((1 - 0.07 * c).toFixed(3));
+        morphY = Number((0.8 * c).toFixed(2));
+        morphRot = 0;
+      }
+      ensureRafRunning();
     }
   }
 
@@ -154,96 +472,143 @@
     const curAnim = anim;
     const curMode = mode;
     const curSleeping = sleeping;
-    const curKey = visualBranchKey;
 
     untrack(() => {
       const hidden = typeof document !== 'undefined' && document.hidden;
-      const prev = prevState;
-      prevState = {
-        species: curSpecies,
-        pose: curPose,
-        anim: curAnim,
-        mode: curMode,
-        branchKey: curKey
-      };
+      const prev = prevTarget;
+      prevTarget = { species: curSpecies, pose: curPose, anim: curAnim, mode: curMode };
 
-      if (!prev || hidden || curMode !== 'normal' || prev.mode !== 'normal') {
-        clearCrossTimers();
-        outgoingSnap = null;
-        incomingClass = '';
-        speciesFadeClass = '';
+      // Xiaoman owns its own WebGL transitions in the sibling workspace; keep pass-through untouched
+      if (curSpecies === 'xiaoman') {
+        clearAllPending();
+        resetTransformImmediate();
+        reportVisualPose(curPose);
+        if (prev && prev.species !== 'xiaoman' && !hidden && curMode === 'normal') {
+          fadeToggle = !fadeToggle;
+          speciesFadeClass = fadeToggle ? 'is-species-in-a' : 'is-species-in-b';
+          const dur = prefersReducedMotion() ? 105 : 210;
+          clearSpeciesTimer = setTimeout(() => {
+            clearSpeciesTimer = null;
+            speciesFadeClass = '';
+          }, dur + 25);
+        }
         return;
       }
 
-      // Switching to or from Xiaoman (canvas <-> SVG): brief smooth opacity settle
-      if (prev.species !== curSpecies && (prev.species === 'xiaoman' || curSpecies === 'xiaoman')) {
-        clearCrossTimers();
-        outgoingSnap = null;
-        incomingClass = '';
-        morphToggle = !morphToggle;
-        speciesFadeClass = morphToggle ? 'is-species-in-a' : 'is-species-in-b';
-        const dur = prefersReducedMotion() ? 120 : 220;
+      // First mount, empty mode, or hidden tab -> snap immediately with 0 timers / 0 rAF
+      if (!prev || hidden || curMode !== 'normal' || prev.mode !== 'normal') {
+        clearAllPending();
+        shownOverride = { species: curSpecies, pose: curPose, anim: curAnim };
+        resetTransformImmediate();
+        speciesFadeClass = '';
+        reportVisualPose(curPose);
+        return;
+      }
+
+      // Switching from Xiaoman -> SVG pet: clean single-layer fade-in
+      if (prev.species === 'xiaoman') {
+        clearAllPending();
+        shownOverride = { species: curSpecies, pose: curPose, anim: curAnim };
+        resetTransformImmediate();
+        reportVisualPose(curPose);
+        fadeToggle = !fadeToggle;
+        speciesFadeClass = fadeToggle ? 'is-species-in-a' : 'is-species-in-b';
+        const dur = prefersReducedMotion() ? 105 : 210;
         clearSpeciesTimer = setTimeout(() => {
           clearSpeciesTimer = null;
           speciesFadeClass = '';
-        }, dur + 30);
-        return;
-      }
-
-      if (curSpecies === 'xiaoman' || prev.species === 'xiaoman') {
-        return;
-      }
-
-      // Skip transitions only if already asleep and staying asleep
-      if (curSleeping && prev.pose === 'sleep' && curPose === 'sleep') {
-        clearCrossTimers();
-        outgoingSnap = null;
-        incomingClass = '';
-        return;
-      }
-
-      if (prev.branchKey !== curKey) {
-        if (clearOutgoingTimer !== null) {
-          clearTimeout(clearOutgoingTimer);
-          clearOutgoingTimer = null;
-        }
-
-        const seq = ++crossSeq;
-        outgoingSnap = {
-          species: prev.species,
-          pose: prev.pose,
-          anim: prev.anim,
-          seq
-        };
-
-        const prevRank = visualHeightRank(prev.pose, prev.anim);
-        const curRank = visualHeightRank(curPose, curAnim);
-        morphToggle = !morphToggle;
-        if (curRank < prevRank) {
-          incomingClass = morphToggle ? 'is-cross-down-a' : 'is-cross-down-b';
-        } else if (curRank > prevRank) {
-          incomingClass = morphToggle ? 'is-cross-up-a' : 'is-cross-up-b';
-        } else {
-          incomingClass = morphToggle ? 'is-cross-same-a' : 'is-cross-same-b';
-        }
-
-        const dur = prefersReducedMotion() ? 115 : 235;
-        clearOutgoingTimer = setTimeout(() => {
-          clearOutgoingTimer = null;
-          if (outgoingSnap && outgoingSnap.seq === seq) {
-            outgoingSnap = null;
-          }
         }, dur + 25);
+        return;
+      }
+
+      // Already asleep and staying asleep -> 0 CPU
+      if (curSleeping && shown.pose === 'sleep' && curPose === 'sleep') {
+        clearAllPending();
+        shownOverride = { species: curSpecies, pose: 'sleep', anim: 'none' };
+        resetTransformImmediate();
+        reportVisualPose('sleep');
+        return;
+      }
+
+      const targetSnap: VisualSnap = { species: curSpecies, pose: curPose, anim: curAnim };
+      const curShown = shown;
+      const shownKey = resolveSvgBranchKey(curShown.species, curShown.pose, curShown.anim);
+      const targetKey = resolveSvgBranchKey(curSpecies, curPose, curAnim);
+
+      // Same SVG branch (e.g. stand<->walk<->run or in-place small reaction tilt/perk/nod/shy/pat)
+      if (shownKey === targetKey) {
+        const animChanged = curShown.anim !== curAnim;
+        shownOverride = targetSnap;
+        reportVisualPose(curPose);
+        morphQueue = [];
+
+        if (driverMode === 'squash' || driverMode === 'land') {
+          // Interrupted mid-squash back to the already-displayed pose: rebound smoothly from current squash!
+          beginSettleToRest(performance.now());
+        } else if (animChanged && (curAnim === 'hop' || curAnim === 'celebrate')) {
+          maybeStartGroundBounce(performance.now());
+        } else if (
+          animChanged &&
+          (driverMode === 'hop' || driverMode === 'celebrate') &&
+          curAnim !== 'hop' &&
+          curAnim !== 'celebrate'
+        ) {
+          // Stopped hopping within same branch -> land smoothly to y=0
+          beginSettleToRest(performance.now());
+        }
+        return;
+      }
+
+      // Branch changed -> run strictly single-layer transition!
+      if (prefersReducedMotion()) {
+        // Reduced motion: 100ms single-layer fade out -> swap -> fade in (zero ghosting, zero bounce)
+        morphQueue = [targetSnap];
+        driverMode = 'reduced-out';
+        phaseStartTs = performance.now();
+        phaseDurationMs = 48;
+        startOpacity = morphOpacity;
+        morphSx = 1;
+        morphSy = 1;
+        morphY = 0;
+        morphRot = 0;
+        ensureRafRunning();
+        return;
+      }
+
+      // Build single or two-step queue (stand/happy/stretch <-> sit <-> lie/sleep)
+      morphQueue = buildMorphQueue(shown, targetSnap);
+      const nowTs = performance.now();
+
+      // If currently mid-air (e.g., interrupted hop/celebrate), land cleanly to y=0 FIRST before squashing!
+      if (morphY < -0.6) {
+        startLandBeforeMorph(nowTs);
+      } else {
+        // Continue seamlessly from current (morphSx, morphSy) without jumping back to 1.0!
+        beginSquashTowardNext(nowTs);
       }
     });
   });
 
-  // Clean up any pending finite transition timer on unmount
+  // Cleanup any finite rAF/timer on unmount
   $effect(() => {
     return () => {
-      clearCrossTimers();
+      clearAllPending();
     };
   });
+
+  const morphTransformStyle = $derived(
+    morphSx === 1 && morphSy === 1 && morphY === 0 && morphRot === 0 && morphOpacity === 1
+      ? undefined
+      : `transform:translate3d(0, ${morphY}px, 0) rotate(${morphRot}deg) scale(${morphSx}, ${morphSy});opacity:${morphOpacity};`
+  );
+
+  const displayedBranchKey = $derived(
+    species === 'xiaoman'
+      ? 'xiaoman'
+      : mode === 'empty'
+        ? `${species}:empty`
+        : resolveSvgBranchKey(shown.species, shown.pose, shown.anim)
+  );
 </script>
 
 {#if species === 'xiaoman'}
@@ -268,34 +633,15 @@
   <span
     class={`pet-sprite-stage ${speciesFadeClass}`}
     style={`width:${renderWidth}px;height:${renderHeight}px;`}
-    data-visual-branch={visualBranchKey}
+    data-visual-branch={displayedBranchKey}
+    data-visual-pose={shown.pose}
+    data-visual-anim={shown.anim}
   >
-    {#if outgoingSnap}
-      {@const snap = outgoingSnap}
-      {#key snap.seq}
-        <span
-          class="pet-sprite-layer is-outgoing"
-          aria-hidden="true"
-          onanimationend={() => finishOutgoing(snap.seq)}
-        >
-          <PetSvgLayer
-            species={snap.species}
-            pose={snap.pose}
-            anim={snap.anim}
-            mode="normal"
-            size={renderWidth}
-            {compact}
-            sleeping={true}
-            frozen={true}
-          />
-        </span>
-      {/key}
-    {/if}
-    <span class={`pet-sprite-layer is-current ${incomingClass}`}>
+    <span class="pet-sprite-morph-wrap" style={morphTransformStyle}>
       <PetSvgLayer
-        {species}
-        {pose}
-        {anim}
+        species={shown.species}
+        pose={shown.pose}
+        anim={shown.anim}
         mode="normal"
         {eyeX}
         {eyeY}
@@ -327,50 +673,13 @@
       height 180ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
-  .pet-sprite-layer {
-    position: absolute;
-    left: 0;
-    right: 0;
-    bottom: 0;
+  /* Single-layer foot-anchored cartoon squash-swap-rebound wrapper (zero dual-layer ghosting) */
+  .pet-sprite-morph-wrap {
+    display: block;
     width: 100%;
     height: 100%;
-    display: block;
     transform-origin: center bottom;
-  }
-
-  .pet-sprite-layer.is-outgoing {
-    pointer-events: none;
-    z-index: 1;
-    animation: zm-sprite-cross-out 220ms cubic-bezier(0.4, 0, 1, 1) 1 forwards;
-  }
-
-  .pet-sprite-layer.is-current {
-    position: relative;
-    z-index: 2;
-  }
-
-  .pet-sprite-layer.is-current.is-cross-down-a {
-    animation: zm-sprite-cross-down-a 235ms cubic-bezier(0.22, 1, 0.36, 1) 1;
-  }
-
-  .pet-sprite-layer.is-current.is-cross-down-b {
-    animation: zm-sprite-cross-down-b 235ms cubic-bezier(0.22, 1, 0.36, 1) 1;
-  }
-
-  .pet-sprite-layer.is-current.is-cross-up-a {
-    animation: zm-sprite-cross-up-a 235ms cubic-bezier(0.22, 1, 0.36, 1) 1;
-  }
-
-  .pet-sprite-layer.is-current.is-cross-up-b {
-    animation: zm-sprite-cross-up-b 235ms cubic-bezier(0.22, 1, 0.36, 1) 1;
-  }
-
-  .pet-sprite-layer.is-current.is-cross-same-a {
-    animation: zm-sprite-cross-same-a 220ms cubic-bezier(0.22, 1, 0.36, 1) 1;
-  }
-
-  .pet-sprite-layer.is-current.is-cross-same-b {
-    animation: zm-sprite-cross-same-b 220ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+    will-change: transform, opacity;
   }
 
   .is-species-in-a {
@@ -379,111 +688,6 @@
 
   .is-species-in-b {
     animation: zm-sprite-species-in-b 210ms cubic-bezier(0.22, 1, 0.36, 1) 1;
-  }
-
-  @keyframes zm-sprite-cross-out {
-    0% {
-      opacity: 1;
-      transform: scale(1, 1);
-    }
-    55% {
-      opacity: 0.65;
-      transform: scale(1.015, 0.985);
-    }
-    100% {
-      opacity: 0;
-      transform: scale(1.02, 0.97);
-    }
-  }
-
-  @keyframes zm-sprite-cross-down-a {
-    0% {
-      opacity: 0.15;
-      transform: translate3d(0, -1.2px, 0) scale(0.97, 1.04);
-    }
-    55% {
-      opacity: 0.92;
-      transform: translate3d(0, 0.4px, 0) scale(1.03, 0.97);
-    }
-    100% {
-      opacity: 1;
-      transform: translate3d(0, 0, 0) scale(1, 1);
-    }
-  }
-
-  @keyframes zm-sprite-cross-down-b {
-    0% {
-      opacity: 0.15;
-      transform: translate3d(0, -1.2px, 0) scale(0.97, 1.04);
-    }
-    55% {
-      opacity: 0.92;
-      transform: translate3d(0, 0.4px, 0) scale(1.03, 0.97);
-    }
-    100% {
-      opacity: 1;
-      transform: translate3d(0, 0, 0) scale(1, 1);
-    }
-  }
-
-  @keyframes zm-sprite-cross-up-a {
-    0% {
-      opacity: 0.15;
-      transform: translate3d(0, 1.2px, 0) scale(1.04, 0.94);
-    }
-    55% {
-      opacity: 0.92;
-      transform: translate3d(0, -0.4px, 0) scale(0.98, 1.025);
-    }
-    100% {
-      opacity: 1;
-      transform: translate3d(0, 0, 0) scale(1, 1);
-    }
-  }
-
-  @keyframes zm-sprite-cross-up-b {
-    0% {
-      opacity: 0.15;
-      transform: translate3d(0, 1.2px, 0) scale(1.04, 0.94);
-    }
-    55% {
-      opacity: 0.92;
-      transform: translate3d(0, -0.4px, 0) scale(0.98, 1.025);
-    }
-    100% {
-      opacity: 1;
-      transform: translate3d(0, 0, 0) scale(1, 1);
-    }
-  }
-
-  @keyframes zm-sprite-cross-same-a {
-    0% {
-      opacity: 0.15;
-      transform: scale(0.98, 1.02);
-    }
-    55% {
-      opacity: 0.92;
-      transform: scale(1.015, 0.985);
-    }
-    100% {
-      opacity: 1;
-      transform: scale(1, 1);
-    }
-  }
-
-  @keyframes zm-sprite-cross-same-b {
-    0% {
-      opacity: 0.15;
-      transform: scale(0.98, 1.02);
-    }
-    55% {
-      opacity: 0.92;
-      transform: scale(1.015, 0.985);
-    }
-    100% {
-      opacity: 1;
-      transform: scale(1, 1);
-    }
   }
 
   @keyframes zm-sprite-species-in-a {
@@ -505,15 +709,6 @@
     100% {
       opacity: 1;
       transform: scale(1);
-    }
-  }
-
-  @keyframes zm-sprite-fade-out-reduced {
-    from {
-      opacity: 1;
-    }
-    to {
-      opacity: 0;
     }
   }
 
@@ -541,22 +736,12 @@
       transition-duration: 0ms;
     }
 
-    .pet-sprite-layer.is-outgoing {
-      animation: zm-sprite-fade-out-reduced 110ms linear 1 forwards;
-    }
-
-    .pet-sprite-layer.is-current.is-cross-down-a,
-    .pet-sprite-layer.is-current.is-cross-up-a,
-    .pet-sprite-layer.is-current.is-cross-same-a,
     .is-species-in-a {
-      animation: zm-sprite-fade-in-reduced-a 110ms linear 1;
+      animation: zm-sprite-fade-in-reduced-a 100ms linear 1;
     }
 
-    .pet-sprite-layer.is-current.is-cross-down-b,
-    .pet-sprite-layer.is-current.is-cross-up-b,
-    .pet-sprite-layer.is-current.is-cross-same-b,
     .is-species-in-b {
-      animation: zm-sprite-fade-in-reduced-b 110ms linear 1;
+      animation: zm-sprite-fade-in-reduced-b 100ms linear 1;
     }
   }
 </style>
