@@ -148,6 +148,8 @@ export interface Clip {
   ear?: Rotor;
 }
 
+// Lowest non-transparent row across the 23 walking frames ends at 501/512.
+const WALK_LIFT_Y = GROUND_Y - 501 / 512;
 const WALK_ROTORS = {
   chest: [0.5026, 0.7334, 0.22, 0.16] as const,
   head: { pivot: [0.8274, 0.6578], center: [0.893, 0.5702], radius: [0.18, 0.22], bend: 0 } as Rotor,
@@ -171,7 +173,7 @@ export const CLIPS: Readonly<Record<ClipId, Clip>> = {
   },
   walk: {
     src: walk05,
-    liftY: 0,
+    liftY: WALK_LIFT_Y,
     eyes: [],
     chest: WALK_ROTORS.chest,
     head: WALK_ROTORS.head,
@@ -179,7 +181,7 @@ export const CLIPS: Readonly<Record<ClipId, Clip>> = {
   },
   trot: {
     src: walk05,
-    liftY: 0,
+    liftY: WALK_LIFT_Y,
     eyes: [],
     chest: WALK_ROTORS.chest,
     head: WALK_ROTORS.head,

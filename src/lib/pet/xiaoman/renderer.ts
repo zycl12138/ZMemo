@@ -33,7 +33,7 @@ uniform vec4 rp[4];   // pivot.xy, center.xy
 uniform vec4 rq[4];   // radius.xy, angle, bend
 uniform vec2 wave;    // tail phase, 1 = separate tail-only back layer
 uniform vec4 chest;
-uniform float breath,blink,hasLid,liftY,tailDroop,noBottomClip;
+uniform float breath,blink,hasLid,liftY,tailDroop,noBottomClip,trot;
 uniform vec4 eye[2];
 uniform vec2 slope;
 uniform vec3 pose;    // rotate, shift.xy
@@ -50,7 +50,9 @@ void main(){
   vec2 foot=vec2(.5,${GROUND_Y.toFixed(4)});
   vec2 p=v-pose.yz;
   p=foot+(p-foot)/scale;
-  p+=spin(p,foot,pose.x);
+  // Fade the forward lean out below the chest so planted front paws stay above the floor.
+  float lean=1.0-trot*smoothstep(0.76,foot.y,p.y);
+  p+=spin(p,foot,pose.x*lean);
   p.y-=liftY;
   vec2 d=vec2(0.);
   if(wave.y>.5){
@@ -539,6 +541,7 @@ export function drawClip(
   gl.uniform1f(at('breath'), m.breath);
   gl.uniform1f(at('blink'), m.blink);
   gl.uniform1f(at('liftY'), clip.liftY);
+  gl.uniform1f(at('trot'), loaded.id === 'trot' ? 1 : 0);
   gl.uniform1f(at('tailDroop'), m.tailDroop * RAD);
   gl.uniform1f(at('noBottomClip'), clip.noBottomClip ? 1 : 0);
   gl.uniform3f(at('pose'), m.rotate * RAD, m.shiftX, m.shiftY);
