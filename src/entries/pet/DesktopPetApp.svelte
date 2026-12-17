@@ -205,6 +205,8 @@
   });
   const speciesLabel = $derived(species ? SPECIES_SHORT_LABELS[species] : '小狗');
   const currentPetSize = $derived<PetSize>(normalizePetSize(settings.petSize));
+  // Mirrors the in-window pet: with interaction off it only rests quietly.
+  const petInteractive = $derived(settings.petInteractive !== false);
   const spriteWidth = $derived(
     Math.round(
       petState.spriteWidth ?? resolvePetSpriteWidth(settings.petSize, settings.petId)
@@ -484,7 +486,7 @@
   }
 
   function handleIncomingSignal(evt: PetSignalEvent): void {
-    if (docHidden || isDragging) return;
+    if (docHidden || isDragging || !petInteractive) return;
     if (evt.signal === 'typing') {
       localTypingActive = true;
       if (typingTimer !== null) clearTimeout(typingTimer);
@@ -730,6 +732,10 @@
         });
         const u2 = await onSettingsChanged((nextSettings) => {
           settings = nextSettings;
+          if (nextSettings.petInteractive === false) {
+            menuOpen = false;
+            actorHovered = false;
+          }
         });
         const u3 = await onPetSignal((evt) => {
           handleIncomingSignal(evt);
@@ -767,11 +773,12 @@
   }
 
   function handleActorPointerEnter(): void {
+    if (!petInteractive) return;
     actorHovered = true;
   }
 
   function handleActorPointerDown(event: PointerEvent): void {
-    if (event.button !== 0) return;
+    if (event.button !== 0 || !petInteractive) return;
     if (menuOpen) {
       menuOpen = false;
       return;
@@ -832,7 +839,7 @@
     }
 
     // 2. Head-stroke petting without button pressed
-    if (event.buttons === 0 && !isDragging && !menuOpen && settings.petInteractive) {
+    if (event.buttons === 0 && !isDragging && !menuOpen && petInteractive) {
       const now = performance.now();
       if (now - strokeWindowStart > 950 || strokeLastX === null) {
         strokeWindowStart = now;
@@ -936,6 +943,7 @@
   }
 
   function handleActorClick(): void {
+    if (!petInteractive) return;
     if (menuOpen) {
       menuOpen = false;
       return;
@@ -984,6 +992,7 @@
 
   function handleInteractiveBubbleClick(event: MouseEvent): void {
     event.stopPropagation();
+    if (!petInteractive) return;
     if (menuOpen) {
       menuOpen = false;
       return;
@@ -998,7 +1007,7 @@
 
   function handleContextMenu(event: MouseEvent): void {
     event.preventDefault();
-    if (isDragging) return;
+    if (isDragging || !petInteractive) return;
     menuOpen = !menuOpen;
   }
 

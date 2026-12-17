@@ -265,6 +265,8 @@ struct PetRuntime {
     pending_reminder: Option<PendingReminder>,
     last_reminder_signal_at: Option<Instant>,
     routine_enabled: bool,
+    /// Mirrors `settings.pet_interactive`; `false` keeps the pet resting quietly like the in-window pet.
+    interactive_enabled: bool,
     active_meal_slot: Option<MealSlot>,
     meal_wait_expires_at_ms: Option<i64>,
     meal_eating_until: Option<Instant>,
@@ -336,6 +338,7 @@ impl PetRuntime {
             pending_reminder: None,
             last_reminder_signal_at: None,
             routine_enabled: true,
+            interactive_enabled: true,
             active_meal_slot: None,
             meal_wait_expires_at_ms: None,
             meal_eating_until: None,
@@ -444,7 +447,8 @@ impl PetRuntime {
     /// Returns `true` only when no higher-priority state (drag, climb, fall, petted, typing,
     /// bubble, worried/needy, sleep, habit/temporary action) is active.
     fn can_rotate_rest_pose_at(&self, now: Instant) -> bool {
-        !self.dragging
+        self.interactive_enabled
+            && !self.dragging
             && self.activity == PetActivity::Idle
             && !self.body.sleeping
             && self.pose_reset_at.is_none()
@@ -736,8 +740,79 @@ impl PetRuntime {
         }
     }
 
+    /// Apply `settings.pet_interactive` at runtime (no restart). Returns `true` when it changed.
+    fn apply_interactive_setting(&mut self, enabled: bool, now: Instant) -> bool {
+        if self.interactive_enabled == enabled {
+            return false;
+        }
+        self.interactive_enabled = enabled;
+        if enabled {
+            // Same as in-window re-enable: fresh idle clock, then the normal idle/life schedule.
+            self.last_interaction_at = now;
+            let delay = self.next_autonomy_delay();
+            self.next_autonomy_at = now + delay;
+            self.next_life_check_at = now + Duration::from_millis(2400);
+            if self.next_care_at <= now {
+                self.next_care_at = now + CARE_REMINDER_INTERVAL;
+            }
+            if self.activity == PetActivity::Idle && !self.dragging {
+                self.schedule_next_rest_pose(now, current_local_hour(), false);
+            }
+        } else {
+            self.quiet_down();
+        }
+        true
+    }
+
+    /// Mirror in-window `interactive=false`: drop every pending behavior and keep the last rest pose.
+    fn quiet_down(&mut self) {
+        self.mischief_stage = 0;
+        self.stage1_entered_at = None;
+        self.next_mischief_cooldown_at = None;
+        self.mischief_hold_until = None;
+        self.pending_reminder = None;
+        self.pending_return_greeting = false;
+        self.clear_meal_bowl();
+        self.bubble_clear_at = None;
+        self.body.bubble_text = None;
+        self.body.bubble_kind = "chat".to_string();
+        self.pose_reset_at = None;
+        self.big_action_until = None;
+        self.small_click_lock_until = None;
+        self.next_rest_pose_at = None;
+        self.pending_sit_after_move = false;
+        self.body.sleeping = false;
+        self.body.chasing_cursor = false;
+        self.body.ball_active = false;
+        self.body.typing_pace = "normal".to_string();
+        self.body.mood = "cozy".to_string();
+        if self.dragging {
+            // The drag finishes normally and the pet lands, then stays put.
+            return;
+        }
+        if matches!(self.body.surface, PetSurface::Floor | PetSurface::WindowTop) {
+            self.activity = PetActivity::Idle;
+            self.body.vx = 0.0;
+            self.body.pose = self.last_rest_pose.as_str().to_string();
+            self.body.anim = "none".to_string();
+        } else {
+            // Never freeze mid-air or on a wall: drop gently, landing settles into a rest pose.
+            self.body.surface = PetSurface::Air;
+            self.body.anchored_window = None;
+            self.body.screen_edge_climb = None;
+            self.body.mantle = None;
+            self.body.vx = 0.0;
+            self.body.vy = 20.0;
+            self.body.pose = "fall".to_string();
+            self.body.anim = "fall".to_string();
+            self.activity = PetActivity::Airborne {
+                allow_wall_catch: false,
+            };
+        }
+    }
+
     fn next_mischief_deadline(&self) -> Option<Instant> {
-        if !self.mischief_enabled {
+        if !self.mischief_enabled || !self.interactive_enabled {
             return None;
         }
         let due = match self.mischief_stage {
@@ -887,6 +962,7 @@ impl PetRuntime {
         has_cursor: bool,
     ) -> bool {
         if !self.mischief_enabled
+            || !self.interactive_enabled
             || self.dragging
             || self.activity != PetActivity::Idle
             || self.is_user_typing(now)
@@ -1325,6 +1401,9 @@ impl PetRuntime {
         has_cursor: bool,
         local_hour: u32,
     ) -> bool {
+        if !self.interactive_enabled {
+            return false;
+        }
         let user_typing = self.is_user_typing(now);
         let location = if self.body.anchored_zmemo_type().is_some() {
             HabitLocation::ZmemoWindow
@@ -2352,7 +2431,7 @@ pub fn sync_pet_settings(app: &AppHandle, settings: &AppSettingsDto) {
         rt.mischief_enabled = settings.pet_mischief_enabled;
         rt.routine_enabled = settings.pet_routine_enabled;
 
-        let mut changed = false;
+        let mut changed = rt.apply_interactive_setting(settings.pet_interactive, now);
         if rt.body.companion_days != companion_days {
             rt.body.companion_days = companion_days.max(1);
             changed = true;
@@ -2576,9 +2655,17 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
             rt.pose_reset_at = Some(now + Duration::from_millis(1100));
             rt.pending_reset_kind = RestSettleKind::Natural;
             rt.bubble_clear_at = Some(now + Duration::from_millis(3400));
+            rt.interactive_enabled = true;
+            if !settings.pet_interactive {
+                rt.interactive_enabled = false;
+                rt.quiet_down();
+            }
         } else if (rt.body.sprite_width - sprite_width).abs() > 0.5 {
             rt.body.resize_keeping_feet(sprite_width, &monitors);
             resized_move = Some((rt.body.x, rt.body.y, rt.body.window_size));
+        }
+        if was_active {
+            rt.apply_interactive_setting(settings.pet_interactive, Instant::now());
         }
         (rt.generation, rt.body.to_dto(), !was_active, resized_move)
     };
@@ -2669,6 +2756,9 @@ pub fn pet_drag_start(
             .inner
             .lock()
             .map_err(|e| format!("pet engine lock poisoned: {e}"))?;
+        if !rt.interactive_enabled {
+            return Ok(rt.body.to_dto());
+        }
         let now = Instant::now();
         rt.interrupt_for_user_interaction(now);
         rt.clear_meal_bowl();
@@ -2921,6 +3011,9 @@ pub fn pet_set_chase_cursor(app: &AppHandle, enabled: bool) -> Result<DesktopPet
             .inner
             .lock()
             .map_err(|e| format!("pet engine lock poisoned: {e}"))?;
+        if enabled && !rt.interactive_enabled {
+            return Ok(rt.body.to_dto());
+        }
         let now = Instant::now();
         let was_resting = rt.body.sleeping || rt.activity == PetActivity::Idle;
         rt.forgive_and_calm(now);
@@ -2979,6 +3072,17 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
         let dto = get_desktop_pet_state(app)?;
         destroy_desktop_pet(app);
         return Ok(dto);
+    }
+
+    // Interaction off: like the in-window pet, clicks, petting and menu actions do nothing.
+    {
+        let rt = engine()
+            .inner
+            .lock()
+            .map_err(|e| format!("pet engine lock poisoned: {e}"))?;
+        if !rt.interactive_enabled {
+            return Ok(rt.body.to_dto());
+        }
     }
 
     let monitors = collect_desktop_monitors(app);
@@ -3219,7 +3323,7 @@ pub fn emit_pet_signal(app: &AppHandle, signal: &str, count: Option<i64>) -> Res
             .inner
             .lock()
             .map_err(|e| format!("pet engine lock poisoned: {e}"))?;
-        if !rt.active {
+        if !rt.active || !rt.interactive_enabled {
             (None, None)
         } else if trimmed == "reminder" {
             let now = Instant::now();
@@ -3477,12 +3581,19 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     }
                     PetActivity::Idle => {
                         // Compute earliest future deadline across all idle timers (0% CPU between wakes).
-                        let mut next_wake = rt
-                            .next_autonomy_at
-                            .min(rt.next_care_at)
-                            .min(rt.next_monitor_check_at)
-                            .min(rt.next_life_check_at);
-                        if now >= rt.next_autonomy_at || now >= rt.next_life_check_at {
+                        // Interaction off: only the monitor safety check remains, so the loop sleeps long.
+                        let behaviors_on = rt.interactive_enabled;
+                        let mut next_wake = if behaviors_on {
+                            rt.next_autonomy_at
+                                .min(rt.next_care_at)
+                                .min(rt.next_monitor_check_at)
+                                .min(rt.next_life_check_at)
+                        } else {
+                            rt.next_monitor_check_at
+                        };
+                        if behaviors_on
+                            && (now >= rt.next_autonomy_at || now >= rt.next_life_check_at)
+                        {
                             need_cursor_for_idle = true;
                             force_perch_refresh = true;
                         }
@@ -3743,7 +3854,12 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         } else {
                             let recover_ms = (520.0 + rt.body.landing_impact * 260.0) as u64;
                             rt.pose_reset_at = Some(now + Duration::from_millis(recover_ms));
-                            rt.pending_reset_kind = RestSettleKind::Natural;
+                            // Interaction off: land back into the last rest pose instead of a random one.
+                            rt.pending_reset_kind = if rt.interactive_enabled {
+                                RestSettleKind::Natural
+                            } else {
+                                RestSettleKind::Preserve
+                            };
                         }
                         emit_dto = Some(rt.body.to_dto());
                     } else if allow_wall_catch
@@ -4267,7 +4383,10 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     }
 
                     // 1b. Priority 3..5: Anniversary > Meal wait > Morning stretch > Memory (deferred if busy/fullscreen)
-                    if rt.activity == PetActivity::Idle && now >= rt.next_life_check_at {
+                    if rt.activity == PetActivity::Idle
+                        && rt.interactive_enabled
+                        && now >= rt.next_life_check_at
+                    {
                         let local_hour = current_local_hour();
                         if rt.can_trigger_life_event(now, local_hour, is_fullscreen_now) {
                             life_poll_request = Some((
@@ -4284,6 +4403,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
 
                     // 2. ~40-minute emotional care / hydration / time-of-day reminder (lowest priority; skips fullscreen & meal wait)
                     if rt.activity == PetActivity::Idle
+                        && rt.interactive_enabled
                         && now >= rt.next_care_at
                         && life_poll_request.is_none()
                     {
@@ -4325,6 +4445,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
 
                     // 4. Low-frequency autonomy wake: late-night drowsiness, species habits, exploration, climbing
                     if rt.activity == PetActivity::Idle
+                        && rt.interactive_enabled
                         && now >= rt.next_autonomy_at
                         && life_poll_request.is_none()
                     {
@@ -5119,5 +5240,68 @@ mod tests {
         assert_eq!(rt.activity, PetActivity::Idle);
         assert_eq!(rt.pending_reset_kind, RestSettleKind::AfterMove);
         assert_eq!(rt.body.bubble_text.as_deref(), Some("到点啦，有件事要做哦"));
+    }
+
+    #[test]
+    fn interaction_off_keeps_desktop_pet_resting_without_habits_or_pose_rotation() {
+        let monitors = vec![MonitorRect::simple(0.0, 0.0, 1920.0, 1080.0, true)];
+        let t0 = Instant::now();
+        let mut rt = PetRuntime::new_at(t0);
+        rt.active = true;
+        rt.habit_profile = HabitProfile::Pixel;
+        rt.body.x = 200.0;
+        rt.body.y = 1080.0 - PET_WINDOW_SIZE;
+        rt.body.surface = PetSurface::Floor;
+        rt.body.pose = "stand".to_string();
+        rt.body.anim = "pixel-scan".to_string();
+        rt.last_rest_pose = RestPose::Stand;
+        rt.body.bubble_text = Some("SCANNING".to_string());
+        rt.bubble_clear_at = Some(t0 + Duration::from_secs(2));
+        rt.pose_reset_at = Some(t0 + Duration::from_secs(1));
+        rt.next_rest_pose_at = Some(t0 + Duration::from_secs(1));
+        rt.mischief_stage = 1;
+
+        assert!(rt.apply_interactive_setting(false, t0));
+        assert!(!rt.apply_interactive_setting(false, t0));
+        assert_eq!(rt.body.pose, "stand");
+        assert_eq!(rt.body.anim, "none");
+        assert!(rt.body.bubble_text.is_none() && rt.bubble_clear_at.is_none());
+        assert!(rt.pose_reset_at.is_none() && rt.next_rest_pose_at.is_none());
+        assert_eq!(rt.mischief_stage, 0);
+        assert!(rt.next_mischief_deadline().is_none());
+
+        let late = t0 + Duration::from_secs(1800);
+        assert!(!rt.can_rotate_rest_pose_at(late));
+        for _ in 0..40 {
+            assert!(!rt.evaluate_rest_pose_rotation(late, 12));
+            assert!(!rt.trigger_species_habit(late, &monitors, &[], true, 12));
+            assert!(!rt.evaluate_idle_mischief(late, &monitors, &[], true));
+        }
+        assert_eq!(rt.body.pose, "stand");
+        assert_eq!(rt.activity, PetActivity::Idle);
+
+        // Turning it back on restores the normal schedule without a restart.
+        assert!(rt.apply_interactive_setting(true, late));
+        assert!(rt.next_rest_pose_at.is_some());
+        assert!(rt.next_mischief_deadline().is_some());
+        let later = late + Duration::from_secs(600);
+        assert!(rt.can_rotate_rest_pose_at(later));
+        let habit_started = (0..40).any(|_| {
+            rt.activity = PetActivity::Idle;
+            rt.trigger_species_habit(later, &monitors, &[], true, 12)
+        });
+        assert!(habit_started);
+    }
+
+    #[test]
+    fn interaction_off_drops_a_climbing_pet_instead_of_freezing_it_on_the_wall() {
+        let t0 = Instant::now();
+        let mut rt = PetRuntime::new_at(t0);
+        rt.active = true;
+        rt.body.surface = PetSurface::ClimbLeft;
+        rt.activity = PetActivity::Climbing;
+        assert!(rt.apply_interactive_setting(false, t0));
+        assert_eq!(rt.body.surface, PetSurface::Air);
+        assert!(matches!(rt.activity, PetActivity::Airborne { allow_wall_catch: false }));
     }
 }
