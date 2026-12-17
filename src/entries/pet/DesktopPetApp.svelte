@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import {
     getDesktopPetState,
     getSettings,
@@ -42,6 +43,7 @@
     type PetPose,
     type PetSpecies
   } from '../../lib/pet/species';
+  import { isBigActionAnim } from '../../lib/pet/clickReaction';
   import { applySkinAttributes, resolveSkinId } from '../../lib/skins/registry';
 
   const STROKE_TRIGGER_PX = 24;
@@ -122,19 +124,49 @@
   let localTypingActive = $state(false);
   let localPerkActive = $state(false);
 
+  // Smooth exit / transition states (finite, zero idle CPU)
+  let turnAnimClass = $state('');
+  let renderedBubbleText = $state<string | null>(null);
+  let renderedBubbleKind = $state<PetBubbleKind>('chat');
+  let bubbleLeaving = $state(false);
+  let bubbleTextKey = $state(0);
+  let renderedEmoteSymbol = $state<'!' | '?'>('?');
+  let renderedEmoteMischief = $state(false);
+  let emoteVisible = $state(false);
+  let emoteLeaving = $state(false);
+  let ballVisible = $state(false);
+  let ballLeaving = $state(false);
+  let lastBallX = $state(78);
+  let lastBallY = $state(120);
+  let zzzVisible = $state(false);
+  let zzzLeaving = $state(false);
+
   let actorEl = $state<HTMLButtonElement | null>(null);
   let menuEl = $state<HTMLDivElement | null>(null);
 
   // Non-reactive timers & rAF handles
   let dragRaf: number | null = null;
-  let clickDisambigTimer: ReturnType<typeof setTimeout> | null = null;
+  let dblClickBallTimer: ReturnType<typeof setTimeout> | null = null;
   let heartTimer: ReturnType<typeof setTimeout> | null = null;
   let snackTimer: ReturnType<typeof setTimeout> | null = null;
   let typingTimer: ReturnType<typeof setTimeout> | null = null;
   let perkTimer: ReturnType<typeof setTimeout> | null = null;
+  let turnTimer: ReturnType<typeof setTimeout> | null = null;
+  let bubbleLeaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let emoteLeaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let ballLeaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let zzzLeaveTimer: ReturnType<typeof setTimeout> | null = null;
 
   let lastHeartsTriggerAt = 0;
   let lastSnackBurstAt = 0;
+  let lastActorClickAt = 0;
+  let fastClickStreak = 0;
+  let prevFacingLeft: boolean | null = null;
+  let turnToggle = false;
+  let prevBubbleRaw: string | null = null;
+  let prevEmoteShown = false;
+  let prevBallShown = false;
+  let prevZzzShown = false;
 
   let pointerDownActive = false;
   let pointerIdActive = -1;
@@ -191,9 +223,6 @@
   const affectionHearts = $derived(getAffectionHearts(safeAffection));
 
   const safeBubbleKind = $derived<PetBubbleKind>(petState.bubbleKind ?? 'chat');
-  const isInteractiveBubble = $derived(
-    safeBubbleKind === 'note' || safeBubbleKind === 'mischief'
-  );
   const perchLabel = $derived(getZmemoPerchLabel(petState.anchoredZmemoType));
   const isPerchedOnZmemo = $derived(petState.anchoredZmemoType !== null);
 
@@ -202,7 +231,7 @@
     if (normalizePetAnim(petState.anim) === 'mantle') return 'climb';
     if (isClimbingSurface) return 'climb';
     if (petState.surface === 'air') return 'fall';
-    if (localTypingActive && (petState.pose === 'sit' || petState.pose === 'stand')) {
+    if (localTypingActive && (petState.pose === 'sit' || petState.pose === 'stand' || petState.pose === 'lie')) {
       return 'sit';
     }
     return petState.pose;
@@ -279,9 +308,9 @@
       cancelAnimationFrame(dragRaf);
       dragRaf = null;
     }
-    if (clickDisambigTimer !== null) {
-      clearTimeout(clickDisambigTimer);
-      clickDisambigTimer = null;
+    if (dblClickBallTimer !== null) {
+      clearTimeout(dblClickBallTimer);
+      dblClickBallTimer = null;
     }
     if (heartTimer !== null) {
       clearTimeout(heartTimer);
@@ -298,6 +327,26 @@
     if (perkTimer !== null) {
       clearTimeout(perkTimer);
       perkTimer = null;
+    }
+    if (turnTimer !== null) {
+      clearTimeout(turnTimer);
+      turnTimer = null;
+    }
+    if (bubbleLeaveTimer !== null) {
+      clearTimeout(bubbleLeaveTimer);
+      bubbleLeaveTimer = null;
+    }
+    if (emoteLeaveTimer !== null) {
+      clearTimeout(emoteLeaveTimer);
+      emoteLeaveTimer = null;
+    }
+    if (ballLeaveTimer !== null) {
+      clearTimeout(ballLeaveTimer);
+      ballLeaveTimer = null;
+    }
+    if (zzzLeaveTimer !== null) {
+      clearTimeout(zzzLeaveTimer);
+      zzzLeaveTimer = null;
     }
   }
 
@@ -386,9 +435,168 @@
       perkTimer = setTimeout(() => {
         perkTimer = null;
         localPerkActive = false;
-      }, 850);
+      }, 1500);
     }
   }
+
+  // Smooth non-squashing horizontal pivot when facing flips (never interpolates scaleX through 0!)
+  $effect(() => {
+    const curLeft = facingLeft;
+    const climbing = isClimbingSurface;
+    const dragging = effectiveDragging;
+    const sleepingNow = isSleeping;
+    untrack(() => {
+      const prev = prevFacingLeft;
+      prevFacingLeft = curLeft;
+      if (prev === null || prev === curLeft || climbing || dragging || sleepingNow || docHidden) {
+        return;
+      }
+      if (turnTimer !== null) clearTimeout(turnTimer);
+      turnToggle = !turnToggle;
+      turnAnimClass = turnToggle ? 'is-turn-a' : 'is-turn-b';
+      turnTimer = setTimeout(() => {
+        turnTimer = null;
+        turnAnimClass = '';
+      }, 150);
+    });
+  });
+
+  // Smooth bubble appear, in-place text swap, and fade-out exit
+  $effect(() => {
+    const nextText = !menuOpen && !isSleeping ? petState.bubbleText : null;
+    const nextKind = safeBubbleKind;
+    untrack(() => {
+      if (nextText) {
+        if (bubbleLeaveTimer !== null) {
+          clearTimeout(bubbleLeaveTimer);
+          bubbleLeaveTimer = null;
+        }
+        const sameBox = renderedBubbleText !== null && !bubbleLeaving && renderedBubbleKind === nextKind;
+        if (nextText !== prevBubbleRaw || !sameBox) {
+          bubbleTextKey += 1;
+        }
+        renderedBubbleText = nextText;
+        renderedBubbleKind = nextKind;
+        bubbleLeaving = false;
+        prevBubbleRaw = nextText;
+      } else {
+        prevBubbleRaw = null;
+        if (renderedBubbleText && !bubbleLeaving) {
+          if (docHidden || isSleeping) {
+            renderedBubbleText = null;
+            bubbleLeaving = false;
+          } else {
+            bubbleLeaving = true;
+            if (bubbleLeaveTimer !== null) clearTimeout(bubbleLeaveTimer);
+            bubbleLeaveTimer = setTimeout(() => {
+              bubbleLeaveTimer = null;
+              renderedBubbleText = null;
+              bubbleLeaving = false;
+            }, 170);
+          }
+        }
+      }
+    });
+  });
+
+  // Smooth mood emote badge appear & fade-out exit
+  $effect(() => {
+    const shown = showEmoteBadge;
+    const sym = emoteSymbol;
+    const mischief = isOnekoAlert || safeMood === 'mischief';
+    untrack(() => {
+      if (shown) {
+        if (emoteLeaveTimer !== null) {
+          clearTimeout(emoteLeaveTimer);
+          emoteLeaveTimer = null;
+        }
+        renderedEmoteSymbol = sym;
+        renderedEmoteMischief = mischief;
+        emoteVisible = true;
+        emoteLeaving = false;
+      } else if (prevEmoteShown && emoteVisible) {
+        if (docHidden || isSleeping) {
+          emoteVisible = false;
+          emoteLeaving = false;
+        } else {
+          emoteLeaving = true;
+          if (emoteLeaveTimer !== null) clearTimeout(emoteLeaveTimer);
+          emoteLeaveTimer = setTimeout(() => {
+            emoteLeaveTimer = null;
+            emoteVisible = false;
+            emoteLeaving = false;
+          }, 160);
+        }
+      }
+      prevEmoteShown = shown;
+    });
+  });
+
+  // Smooth wool ball appear & fade-out exit
+  const showDesktopBall = $derived(
+    petState.ballActive && effectiveAnim !== 'push-ball' && effectiveAnim !== 'fetch-ball'
+  );
+  $effect(() => {
+    const shown = showDesktopBall;
+    const bx = clampedBallX;
+    const by = clampedBallY;
+    untrack(() => {
+      if (shown) {
+        if (ballLeaveTimer !== null) {
+          clearTimeout(ballLeaveTimer);
+          ballLeaveTimer = null;
+        }
+        lastBallX = bx;
+        lastBallY = by;
+        ballVisible = true;
+        ballLeaving = false;
+      } else if (prevBallShown && ballVisible) {
+        if (docHidden || isSleeping) {
+          ballVisible = false;
+          ballLeaving = false;
+        } else {
+          ballLeaving = true;
+          if (ballLeaveTimer !== null) clearTimeout(ballLeaveTimer);
+          ballLeaveTimer = setTimeout(() => {
+            ballLeaveTimer = null;
+            ballVisible = false;
+            ballLeaving = false;
+          }, 190);
+        }
+      }
+      prevBallShown = shown;
+    });
+  });
+
+  // Smooth sleep Zzz fade-in & wake fade-out
+  const showZzz = $derived(effectivePose === 'sleep' && !menuOpen);
+  $effect(() => {
+    const shown = showZzz;
+    untrack(() => {
+      if (shown) {
+        if (zzzLeaveTimer !== null) {
+          clearTimeout(zzzLeaveTimer);
+          zzzLeaveTimer = null;
+        }
+        zzzVisible = true;
+        zzzLeaving = false;
+      } else if (prevZzzShown && zzzVisible) {
+        if (docHidden) {
+          zzzVisible = false;
+          zzzLeaving = false;
+        } else {
+          zzzLeaving = true;
+          if (zzzLeaveTimer !== null) clearTimeout(zzzLeaveTimer);
+          zzzLeaveTimer = setTimeout(() => {
+            zzzLeaveTimer = null;
+            zzzVisible = false;
+            zzzLeaving = false;
+          }, 170);
+        }
+      }
+      prevZzzShown = shown;
+    });
+  });
 
   // Sync skin & zero-CPU sleep attributes onto <html>
   $effect(() => {
@@ -405,6 +613,13 @@
       showHearts = false;
       showSnackBurst = false;
       actorHovered = false;
+      turnAnimClass = '';
+      renderedBubbleText = null;
+      bubbleLeaving = false;
+      emoteVisible = false;
+      emoteLeaving = false;
+      ballVisible = false;
+      ballLeaving = false;
     }
   });
 
@@ -506,9 +721,9 @@
       if (!isDragging && Math.hypot(dx, dy) > 4) {
         isDragging = true;
         didDragThisPointer = true;
-        if (clickDisambigTimer !== null) {
-          clearTimeout(clickDisambigTimer);
-          clickDisambigTimer = null;
+        if (dblClickBallTimer !== null) {
+          clearTimeout(dblClickBallTimer);
+          dblClickBallTimer = null;
         }
         const anchorX = clampAnchor(downClientX);
         const anchorY = clampAnchor(downClientY);
@@ -632,6 +847,15 @@
     strokeReversals = 0;
   }
 
+  function dispatchImmediateClick(): void {
+    triggerHearts();
+    void petTriggerAction('click')
+      .then((nextState) => {
+        applyIncomingPetState(nextState);
+      })
+      .catch(() => {});
+  }
+
   function handleActorClick(): void {
     if (menuOpen) {
       menuOpen = false;
@@ -642,26 +866,41 @@
       return;
     }
 
-    if (clickDisambigTimer !== null) {
-      clearTimeout(clickDisambigTimer);
-      clickDisambigTimer = null;
-      void petTriggerAction('ball')
-        .then((nextState) => {
-          applyIncomingPetState(nextState);
-        })
-        .catch(() => {});
+    const now = Date.now();
+    const gap = now - lastActorClickAt;
+    lastActorClickAt = now;
+
+    if (gap <= 220) {
+      fastClickStreak += 1;
+    } else {
+      fastClickStreak = 1;
+    }
+
+    // 3rd+ rapid click cancels any pending double-click ball toss so spam clicking stays in click combo
+    if (dblClickBallTimer !== null) {
+      clearTimeout(dblClickBallTimer);
+      dblClickBallTimer = null;
+      dispatchImmediateClick();
       return;
     }
 
-    clickDisambigTimer = setTimeout(() => {
-      clickDisambigTimer = null;
+    // A deliberate 2-click tap from calm state (not mid-big-action) arms a short ball-toss window
+    if (fastClickStreak === 2 && !isBigActionAnim(effectiveAnim) && !petState.ballActive) {
       triggerHearts();
-      void petTriggerAction('click')
-        .then((nextState) => {
-          applyIncomingPetState(nextState);
-        })
-        .catch(() => {});
-    }, 195);
+      dblClickBallTimer = setTimeout(() => {
+        dblClickBallTimer = null;
+        fastClickStreak = 0;
+        void petTriggerAction('ball')
+          .then((nextState) => {
+            applyIncomingPetState(nextState);
+          })
+          .catch(() => {});
+      }, 170);
+      return;
+    }
+
+    // Immediate <16ms click reaction (no 195ms input lag!)
+    dispatchImmediateClick();
   }
 
   function handleInteractiveBubbleClick(event: MouseEvent): void {
@@ -749,6 +988,7 @@
   style={`width:${stageSize}px;height:${stageSize}px;`}
   data-surface={petState.surface}
   data-pose={effectivePose}
+  data-anim={effectiveAnim}
   data-mood={safeMood}
   data-anchored={petState.anchoredZmemoType ?? 'none'}
   data-sleeping={isSleeping ? 'true' : 'false'}
@@ -756,14 +996,15 @@
   oncontextmenu={handleContextMenu}
 >
   {#if species}
-    <!-- Bouncing Wool Ball (hidden when sprite renders its own bespoke ball habit) -->
-    {#if petState.ballActive && effectiveAnim !== 'push-ball' && effectiveAnim !== 'fetch-ball'}
+    <!-- Bouncing Wool Ball (smooth pop-in & fade-out, hidden when sprite renders bespoke ball habit) -->
+    {#if ballVisible}
       <div
         class="desktop-ball"
-        style={`transform:translate3d(${clampedBallX}px, ${clampedBallY}px, 0);`}
+        class:is-leaving={ballLeaving}
+        style={`transform:translate3d(${ballLeaving ? lastBallX : clampedBallX}px, ${ballLeaving ? lastBallY : clampedBallY}px, 0);`}
         aria-hidden="true"
       >
-        <svg viewBox="0 0 16 16" width="15" height="15" fill="none">
+        <svg class="desktop-ball-svg" viewBox="0 0 16 16" width="15" height="15" fill="none">
           <circle
             cx="8"
             cy="8"
@@ -794,40 +1035,47 @@
       </div>
     {/if}
 
-    <!-- Multi-Kind Speech Bubbles (hidden when context menu is open so nothing collides in 156x156) -->
-    {#if petState.bubbleText && !menuOpen}
-      {#key `${safeBubbleKind}:${petState.bubbleText}`}
-        {#if isInteractiveBubble}
+    <!-- Multi-Kind Speech Bubbles (smooth fade-out & in-place text swap, zero flicker) -->
+    {#if renderedBubbleText && !menuOpen}
+      {@const bubbleIsInteractive = renderedBubbleKind === 'note' || renderedBubbleKind === 'mischief'}
+      {#key renderedBubbleKind}
+        {#if bubbleIsInteractive}
           <button
             type="button"
             class="desktop-bubble is-interactive"
-            class:is-note={safeBubbleKind === 'note'}
-            class:is-mischief={safeBubbleKind === 'mischief'}
+            class:is-note={renderedBubbleKind === 'note'}
+            class:is-mischief={renderedBubbleKind === 'mischief'}
+            class:is-leaving={bubbleLeaving}
             style={`max-width:${bubbleMaxWidth}px;`}
-            title={safeBubbleKind === 'note' ? '点一下收起小纸条并摸摸头' : '点一下安抚并摸摸头'}
-            aria-label={safeBubbleKind === 'note'
-              ? `小纸条：${petState.bubbleText}，点击收起并摸摸头`
-              : `${petState.bubbleText}，点击安抚伙伴`}
+            title={renderedBubbleKind === 'note' ? '点一下收起小纸条并摸摸头' : '点一下安抚并摸摸头'}
+            aria-label={renderedBubbleKind === 'note'
+              ? `小纸条：${renderedBubbleText}，点击收起并摸摸头`
+              : `${renderedBubbleText}，点击安抚伙伴`}
             onclick={handleInteractiveBubbleClick}
           >
-            {#if safeBubbleKind === 'note'}
+            {#if renderedBubbleKind === 'note'}
               <span class="note-pin" aria-hidden="true"></span>
             {/if}
-            <span class="bubble-text">{petState.bubbleText}</span>
+            {#key bubbleTextKey}
+              <span class="bubble-text">{renderedBubbleText}</span>
+            {/key}
           </button>
         {:else}
           <div
             class="desktop-bubble"
-            class:is-chat={safeBubbleKind === 'chat'}
-            class:is-care={safeBubbleKind === 'care'}
+            class:is-chat={renderedBubbleKind === 'chat'}
+            class:is-care={renderedBubbleKind === 'care'}
+            class:is-leaving={bubbleLeaving}
             style={`max-width:${bubbleMaxWidth}px;`}
             role="status"
             aria-live="polite"
           >
-            {#if safeBubbleKind === 'care'}
+            {#if renderedBubbleKind === 'care'}
               <span class="care-sparkle-dot" aria-hidden="true"></span>
             {/if}
-            <span class="bubble-text">{petState.bubbleText}</span>
+            {#key bubbleTextKey}
+              <span class="bubble-text">{renderedBubbleText}</span>
+            {/key}
           </div>
         {/if}
       {/key}
@@ -844,24 +1092,26 @@
       class:is-climb-left={wallOnLeft}
       class:is-climb-right={wallOnRight}
       class:is-perched={isPerchedOnZmemo}
+      class:is-pose-lie={effectivePose === 'lie'}
     >
-      {#if effectivePose === 'sleep' && !menuOpen}
-        <div class="desktop-zzz" aria-hidden="true">
+      {#if zzzVisible}
+        <div class="desktop-zzz" class:is-leaving={zzzLeaving} aria-hidden="true">
           <span class="zzz-char is-z1">z</span>
           <span class="zzz-char is-z2">z</span>
           <span class="zzz-char is-z3">Z</span>
         </div>
       {/if}
 
-      {#if showEmoteBadge}
-        {#key `${safeMood}-${isOnekoAlert ? 'alert' : 'mood'}-${emoteKey}`}
+      {#if emoteVisible}
+        {#key `${renderedEmoteMischief ? 'm' : 'n'}-${emoteKey}`}
           <div
             class="desktop-emote"
-            class:is-needy={!isOnekoAlert && safeMood === 'needy'}
-            class:is-mischief={isOnekoAlert || safeMood === 'mischief'}
+            class:is-needy={!renderedEmoteMischief}
+            class:is-mischief={renderedEmoteMischief}
+            class:is-leaving={emoteLeaving}
             aria-hidden="true"
           >
-            {emoteSymbol}
+            {renderedEmoteSymbol}
           </div>
         {/key}
       {/if}
@@ -916,8 +1166,6 @@
         class:is-anim-hop={effectiveAnim === 'hop'}
         class:is-anim-celebrate={effectiveAnim === 'celebrate'}
         class:is-anim-land={effectiveAnim === 'land'}
-        class:is-anim-tilt={effectiveAnim === 'tilt' && species !== 'puppy'}
-        class:is-anim-shy={effectiveAnim === 'shy'}
         style={landImpactVars}
         title={actorTitle}
         aria-label="ZMemo 全桌面伙伴，拖拽抛投、单击互动、双击丢毛球、右键打开菜单"
@@ -936,15 +1184,17 @@
             ? `transform:rotate(${effectiveTilt.toFixed(1)}deg);`
             : undefined}
         >
-          <span class="desktop-flip" class:is-facing-left={facingLeft}>
-            <PetSprite
-              {species}
-              pose={effectivePose}
-              anim={effectiveAnim}
-              size={spriteWidth}
-              typingPace={petState.typingPace ?? 'normal'}
-              sleeping={isSleeping}
-            />
+          <span class={`desktop-turn-wrap ${turnAnimClass}`}>
+            <span class="desktop-flip" class:is-facing-left={facingLeft}>
+              <PetSprite
+                {species}
+                pose={effectivePose}
+                anim={effectiveAnim}
+                size={spriteWidth}
+                typingPace={petState.typingPace ?? 'normal'}
+                sleeping={isSleeping}
+              />
+            </span>
           </span>
         </span>
       </button>
@@ -1165,6 +1415,15 @@
     filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.28));
   }
 
+  .desktop-ball-svg {
+    display: block;
+    animation: zm-dp-ball-in 160ms cubic-bezier(0.34, 1.45, 0.64, 1) 1;
+  }
+
+  .desktop-ball.is-leaving .desktop-ball-svg {
+    animation: zm-dp-ball-out 180ms ease-in 1 forwards;
+  }
+
   /* ============================================================
    * Multi-Kind Speech Bubbles (all strictly finite entrance!)
    * ============================================================ */
@@ -1212,7 +1471,17 @@
   }
 
   .bubble-text {
-    display: inline;
+    display: inline-block;
+    animation: zm-dp-text-swap 140ms ease-out 1;
+  }
+
+  .desktop-bubble.is-leaving {
+    pointer-events: none;
+    animation: zm-dp-bubble-out 160ms ease-in 1 forwards;
+  }
+
+  .desktop-bubble.is-note.is-leaving {
+    animation: zm-dp-note-out 160ms ease-in 1 forwards;
   }
 
   /* 1. Chat bubble: translucent pill with subtle downward tail */
@@ -1381,23 +1650,22 @@
     align-items: flex-end;
     justify-content: center;
     pointer-events: none;
-    transition: left 140ms cubic-bezier(0.22, 1, 0.36, 1),
-      bottom 140ms cubic-bezier(0.22, 1, 0.36, 1),
-      transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
+    transition: left 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      bottom 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
+  /* Numeric left + translateX so climbing onto either wall or mantling off interpolates smoothly (zero teleport!) */
   .desktop-pet-anchor.is-climb-right {
-    left: auto;
-    right: 0px;
+    left: 100%;
     bottom: 24px;
-    transform: none;
+    transform: translateX(-100%);
   }
 
   .desktop-pet-anchor.is-climb-left {
-    left: 0px;
-    right: auto;
+    left: 0%;
     bottom: 24px;
-    transform: none;
+    transform: translateX(0%);
   }
 
   .desktop-pet-anchor.is-climb-right .desktop-actor {
@@ -1406,6 +1674,18 @@
 
   .desktop-pet-anchor.is-climb-left .desktop-actor {
     padding-left: 0;
+  }
+
+  .desktop-pet-anchor.is-pose-lie .desktop-hearts {
+    top: 0px;
+  }
+
+  .desktop-pet-anchor.is-pose-lie .desktop-emote {
+    top: 4px;
+  }
+
+  .desktop-pet-anchor.is-pose-lie .pet-snack-burst {
+    top: 20px;
   }
 
   .desktop-actor {
@@ -1445,13 +1725,29 @@
     transition: transform 28ms linear;
   }
 
+  /* Crisp non-squashing pivot turn (130ms finite settle, width never dips below 92%) */
+  .desktop-turn-wrap {
+    display: inline-flex;
+    align-items: flex-end;
+    justify-content: center;
+    transform-origin: center bottom;
+  }
+
+  .desktop-turn-wrap.is-turn-a {
+    animation: zm-dp-turn-a 130ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+  }
+
+  .desktop-turn-wrap.is-turn-b {
+    animation: zm-dp-turn-b 130ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+  }
+
+  /* Instant facing flip: never interpolates scaleX through 0 (no paper-cutout squash!) */
   .desktop-flip {
     display: inline-flex;
     align-items: flex-end;
     justify-content: center;
     transform-origin: center bottom;
     transform: scaleX(1);
-    transition: transform 240ms cubic-bezier(0.34, 1.56, 0.64, 1);
   }
 
   .desktop-flip.is-facing-left {
@@ -1792,7 +2088,11 @@
     color: var(--emote-mischief-text);
   }
 
-  /* Sleeping Zzz (finite 3 cycles) */
+  .desktop-emote.is-leaving {
+    animation: zm-dp-emote-out 150ms ease-in 1 forwards;
+  }
+
+  /* Sleeping Zzz (finite 3 cycles + smooth fade-in / wake fade-out) */
   .desktop-zzz {
     position: absolute;
     top: -10px;
@@ -1803,6 +2103,11 @@
     pointer-events: none;
     font-weight: 700;
     color: var(--accent);
+    animation: zm-dp-zzz-fade-in 180ms ease-out 1;
+  }
+
+  .desktop-zzz.is-leaving {
+    animation: zm-dp-zzz-fade-out 160ms ease-in 1 forwards;
   }
 
   .zzz-char {
@@ -1931,14 +2236,116 @@
     animation: zm-dp-land 340ms cubic-bezier(0.34, 1.56, 0.64, 1) 1;
   }
 
-  .desktop-actor.is-anim-tilt {
-    transform-origin: center bottom;
-    animation: zm-dp-tilt 720ms cubic-bezier(0.34, 1.56, 0.64, 1) 1;
+  @keyframes zm-dp-turn-a {
+    0% {
+      transform: translate3d(0, -1.5px, 0) scale(0.92, 1.04);
+    }
+    58% {
+      transform: translate3d(0, 0.5px, 0) scale(1.03, 0.98);
+    }
+    100% {
+      transform: translate3d(0, 0, 0) scale(1, 1);
+    }
   }
 
-  .desktop-actor.is-anim-shy {
-    transform-origin: center bottom;
-    animation: zm-dp-tilt 780ms cubic-bezier(0.34, 1.56, 0.64, 1) 1;
+  @keyframes zm-dp-turn-b {
+    0% {
+      transform: translate3d(0, -1.5px, 0) scale(0.92, 1.04);
+    }
+    58% {
+      transform: translate3d(0, 0.5px, 0) scale(1.03, 0.98);
+    }
+    100% {
+      transform: translate3d(0, 0, 0) scale(1, 1);
+    }
+  }
+
+  @keyframes zm-dp-ball-in {
+    0% {
+      opacity: 0;
+      transform: scale(0.35);
+    }
+    68% {
+      opacity: 1;
+      transform: scale(1.1);
+    }
+    100% {
+      opacity: 1;
+      transform: scale(1);
+    }
+  }
+
+  @keyframes zm-dp-ball-out {
+    from {
+      opacity: 1;
+      transform: scale(1);
+    }
+    to {
+      opacity: 0;
+      transform: scale(0.45);
+    }
+  }
+
+  @keyframes zm-dp-text-swap {
+    from {
+      opacity: 0.25;
+      transform: translate3d(0, 2px, 0);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0);
+    }
+  }
+
+  @keyframes zm-dp-bubble-out {
+    from {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
+    to {
+      opacity: 0;
+      transform: translateX(-50%) translateY(-3px);
+    }
+  }
+
+  @keyframes zm-dp-note-out {
+    from {
+      opacity: 1;
+      transform: translateX(-50%) rotate(-1.6deg) scale(1);
+    }
+    to {
+      opacity: 0;
+      transform: translateX(-50%) rotate(-3deg) translateY(-3px) scale(0.94);
+    }
+  }
+
+  @keyframes zm-dp-emote-out {
+    from {
+      opacity: 1;
+      transform: scale(1);
+    }
+    to {
+      opacity: 0;
+      transform: translate3d(0, -3px, 0) scale(0.7);
+    }
+  }
+
+  @keyframes zm-dp-zzz-fade-in {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  @keyframes zm-dp-zzz-fade-out {
+    from {
+      opacity: 1;
+    }
+    to {
+      opacity: 0;
+    }
   }
 
   @keyframes zm-dp-bubble-in {
@@ -2189,19 +2596,6 @@
     }
   }
 
-  @keyframes zm-dp-tilt {
-    0%,
-    100% {
-      transform: rotate(0deg);
-    }
-    30% {
-      transform: rotate(-9deg);
-    }
-    70% {
-      transform: rotate(7deg);
-    }
-  }
-
   @media (prefers-reduced-motion: reduce) {
     .desktop-pet-anchor,
     .desktop-flip,
@@ -2212,6 +2606,9 @@
       transition-duration: 0ms !important;
     }
 
+    .desktop-turn-wrap.is-turn-a,
+    .desktop-turn-wrap.is-turn-b,
+    .desktop-ball-svg,
     .desktop-bubble,
     .desktop-bubble.is-note,
     .desktop-bubble.is-mischief,
@@ -2224,10 +2621,20 @@
     .snack-star,
     .desktop-actor.is-anim-hop,
     .desktop-actor.is-anim-celebrate,
-    .desktop-actor.is-anim-land,
-    .desktop-actor.is-anim-tilt,
-    .desktop-actor.is-anim-shy {
+    .desktop-actor.is-anim-land {
       animation: none !important;
+    }
+
+    .bubble-text {
+      animation: zm-dp-zzz-fade-in 90ms linear 1 !important;
+    }
+
+    .desktop-bubble.is-leaving,
+    .desktop-bubble.is-note.is-leaving,
+    .desktop-emote.is-leaving,
+    .desktop-ball.is-leaving .desktop-ball-svg,
+    .desktop-zzz.is-leaving {
+      animation: zm-dp-zzz-fade-out 100ms linear 1 forwards !important;
     }
   }
 </style>

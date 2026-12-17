@@ -1107,3 +1107,66 @@ fn legacy_sticky_coords_migration_is_atomic_idempotent_and_skips_empty_monitors(
         .expect("exists 1 again");
     assert_eq!((after_1_again.x, after_1_again.y), (1500.0, 450.0));
 }
+
+#[test]
+fn legacy_settings_and_pet_state_json_deserialize_losslessly_with_lie_and_run() {
+    use crate::db::{AppSettingsDto, DesktopPetStateDto};
+
+    // 1. Minimal legacy settings JSON (missing petMode, petSize, petMischiefEnabled, autoCheckUpdates)
+    let legacy_settings_json = r#"{
+        "skinId": "cloud-cat",
+        "dockSide": "left",
+        "petId": "xiaoman"
+    }"#;
+    let parsed_settings: AppSettingsDto =
+        serde_json::from_str(legacy_settings_json).expect("legacy settings deserialize");
+    assert_eq!(parsed_settings.skin_id, "cloud-cat");
+    assert_eq!(parsed_settings.dock_side, "left");
+    assert_eq!(parsed_settings.pet_id, "xiaoman");
+    assert_eq!(parsed_settings.pet_mode, "in-window");
+    assert_eq!(parsed_settings.pet_size, "auto");
+    assert!(parsed_settings.pet_mischief_enabled);
+    assert!(parsed_settings.pet_interactive);
+
+    // 2. Legacy DesktopPetStateDto JSON (missing spriteWidth, windowSize, dragTiltDeg, landingImpact, typingPace)
+    let legacy_pet_json = r#"{
+        "x": 120.0,
+        "y": 480.0,
+        "facing": "left",
+        "surface": "floor",
+        "pose": "sit",
+        "anim": "none",
+        "chasingCursor": false,
+        "sleeping": false,
+        "bubbleText": null,
+        "ballActive": false,
+        "ballX": 78.0,
+        "ballY": 120.0,
+        "mood": "cozy",
+        "affection": 25,
+        "bubbleKind": "chat",
+        "anchoredZmemoType": null
+    }"#;
+    let parsed_legacy_pet: DesktopPetStateDto =
+        serde_json::from_str(legacy_pet_json).expect("legacy pet state deserialize");
+    assert_eq!(parsed_legacy_pet.pose, "sit");
+    assert_eq!(parsed_legacy_pet.sprite_width, 68.0);
+    assert_eq!(parsed_legacy_pet.window_size, 156.0);
+    assert_eq!(parsed_legacy_pet.typing_pace, "normal");
+
+    // 3. New `lie` pose and `run` anim round-trip cleanly in exact camelCase contract
+    let mut running_pet = parsed_legacy_pet.clone();
+    running_pet.pose = "walk".to_string();
+    running_pet.anim = "run".to_string();
+    let val = serde_json::to_value(&running_pet).expect("serialize running pet");
+    assert_eq!(val["pose"], "walk");
+    assert_eq!(val["anim"], "run");
+
+    let mut lying_pet = parsed_legacy_pet;
+    lying_pet.pose = "lie".to_string();
+    lying_pet.anim = "none".to_string();
+    let roundtrip: DesktopPetStateDto =
+        serde_json::from_str(&serde_json::to_string(&lying_pet).unwrap()).unwrap();
+    assert_eq!(roundtrip.pose, "lie");
+    assert_eq!(roundtrip.anim, "none");
+}

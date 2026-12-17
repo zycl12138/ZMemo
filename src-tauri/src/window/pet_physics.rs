@@ -14,6 +14,9 @@ pub const PET_CLIMB_SPEED: f64 = 78.0;
 pub const PET_CHASE_SPEED: f64 = 250.0;
 pub const PET_CHASE_ACCEL: f64 = 820.0;
 pub const PET_CHASE_STOP_DIST: f64 = 48.0;
+/// Hysteresis speed thresholds (logical px/s) switching between `walk` and `run`.
+pub const PET_RUN_ENTER_SPEED: f64 = 145.0;
+pub const PET_RUN_EXIT_SPEED: f64 = 115.0;
 pub const PET_MAX_THROW_VX: f64 = 1400.0;
 pub const PET_MAX_THROW_UP_VY: f64 = 1200.0;
 pub const PET_MAX_THROW_DOWN_VY: f64 = 1400.0;
@@ -1343,7 +1346,7 @@ pub fn step_floor_walk_with_braking(
 
     if braking && body.vx.abs() < 3.0 * cur_scale {
         body.vx = 0.0;
-        body.pose = "sit".to_string();
+        body.pose = "stand".to_string();
         body.anim = "none".to_string();
         return false;
     }
@@ -1589,7 +1592,7 @@ pub fn step_window_top_walk_with_braking(
 
     if braking && body.vx.abs() < 3.0 * scale {
         body.vx = 0.0;
-        body.pose = "sit".to_string();
+        body.pose = "stand".to_string();
         body.anim = "none".to_string();
         return false;
     }
@@ -2204,6 +2207,27 @@ pub fn step_mantle(
     false
 }
 
+/// Hysteresis classifier for locomotion animation (`walk` vs `run`) based on logical speed (px/s).
+/// Uses two distinct thresholds (`PET_RUN_ENTER_SPEED` > `PET_RUN_EXIT_SPEED`) to prevent rapid flicker.
+pub fn resolve_locomotion_anim(current_anim: &str, speed_logical: f64) -> &'static str {
+    let speed = if speed_logical.is_finite() {
+        speed_logical.abs()
+    } else {
+        0.0
+    };
+    if current_anim == "run" {
+        if speed < PET_RUN_EXIT_SPEED {
+            "walk"
+        } else {
+            "run"
+        }
+    } else if speed >= PET_RUN_ENTER_SPEED {
+        "run"
+    } else {
+        "walk"
+    }
+}
+
 /// Advance Oneko-style cursor chase across ALL monitor arrangements (horizontal, vertical, L-shaped,
 /// negative coords, uneven heights, mixed DPI) with smooth acceleration/deceleration and zero teleports.
 pub fn step_chase_cursor(
@@ -2241,7 +2265,7 @@ pub fn step_chase_cursor_with_stop_dist(
             body.vx = 0.0;
             body.vy = 0.0;
         }
-        body.pose = "sit".to_string();
+        body.pose = "stand".to_string();
         body.anim = "wag".to_string();
         return false;
     }
@@ -2376,8 +2400,15 @@ pub fn step_chase_cursor_with_stop_dist(
     body.screen_edge_climb = None;
     body.mantle = None;
     body.sleeping = false;
+    let eff_scale = if body.current_scale > 0.1 {
+        body.current_scale
+    } else {
+        1.0
+    };
+    let speed_logical = body.vx.hypot(body.vy) / eff_scale;
+    let next_anim = resolve_locomotion_anim(&body.anim, speed_logical);
     body.pose = "walk".to_string();
-    body.anim = "walk".to_string();
+    body.anim = next_anim.to_string();
     true
 }
 
@@ -2557,7 +2588,7 @@ pub mod habits {
             ],
             weight: 26,
             cooldown_secs: 45,
-            duration_ms: 1900,
+            duration_ms: 2000,
             condition: HabitTriggerCondition {
                 min_idle_secs: 15,
                 min_affection: 0,
@@ -2586,7 +2617,7 @@ pub mod habits {
             lines: &["伸个大大大懒腰～骨头都松快啦", "抻一下背，舒服～"],
             weight: 22,
             cooldown_secs: 60,
-            duration_ms: 1650,
+            duration_ms: 1800,
             condition: HabitTriggerCondition {
                 min_idle_secs: 20,
                 min_affection: 0,
@@ -2766,7 +2797,7 @@ pub mod habits {
             lines: &["输入框顶上暖呼呼的，本喵先占个座～", "先摸摸头再继续干活嘛"],
             weight: 14,
             cooldown_secs: 110,
-            duration_ms: 2200,
+            duration_ms: 2600,
             condition: HabitTriggerCondition {
                 min_idle_secs: 30,
                 min_affection: 0,
@@ -2842,14 +2873,14 @@ pub mod habits {
         HabitSpec {
             id: "puppy_wag_tail",
             profile: HabitProfile::Puppy,
-            pose: "sit",
+            pose: "happy",
             anim: "wag",
             mood: "happy",
             bubble_kind: "chat",
             lines: &["尾巴摇成小风扇啦！随时待命 🐾", "汪！看我看我，我超乖的！"],
             weight: 26,
             cooldown_secs: 40,
-            duration_ms: 1500,
+            duration_ms: 1550,
             condition: HabitTriggerCondition {
                 min_idle_secs: 14,
                 min_affection: 0,
@@ -2874,7 +2905,7 @@ pub mod habits {
             lines: &["歪头杀～你在忙什么有趣的事呀？", "嗯？是在叫我吗 🐶"],
             weight: 22,
             cooldown_secs: 50,
-            duration_ms: 1400,
+            duration_ms: 1550,
             condition: HabitTriggerCondition {
                 min_idle_secs: 16,
                 min_affection: 0,
@@ -2932,7 +2963,7 @@ pub mod habits {
             lines: &["转圈圈——咦，我的尾巴怎么跑这么快！", "再转一圈就能咬到尾巴啦！"],
             weight: 18,
             cooldown_secs: 75,
-            duration_ms: 1600,
+            duration_ms: 1700,
             condition: HabitTriggerCondition {
                 min_idle_secs: 20,
                 min_affection: 0,
@@ -3181,6 +3212,274 @@ pub mod habits {
             cursor -= w;
         }
         candidates.last().copied()
+    }
+}
+
+// ============================================================================
+// Species-Specific Rest Pose Rotation Data Table & Adjacent State Machine
+// ============================================================================
+
+pub mod rest_pose {
+    use super::habits::{HabitProfile, HabitTimeBand};
+    use std::time::Duration;
+
+    pub const REST_DWELL_MIN_SECS: u64 = 60;
+    pub const REST_DWELL_MAX_SECS: u64 = 180;
+    pub const AFTER_MOVE_STAND_MIN_SECS: u64 = 5;
+    pub const AFTER_MOVE_STAND_MAX_SECS: u64 = 15;
+    pub const RECENT_INTERACTION_WINDOW_SECS: u64 = 60;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum RestPose {
+        Stand,
+        Sit,
+        Lie,
+    }
+
+    impl RestPose {
+        pub fn as_str(self) -> &'static str {
+            match self {
+                Self::Stand => "stand",
+                Self::Sit => "sit",
+                Self::Lie => "lie",
+            }
+        }
+
+        pub fn parse(raw: &str) -> Option<Self> {
+            match raw {
+                "stand" => Some(Self::Stand),
+                "sit" => Some(Self::Sit),
+                "lie" => Some(Self::Lie),
+                _ => None,
+            }
+        }
+
+        fn order(self) -> i32 {
+            match self {
+                Self::Stand => 0,
+                Self::Sit => 1,
+                Self::Lie => 2,
+            }
+        }
+
+        pub fn is_adjacent(self, other: Self) -> bool {
+            (self.order() - other.order()).abs() == 1
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum RestSettleKind {
+        Preserve,
+        AfterMove,
+        ExplicitSit,
+        EnterLie,
+        Natural,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct RestPoseWeights {
+        pub stand: u32,
+        pub sit: u32,
+        pub lie: u32,
+    }
+
+    impl RestPoseWeights {
+        pub fn for_pose(self, pose: RestPose) -> u32 {
+            match pose {
+                RestPose::Stand => self.stand,
+                RestPose::Sit => self.sit,
+                RestPose::Lie => self.lie,
+            }
+        }
+
+        pub fn total(self) -> u32 {
+            self.stand + self.sit + self.lie
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub struct RestPoseScale {
+        pub stand: f64,
+        pub sit: f64,
+        pub lie: f64,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub struct RestPoseProfileSpec {
+        pub profile: HabitProfile,
+        pub morning: RestPoseWeights,
+        pub daytime: RestPoseWeights,
+        pub evening: RestPoseWeights,
+        pub late_night: RestPoseWeights,
+        pub recent_scale: RestPoseScale,
+    }
+
+    impl RestPoseProfileSpec {
+        pub fn weights_for_time(&self, time_band: HabitTimeBand) -> RestPoseWeights {
+            match time_band {
+                HabitTimeBand::Morning => self.morning,
+                HabitTimeBand::Daytime => self.daytime,
+                HabitTimeBand::Evening => self.evening,
+                HabitTimeBand::LateNight => self.late_night,
+            }
+        }
+    }
+
+    /// Data-driven species rest-pose instinct table (mirrors frontend `src/lib/pet/restPose.ts`).
+    pub const REST_POSE_TABLE: &[RestPoseProfileSpec] = &[
+        RestPoseProfileSpec {
+            profile: HabitProfile::Cat,
+            morning: RestPoseWeights { stand: 18, sit: 42, lie: 40 },
+            daytime: RestPoseWeights { stand: 6, sit: 28, lie: 66 },
+            evening: RestPoseWeights { stand: 18, sit: 42, lie: 40 },
+            late_night: RestPoseWeights { stand: 4, sit: 20, lie: 76 },
+            recent_scale: RestPoseScale { stand: 1.15, sit: 1.1, lie: 0.9 },
+        },
+        RestPoseProfileSpec {
+            profile: HabitProfile::Puppy,
+            morning: RestPoseWeights { stand: 28, sit: 40, lie: 32 },
+            daytime: RestPoseWeights { stand: 22, sit: 40, lie: 38 },
+            evening: RestPoseWeights { stand: 26, sit: 40, lie: 34 },
+            late_night: RestPoseWeights { stand: 14, sit: 36, lie: 50 },
+            recent_scale: RestPoseScale { stand: 1.85, sit: 1.35, lie: 0.25 },
+        },
+        RestPoseProfileSpec {
+            profile: HabitProfile::Pixel,
+            morning: RestPoseWeights { stand: 70, sit: 22, lie: 8 },
+            daytime: RestPoseWeights { stand: 70, sit: 22, lie: 8 },
+            evening: RestPoseWeights { stand: 68, sit: 24, lie: 8 },
+            late_night: RestPoseWeights { stand: 56, sit: 28, lie: 16 },
+            recent_scale: RestPoseScale { stand: 1.15, sit: 1.0, lie: 0.5 },
+        },
+    ];
+
+    #[derive(Debug, Clone, Copy)]
+    pub struct RestPoseContext {
+        pub profile: HabitProfile,
+        pub time_band: HabitTimeBand,
+        pub recent_interaction: bool,
+        pub recent_return: bool,
+        pub allow_lie: bool,
+    }
+
+    fn spec_for_profile(profile: HabitProfile) -> &'static RestPoseProfileSpec {
+        REST_POSE_TABLE
+            .iter()
+            .find(|s| s.profile == profile)
+            .unwrap_or(&REST_POSE_TABLE[0])
+    }
+
+    pub fn resolve_weights(ctx: &RestPoseContext) -> RestPoseWeights {
+        let spec = spec_for_profile(ctx.profile);
+        let base = spec.weights_for_time(ctx.time_band);
+        let boosted = ctx.recent_interaction || ctx.recent_return;
+        let scale = |value: u32, factor: f64| -> u32 {
+            if value == 0 {
+                0
+            } else if boosted {
+                ((value as f64) * factor).round().max(1.0) as u32
+            } else {
+                value
+            }
+        };
+        RestPoseWeights {
+            stand: scale(base.stand, spec.recent_scale.stand),
+            sit: scale(base.sit, spec.recent_scale.sit),
+            lie: if ctx.allow_lie {
+                scale(base.lie, spec.recent_scale.lie)
+            } else {
+                0
+            },
+        }
+    }
+
+    /// Advance one adjacent step along `Stand <-> Sit <-> Lie` (never jumping `Stand <-> Lie`).
+    pub fn pick_next_rest_pose(
+        current: RestPose,
+        ctx: &RestPoseContext,
+        after_move_stand: bool,
+        roll: u64,
+    ) -> RestPose {
+        if after_move_stand && current == RestPose::Stand {
+            return RestPose::Sit;
+        }
+        match current {
+            RestPose::Stand | RestPose::Lie => RestPose::Sit,
+            RestPose::Sit => {
+                if !ctx.allow_lie {
+                    return RestPose::Stand;
+                }
+                let weights = resolve_weights(ctx);
+                let total = (weights.stand + weights.lie) as u64;
+                if total == 0 {
+                    return RestPose::Lie;
+                }
+                if (roll % total) < weights.stand as u64 {
+                    RestPose::Stand
+                } else {
+                    RestPose::Lie
+                }
+            }
+        }
+    }
+
+    /// Pick a species-appropriate rest pose when settling from an active behavior or on boot.
+    /// Avoids jumping directly between `Stand` and `Lie` when `from_pose` is known.
+    pub fn pick_natural_rest_pose(
+        ctx: &RestPoseContext,
+        from_pose: Option<RestPose>,
+        roll: u64,
+    ) -> RestPose {
+        let weights = resolve_weights(ctx);
+        let total = weights.total() as u64;
+        let mut picked = if total == 0 {
+            RestPose::Sit
+        } else {
+            let mut cursor = roll % total;
+            if cursor < weights.stand as u64 {
+                RestPose::Stand
+            } else {
+                cursor -= weights.stand as u64;
+                if cursor < weights.sit as u64 {
+                    RestPose::Sit
+                } else {
+                    RestPose::Lie
+                }
+            }
+        };
+        if !ctx.allow_lie && picked == RestPose::Lie {
+            picked = RestPose::Sit;
+        }
+        if let Some(prev) = from_pose {
+            if (prev.order() - picked.order()).abs() > 1 {
+                return RestPose::Sit;
+            }
+        }
+        picked
+    }
+
+    /// Compute dwell duration before the next rest-pose transition.
+    /// - After moving (`after_move_stand`): 5..=15s in `Stand`.
+    /// - Normal rest: 60..=180s (1..=3 min), biased longer for species-favored poses.
+    pub fn pick_rest_dwell(
+        pose: RestPose,
+        ctx: &RestPoseContext,
+        after_move_stand: bool,
+        roll: u64,
+    ) -> Duration {
+        let unit = ((roll % 10_000) as f64) / 10_000.0;
+        if after_move_stand && pose == RestPose::Stand {
+            let span = (AFTER_MOVE_STAND_MAX_SECS - AFTER_MOVE_STAND_MIN_SECS) as f64;
+            let secs = AFTER_MOVE_STAND_MIN_SECS + (unit * span).round() as u64;
+            return Duration::from_secs(secs.clamp(AFTER_MOVE_STAND_MIN_SECS, AFTER_MOVE_STAND_MAX_SECS));
+        }
+        let weights = resolve_weights(ctx);
+        let total = weights.total().max(1) as f64;
+        let share = (weights.for_pose(pose) as f64 / total).clamp(0.0, 1.0);
+        let min_secs = REST_DWELL_MIN_SECS + (share * 60.0).round() as u64;
+        let max_secs = (75 + (share * 105.0).round() as u64).max(min_secs);
+        let secs = min_secs + (unit * (max_secs - min_secs) as f64).round() as u64;
+        Duration::from_secs(secs.clamp(REST_DWELL_MIN_SECS, REST_DWELL_MAX_SECS))
     }
 }
 
@@ -4154,5 +4453,267 @@ mod tests {
             }
         }
         assert!(body.center_x() > 80.0 && body.surface == PetSurface::Floor);
+    }
+
+    #[test]
+    fn rest_pose_rotation_only_transitions_between_adjacent_poses_and_respects_dwell_ranges() {
+        use crate::window::pet_physics::rest_pose::*;
+
+        let profiles = [HabitProfile::Cat, HabitProfile::Puppy, HabitProfile::Pixel];
+        let bands = [
+            HabitTimeBand::Morning,
+            HabitTimeBand::Daytime,
+            HabitTimeBand::Evening,
+            HabitTimeBand::LateNight,
+        ];
+
+        for profile in profiles {
+            for time_band in bands {
+                let ctx = RestPoseContext {
+                    profile,
+                    time_band,
+                    recent_interaction: false,
+                    recent_return: false,
+                    allow_lie: true,
+                };
+
+                // Multi-step walk through the rest-pose chain must NEVER jump Stand <-> Lie
+                let mut cur = RestPose::Stand;
+                for step in 0..200_u64 {
+                    let after_move = step == 0;
+                    let dwell = pick_rest_dwell(cur, &ctx, after_move, step * 997 + 13);
+                    if after_move {
+                        assert!(
+                            dwell >= Duration::from_secs(AFTER_MOVE_STAND_MIN_SECS)
+                                && dwell <= Duration::from_secs(AFTER_MOVE_STAND_MAX_SECS),
+                            "after-move stand dwell {dwell:?} out of 5..=15s"
+                        );
+                    } else {
+                        assert!(
+                            dwell >= Duration::from_secs(REST_DWELL_MIN_SECS)
+                                && dwell <= Duration::from_secs(REST_DWELL_MAX_SECS),
+                            "idle dwell {dwell:?} out of 60..=180s for {profile:?}/{time_band:?}/{cur:?}"
+                        );
+                    }
+
+                    let next = pick_next_rest_pose(cur, &ctx, after_move, step * 7919 + 31);
+                    assert!(
+                        cur.is_adjacent(next),
+                        "non-adjacent transition {cur:?} -> {next:?} for {profile:?}/{time_band:?}"
+                    );
+                    if after_move {
+                        assert_eq!(next, RestPose::Sit, "after-move stand must transition to sit");
+                    }
+                    cur = next;
+                }
+
+                // Natural settle from Stand must never jump straight to Lie, and vice versa
+                for roll in 0..50_u64 {
+                    assert_ne!(
+                        pick_natural_rest_pose(&ctx, Some(RestPose::Stand), roll * 17),
+                        RestPose::Lie
+                    );
+                    assert_ne!(
+                        pick_natural_rest_pose(&ctx, Some(RestPose::Lie), roll * 17),
+                        RestPose::Stand
+                    );
+                }
+
+                // Compose mode (allow_lie = false) must NEVER choose Lie
+                let no_lie_ctx = RestPoseContext {
+                    allow_lie: false,
+                    ..ctx
+                };
+                for roll in 0..50_u64 {
+                    assert_ne!(
+                        pick_next_rest_pose(RestPose::Sit, &no_lie_ctx, false, roll * 29),
+                        RestPose::Lie
+                    );
+                    assert_ne!(
+                        pick_natural_rest_pose(&no_lie_ctx, None, roll * 29),
+                        RestPose::Lie
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rest_pose_species_weights_reflect_animal_instincts_and_time_or_interaction_shifts() {
+        use crate::window::pet_physics::rest_pose::*;
+
+        // Cat & Xiaoman share HabitProfile::Cat
+        assert_eq!(resolve_habit_profile("xiaoman", "macos-native"), HabitProfile::Cat);
+
+        let cat_day = resolve_weights(&RestPoseContext {
+            profile: HabitProfile::Cat,
+            time_band: HabitTimeBand::Daytime,
+            recent_interaction: false,
+            recent_return: false,
+            allow_lie: true,
+        });
+        let cat_night = resolve_weights(&RestPoseContext {
+            profile: HabitProfile::Cat,
+            time_band: HabitTimeBand::LateNight,
+            recent_interaction: false,
+            recent_return: false,
+            allow_lie: true,
+        });
+        let cat_morning = resolve_weights(&RestPoseContext {
+            profile: HabitProfile::Cat,
+            time_band: HabitTimeBand::Morning,
+            recent_interaction: false,
+            recent_return: false,
+            allow_lie: true,
+        });
+        let cat_evening = resolve_weights(&RestPoseContext {
+            profile: HabitProfile::Cat,
+            time_band: HabitTimeBand::Evening,
+            recent_interaction: false,
+            recent_return: false,
+            allow_lie: true,
+        });
+
+        // Cat loves lying most, then sitting, rarely standing; midday & late-night are lazier
+        assert!(cat_day.lie > cat_day.sit && cat_day.sit > cat_day.stand);
+        assert!(cat_night.lie > cat_day.lie);
+        assert!(cat_morning.stand + cat_morning.sit > cat_day.stand + cat_day.sit);
+        assert!(cat_evening.stand + cat_evening.sit > cat_night.stand + cat_night.sit);
+
+        // Puppy sits and lies plenty, stands noticeably more than cats, and leans stand/sit after interaction/return
+        let puppy_day = resolve_weights(&RestPoseContext {
+            profile: HabitProfile::Puppy,
+            time_band: HabitTimeBand::Daytime,
+            recent_interaction: false,
+            recent_return: false,
+            allow_lie: true,
+        });
+        let puppy_recent = resolve_weights(&RestPoseContext {
+            profile: HabitProfile::Puppy,
+            time_band: HabitTimeBand::Daytime,
+            recent_interaction: true,
+            recent_return: false,
+            allow_lie: true,
+        });
+        let puppy_return = resolve_weights(&RestPoseContext {
+            profile: HabitProfile::Puppy,
+            time_band: HabitTimeBand::Daytime,
+            recent_interaction: false,
+            recent_return: true,
+            allow_lie: true,
+        });
+        assert!(puppy_day.stand > cat_day.stand * 2);
+        assert!(puppy_day.sit + puppy_day.lie > puppy_day.stand * 2);
+        assert!(puppy_recent.stand + puppy_recent.sit > puppy_recent.lie * 5);
+        assert!(puppy_return.stand + puppy_return.sit > puppy_return.lie * 5);
+
+        // Pixel primarily stands, occasionally sits, rarely folds into standby (`lie`)
+        let pixel_day = resolve_weights(&RestPoseContext {
+            profile: HabitProfile::Pixel,
+            time_band: HabitTimeBand::Daytime,
+            recent_interaction: false,
+            recent_return: false,
+            allow_lie: true,
+        });
+        assert!(pixel_day.stand > pixel_day.sit && pixel_day.sit > pixel_day.lie);
+
+        // Simulated dwell-time distribution reflects each species' instinct
+        let simulate_time = |profile: HabitProfile, time_band: HabitTimeBand| -> (u64, u64, u64) {
+            let ctx = RestPoseContext {
+                profile,
+                time_band,
+                recent_interaction: false,
+                recent_return: false,
+                allow_lie: true,
+            };
+            let mut cur = RestPose::Sit;
+            let (mut stand_s, mut sit_s, mut lie_s) = (0_u64, 0_u64, 0_u64);
+            let mut rng = 0x1234_5678_9ABC_DEF0_u64;
+            for _ in 0..400 {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let dwell = pick_rest_dwell(cur, &ctx, false, rng).as_secs();
+                match cur {
+                    RestPose::Stand => stand_s += dwell,
+                    RestPose::Sit => sit_s += dwell,
+                    RestPose::Lie => lie_s += dwell,
+                }
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                cur = pick_next_rest_pose(cur, &ctx, false, rng);
+            }
+            (stand_s, sit_s, lie_s)
+        };
+
+        let (cat_st, cat_si, cat_li) = simulate_time(HabitProfile::Cat, HabitTimeBand::Daytime);
+        assert!(cat_li > cat_si && cat_si > cat_st, "cat time share: stand={cat_st} sit={cat_si} lie={cat_li}");
+
+        let (pup_st, pup_si, pup_li) = simulate_time(HabitProfile::Puppy, HabitTimeBand::Daytime);
+        assert!(pup_st > cat_st * 2, "puppy must stand more than cat");
+        assert!(pup_si + pup_li > pup_st * 2, "puppy sits and lies plenty");
+
+        let (px_st, px_si, px_li) = simulate_time(HabitProfile::Pixel, HabitTimeBand::Daytime);
+        assert!(px_st > px_si && px_si > px_li, "pixel time share: stand={px_st} sit={px_si} lie={px_li}");
+    }
+
+    #[test]
+    fn locomotion_run_walk_hysteresis_prevents_flicker_and_chase_cursor_switches_smoothly() {
+        // 1. Entering run requires >= PET_RUN_ENTER_SPEED; leaving requires < PET_RUN_EXIT_SPEED
+        assert_eq!(resolve_locomotion_anim("walk", PET_WALK_SPEED), "walk");
+        assert_eq!(resolve_locomotion_anim("walk", PET_RUN_EXIT_SPEED), "walk");
+        assert_eq!(resolve_locomotion_anim("walk", PET_RUN_ENTER_SPEED - 0.1), "walk");
+        assert_eq!(resolve_locomotion_anim("walk", PET_RUN_ENTER_SPEED), "run");
+        assert_eq!(resolve_locomotion_anim("walk", PET_CHASE_SPEED), "run");
+
+        // Inside the deadband [EXIT, ENTER), oscillating speed NEVER flickers
+        let mut anim = "walk";
+        for &spd in &[116.0, 144.0, 120.0, 143.0, 118.0, 140.0] {
+            anim = resolve_locomotion_anim(anim, spd);
+            assert_eq!(anim, "walk", "must stay walk inside deadband at {spd}");
+        }
+        anim = resolve_locomotion_anim(anim, 160.0);
+        assert_eq!(anim, "run");
+        for &spd in &[144.0, 116.0, 143.0, 120.0, 115.0, 138.0] {
+            anim = resolve_locomotion_anim(anim, spd);
+            assert_eq!(anim, "run", "must stay run inside deadband at {spd}");
+        }
+        anim = resolve_locomotion_anim(anim, PET_RUN_EXIT_SPEED - 0.1);
+        assert_eq!(anim, "walk");
+
+        // 2. Real cursor chase accelerates into `run`, then slows back to `walk` on approach without flicker
+        let monitors = vec![MonitorRect::simple(0.0, 0.0, 1920.0, 1080.0, true)];
+        let mut body = PetBody {
+            x: 100.0,
+            y: 1080.0 - PET_WINDOW_SIZE,
+            surface: PetSurface::Floor,
+            ..Default::default()
+        };
+        let cursor = (900.0, 1080.0 - PET_WINDOW_SIZE * 0.35);
+        let mut saw_run = false;
+        let mut saw_slow_walk_after_run = false;
+        let mut switches = 0_u32;
+        let mut prev_anim = String::new();
+        for _ in 0..360 {
+            let moved = step_chase_cursor(&mut body, cursor, 1.0 / 60.0, &monitors);
+            if !moved {
+                break;
+            }
+            if body.anim != prev_anim {
+                if !prev_anim.is_empty() {
+                    switches += 1;
+                }
+                prev_anim = body.anim.clone();
+            }
+            if body.anim == "run" {
+                saw_run = true;
+            } else if saw_run && body.anim == "walk" {
+                saw_slow_walk_after_run = true;
+            }
+        }
+        assert!(saw_run, "cursor chase must accelerate into run anim");
+        assert!(saw_slow_walk_after_run, "cursor chase must slow back to walk before stopping");
+        assert!(switches <= 2, "hysteresis must prevent walk/run flicker, got {switches} switches");
     }
 }

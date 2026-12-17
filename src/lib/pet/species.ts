@@ -9,6 +9,7 @@ export type PetPose = DesktopPetPose;
 export type PetAnim =
   | 'none'
   | 'walk'
+  | 'run'
   | 'hop'
   | 'celebrate'
   | 'wag'
@@ -217,6 +218,7 @@ export function normalizePetAnim(raw: string | null | undefined): PetAnim {
     case 'munch':
       return 'eat';
     case 'walk':
+    case 'run':
     case 'hop':
     case 'celebrate':
     case 'wag':

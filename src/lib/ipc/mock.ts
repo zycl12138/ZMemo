@@ -9,6 +9,7 @@ import {
   type CreateGroupInput,
   type CreateNoteInput,
   type DesktopPetAction,
+  type DesktopPetPose,
   type DesktopPetStateDto,
   type DiagnosticsExportDto,
   type DockSide,
@@ -33,6 +34,10 @@ import {
   type UpdateCheckResultDto,
   type UpdateNoteInput
 } from './types';
+import { createClickState, evaluateProgressiveClick } from '../pet/clickReaction';
+import { isRestPose, type RestPose } from '../pet/restPose';
+import { normalizePetAnim, resolveHabitProfile, resolvePetSpecies } from '../pet/species';
+import { resolveSkinId } from '../skins/registry';
 
 interface MockNoteRecord extends NoteDto {
   deletedAt: number | null;
@@ -58,32 +63,79 @@ const VALID_PET_SIZES: ReadonlySet<PetSize> = new Set<PetSize>([
   'large',
   'xlarge'
 ]);
+const VALID_PET_POSES: ReadonlySet<DesktopPetPose> = new Set<DesktopPetPose>([
+  'sit',
+  'stand',
+  'lie',
+  'walk',
+  'sleep',
+  'happy',
+  'worried',
+  'dangle',
+  'climb',
+  'fall',
+  'petted'
+]);
+
+function readUrlPetPreview(): {
+  petId: PetId | null;
+  petMode: PetMode | null;
+  pose: DesktopPetPose | null;
+  anim: string | null;
+} {
+  if (typeof window === 'undefined') {
+    return { petId: null, petMode: null, pose: null, anim: null };
+  }
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const rawPetId = params.get('petId')?.trim().toLowerCase();
+    const rawPetMode = params.get('petMode')?.trim().toLowerCase();
+    const rawPose = params.get('petPose')?.trim().toLowerCase();
+    const rawAnim = params.get('petAnim')?.trim().toLowerCase();
+    return {
+      petId: rawPetId && VALID_PET_IDS.has(rawPetId as PetId) ? (rawPetId as PetId) : null,
+      petMode: rawPetMode && VALID_PET_MODES.has(rawPetMode as PetMode) ? (rawPetMode as PetMode) : null,
+      pose: rawPose && VALID_PET_POSES.has(rawPose as DesktopPetPose) ? (rawPose as DesktopPetPose) : null,
+      anim: rawAnim && rawAnim.length > 0 ? rawAnim : null
+    };
+  } catch {
+    return { petId: null, petMode: null, pose: null, anim: null };
+  }
+}
+
+const urlPetPreview = readUrlPetPreview();
+const initialMockSpriteWidth = resolveMockPetSpriteWidth('auto', urlPetPreview.petId ?? 'auto');
+const initialMockWindowSize = Math.round(initialMockSpriteWidth + 88);
 
 let mockDesktopPet: DesktopPetStateDto = {
   x: 320,
   y: 420,
   facing: 'right',
   surface: 'floor',
-  pose: 'sit',
-  anim: 'none',
+  pose: urlPetPreview.pose ?? 'sit',
+  anim: urlPetPreview.anim ?? 'none',
   chasingCursor: false,
   sleeping: false,
   bubbleText: null,
   ballActive: false,
-  ballX: 78,
-  ballY: 118,
+  ballX: Math.round(initialMockWindowSize * 0.5),
+  ballY: initialMockWindowSize - 38,
   mood: 'cozy',
   affection: 20,
   bubbleKind: 'chat',
   anchoredZmemoType: null,
-  spriteWidth: 68,
-  windowSize: 156,
+  spriteWidth: initialMockSpriteWidth,
+  windowSize: initialMockWindowSize,
   dragTiltDeg: 0,
   landingImpact: 0,
   typingPace: 'normal'
 };
 let mockPetActionTimer: ReturnType<typeof setTimeout> | null = null;
+let mockBubbleClearTimer: ReturnType<typeof setTimeout> | null = null;
 let mockTypingStamps: number[] = [];
+let mockLastRestPose: RestPose =
+  urlPetPreview.pose && isRestPose(urlPetPreview.pose) ? urlPetPreview.pose : 'sit';
+const mockClickState = createClickState();
 
 function resolveMockPetSpriteWidth(petSize: PetSize | undefined, petId: string | undefined): number {
   switch (petSize) {
@@ -809,7 +861,9 @@ export async function mockGetSettings(): Promise<AppSettingsDto> {
   const store = readStore();
   return {
     ...store.settings,
-    ...(urlOnboardingOverride ? { onboardingDone: false } : {})
+    ...(urlOnboardingOverride ? { onboardingDone: false } : {}),
+    ...(urlPetPreview.petId ? { petId: urlPetPreview.petId } : {}),
+    ...(urlPetPreview.petMode ? { petMode: urlPetPreview.petMode } : {})
   };
 }
 
@@ -884,14 +938,17 @@ export async function mockGetSyncStatus(): Promise<SyncStatusDto> {
   };
 }
 
-function scheduleMockPetReset(delayMs: number): void {
+function scheduleMockPetReset(delayMs: number, restorePose?: RestPose): void {
   if (mockPetActionTimer) {
     clearTimeout(mockPetActionTimer);
     mockPetActionTimer = null;
   }
+  const targetRest = restorePose ?? mockLastRestPose;
   mockPetActionTimer = setTimeout(() => {
     mockPetActionTimer = null;
     if (mockDesktopPet.surface === 'drag') return;
+    mockClickState.bigActionUntil = 0;
+    mockClickState.smallLockUntil = 0;
     mockDesktopPet = {
       ...mockDesktopPet,
       surface:
@@ -901,14 +958,27 @@ function scheduleMockPetReset(delayMs: number): void {
       pose:
         mockDesktopPet.surface === 'climb-left' || mockDesktopPet.surface === 'climb-right'
           ? 'climb'
-          : 'sit',
+          : targetRest,
       anim: 'none',
-      bubbleText: null,
       ballActive: false,
       dragTiltDeg: 0,
       typingPace: 'normal'
     };
     emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+  }, delayMs);
+}
+
+function scheduleMockBubbleClear(delayMs: number): void {
+  if (mockBubbleClearTimer) {
+    clearTimeout(mockBubbleClearTimer);
+    mockBubbleClearTimer = null;
+  }
+  mockBubbleClearTimer = setTimeout(() => {
+    mockBubbleClearTimer = null;
+    if (mockDesktopPet.bubbleText) {
+      mockDesktopPet = { ...mockDesktopPet, bubbleText: null, bubbleKind: 'chat' };
+      emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+    }
   }, delayMs);
 }
 
@@ -1057,17 +1127,54 @@ export async function mockPetTriggerAction(
       emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
       scheduleMockPetReset(1800);
       break;
-    case 'click':
-      mockDesktopPet = {
-        ...mockDesktopPet,
-        sleeping: false,
-        pose: 'happy',
-        anim: 'hop',
-        bubbleText: '今天也要加油呀～'
-      };
-      emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
-      scheduleMockPetReset(2000);
+    case 'click': {
+      const store = readStore();
+      const effectivePetId = urlPetPreview.petId ?? store.settings.petId;
+      const skin = resolveSkinId(store.settings.skinId, store.settings.resolvedPlatform);
+      const sp = resolvePetSpecies(effectivePetId, skin) ?? 'puppy';
+      const profile = resolveHabitProfile(effectivePetId, skin);
+      if (isRestPose(mockDesktopPet.pose)) {
+        mockLastRestPose = mockDesktopPet.pose;
+      }
+      const res = evaluateProgressiveClick(mockClickState, {
+        now: Date.now(),
+        profile,
+        species: sp,
+        currentPose: mockDesktopPet.pose,
+        currentAnim: normalizePetAnim(mockDesktopPet.anim),
+        lastRestPose: mockLastRestPose
+      });
+      const nextAffection = Math.max(0, Math.min(100, mockDesktopPet.affection + res.affectionDelta));
+      const bubbleLine =
+        res.kind === 'big'
+          ? '大动作表演时间到～ ✨'
+          : res.kind === 'busy-big'
+            ? '等我做完这个动作呀 💖'
+            : '今天也要加油呀～';
+      if (res.kind === 'busy-big' || res.kind === 'throttled-small') {
+        mockDesktopPet = {
+          ...mockDesktopPet,
+          affection: nextAffection,
+          bubbleText: res.shouldUpdateBubble ? bubbleLine : mockDesktopPet.bubbleText
+        };
+        if (res.shouldUpdateBubble) scheduleMockBubbleClear(2400);
+        emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+      } else {
+        mockDesktopPet = {
+          ...mockDesktopPet,
+          sleeping: false,
+          pose: res.pose,
+          anim: res.anim,
+          affection: nextAffection,
+          mood: res.kind === 'big' ? 'happy' : 'cozy',
+          bubbleText: res.shouldUpdateBubble ? bubbleLine : mockDesktopPet.bubbleText
+        };
+        emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+        scheduleMockPetReset(res.durationMs, mockLastRestPose);
+        if (res.shouldUpdateBubble) scheduleMockBubbleClear(Math.max(2400, res.durationMs + 700));
+      }
       break;
+    }
     case 'ball':
       mockDesktopPet = {
         ...mockDesktopPet,
@@ -1113,6 +1220,9 @@ export async function mockPetTriggerAction(
       scheduleMockPetReset(1600);
       break;
     case 'sit':
+      mockLastRestPose = 'sit';
+      mockClickState.bigActionUntil = 0;
+      mockClickState.smallLockUntil = 0;
       mockDesktopPet = {
         ...mockDesktopPet,
         sleeping: false,

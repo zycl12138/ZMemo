@@ -183,6 +183,7 @@ export function resolveClip({ pose, anim, peek }: SceneInput): ClipId {
   if (peek && anim !== 'hop' && anim !== 'celebrate' && anim !== 'land' && anim !== 'walk') return 'peek';
   if (pose === 'sleep') return 'sleep';
   if (pose === 'petted') return 'roll';
+  if (pose === 'lie' && anim === 'none') return 'loaf';
   switch (anim) {
     case 'lick-paw':
     case 'eat':
@@ -210,6 +211,7 @@ export function resolveClip({ pose, anim, peek }: SceneInput): ClipId {
     case 'perk':
       return 'sit';
     case 'walk':
+    case 'run':
     case 'scratch':
     case 'tilt':
     case 'nod':

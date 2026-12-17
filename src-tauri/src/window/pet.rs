@@ -18,16 +18,21 @@ use crate::window::pet_physics::habits::{
     resolve_habit_profile, select_habit, HabitContext, HabitEffect, HabitLocation, HabitProfile,
     HabitTimeBand,
 };
+use crate::window::pet_physics::rest_pose::{
+    pick_natural_rest_pose, pick_next_rest_pose, pick_rest_dwell, RestPose, RestPoseContext,
+    RestSettleKind, RECENT_INTERACTION_WINDOW_SECS,
+};
 use crate::window::pet_physics::{
     compute_jump_to_perch, compute_release_velocity_scaled, ensure_pet_on_visible_monitors,
     find_nearest_monitor_index, find_nearest_screen_outer_edge_target,
-    find_nearest_visible_window_climb_target, initial_pet_position_for_size, step_air, step_ball,
-    step_chase_cursor, step_chase_cursor_with_stop_dist, step_climb,
-    step_drag_pendulum_with_velocity, step_floor_walk_with_braking, step_mantle,
-    step_walk_toward_x, step_window_top_walk_with_braking, try_air_wall_catch,
-    try_attach_screen_edge_climb_within, try_attach_window_climb, try_start_window_climb_down,
-    validate_supporting_surface, ClimbDirection, ClimbTarget, ClimbTargetKind, PetBody, PetFacing,
-    PetSurface, WalkTowardStatus, MAX_DIRECT_CLIMB_ATTACH_DIST, PET_WINDOW_SIZE,
+    find_nearest_visible_window_climb_target, initial_pet_position_for_size,
+    resolve_locomotion_anim, step_air, step_ball, step_chase_cursor,
+    step_chase_cursor_with_stop_dist, step_climb, step_drag_pendulum_with_velocity,
+    step_floor_walk_with_braking, step_mantle, step_walk_toward_x,
+    step_window_top_walk_with_braking, try_air_wall_catch, try_attach_screen_edge_climb_within,
+    try_attach_window_climb, try_start_window_climb_down, validate_supporting_surface,
+    ClimbDirection, ClimbTarget, ClimbTargetKind, PetBody, PetFacing, PetSurface, WalkTowardStatus,
+    MAX_DIRECT_CLIMB_ATTACH_DIST, PET_WINDOW_SIZE,
 };
 
 pub const DESKTOP_PET_LABEL: &str = "desktop-pet";
@@ -44,7 +49,10 @@ const MISCHIEF_CHASE_MAX_DURATION: Duration = Duration::from_millis(5200);
 const NEEDY_CURSOR_STOP_DIST: f64 = 64.0;
 const MISCHIEF_CURSOR_STOP_DIST: f64 = 56.0;
 const SCREEN_EDGE_PAUSE_DURATION: Duration = Duration::from_millis(1600);
-const ONEKO_ALERT_DURATION: Duration = Duration::from_millis(300);
+const ONEKO_ALERT_DURATION: Duration = Duration::from_millis(580);
+const CLICK_COMBO_RESET_WINDOW: Duration = Duration::from_millis(5500);
+const SMALL_CLICK_LOCK_DURATION: Duration = Duration::from_millis(220);
+const CLICK_BUBBLE_THROTTLE: Duration = Duration::from_millis(650);
 const TYPING_QUIET_GUARD: Duration = Duration::from_secs(8);
 const TYPING_BURST_WINDOW: Duration = Duration::from_millis(1200);
 const RETURN_ABSENCE_THRESHOLD: Duration = Duration::from_secs(90);
@@ -189,6 +197,7 @@ enum PetActivity {
         until: Instant,
         volleys: u8,
         reward_affection: bool,
+        pat_until: Option<Instant>,
     },
 }
 
@@ -211,10 +220,15 @@ struct PetRuntime {
     last_drag_emit: Option<Instant>,
     bubble_clear_at: Option<Instant>,
     pose_reset_at: Option<Instant>,
+    pending_reset_kind: RestSettleKind,
+    last_rest_pose: RestPose,
+    pending_sit_after_move: bool,
+    next_rest_pose_at: Option<Instant>,
     next_autonomy_at: Instant,
     next_window_check_at: Instant,
     next_monitor_check_at: Instant,
     last_interaction_at: Instant,
+    last_explicit_interaction_at: Option<Instant>,
     last_typing_at: Option<Instant>,
     typing_timestamps: VecDeque<Instant>,
     last_petted_at: Option<Instant>,
@@ -235,6 +249,11 @@ struct PetRuntime {
     mini_note_index: usize,
     prank_cycle: usize,
     click_cycle: usize,
+    big_click_cycle: usize,
+    last_click_at: Option<Instant>,
+    small_click_lock_until: Option<Instant>,
+    big_action_until: Option<Instant>,
+    last_click_bubble_at: Option<Instant>,
 }
 
 impl PetRuntime {
@@ -262,10 +281,15 @@ impl PetRuntime {
             last_drag_emit: None,
             bubble_clear_at: None,
             pose_reset_at: None,
+            pending_reset_kind: RestSettleKind::Natural,
+            last_rest_pose: RestPose::Sit,
+            pending_sit_after_move: false,
+            next_rest_pose_at: None,
             next_autonomy_at: now + Duration::from_secs(18),
             next_window_check_at: now + Duration::from_millis(1200),
             next_monitor_check_at: now + Duration::from_secs(8),
             last_interaction_at: now,
+            last_explicit_interaction_at: None,
             last_typing_at: None,
             typing_timestamps: VecDeque::with_capacity(12),
             last_petted_at: None,
@@ -286,6 +310,11 @@ impl PetRuntime {
             mini_note_index: 0,
             prank_cycle: 0,
             click_cycle: 0,
+            big_click_cycle: 0,
+            last_click_at: None,
+            small_click_lock_until: None,
+            big_action_until: None,
+            last_click_bubble_at: None,
         }
     }
 
@@ -301,6 +330,128 @@ impl PetRuntime {
     fn next_autonomy_delay(&mut self) -> Duration {
         let secs = 16 + (self.next_rand() % 18); // 16..=33s
         Duration::from_secs(secs)
+    }
+
+    fn rest_pose_context(&self, now: Instant, local_hour: u32) -> RestPoseContext {
+        let recent_interaction = self
+            .last_explicit_interaction_at
+            .map(|t| {
+                now.saturating_duration_since(t)
+                    < Duration::from_secs(RECENT_INTERACTION_WINDOW_SECS)
+            })
+            .unwrap_or(false);
+        RestPoseContext {
+            profile: self.habit_profile,
+            time_band: HabitTimeBand::from_hour(local_hour),
+            recent_interaction,
+            recent_return: self.pending_return_greeting,
+            allow_lie: true,
+        }
+    }
+
+    fn schedule_next_rest_pose(&mut self, now: Instant, local_hour: u32, after_move_stand: bool) {
+        let cur = RestPose::parse(&self.body.pose).unwrap_or(self.last_rest_pose);
+        let ctx = self.rest_pose_context(now, local_hour);
+        let roll = self.next_rand();
+        let dwell = pick_rest_dwell(cur, &ctx, after_move_stand, roll);
+        self.next_rest_pose_at = Some(now + dwell);
+    }
+
+    /// Unified resting settle entry point (replaces scattered hardcoded `body.pose = "sit"`).
+    fn settle_to_rest(&mut self, now: Instant, local_hour: u32, kind: RestSettleKind) {
+        self.pose_reset_at = None;
+        self.big_action_until = None;
+        self.small_click_lock_until = None;
+        self.body.typing_pace = "normal".to_string();
+        if self.mischief_stage == 1 {
+            self.body.pose = "worried".to_string();
+            self.body.anim = "pout".to_string();
+            self.pending_sit_after_move = false;
+            return;
+        }
+        if self.body.sleeping {
+            self.body.pose = "sleep".to_string();
+            self.body.anim = "none".to_string();
+            self.next_rest_pose_at = None;
+            return;
+        }
+        if !matches!(self.body.surface, PetSurface::Floor | PetSurface::WindowTop) {
+            return;
+        }
+
+        let ctx = self.rest_pose_context(now, local_hour);
+        let next = match kind {
+            RestSettleKind::AfterMove => {
+                self.pending_sit_after_move = true;
+                RestPose::Stand
+            }
+            RestSettleKind::ExplicitSit => {
+                self.pending_sit_after_move = false;
+                RestPose::Sit
+            }
+            RestSettleKind::EnterLie => {
+                self.pending_sit_after_move = false;
+                RestPose::Lie
+            }
+            RestSettleKind::Natural => {
+                self.pending_sit_after_move = false;
+                let from = RestPose::parse(&self.body.pose).or(Some(self.last_rest_pose));
+                let roll = self.next_rand();
+                pick_natural_rest_pose(&ctx, from, roll)
+            }
+            RestSettleKind::Preserve => self.last_rest_pose,
+        };
+
+        self.body.pose = next.as_str().to_string();
+        self.body.anim = "none".to_string();
+        self.last_rest_pose = next;
+        if self.mischief_stage == 0 {
+            self.body.mood = "cozy".to_string();
+        }
+        if kind != RestSettleKind::Preserve || self.next_rest_pose_at.is_none() {
+            self.schedule_next_rest_pose(now, local_hour, kind == RestSettleKind::AfterMove);
+        }
+    }
+
+    /// Returns `true` only when no higher-priority state (drag, climb, fall, petted, typing,
+    /// bubble, worried/needy, sleep, habit/temporary action) is active.
+    fn can_rotate_rest_pose_at(&self, now: Instant) -> bool {
+        !self.dragging
+            && self.activity == PetActivity::Idle
+            && !self.body.sleeping
+            && self.pose_reset_at.is_none()
+            && self.body.bubble_text.is_none()
+            && !self.is_user_typing(now)
+            && self.mischief_stage != 1
+            && self.body.anim == "none"
+            && matches!(self.body.surface, PetSurface::Floor | PetSurface::WindowTop)
+            && RestPose::parse(&self.body.pose).is_some()
+    }
+
+    /// Evaluate adjacent idle rest-pose rotation when its deadline expires.
+    /// Does NOT touch `last_interaction_at`, preserving existing sleep/mischief schedules.
+    fn evaluate_rest_pose_rotation(&mut self, now: Instant, local_hour: u32) -> bool {
+        if !self.can_rotate_rest_pose_at(now) {
+            return false;
+        }
+        let Some(cur) = RestPose::parse(&self.body.pose) else {
+            return false;
+        };
+        let Some(due) = self.next_rest_pose_at else {
+            self.schedule_next_rest_pose(now, local_hour, self.pending_sit_after_move);
+            return false;
+        };
+        if now < due {
+            return false;
+        }
+        let ctx = self.rest_pose_context(now, local_hour);
+        let roll = self.next_rand();
+        let next = pick_next_rest_pose(cur, &ctx, self.pending_sit_after_move, roll);
+        self.pending_sit_after_move = false;
+        self.body.pose = next.as_str().to_string();
+        self.last_rest_pose = next;
+        self.schedule_next_rest_pose(now, local_hour, false);
+        true
     }
 
     fn is_user_typing(&self, now: Instant) -> bool {
@@ -394,6 +545,8 @@ impl PetRuntime {
     /// Interrupt any running autonomous activity cleanly when the user clicks, pets, or drags.
     fn interrupt_for_user_interaction(&mut self, now: Instant) {
         self.forgive_and_calm(now);
+        self.big_action_until = None;
+        self.small_click_lock_until = None;
         self.body.chasing_cursor = false;
         self.body.ball_active = false;
         self.body.mantle = None;
@@ -556,6 +709,7 @@ impl PetRuntime {
         self.body.bubble_text = Some(note);
         self.bubble_clear_at = Some(now + Duration::from_millis(6000));
         self.pose_reset_at = Some(now + Duration::from_millis(1800));
+        self.pending_reset_kind = RestSettleKind::Preserve;
         self.activity = PetActivity::Idle;
     }
 
@@ -622,79 +776,160 @@ impl PetRuntime {
         self.body.bubble_text = Some(care_line_for_hour(local_hour).to_string());
         self.bubble_clear_at = Some(now + Duration::from_millis(4800));
         self.pose_reset_at = Some(now + Duration::from_millis(2200));
+        self.pending_reset_kind = RestSettleKind::Preserve;
     }
 
     fn handle_species_click(&mut self, now: Instant) -> i64 {
-        self.interrupt_for_user_interaction(now);
-        let cycle = self.click_cycle;
-        self.click_cycle = self.click_cycle.wrapping_add(1);
+        self.last_interaction_at = now;
+        self.last_explicit_interaction_at = Some(now);
 
-        match self.habit_profile {
-            HabitProfile::Cat => {
-                // Tsundere cat: occasionally snubs at low/mid affection, warms up at high affection
-                if self.body.affection < 58 && cycle % 3 == 1 {
-                    let line = self.pick_from(CAT_SNUB_LINES);
-                    self.body.mood = "cozy".to_string();
-                    self.body.pose = "sit".to_string();
-                    self.body.anim = "snub".to_string();
-                    self.body.bubble_kind = "chat".to_string();
-                    self.body.bubble_text = Some(line);
-                    self.bubble_clear_at = Some(now + Duration::from_millis(2600));
-                    self.pose_reset_at = Some(now + Duration::from_millis(1200));
-                    let delay = self.next_autonomy_delay();
-                    self.next_autonomy_at = now + delay;
-                    self.apply_affection_delta(1)
-                } else {
-                    let anims = ["hop", "stretch", "lick-paw"];
-                    let anim = anims[cycle % anims.len()];
-                    let line = self.next_warm_bubble();
-                    self.body.mood = "happy".to_string();
-                    self.body.pose = "happy".to_string();
-                    self.body.anim = anim.to_string();
-                    self.body.bubble_kind = "chat".to_string();
-                    self.body.bubble_text = Some(line);
-                    self.bubble_clear_at = Some(now + Duration::from_millis(2800));
-                    self.pose_reset_at = Some(now + Duration::from_millis(1600));
-                    let delay = self.next_autonomy_delay();
-                    self.next_autonomy_at = now + delay;
-                    self.apply_affection_delta(1)
-                }
-            }
-            HabitProfile::Puppy => {
-                let anims = ["wag", "tilt", "hop", "chase-tail"];
-                let anim = anims[cycle % anims.len()];
-                let line = self.pick_from(PUPPY_CLICK_LINES);
-                self.body.mood = "excited".to_string();
-                self.body.pose = "happy".to_string();
-                self.body.anim = anim.to_string();
-                self.body.bubble_kind = "chat".to_string();
-                self.body.bubble_text = Some(line);
-                self.bubble_clear_at = Some(now + Duration::from_millis(2800));
-                self.pose_reset_at = Some(now + Duration::from_millis(1600));
-                let delay = self.next_autonomy_delay();
-                self.next_autonomy_at = now + delay;
-                self.apply_affection_delta(1)
-            }
-            HabitProfile::Pixel => {
-                let anims = ["pixel-beep", "pixel-scan", "hop"];
-                let anim = anims[cycle % anims.len()];
-                let line = self.pick_from(PIXEL_CLICK_LINES);
-                self.body.mood = "happy".to_string();
-                self.body.pose = "happy".to_string();
-                self.body.anim = anim.to_string();
+        // 1. Big action in flight -> NEVER interrupt! Give lightweight feedback (bubble/affection) only.
+        if self.big_action_until.map(|t| now < t).unwrap_or(false) {
+            self.last_click_at = Some(now);
+            let should_update_bubble = self
+                .last_click_bubble_at
+                .map(|t| now.saturating_duration_since(t) >= CLICK_BUBBLE_THROTTLE)
+                .unwrap_or(true);
+            if should_update_bubble {
+                self.last_click_bubble_at = Some(now);
+                let line = match self.habit_profile {
+                    HabitProfile::Cat => self.next_warm_bubble(),
+                    HabitProfile::Puppy => self.pick_from(PUPPY_CLICK_LINES),
+                    HabitProfile::Pixel => self.pick_from(PIXEL_CLICK_LINES),
+                };
                 self.body.bubble_kind = "chat".to_string();
                 self.body.bubble_text = Some(line);
                 self.bubble_clear_at = Some(now + Duration::from_millis(2600));
-                self.pose_reset_at = Some(now + Duration::from_millis(1400));
-                let delay = self.next_autonomy_delay();
-                self.next_autonomy_at = now + delay;
-                self.apply_affection_delta(1)
             }
+            return self.apply_affection_delta(1);
         }
+
+        // Reset progressive streak after a calm pause
+        if self
+            .last_click_at
+            .map(|t| now.saturating_duration_since(t) > CLICK_COMBO_RESET_WINDOW)
+            .unwrap_or(false)
+        {
+            self.click_cycle = 0;
+        }
+        self.last_click_at = Some(now);
+
+        // 2. Sub-220ms rapid spam during an in-place small reaction -> keep current pose & anim steady
+        if self
+            .small_click_lock_until
+            .map(|t| now < t)
+            .unwrap_or(false)
+            && is_small_click_anim(&self.body.anim)
+        {
+            return self.apply_affection_delta(1);
+        }
+
+        // Snapshot current rest pose (`stand`/`sit`/`lie`) before interrupting autonomous walk/etc.
+        if let Some(rp) = RestPose::parse(&self.body.pose) {
+            self.last_rest_pose = rp;
+        }
+        self.interrupt_for_user_interaction(now);
+
+        let step = self.click_cycle % 5;
+        self.click_cycle = self.click_cycle.wrapping_add(1);
+
+        if step < 4 {
+            // Progressive small in-place reaction: pose strictly stays `stand`/`sit`/`lie`!
+            let small_seq: [&str; 4] = match self.habit_profile {
+                HabitProfile::Cat => ["perk", "tilt", "pat", "shy"],
+                HabitProfile::Puppy => ["perk", "nod", "tilt", "pat"],
+                HabitProfile::Pixel => ["perk", "nod", "tilt", "shy"],
+            };
+            let anim = small_seq[step];
+            let dur_ms = anim_visual_duration_ms(anim, self.is_xiaoman());
+            self.body.mood = match self.habit_profile {
+                HabitProfile::Puppy => "excited",
+                _ => "cozy",
+            }
+            .to_string();
+            self.body.pose = self.last_rest_pose.as_str().to_string();
+            self.body.anim = anim.to_string();
+            self.small_click_lock_until = Some(now + SMALL_CLICK_LOCK_DURATION);
+            self.pose_reset_at = Some(now + Duration::from_millis(dur_ms));
+            self.pending_reset_kind = RestSettleKind::Preserve;
+
+            let should_update_bubble = step == 0
+                || step == 2
+                || self
+                    .last_click_bubble_at
+                    .map(|t| now.saturating_duration_since(t) >= Duration::from_millis(2000))
+                    .unwrap_or(true);
+            if should_update_bubble {
+                self.last_click_bubble_at = Some(now);
+                let line = match self.habit_profile {
+                    HabitProfile::Cat => {
+                        if self.body.affection < 58 && step == 2 {
+                            self.pick_from(CAT_SNUB_LINES)
+                        } else {
+                            self.next_warm_bubble()
+                        }
+                    }
+                    HabitProfile::Puppy => self.pick_from(PUPPY_CLICK_LINES),
+                    HabitProfile::Pixel => self.pick_from(PIXEL_CLICK_LINES),
+                };
+                self.body.bubble_kind = "chat".to_string();
+                self.body.bubble_text = Some(line);
+                self.bubble_clear_at = Some(now + Duration::from_millis(dur_ms.max(2400) + 600));
+            }
+        } else {
+            // Step 4 -> full non-interruptible big action (minority of clicks), returns to original rest pose
+            let big_seq: [(&str, &str); 4] = match self.habit_profile {
+                HabitProfile::Cat => [
+                    ("stand", "stretch"),
+                    ("sit", "lick-paw"),
+                    ("happy", "roll"),
+                    ("happy", "hop"),
+                ],
+                HabitProfile::Puppy => [
+                    ("happy", "hop"),
+                    ("happy", "chase-tail"),
+                    ("happy", "roll"),
+                    ("happy", "wag"),
+                ],
+                HabitProfile::Pixel => [
+                    ("happy", "pixel-beep"),
+                    ("stand", "pixel-scan"),
+                    ("happy", "hop"),
+                    ("happy", "roll"),
+                ],
+            };
+            let (pose, anim) = big_seq[self.big_click_cycle % big_seq.len()];
+            self.big_click_cycle = self.big_click_cycle.wrapping_add(1);
+            let dur_ms = anim_visual_duration_ms(anim, self.is_xiaoman());
+            self.body.mood = match self.habit_profile {
+                HabitProfile::Puppy => "excited",
+                _ => "happy",
+            }
+            .to_string();
+            self.body.pose = pose.to_string();
+            self.body.anim = anim.to_string();
+            self.big_action_until = Some(now + Duration::from_millis(dur_ms));
+            self.pose_reset_at = Some(now + Duration::from_millis(dur_ms));
+            self.pending_reset_kind = RestSettleKind::Preserve;
+            self.last_click_bubble_at = Some(now);
+            let line = match self.habit_profile {
+                HabitProfile::Cat => self.next_warm_bubble(),
+                HabitProfile::Puppy => self.pick_from(PUPPY_CLICK_LINES),
+                HabitProfile::Pixel => self.pick_from(PIXEL_CLICK_LINES),
+            };
+            self.body.bubble_kind = "chat".to_string();
+            self.body.bubble_text = Some(line);
+            self.bubble_clear_at = Some(now + Duration::from_millis(dur_ms.max(2400) + 700));
+        }
+
+        let delay = self.next_autonomy_delay();
+        self.next_autonomy_at = now + delay;
+        self.apply_affection_delta(1)
     }
 
     fn handle_species_petted(&mut self, now: Instant) -> i64 {
         self.interrupt_for_user_interaction(now);
+        self.last_explicit_interaction_at = Some(now);
         if self
             .last_petted_at
             .map(|t| now.saturating_duration_since(t) <= Duration::from_secs(12))
@@ -716,7 +951,9 @@ impl PetRuntime {
                     self.body.bubble_kind = "chat".to_string();
                     self.body.bubble_text = Some(line);
                     self.bubble_clear_at = Some(now + Duration::from_millis(3000));
-                    self.pose_reset_at = Some(now + Duration::from_millis(1600));
+                    self.pose_reset_at = Some(now + Duration::from_millis(1750));
+                    self.big_action_until = Some(now + Duration::from_millis(1750));
+                    self.pending_reset_kind = RestSettleKind::Preserve;
                     1
                 } else {
                     let line = self.pick_from(if self.is_xiaoman() {
@@ -731,6 +968,7 @@ impl PetRuntime {
                     self.body.bubble_text = Some(line);
                     self.bubble_clear_at = Some(now + Duration::from_millis(3200));
                     self.pose_reset_at = Some(now + Duration::from_millis(2400));
+                    self.pending_reset_kind = RestSettleKind::Natural;
                     2
                 }
             }
@@ -743,6 +981,7 @@ impl PetRuntime {
                 self.body.bubble_text = Some(line);
                 self.bubble_clear_at = Some(now + Duration::from_millis(3200));
                 self.pose_reset_at = Some(now + Duration::from_millis(2400));
+                self.pending_reset_kind = RestSettleKind::Natural;
                 2
             }
             HabitProfile::Pixel => {
@@ -754,6 +993,7 @@ impl PetRuntime {
                 self.body.bubble_text = Some(line);
                 self.bubble_clear_at = Some(now + Duration::from_millis(3000));
                 self.pose_reset_at = Some(now + Duration::from_millis(2200));
+                self.pending_reset_kind = RestSettleKind::Natural;
                 2
             }
         };
@@ -794,6 +1034,7 @@ impl PetRuntime {
             until: now + Duration::from_millis(4200),
             volleys: 0,
             reward_affection,
+            pat_until: Some(now + Duration::from_millis(320)),
         };
     }
 
@@ -879,9 +1120,23 @@ impl PetRuntime {
                         next: AlertNext::IdleGreet,
                     };
                 } else {
-                    self.body.pose = habit.pose.to_string();
+                    if habit.anim == "tilt" && RestPose::parse(&self.body.pose).is_some() {
+                        // Keep current `stand`/`sit`/`lie` pose for small in-place head tilt
+                    } else {
+                        self.body.pose = habit.pose.to_string();
+                    }
                     self.body.anim = habit.anim.to_string();
-                    self.pose_reset_at = Some(now + Duration::from_millis(habit.duration_ms));
+                    let until = now + Duration::from_millis(habit.duration_ms);
+                    self.pose_reset_at = Some(until);
+                    if is_big_action_anim(habit.anim) {
+                        self.big_action_until = Some(until);
+                    }
+                    self.pending_reset_kind =
+                        if habit.anim == "loaf" || habit.anim == "wait-lie" {
+                            RestSettleKind::EnterLie
+                        } else {
+                            RestSettleKind::Preserve
+                        };
                 }
                 let delay = self.next_autonomy_delay();
                 self.next_autonomy_at = now + delay;
@@ -963,7 +1218,10 @@ impl PetRuntime {
                     self.body.bubble_text = Some(txt.to_string());
                     self.bubble_clear_at = Some(now + Duration::from_millis(3200));
                 }
-                self.pose_reset_at = Some(now + Duration::from_millis(habit.duration_ms));
+                let until = now + Duration::from_millis(habit.duration_ms);
+                self.pose_reset_at = Some(until);
+                self.big_action_until = Some(until);
+                self.pending_reset_kind = RestSettleKind::Preserve;
                 let delay = self.next_autonomy_delay();
                 self.next_autonomy_at = now + delay;
                 true
@@ -978,7 +1236,10 @@ impl PetRuntime {
                     self.body.bubble_text = Some(txt.to_string());
                     self.bubble_clear_at = Some(now + Duration::from_millis(3200));
                 }
-                self.pose_reset_at = Some(now + Duration::from_millis(habit.duration_ms));
+                let until = now + Duration::from_millis(habit.duration_ms);
+                self.pose_reset_at = Some(until);
+                self.big_action_until = Some(until);
+                self.pending_reset_kind = RestSettleKind::AfterMove;
                 let delay = self.next_autonomy_delay();
                 self.next_autonomy_at = now + delay;
                 true
@@ -994,6 +1255,7 @@ impl PetRuntime {
                     self.bubble_clear_at = Some(now + Duration::from_millis(2800));
                 }
                 self.pose_reset_at = None;
+                self.next_rest_pose_at = None;
                 let delay = self.next_autonomy_delay() + Duration::from_secs(12);
                 self.next_autonomy_at = now + delay;
                 true
@@ -1050,6 +1312,7 @@ impl PetRuntime {
             self.body.bubble_text = Some("先钉一个速记栏或便签，我再跳上去哦～".to_string());
             self.bubble_clear_at = Some(now + Duration::from_millis(3000));
             self.pose_reset_at = Some(now + Duration::from_millis(1600));
+            self.pending_reset_kind = RestSettleKind::Preserve;
             false
         }
     }
@@ -1225,6 +1488,7 @@ impl PetRuntime {
         self.body.bubble_text = Some("附近没有看得见的可爬边缘哦".to_string());
         self.bubble_clear_at = Some(now + Duration::from_millis(2400));
         self.pose_reset_at = Some(now + Duration::from_millis(1400));
+        self.pending_reset_kind = RestSettleKind::Preserve;
         None
     }
 }
@@ -1262,6 +1526,84 @@ fn care_line_for_hour(hour: u32) -> &'static str {
         18..=22 => "傍晚辛苦啦，抬头看看远处 10 秒放松眼睛 ✨",
         _ => "夜深啦，早点休息，明天我还在桌面等你 🌙",
     }
+}
+
+fn anim_visual_duration_ms(anim: &str, is_xiaoman: bool) -> u64 {
+    match anim {
+        "perk" => 1500,
+        "tilt" => 1550,
+        "nod" => 1650,
+        "shy" => 1500,
+        "pat" => 1500,
+        "hop" => 1050,
+        "celebrate" => 1150,
+        "land" => 400,
+        "pickup" => 190,
+        "mantle" => 360,
+        "alert" => 580,
+        "stretch" => 1800,
+        "lick-paw" => 2000,
+        "knead" => 2100,
+        "loaf" => 2550,
+        "pounce" => 1400,
+        "push-ball" => 1950,
+        "bat-edge" => 1550,
+        "snub" => 1750,
+        "chase-tail" => 1700,
+        "dig" => 1550,
+        "wait-lie" => 2400,
+        "fetch-ball" => 2050,
+        "greet" => 1850,
+        "wag" => 1550,
+        "pixel-beep" => 1500,
+        "pixel-scan" => 1600,
+        "pixel-charge" => 1850,
+        "roll" => {
+            if is_xiaoman {
+                2450
+            } else {
+                1100
+            }
+        }
+        "eat" | "munch" => 1350,
+        "wave" => 1550,
+        "yawn" => 2150,
+        "pout" => 1800,
+        "worried-shake" => 1250,
+        "scratch" => 1650,
+        _ => 1200,
+    }
+}
+
+fn is_small_click_anim(anim: &str) -> bool {
+    matches!(anim, "tilt" | "perk" | "nod" | "shy" | "pat")
+}
+
+fn is_big_action_anim(anim: &str) -> bool {
+    matches!(
+        anim,
+        "stretch"
+            | "lick-paw"
+            | "roll"
+            | "hop"
+            | "celebrate"
+            | "eat"
+            | "munch"
+            | "knead"
+            | "pounce"
+            | "push-ball"
+            | "bat-edge"
+            | "snub"
+            | "chase-tail"
+            | "dig"
+            | "fetch-ball"
+            | "greet"
+            | "wag"
+            | "wave"
+            | "pixel-beep"
+            | "pixel-scan"
+            | "pixel-charge"
+    )
 }
 
 fn greeting_for_hour(hour: u32) -> &'static str {
@@ -1757,8 +2099,7 @@ pub fn sync_pet_settings(app: &AppHandle, settings: &AppSettingsDto) {
                 rt.bubble_clear_at = None;
             }
             if rt.activity == PetActivity::Idle {
-                rt.body.pose = "sit".to_string();
-                rt.body.anim = "none".to_string();
+                rt.settle_to_rest(now, current_local_hour(), RestSettleKind::Preserve);
             }
             changed = true;
         }
@@ -1807,8 +2148,7 @@ pub fn sync_pet_mischief_setting(app: &AppHandle, enabled: bool) {
                 rt.bubble_clear_at = None;
             }
             if rt.activity == PetActivity::Idle {
-                rt.body.pose = "sit".to_string();
-                rt.body.anim = "none".to_string();
+                rt.settle_to_rest(now, current_local_hour(), RestSettleKind::Preserve);
             }
             if rt.active {
                 Some(rt.body.to_dto())
@@ -1949,6 +2289,7 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
             let delay = rt.next_autonomy_delay();
             rt.next_autonomy_at = now + delay;
             rt.pose_reset_at = Some(now + Duration::from_millis(1100));
+            rt.pending_reset_kind = RestSettleKind::Natural;
             rt.bubble_clear_at = Some(now + Duration::from_millis(3400));
         } else if (rt.body.sprite_width - sprite_width).abs() > 0.5 {
             rt.body.resize_keeping_feet(sprite_width, &monitors);
@@ -2128,9 +2469,9 @@ fn step_active_drag(
         step_drag_pendulum_with_velocity(&mut rt.body, vx_logical, ax_logical, dt);
     }
 
-    // Switch pickup -> dangle after initial 140ms pickup animation completes
+    // Switch pickup -> dangle after full 180ms pickup animation completes (190ms margin)
     let prev_anim = rt.body.anim.clone();
-    if elapsed_drag >= 0.14 && rt.body.anim == "pickup" {
+    if elapsed_drag >= 0.19 && rt.body.anim == "pickup" {
         rt.body.anim = "dangle".to_string();
     }
 
@@ -2223,6 +2564,7 @@ fn finish_drag_inner(
     rt.drag_started_at = None;
     rt.drag_prev_cursor = None;
     rt.last_interaction_at = now;
+    rt.last_explicit_interaction_at = Some(now);
 
     let release_scale = find_nearest_monitor_index(monitors, rt.body.center_x(), rt.body.center_y())
         .map(|i| monitors[i].scale_factor.clamp(0.5, 4.0))
@@ -2324,9 +2666,7 @@ pub fn pet_set_chase_cursor(app: &AppHandle, enabled: bool) -> Result<DesktopPet
             };
         } else {
             rt.activity = PetActivity::Idle;
-            rt.body.pose = "sit".to_string();
-            rt.body.anim = "none".to_string();
-            rt.body.mood = "cozy".to_string();
+            rt.settle_to_rest(now, current_local_hour(), RestSettleKind::AfterMove);
             let delay = rt.next_autonomy_delay();
             rt.next_autonomy_at = now + delay;
         }
@@ -2382,6 +2722,7 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
             }
             "feed" => {
                 rt.interrupt_for_user_interaction(now);
+                rt.last_explicit_interaction_at = Some(now);
                 new_affection = Some(rt.apply_affection_delta(4));
                 rt.body.mood = "happy".to_string();
                 rt.body.pose = "happy".to_string();
@@ -2390,12 +2731,16 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
                 let line = rt.next_feed_bubble();
                 rt.body.bubble_text = Some(line);
                 rt.bubble_clear_at = Some(now + Duration::from_millis(3200));
-                rt.pose_reset_at = Some(now + Duration::from_millis(2200));
+                let until = now + Duration::from_millis(2200);
+                rt.pose_reset_at = Some(until);
+                rt.big_action_until = Some(until);
+                rt.pending_reset_kind = RestSettleKind::Natural;
                 let delay = rt.next_autonomy_delay();
                 rt.next_autonomy_at = now + delay;
             }
             "ball" => {
                 rt.forgive_and_calm(now);
+                rt.last_explicit_interaction_at = Some(now);
                 let anim = match rt.habit_profile {
                     HabitProfile::Cat => "pat",
                     HabitProfile::Puppy | HabitProfile::Pixel => "hop",
@@ -2443,9 +2788,7 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
                     };
                 } else {
                     rt.activity = PetActivity::Idle;
-                    rt.body.pose = "sit".to_string();
-                    rt.body.anim = "none".to_string();
-                    rt.pose_reset_at = None;
+                    rt.settle_to_rest(now, current_local_hour(), RestSettleKind::ExplicitSit);
                     let delay = rt.next_autonomy_delay();
                     rt.next_autonomy_at = now + delay;
                 }
@@ -2540,22 +2883,25 @@ pub fn emit_pet_signal(app: &AppHandle, signal: &str, count: Option<i64>) -> Res
                     );
                     rt.bubble_clear_at = Some(now + Duration::from_millis(2400));
                     rt.pose_reset_at = Some(now + Duration::from_millis(1800));
+                    rt.pending_reset_kind = RestSettleKind::Preserve;
                 }
                 "typing" => {
                     // BongoCat-inspired event-driven adaptive typing rhythm (0% idle CPU!)
                     let pace = rt.record_typing_signal(now);
                     rt.body.typing_pace = pace.to_string();
                     if rt.activity == PetActivity::Idle || perched_zmemo.is_some() {
-                        rt.body.pose = "stand".to_string();
+                        rt.body.pose = "sit".to_string();
                         rt.body.anim = "type".to_string();
                         if perched_zmemo.is_some() || pace == "fast" {
                             rt.body.mood = "excited".to_string();
                         }
                         rt.pose_reset_at = Some(now + Duration::from_millis(550));
+                        rt.pending_reset_kind = RestSettleKind::Preserve;
                     }
                 }
                 "note-completed" => {
                     rt.forgive_and_calm(now);
+                    rt.last_explicit_interaction_at = Some(now);
                     new_affection = Some(rt.apply_affection_delta(2));
                     rt.body.mood = "happy".to_string();
                     rt.body.pose = "happy".to_string();
@@ -2572,9 +2918,11 @@ pub fn emit_pet_signal(app: &AppHandle, signal: &str, count: Option<i64>) -> Res
                     );
                     rt.bubble_clear_at = Some(now + Duration::from_millis(2600));
                     rt.pose_reset_at = Some(now + Duration::from_millis(1800));
+                    rt.pending_reset_kind = RestSettleKind::Natural;
                 }
                 "all-done" | "celebrate" => {
                     rt.forgive_and_calm(now);
+                    rt.last_explicit_interaction_at = Some(now);
                     new_affection = Some(rt.apply_affection_delta(5));
                     rt.body.mood = "excited".to_string();
                     rt.body.pose = "happy".to_string();
@@ -2584,17 +2932,15 @@ pub fn emit_pet_signal(app: &AppHandle, signal: &str, count: Option<i64>) -> Res
                     rt.body.bubble_text = Some("全部搞定！今天闪闪发光 ✨".to_string());
                     rt.bubble_clear_at = Some(now + Duration::from_millis(3600));
                     rt.pose_reset_at = Some(now + Duration::from_millis(2600));
+                    rt.pending_reset_kind = RestSettleKind::Natural;
                 }
                 "overdue" => {
                     if matches!(count, Some(n) if n <= 0) {
                         if rt.body.pose == "worried" {
-                            rt.body.pose = "sit".to_string();
-                            rt.body.anim = "none".to_string();
-                            rt.body.mood = "cozy".to_string();
                             rt.body.bubble_text = None;
                             rt.body.bubble_kind = "chat".to_string();
                             rt.bubble_clear_at = None;
-                            rt.pose_reset_at = None;
+                            rt.settle_to_rest(now, current_local_hour(), RestSettleKind::Preserve);
                         } else {
                             return Ok(());
                         }
@@ -2610,6 +2956,7 @@ pub fn emit_pet_signal(app: &AppHandle, signal: &str, count: Option<i64>) -> Res
                         rt.body.bubble_text = Some(text);
                         rt.bubble_clear_at = Some(now + Duration::from_millis(3400));
                         rt.pose_reset_at = Some(now + Duration::from_millis(2600));
+                        rt.pending_reset_kind = RestSettleKind::Preserve;
                     }
                 }
                 _ => {}
@@ -2669,21 +3016,9 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     rt.pose_reset_at = None;
                     rt.body.typing_pace = "normal".to_string();
                     if rt.activity == PetActivity::Idle && !rt.dragging {
-                        rt.body.pose = if rt.mischief_stage == 1 {
-                            "worried"
-                        } else {
-                            "sit"
-                        }
-                        .to_string();
-                        rt.body.anim = if rt.mischief_stage == 1 {
-                            "pout"
-                        } else {
-                            "none"
-                        }
-                        .to_string();
-                        if rt.mischief_stage == 0 && !rt.body.sleeping {
-                            rt.body.mood = "cozy".to_string();
-                        }
+                        let kind = rt.pending_reset_kind;
+                        rt.pending_reset_kind = RestSettleKind::Preserve;
+                        rt.settle_to_rest(now, current_local_hour(), kind);
                         expired_emit = true;
                     }
                 }
@@ -2743,6 +3078,11 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         }
                         if let Some(t) = rt.pose_reset_at {
                             next_wake = next_wake.min(t);
+                        }
+                        if rt.can_rotate_rest_pose_at(now) {
+                            if let Some(t) = rt.next_rest_pose_at {
+                                next_wake = next_wake.min(t);
+                            }
                         }
                         if let Some(t) = rt.next_mischief_deadline() {
                             if now >= t {
@@ -2970,6 +3310,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         } else {
                             let recover_ms = (520.0 + rt.body.landing_impact * 260.0) as u64;
                             rt.pose_reset_at = Some(now + Duration::from_millis(recover_ms));
+                            rt.pending_reset_kind = RestSettleKind::Natural;
                         }
                         emit_dto = Some(rt.body.to_dto());
                     } else if allow_wall_catch
@@ -3004,8 +3345,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     } else if now >= until {
                         rt.body.vx = 0.0;
                         rt.activity = PetActivity::Idle;
-                        rt.body.pose = "sit".to_string();
-                        rt.body.anim = "none".to_string();
+                        rt.settle_to_rest(now, current_local_hour(), RestSettleKind::AfterMove);
                         let delay = rt.next_autonomy_delay();
                         rt.next_autonomy_at = now + delay;
                         rt.next_window_check_at = now + Duration::from_millis(1200);
@@ -3043,8 +3383,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     if now >= until {
                         rt.body.vx = 0.0;
                         rt.activity = PetActivity::Idle;
-                        rt.body.pose = "sit".to_string();
-                        rt.body.anim = "none".to_string();
+                        rt.settle_to_rest(now, current_local_hour(), RestSettleKind::AfterMove);
                         emit_dto = Some(rt.body.to_dto());
                     } else if rt.body.surface == PetSurface::Air {
                         rt.activity = PetActivity::Airborne {
@@ -3080,8 +3419,11 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                                     rt.activity = PetActivity::Climbing;
                                 } else {
                                     rt.activity = PetActivity::Idle;
-                                    rt.body.pose = "sit".to_string();
-                                    rt.body.anim = "none".to_string();
+                                    rt.settle_to_rest(
+                                        now,
+                                        current_local_hour(),
+                                        RestSettleKind::AfterMove,
+                                    );
                                 }
                                 moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size));
                                 emit_dto = Some(rt.body.to_dto());
@@ -3098,8 +3440,11 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             WalkTowardStatus::Blocked => {
                                 rt.body.vx = 0.0;
                                 rt.activity = PetActivity::Idle;
-                                rt.body.pose = "sit".to_string();
-                                rt.body.anim = "none".to_string();
+                                rt.settle_to_rest(
+                                    now,
+                                    current_local_hour(),
+                                    RestSettleKind::AfterMove,
+                                );
                                 emit_dto = Some(rt.body.to_dto());
                             }
                         }
@@ -3127,7 +3472,9 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             let delay = rt.next_autonomy_delay();
                             rt.next_autonomy_at = now + delay;
                             rt.next_window_check_at = now + Duration::from_millis(1200);
-                            rt.pose_reset_at = Some(now + Duration::from_millis(900));
+                            let reset_ms = if rt.body.anim == "hop" { 1050 } else { 560 };
+                            rt.pose_reset_at = Some(now + Duration::from_millis(reset_ms));
+                            rt.pending_reset_kind = RestSettleKind::Natural;
                         }
                         emit_dto = Some(rt.body.to_dto());
                     }
@@ -3150,7 +3497,8 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             let delay = rt.next_autonomy_delay();
                             rt.next_autonomy_at = now + delay;
                             rt.next_window_check_at = now + Duration::from_millis(1200);
-                            rt.pose_reset_at = Some(now + Duration::from_millis(750));
+                            rt.pose_reset_at = Some(now + Duration::from_millis(1050));
+                            rt.pending_reset_kind = RestSettleKind::Natural;
                         }
                         emit_dto = Some(rt.body.to_dto());
                     }
@@ -3223,7 +3571,10 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                                 rt.activity = PetActivity::Idle;
                                 rt.body.pose = "happy".to_string();
                                 rt.body.anim = "greet".to_string();
-                                rt.pose_reset_at = Some(now + Duration::from_millis(1600));
+                                let until = now + Duration::from_millis(1850);
+                                rt.pose_reset_at = Some(until);
+                                rt.big_action_until = Some(until);
+                                rt.pending_reset_kind = RestSettleKind::Natural;
                             }
                         }
                         emit_dto = Some(rt.body.to_dto());
@@ -3233,8 +3584,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     if now >= until {
                         rt.body.vx = 0.0;
                         rt.activity = PetActivity::Idle;
-                        rt.body.pose = "sit".to_string();
-                        rt.body.anim = "none".to_string();
+                        rt.settle_to_rest(now, current_local_hour(), RestSettleKind::AfterMove);
                         emit_dto = Some(rt.body.to_dto());
                     } else if rt.body.surface == PetSurface::Air {
                         rt.activity = PetActivity::Airborne {
@@ -3247,8 +3597,11 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             WalkTowardStatus::Arrived | WalkTowardStatus::Blocked => {
                                 rt.body.vx = 0.0;
                                 rt.activity = PetActivity::Idle;
-                                rt.body.pose = "sit".to_string();
-                                rt.body.anim = "none".to_string();
+                                rt.settle_to_rest(
+                                    now,
+                                    current_local_hour(),
+                                    RestSettleKind::AfterMove,
+                                );
                                 let delay = rt.next_autonomy_delay() + Duration::from_secs(15);
                                 rt.next_autonomy_at = now + delay;
                                 moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size));
@@ -3328,17 +3681,22 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         } else {
                             rt.activity = PetActivity::Idle;
                             if let Some(ea) = end_anim {
+                                let dur_ms = anim_visual_duration_ms(ea, rt.is_xiaoman());
                                 rt.body.pose = "happy".to_string();
                                 rt.body.anim = ea.to_string();
-                                rt.pose_reset_at = Some(now + Duration::from_millis(1200));
+                                let until = now + Duration::from_millis(dur_ms);
+                                rt.pose_reset_at = Some(until);
+                                rt.big_action_until = Some(until);
+                                rt.pending_reset_kind = RestSettleKind::AfterMove;
                             } else if !is_prank && rt.mischief_stage == 1 {
                                 rt.body.pose = "worried".to_string();
                                 rt.body.anim = "pout".to_string();
                                 rt.body.mood = "needy".to_string();
                             } else {
-                                rt.body.pose = "sit".to_string();
+                                rt.body.pose = "stand".to_string();
                                 rt.body.anim = "wag".to_string();
-                                rt.pose_reset_at = Some(now + Duration::from_millis(1400));
+                                rt.pose_reset_at = Some(now + Duration::from_millis(1550));
+                                rt.pending_reset_kind = RestSettleKind::AfterMove;
                             }
                             let delay = rt.next_autonomy_delay();
                             rt.next_autonomy_at = now + delay;
@@ -3350,6 +3708,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     until,
                     mut volleys,
                     reward_affection,
+                    mut pat_until,
                 } => {
                     let still_bouncing = step_ball(&mut rt.body, dt);
                     // vscode-pets inspired playful mid-air volley bat (up to 2 returns!)
@@ -3364,24 +3723,33 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         let dir = if rt.body.ball_x < stage * 0.5 { 1.0 } else { -1.0 };
                         rt.body.ball_vy = -265.0;
                         rt.body.ball_vx = dir * (120.0 + (rt.next_rand() % 55) as f64);
+                        rt.body.pose = "happy".to_string();
                         rt.body.anim = match rt.habit_profile {
                             HabitProfile::Cat => "pat",
                             HabitProfile::Puppy | HabitProfile::Pixel => "hop",
                         }
                         .to_string();
-                        rt.activity = PetActivity::PlayingBall {
-                            until,
-                            volleys,
-                            reward_affection,
-                        };
+                        pat_until = Some(now + Duration::from_millis(320));
+                    } else if still_bouncing && pat_until.map(|t| now >= t).unwrap_or(true) {
+                        // Chase the bouncing yarn ball with dual-threshold `walk` <-> `run` gait
+                        pat_until = None;
+                        let next_anim =
+                            resolve_locomotion_anim(&rt.body.anim, rt.body.ball_vx.abs());
+                        rt.body.pose = "walk".to_string();
+                        rt.body.anim = next_anim.to_string();
                     }
+
+                    rt.activity = PetActivity::PlayingBall {
+                        until,
+                        volleys,
+                        reward_affection,
+                        pat_until,
+                    };
 
                     if !still_bouncing || now >= until {
                         rt.body.ball_active = false;
                         rt.activity = PetActivity::Idle;
-                        rt.body.pose = "sit".to_string();
-                        rt.body.anim = "none".to_string();
-                        rt.body.mood = "cozy".to_string();
+                        rt.settle_to_rest(now, current_local_hour(), RestSettleKind::AfterMove);
                         if reward_affection {
                             reward_affection_score = Some(rt.apply_affection_delta(2));
                         }
@@ -3425,6 +3793,13 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             &cached_zmemo,
                             cursor.is_some(),
                         )
+                    {
+                        emit_dto = Some(rt.body.to_dto());
+                    }
+
+                    // 3b. Idle rest-pose rotation (stand <-> sit <-> lie, zero extra wakeups!)
+                    if rt.activity == PetActivity::Idle
+                        && rt.evaluate_rest_pose_rotation(now, current_local_hour())
                     {
                         emit_dto = Some(rt.body.to_dto());
                     }
@@ -3765,5 +4140,254 @@ mod tests {
         assert!(snapped.is_none(), "distant climb request must NOT teleport immediately");
         assert_eq!(rt.body.x, 120.0);
         assert!(matches!(rt.activity, PetActivity::WalkToClimb { .. }));
+    }
+
+    #[test]
+    fn rest_pose_rotation_respects_high_priority_states_and_preserves_short_actions() {
+        let t0 = Instant::now();
+        let mut rt = PetRuntime::new_at(t0);
+        rt.active = true;
+        rt.habit_profile = HabitProfile::Cat;
+        rt.body.surface = PetSurface::Floor;
+        rt.body.pose = "lie".to_string();
+        rt.body.anim = "none".to_string();
+        rt.last_rest_pose = RestPose::Lie;
+        rt.next_rest_pose_at = Some(t0 + Duration::from_secs(60));
+
+        let t_due = t0 + Duration::from_secs(120);
+
+        // 1. Dragging blocks rotation
+        rt.dragging = true;
+        assert!(!rt.evaluate_rest_pose_rotation(t_due, 14));
+        rt.dragging = false;
+
+        // 2. Climbing blocks rotation
+        rt.activity = PetActivity::Climbing;
+        rt.body.surface = PetSurface::ClimbRight;
+        assert!(!rt.evaluate_rest_pose_rotation(t_due, 14));
+        rt.activity = PetActivity::Idle;
+        rt.body.surface = PetSurface::Floor;
+
+        // 3. Airborne fall blocks rotation
+        rt.activity = PetActivity::Airborne {
+            allow_wall_catch: false,
+        };
+        rt.body.surface = PetSurface::Air;
+        assert!(!rt.evaluate_rest_pose_rotation(t_due, 14));
+        rt.activity = PetActivity::Idle;
+        rt.body.surface = PetSurface::Floor;
+
+        // 4. Petted / temporary action (`pose_reset_at`) blocks rotation
+        rt.body.pose = "petted".to_string();
+        rt.pose_reset_at = Some(t_due + Duration::from_secs(2));
+        assert!(!rt.evaluate_rest_pose_rotation(t_due, 14));
+        rt.body.pose = "lie".to_string();
+        rt.pose_reset_at = None;
+
+        // 5. Typing guard blocks rotation
+        rt.last_typing_at = Some(t_due - Duration::from_secs(2));
+        assert!(!rt.evaluate_rest_pose_rotation(t_due, 14));
+        rt.last_typing_at = None;
+
+        // 6. Active speech bubble blocks rotation
+        rt.body.bubble_text = Some("气泡还在显示".to_string());
+        assert!(!rt.evaluate_rest_pose_rotation(t_due, 14));
+        rt.body.bubble_text = None;
+
+        // 7. Overdue worried / needy stage 1 blocks rotation
+        rt.body.pose = "worried".to_string();
+        assert!(!rt.evaluate_rest_pose_rotation(t_due, 14));
+        rt.body.pose = "lie".to_string();
+        rt.mischief_stage = 1;
+        assert!(!rt.evaluate_rest_pose_rotation(t_due, 14));
+        rt.mischief_stage = 0;
+
+        // 8. Sleeping blocks rotation
+        rt.body.sleeping = true;
+        rt.body.pose = "sleep".to_string();
+        assert!(!rt.evaluate_rest_pose_rotation(t_due, 14));
+        rt.body.sleeping = false;
+        rt.body.pose = "lie".to_string();
+
+        // 9. Active habit animation blocks rotation
+        rt.body.anim = "lick-paw".to_string();
+        assert!(!rt.evaluate_rest_pose_rotation(t_due, 14));
+
+        // Short action finishing with `Preserve` restores original `lie` instead of resetting to `sit`
+        rt.settle_to_rest(t0 + Duration::from_secs(20), 14, RestSettleKind::Preserve);
+        assert_eq!(rt.body.pose, "lie");
+        assert_eq!(rt.body.anim, "none");
+
+        // Once clear and past deadline, rotation advances `lie -> sit` WITHOUT resetting `last_interaction_at`
+        let orig_interaction = rt.last_interaction_at;
+        assert!(rt.evaluate_rest_pose_rotation(t_due, 14));
+        assert_eq!(rt.body.pose, "sit");
+        assert_eq!(rt.last_interaction_at, orig_interaction);
+
+        // After-move settle starts in `stand` for 5..=15s, then transitions to `sit`
+        rt.settle_to_rest(t_due, 14, RestSettleKind::AfterMove);
+        assert_eq!(rt.body.pose, "stand");
+        let stand_due = rt.next_rest_pose_at.expect("after-move stand deadline");
+        let stand_dwell = stand_due.saturating_duration_since(t_due);
+        assert!(
+            stand_dwell >= Duration::from_secs(5) && stand_dwell <= Duration::from_secs(15),
+            "after-move stand dwell {stand_dwell:?} out of 5..=15s"
+        );
+        assert!(rt.evaluate_rest_pose_rotation(stand_due, 14));
+        assert_eq!(rt.body.pose, "sit");
+
+        // Explicit user sit keeps pose `sit` and schedules normal 60..=180s dwell
+        rt.settle_to_rest(stand_due, 14, RestSettleKind::ExplicitSit);
+        assert_eq!(rt.body.pose, "sit");
+        let sit_due = rt.next_rest_pose_at.expect("explicit sit deadline");
+        let sit_dwell = sit_due.saturating_duration_since(stand_due);
+        assert!(sit_dwell >= Duration::from_secs(60) && sit_dwell <= Duration::from_secs(180));
+    }
+
+    #[test]
+    fn rapid_twenty_clicks_progress_smoothly_without_interrupting_big_action_and_restore_rest_pose() {
+        let species_cases = [
+            ("xiaoman", HabitProfile::Cat),
+            ("cat", HabitProfile::Cat),
+            ("puppy", HabitProfile::Puppy),
+            ("pixel", HabitProfile::Pixel),
+        ];
+        let start_poses = [RestPose::Stand, RestPose::Sit, RestPose::Lie];
+
+        for (pet_id, profile) in species_cases {
+            for start_pose in start_poses {
+                for interval_ms in [120_u64, 300_u64] {
+                    let t0 = Instant::now();
+                    let mut rt = PetRuntime::new_at(t0);
+                    rt.pet_id = pet_id.to_string();
+                    rt.habit_profile = profile;
+                    rt.body.surface = PetSurface::Floor;
+                    rt.body.pose = start_pose.as_str().to_string();
+                    rt.body.anim = "none".to_string();
+                    rt.last_rest_pose = start_pose;
+                    rt.body.affection = 20;
+
+                    let mut saw_small_anims: Vec<String> = Vec::new();
+                    let mut active_big: Option<(String, String, Instant)> = None;
+                    let mut big_clicks_blocked = 0usize;
+
+                    for i in 0..20_u64 {
+                        let now = t0 + Duration::from_millis(i * interval_ms);
+                        // Simulate timer expiry if previous action finished before this click
+                        if let Some(reset_at) = rt.pose_reset_at {
+                            if now >= reset_at {
+                                let kind = rt.pending_reset_kind;
+                                rt.settle_to_rest(reset_at, 14, kind);
+                                active_big = None;
+                            }
+                        }
+
+                        let prev_aff = rt.body.affection;
+                        rt.handle_species_click(now);
+                        // Affection always increments (+1, clamped at 100)
+                        assert_eq!(rt.body.affection, (prev_aff + 1).min(100));
+
+                        if let Some((ref big_pose, ref big_anim, big_until)) = active_big {
+                            if now < big_until {
+                                // Clicking while big action is active must NEVER interrupt pose, anim, or deadline!
+                                assert_eq!(
+                                    rt.body.pose, *big_pose,
+                                    "{pet_id}({start_pose:?}) big pose interrupted on click {i}"
+                                );
+                                assert_eq!(
+                                    rt.body.anim, *big_anim,
+                                    "{pet_id}({start_pose:?}) big anim interrupted on click {i}"
+                                );
+                                assert_eq!(rt.pose_reset_at, Some(big_until));
+                                big_clicks_blocked += 1;
+                                continue;
+                            }
+                        }
+
+                        if rt.big_action_until.map(|u| now < u).unwrap_or(false) {
+                            // Entered a big action only AFTER 4 small reaction steps
+                            assert!(
+                                saw_small_anims.len() >= 4,
+                                "{pet_id}({start_pose:?}) triggered big action too early after {:?}",
+                                saw_small_anims
+                            );
+                            let until = rt.pose_reset_at.expect("big action must set pose_reset_at");
+                            let expected_dur =
+                                anim_visual_duration_ms(&rt.body.anim, pet_id == "xiaoman");
+                            assert!(
+                                until.saturating_duration_since(now)
+                                    >= Duration::from_millis(expected_dur),
+                                "{pet_id} big action {} cut short",
+                                rt.body.anim
+                            );
+                            active_big = Some((rt.body.pose.clone(), rt.body.anim.clone(), until));
+                        } else {
+                            // Small reaction MUST preserve the exact starting rest pose and use allowed small anims!
+                            assert_eq!(
+                                rt.body.pose,
+                                start_pose.as_str(),
+                                "{pet_id}({start_pose:?}) click {i} jumped out of rest pose into {}",
+                                rt.body.pose
+                            );
+                            assert!(
+                                is_small_click_anim(&rt.body.anim),
+                                "{pet_id}({start_pose:?}) click {i} used non-small anim {}",
+                                rt.body.anim
+                            );
+                            if saw_small_anims.last().map(|s| s.as_str()) != Some(rt.body.anim.as_str()) {
+                                saw_small_anims.push(rt.body.anim.clone());
+                            }
+                        }
+                    }
+
+                    // At 300ms spacing (6s total), 20 clicks definitely reach a big action and absorb clicks without interrupting it
+                    if interval_ms == 300 {
+                        assert!(
+                            big_clicks_blocked >= 2,
+                            "{pet_id}({start_pose:?}) expected clicks during big action to stay non-interrupting"
+                        );
+                    }
+
+                    // Once the final action's deadline expires, pet MUST return to the exact starting rest pose!
+                    let final_reset = rt
+                        .pose_reset_at
+                        .expect("active click reaction must schedule pose_reset_at");
+                    let kind = rt.pending_reset_kind;
+                    rt.settle_to_rest(final_reset, 14, kind);
+                    assert_eq!(
+                        rt.body.pose,
+                        start_pose.as_str(),
+                        "{pet_id}({start_pose:?}) did not restore original rest pose after clicks"
+                    );
+                    assert_eq!(rt.body.anim, "none");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn habit_table_durations_never_truncate_visual_animations() {
+        use crate::window::pet_physics::habits::HABIT_TABLE;
+        for h in HABIT_TABLE {
+            if h.anim == "yawn" && h.pose == "sleep" {
+                assert!(h.duration_ms >= 2100, "habit {} too short", h.id);
+                continue;
+            }
+            let min_cat_xiaoman = anim_visual_duration_ms(h.anim, true);
+            let min_svg = anim_visual_duration_ms(h.anim, false);
+            let required = if h.profile == HabitProfile::Cat {
+                min_cat_xiaoman.max(min_svg)
+            } else {
+                min_svg
+            };
+            assert!(
+                h.duration_ms >= required,
+                "habit {} (anim={}) duration {}ms < required visual duration {}ms",
+                h.id,
+                h.anim,
+                h.duration_ms,
+                required
+            );
+        }
     }
 }

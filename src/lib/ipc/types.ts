@@ -159,6 +159,7 @@ export type PetSurfaceKind =
 export type DesktopPetPose =
   | 'sit'
   | 'stand'
+  | 'lie'
   | 'walk'
   | 'sleep'
   | 'happy'
