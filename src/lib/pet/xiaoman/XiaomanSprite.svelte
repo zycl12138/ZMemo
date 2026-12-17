@@ -578,11 +578,12 @@
       }
       if (!walkLoadRequested) {
         walkLoadRequested = true;
-        const seq = ++loadSeq;
+        // Drop any photo switch still loading; the walk below re-reads the latest scene itself.
+        loadSeq += 1;
         void loadWalkFrames()
           .then(() => {
             walkLoadRequested = false;
-            if (destroyed || seq !== loadSeq) return;
+            if (destroyed) return;
             const latestTarget = resolveClip(curScene, lastRestClip);
             if (isLocomotionClip(latestTarget)) {
               void applySceneChange(curScene, false);
@@ -635,6 +636,8 @@
 
     // Same clip while NOT transitioning -> in-place micro-reaction or steady rest (ZERO photo swap!)
     if (!transition && curClip === targetClip) {
+      // Back to the shown photo before another one finished loading: that older request is stale.
+      loadSeq += 1;
       const animChanged = prevScene.anim !== nextScene.anim || prevScene.pose !== nextScene.pose;
       motionContinuous = isContinuous(nextScene);
       motionLen = sceneSettleSeconds(nextScene);

@@ -399,7 +399,9 @@
         const dt = (nowTs - lastMoveTs) / 1000;
         if (dt > 0.004 && dt < 0.3) {
           const dist = Math.hypot(nextState.x - lastMovePosX, nextState.y - lastMovePosY);
-          const inst = dist / dt;
+          // Windows reports physical pixels, macOS logical points; the gait needs logical px/s.
+          const unit = settings.resolvedPlatform === 'windows' ? window.devicePixelRatio || 1 : 1;
+          const inst = dist / unit / dt;
           if (inst > 2) {
             desktopMoveSpeed = desktopMoveSpeed > 0 ? desktopMoveSpeed * 0.65 + inst * 0.35 : inst;
           }
