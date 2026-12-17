@@ -1693,7 +1693,7 @@ pub fn memory_welcome_lines(species: &str) -> &'static [&'static str] {
 pub fn anniversary_birthday_lines(species: &str) -> &'static [&'static str] {
     match species {
         "xiaoman" => &[
-            "今天是小满的生日！准许你多摸两下肚皮，顺便加个罐头",
+            "今天是小满的生日！准许你多摸两下脑袋，顺便加个罐头",
             "小满又长一岁啦，毛更蓬松了，今天也要一起开开心心",
             "生日快乐呀小满～谢谢你一直把这么重要的日子记在心上",
             "今天小满是寿星猫，许个愿：愿你的待办都顺顺利利",

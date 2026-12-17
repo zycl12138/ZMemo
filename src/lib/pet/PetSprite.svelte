@@ -27,6 +27,8 @@
     typingPace?: 'normal' | 'fast';
     /** Perched behind an edge: photo pets show only head and chest. */
     peek?: boolean;
+    /** Optional real movement speed (logical px/s) for photo-pet gait cadence matching. */
+    moveSpeed?: number;
     /** Optional callback reporting the currently displayed pose so bubbles/hearts track visual height smoothly. */
     onvisualpose?: (visualPose: PetPose) => void;
   }
@@ -44,6 +46,7 @@
     walkCycles = 8,
     typingPace = 'normal',
     peek = false,
+    moveSpeed,
     onvisualpose
   }: Props = $props();
 
@@ -625,6 +628,7 @@
       height={mode === 'empty' ? 76 : renderHeight}
       paused={sleeping}
       {peek}
+      {moveSpeed}
     />
   </span>
 {:else if mode === 'empty'}

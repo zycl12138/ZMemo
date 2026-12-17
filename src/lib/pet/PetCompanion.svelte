@@ -38,6 +38,7 @@
     resolveIdleSleepDelayMs,
     type MealSlot
   } from './routine';
+  import { isRollAllowedForSpecies } from './xiaoman/clips';
   import {
     clearPetInstanceActive,
     setPetInstanceActive
@@ -171,6 +172,7 @@
   let petBottom = $state(14);
   let moveDurationMs = $state(0);
   let walkCycles = $state(6);
+  let moveSpeedPx = $state(0);
 
   let eyeX = $state(0);
   let eyeY = $state(0);
@@ -1351,21 +1353,24 @@
     addAffection(2);
     actionTimer = cancelTimer(actionTimer);
     typingTimer = cancelTimer(typingTimer);
-    if (species === 'xiaoman') {
-      // Xiaoman does not roll; perform a cozy stretch instead.
-      const dur = resolveAnimDurationMs('stretch', species);
+    if (!isRollAllowedForSpecies(species)) {
+      const actionAnim: PetAnim = context === 'compose' ? 'pat' : 'stretch';
+      const dur = resolveAnimDurationMs(actionAnim, species ?? 'xiaoman');
       clickState.bigActionUntil = Date.now() + dur;
       pose = context === 'compose' ? 'sit' : 'stand';
-      anim = 'stretch';
+      anim = actionAnim;
       triggerHearts();
-      showSpeechBubble('唔——伸个大懒腰，小满最优雅啦 ✨', 2800);
+      showSpeechBubble(
+        context === 'compose' ? '眯眼蹭蹭你～今天也要顺利呀 💖' : '唔——拉个长长的猫猫懒腰～ ✨',
+        2800
+      );
       actionTimer = scheduleTimer(() => {
         actionTimer = null;
-        settleToRestPose('natural');
+        settleToRestPose(context === 'compose' ? 'preserve' : 'natural');
       }, dur);
       return;
     }
-    const dur = resolveAnimDurationMs('roll', species);
+    const dur = resolveAnimDurationMs('roll', species ?? 'cat');
     clickState.bigActionUntil = Date.now() + dur;
     pose = 'happy';
     anim = 'roll';
@@ -1453,6 +1458,7 @@
     facing = targetX >= petX ? 'right' : 'left';
     petBottom = floorBottom;
     walkCycles = Math.max(2, Math.min(9, Math.ceil(duration / 310)));
+    moveSpeedPx = duration > 0 ? Math.round((dist / duration) * 1000) : 0;
     pose = 'walk';
     anim = 'walk';
     moveDurationMs = duration;
@@ -1461,6 +1467,7 @@
     actionTimer = cancelTimer(actionTimer);
     actionTimer = scheduleTimer(() => {
       actionTimer = null;
+      moveSpeedPx = 0;
       if (onArrived) {
         onArrived();
       } else {
@@ -1572,6 +1579,7 @@
     moveDurationMs = 0;
     petX = startX;
     walkCycles = 4;
+    moveSpeedPx = Math.round((Math.abs(restX - startX) / 760) * 1000);
     pose = 'walk';
     anim = 'walk';
 
@@ -1582,6 +1590,7 @@
 
       actionTimer = scheduleTimer(() => {
         actionTimer = null;
+        moveSpeedPx = 0;
         settleToRestPose('after-move');
         maybeLateNightYawn();
       }, 790);
@@ -2061,6 +2070,7 @@
 
       const instantSpeed = Math.abs(petPosX - prevPosX) / dt;
       smoothedSpeed = smoothedSpeed * 0.72 + instantSpeed * 0.28;
+      moveSpeedPx = ballPatting ? 0 : Math.round(smoothedSpeed);
       if (!ballPatting && ballActive) {
         const nextLocomotion = resolveLocomotionAnim(anim, smoothedSpeed);
         if (pose !== 'walk') pose = 'walk';
@@ -2274,7 +2284,11 @@
     isBeingPetted = true;
     actionTimer = cancelTimer(actionTimer);
     typingTimer = cancelTimer(typingTimer);
-    pose = 'petted';
+    if (isRestPose(pose)) {
+      lastRestPose = pose;
+    }
+    const xiaomanInPlacePet = species === 'xiaoman' && !isRollAllowedForSpecies(species);
+    pose = xiaomanInPlacePet ? (context === 'compose' ? 'sit' : lastRestPose) : 'petted';
     anim = 'petted';
 
     if (!wasAlreadyPetted) {
@@ -2324,10 +2338,10 @@
       strokeLastX = null;
       strokeTotalDist = 0;
       strokeReversals = 0;
-      if (pose === 'petted' || anim === 'snub') {
-        settleToRestPose(anim === 'snub' ? 'preserve' : 'natural');
+      if (pose === 'petted' || anim === 'petted' || anim === 'snub') {
+        settleToRestPose(anim === 'snub' || xiaomanInPlacePet ? 'preserve' : 'natural');
       }
-    }, anim === 'snub' ? 1750 : 680);
+    }, anim === 'snub' ? 1750 : xiaomanInPlacePet ? 1400 : 680);
   }
 
   function handleActorPointerLeave(): void {
@@ -3112,8 +3126,11 @@
 
   const bubbleAlign = $derived.by(() => {
     if (context === 'compose') return 'right';
-    if (petX < 84) return 'left';
-    if (petX > stageWidth - 130) return 'right';
+    // Bubbles are up to 214px wide (178px on stickies) and centered on the pet, whatever its size.
+    const center = petX + petWidth * 0.5;
+    const half = (context === 'sticky' ? 178 : 214) * 0.5 + 6;
+    if (center < half) return 'left';
+    if (center > stageWidth - half) return 'right';
     return 'center';
   });
 </script>
@@ -3177,10 +3194,10 @@
             type="button"
             class="pet-compose-menu-btn"
             role="menuitem"
-            title={species === 'xiaoman' ? '伸个懒腰 (+2 💖)' : '打滚卖萌 (+2 💖)'}
+            title={isRollAllowedForSpecies(species) ? '打滚卖萌 (+2 💖)' : '撒娇蹭蹭 (+2 💖)'}
             onclick={doTummyRoll}
           >
-            {species === 'xiaoman' ? '✨' : '🤸'}
+            {isRollAllowedForSpecies(species) ? '🤸' : '🐾'}
           </button>
           <button
             type="button"
@@ -3338,8 +3355,8 @@
               <span class="pet-menu-badge">+4</span>
             </button>
             <button type="button" class="pet-menu-item" role="menuitem" onclick={doTummyRoll}>
-              <span class="pet-menu-icon">{species === 'xiaoman' ? '✨' : '🤸'}</span>
-              <span class="pet-menu-label">{species === 'xiaoman' ? '伸个懒腰' : '打滚卖萌'}</span>
+              <span class="pet-menu-icon">{isRollAllowedForSpecies(species) ? '🤸' : '🐾'}</span>
+              <span class="pet-menu-label">{isRollAllowedForSpecies(species) ? '打滚卖萌' : '伸个懒腰'}</span>
               <span class="pet-menu-badge">+2</span>
             </button>
             <button type="button" class="pet-menu-item" role="menuitem" onclick={sayEncouragement}>
@@ -3544,6 +3561,7 @@
                   {eyeX}
                   {eyeY}
                   {walkCycles}
+                  moveSpeed={moveSpeedPx}
                   sleeping={effectiveSleeping}
                   onvisualpose={(p) => {
                     visualPose = p;

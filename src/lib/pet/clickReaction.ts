@@ -1,5 +1,6 @@
 import type { HabitProfile, PetAnim, PetPose, PetSpecies } from './species';
 import { isRestPose, type RestPose } from './restPose';
+import { isRollAllowedForSpecies } from './xiaoman/clips';
 
 /** Minimum time between consecutive small-reaction anim changes to prevent sub-200ms jitter on rapid spam clicks. */
 export const SMALL_CLICK_LOCK_MS = 220;
@@ -165,6 +166,22 @@ export const BIG_CLICK_ACTIONS: Readonly<Record<HabitProfile, readonly BigClickA
   ]
 };
 
+/** Real-photo big click actions for Xiaoman when roll is disabled (no roll, no cardboard CSS hop). */
+const XIAOMAN_NO_ROLL_BIG_ACTIONS: readonly BigClickActionDef[] = [
+  { pose: 'stand', anim: 'stretch' },
+  { pose: 'sit', anim: 'lick-paw' }
+];
+
+export function getBigClickActions(
+  profile: HabitProfile,
+  species: PetSpecies
+): readonly BigClickActionDef[] {
+  if (species === 'xiaoman' && !isRollAllowedForSpecies(species)) {
+    return XIAOMAN_NO_ROLL_BIG_ACTIONS;
+  }
+  return BIG_CLICK_ACTIONS[profile];
+}
+
 export interface ClickState {
   combo: number;
   bigCycle: number;
@@ -279,7 +296,7 @@ export function evaluateProgressiveClick(
   }
 
   // Step 4 -> full non-interruptible big action
-  const bigList = BIG_CLICK_ACTIONS[profile];
+  const bigList = getBigClickActions(profile, species);
   const chosen = bigList[state.bigCycle % bigList.length];
   state.bigCycle += 1;
   const pose: PetPose = composeMode && chosen.pose === 'stand' ? 'sit' : chosen.pose;

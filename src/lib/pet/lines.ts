@@ -73,7 +73,7 @@ export const XIAOMAN_WARM_LINES: readonly string[] = [
 ];
 
 export const XIAOMAN_PETTED_LINES: readonly string[] = [
-  '呼噜呼噜～小满的肚皮只给你摸',
+  '呼噜呼噜～小满的小脑袋只给你摸',
   '下巴这里，对，就是这里',
   '毛会粘你一身，不许嫌弃我',
   '小满很满意，准许再摸一会儿'

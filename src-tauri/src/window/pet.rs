@@ -130,10 +130,14 @@ const XIAOMAN_WARM_LINES: &[&str] = &[
 ];
 
 const XIAOMAN_PURR_LINES: &[&str] = &[
-    "呼噜呼噜～小满的肚皮只给你摸",
+    "呼噜呼噜～小满的小脑袋只给你摸",
     "下巴这里，对，就是这里 💖",
     "小满很满意，准许再摸一会儿",
 ];
+
+/// Single switch mirroring `src/lib/pet/xiaoman/clips.ts::XIAOMAN_ROLL_ENABLED`.
+/// Keep `false` until real rolling video frames are captured; flip to `true` to restore roll.
+const XIAOMAN_ROLL_ENABLED: bool = false;
 
 const HEALING_MINI_NOTES: &[&str] = &[
     "本喵颁布：现在立刻喝一口水！",
@@ -265,6 +269,7 @@ struct PetRuntime {
     meal_wait_expires_at_ms: Option<i64>,
     meal_eating_until: Option<Instant>,
     next_life_check_at: Instant,
+    mischief_hold_until: Option<Instant>,
     life_event_cooldown_until: Option<Instant>,
     last_wall_ms: i64,
 }
@@ -335,6 +340,7 @@ impl PetRuntime {
             meal_wait_expires_at_ms: None,
             meal_eating_until: None,
             next_life_check_at: now + Duration::from_secs(5),
+            mischief_hold_until: None,
             life_event_cooldown_until: None,
             last_wall_ms: crate::db::now_ms(),
         }
@@ -734,11 +740,36 @@ impl PetRuntime {
         if !self.mischief_enabled {
             return None;
         }
-        match self.mischief_stage {
+        let due = match self.mischief_stage {
             0 => Some(self.last_interaction_at + MISCHIEF_STAGE1_IDLE),
             1 => self.stage1_entered_at.map(|t| t + MISCHIEF_STAGE2_DELAY),
             _ => self.next_mischief_cooldown_at,
+        };
+        match (due, self.mischief_hold_until) {
+            (Some(t), Some(hold)) => Some(t.max(hold)),
+            _ => due,
         }
+    }
+
+    /// Asleep for the night: stays asleep until morning or until the user touches it.
+    fn is_night_asleep(&self, local_hour: u32) -> bool {
+        self.routine_enabled
+            && self.body.sleeping
+            && pet_memory::is_late_night_hour(local_hour as u8)
+    }
+
+    /// Postpone an overdue attention-seeking prank while something else has priority. Without this
+    /// the deadline stays in the past and the idle loop would spin instead of sleeping.
+    fn hold_mischief_if_blocked(&mut self, now: Instant, local_hour: u32, fullscreen: bool) -> bool {
+        let blocked = fullscreen
+            || self.is_meal_active()
+            || self.is_user_typing(now)
+            || self.is_night_asleep(local_hour)
+            || crate::reminder::has_active_reminders();
+        if blocked && self.next_mischief_deadline().map(|t| now >= t).unwrap_or(false) {
+            self.mischief_hold_until = Some(now + Duration::from_secs(30));
+        }
+        blocked
     }
 
     fn trigger_needy_stage1(&mut self, now: Instant, has_cursor: bool) {
@@ -1104,25 +1135,29 @@ impl PetRuntime {
             }
         } else {
             // Step 4 -> full non-interruptible big action (minority of clicks), returns to original rest pose
-            let big_seq: [(&str, &str); 4] = match self.habit_profile {
-                HabitProfile::Cat => [
-                    ("stand", "stretch"),
-                    ("sit", "lick-paw"),
-                    ("happy", "roll"),
-                    ("happy", "hop"),
-                ],
-                HabitProfile::Puppy => [
-                    ("happy", "hop"),
-                    ("happy", "chase-tail"),
-                    ("happy", "roll"),
-                    ("happy", "wag"),
-                ],
-                HabitProfile::Pixel => [
-                    ("happy", "pixel-beep"),
-                    ("stand", "pixel-scan"),
-                    ("happy", "hop"),
-                    ("happy", "roll"),
-                ],
+            let big_seq: &[(&str, &str)] = if self.is_xiaoman() && !XIAOMAN_ROLL_ENABLED {
+                &[("stand", "stretch"), ("sit", "lick-paw")]
+            } else {
+                match self.habit_profile {
+                    HabitProfile::Cat => &[
+                        ("stand", "stretch"),
+                        ("sit", "lick-paw"),
+                        ("happy", "roll"),
+                        ("happy", "hop"),
+                    ],
+                    HabitProfile::Puppy => &[
+                        ("happy", "hop"),
+                        ("happy", "chase-tail"),
+                        ("happy", "roll"),
+                        ("happy", "wag"),
+                    ],
+                    HabitProfile::Pixel => &[
+                        ("happy", "pixel-beep"),
+                        ("stand", "pixel-scan"),
+                        ("happy", "hop"),
+                        ("happy", "roll"),
+                    ],
+                }
             };
             let (pose, anim) = big_seq[self.big_click_cycle % big_seq.len()];
             self.big_click_cycle = self.big_click_cycle.wrapping_add(1);
@@ -1154,6 +1189,9 @@ impl PetRuntime {
     }
 
     fn handle_species_petted(&mut self, now: Instant) -> i64 {
+        if let Some(rp) = RestPose::parse(&self.body.pose) {
+            self.last_rest_pose = rp;
+        }
         self.interrupt_for_user_interaction(now);
         self.last_explicit_interaction_at = Some(now);
         if self
@@ -1187,14 +1225,27 @@ impl PetRuntime {
                     } else {
                         CAT_PURR_LINES
                     });
+                    let xiaoman_in_place = self.is_xiaoman() && !XIAOMAN_ROLL_ENABLED;
                     self.body.mood = "happy".to_string();
-                    self.body.pose = "petted".to_string();
-                    self.body.anim = "pat".to_string();
+                    self.body.pose = if xiaoman_in_place {
+                        self.last_rest_pose.as_str().to_string()
+                    } else {
+                        "petted".to_string()
+                    };
+                    self.body.anim = if xiaoman_in_place {
+                        "petted".to_string()
+                    } else {
+                        "pat".to_string()
+                    };
                     self.body.bubble_kind = "chat".to_string();
                     self.body.bubble_text = Some(line);
                     self.bubble_clear_at = Some(now + Duration::from_millis(3200));
                     self.pose_reset_at = Some(now + Duration::from_millis(2400));
-                    self.pending_reset_kind = RestSettleKind::Natural;
+                    self.pending_reset_kind = if xiaoman_in_place {
+                        RestSettleKind::Preserve
+                    } else {
+                        RestSettleKind::Natural
+                    };
                     2
                 }
             }
@@ -4226,7 +4277,8 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             ));
                         } else {
                             // Recheck shortly once busy/fullscreen/bubble clears without tight spinning.
-                            rt.next_life_check_at = now + Duration::from_secs(15);
+                            let retry = if rt.is_night_asleep(local_hour) { 300 } else { 15 };
+                            rt.next_life_check_at = now + Duration::from_secs(retry);
                         }
                     }
 
@@ -4235,7 +4287,10 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         && now >= rt.next_care_at
                         && life_poll_request.is_none()
                     {
+                        let user_away = now.saturating_duration_since(rt.last_cursor_active_at)
+                            >= Duration::from_secs(300);
                         if is_fullscreen_now
+                            || (user_away && rt.is_night_asleep(current_local_hour()))
                             || rt.is_meal_active()
                             || rt.body.bubble_text.is_some()
                             || crate::reminder::has_active_reminders()
@@ -4249,8 +4304,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
 
                     // 3. 2-Stage Idle Mischief (skipped while typing, fullscreen, meal wait, or mischief disabled)
                     if rt.activity == PetActivity::Idle
-                        && !is_fullscreen_now
-                        && !rt.is_meal_active()
+                        && !rt.hold_mischief_if_blocked(now, current_local_hour(), is_fullscreen_now)
                         && life_poll_request.is_none()
                         && rt.evaluate_idle_mischief(
                             now,
@@ -4279,6 +4333,9 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             // Guarding the bowl calmly: do not stroll or climb away until fed or 20 min expires.
                             let delay = rt.next_autonomy_delay();
                             rt.next_autonomy_at = now + delay;
+                        } else if rt.is_night_asleep(local_hour) {
+                            // Sleep through the night instead of waking up for a stroll every minute.
+                            rt.next_autonomy_at = now + Duration::from_secs(600);
                         } else if rt.routine_enabled
                             && !rt.body.sleeping
                             && !is_fullscreen_now
@@ -4420,6 +4477,32 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocked_mischief_never_leaves_a_past_deadline_and_night_sleep_is_kept() {
+        let t0 = Instant::now();
+        let late = t0 + Duration::from_secs(3600);
+        for case in ["fullscreen", "meal", "night"] {
+            let mut rt = PetRuntime::new_at(t0);
+            rt.routine_enabled = true;
+            if case == "meal" {
+                rt.body.bowl_state = "waiting".to_string();
+            }
+            if case == "night" {
+                rt.body.sleeping = true;
+            }
+            let hour = if case == "night" { 2 } else { 12 };
+            assert!(rt.next_mischief_deadline().unwrap() <= late);
+            assert!(rt.hold_mischief_if_blocked(late, hour, case == "fullscreen"), "{case}");
+            assert!(rt.next_mischief_deadline().unwrap() > late, "{case} would spin");
+        }
+        let mut rt = PetRuntime::new_at(t0);
+        assert!(!rt.hold_mischief_if_blocked(late, 12, false));
+        rt.body.sleeping = true;
+        assert!(rt.is_night_asleep(2) && !rt.is_night_asleep(14));
+        rt.routine_enabled = false;
+        assert!(!rt.is_night_asleep(2));
+    }
 
     #[test]
     fn two_stage_idle_mischief_triggers_pranks_and_calms_on_forgiveness() {
@@ -4883,6 +4966,89 @@ mod tests {
                     assert_eq!(rt.body.anim, "none");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn xiaoman_fifty_clicks_never_roll_and_petted_stays_in_rest_pose_while_other_species_still_roll() {
+        let t0 = Instant::now();
+        // 1. Xiaoman: 50 spaced clicks MUST NEVER emit `roll`, only stretch/lick-paw + small reactions
+        let mut xm = PetRuntime::new_at(t0);
+        xm.pet_id = "xiaoman".to_string();
+        xm.habit_profile = HabitProfile::Cat;
+        xm.body.surface = PetSurface::Floor;
+        xm.body.pose = "lie".to_string();
+        xm.last_rest_pose = RestPose::Lie;
+        let mut xm_big_anims: Vec<String> = Vec::new();
+        let mut now = t0;
+        for _ in 0..50 {
+            if let Some(reset_at) = xm.pose_reset_at {
+                if now >= reset_at {
+                    let kind = xm.pending_reset_kind;
+                    xm.settle_to_rest(reset_at, 14, kind);
+                }
+            }
+            xm.handle_species_click(now);
+            assert_ne!(xm.body.anim, "roll", "xiaoman must never roll while XIAOMAN_ROLL_ENABLED=false");
+            assert_ne!(xm.body.pose, "petted", "xiaoman click must never enter supine petted pose");
+            if xm.big_action_until.map(|u| now < u).unwrap_or(false) {
+                xm_big_anims.push(xm.body.anim.clone());
+                now = xm.big_action_until.unwrap() + Duration::from_millis(50);
+            } else {
+                now += Duration::from_millis(320);
+            }
+        }
+        assert!(xm_big_anims.iter().any(|a| a == "stretch"), "xiaoman should still stretch");
+        assert!(xm_big_anims.iter().any(|a| a == "lick-paw"), "xiaoman should still lick-paw");
+        assert!(xm_big_anims.iter().all(|a| a != "roll" && a != "hop"));
+
+        // 2. Xiaoman petted at high affection stays in current rest pose (`stand`/`sit`/`lie`) with anim `petted`
+        for start_pose in [RestPose::Stand, RestPose::Sit, RestPose::Lie] {
+            let mut xp = PetRuntime::new_at(t0);
+            xp.pet_id = "xiaoman".to_string();
+            xp.habit_profile = HabitProfile::Cat;
+            xp.body.affection = 80;
+            xp.body.pose = start_pose.as_str().to_string();
+            xp.last_rest_pose = start_pose;
+            xp.handle_species_petted(t0);
+            assert_eq!(xp.body.pose, start_pose.as_str(), "xiaoman petted must preserve rest pose");
+            assert_eq!(xp.body.anim, "petted");
+        }
+
+        // 3. Other species (`cat`, `puppy`, `pixel`) MUST still roll across 50 clicks!
+        for (pet_id, profile) in [
+            ("cat", HabitProfile::Cat),
+            ("puppy", HabitProfile::Puppy),
+            ("pixel", HabitProfile::Pixel),
+        ] {
+            let mut rt = PetRuntime::new_at(t0);
+            rt.pet_id = pet_id.to_string();
+            rt.habit_profile = profile;
+            rt.body.surface = PetSurface::Floor;
+            rt.body.pose = "sit".to_string();
+            rt.last_rest_pose = RestPose::Sit;
+            let mut saw_roll = false;
+            let mut t = t0;
+            for _ in 0..50 {
+                if let Some(reset_at) = rt.pose_reset_at {
+                    if t >= reset_at {
+                        let kind = rt.pending_reset_kind;
+                        rt.settle_to_rest(reset_at, 14, kind);
+                    }
+                }
+                rt.handle_species_click(t);
+                if rt.body.anim == "roll" {
+                    saw_roll = true;
+                }
+                if let Some(until) = rt.big_action_until {
+                    if t < until {
+                        t = until + Duration::from_millis(50);
+                        continue;
+                    }
+                }
+                t += Duration::from_millis(320);
+            }
+            assert!(saw_roll, "non-xiaoman species {pet_id} must still perform roll");
         }
     }
 

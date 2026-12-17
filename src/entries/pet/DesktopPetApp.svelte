@@ -150,6 +150,10 @@
   let lastBallY = $state(120);
   let zzzVisible = $state(false);
   let zzzLeaving = $state(false);
+  let desktopMoveSpeed = $state(0);
+  let lastMovePosX = 0;
+  let lastMovePosY = 0;
+  let lastMoveTs = 0;
 
   let actorEl = $state<HTMLButtonElement | null>(null);
   let menuEl = $state<HTMLDivElement | null>(null);
@@ -412,6 +416,34 @@
 
     petState = nextState;
 
+    // Derive smoothed real movement speed (logical px/s) from incoming desktop window positions
+    // for slip-free Xiaoman walk/trot cadence across all 5 sizes (zero DTO schema changes!).
+    const nowTs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (nextState.pose === 'walk' || nextAnim === 'walk' || nextAnim === 'run') {
+      if (lastMoveTs > 0) {
+        const dt = (nowTs - lastMoveTs) / 1000;
+        if (dt > 0.004 && dt < 0.3) {
+          const dist = Math.hypot(nextState.x - lastMovePosX, nextState.y - lastMovePosY);
+          // Windows reports physical pixels, macOS logical points; the gait needs logical px/s.
+          const unit = settings.resolvedPlatform === 'windows' ? window.devicePixelRatio || 1 : 1;
+          const inst = dist / unit / dt;
+          if (inst > 2) {
+            desktopMoveSpeed = desktopMoveSpeed > 0 ? desktopMoveSpeed * 0.65 + inst * 0.35 : inst;
+          }
+        } else {
+          desktopMoveSpeed = nextAnim === 'run' ? 185 : 88;
+        }
+      } else {
+        desktopMoveSpeed = nextAnim === 'run' ? 185 : 88;
+      }
+      lastMovePosX = nextState.x;
+      lastMovePosY = nextState.y;
+      lastMoveTs = nowTs;
+    } else {
+      desktopMoveSpeed = 0;
+      lastMoveTs = 0;
+    }
+
     // Sync local drag flag if Rust auto-released drag when mouse button went up outside WebView
     if (nextState.surface !== 'drag' && isDragging) {
       isDragging = false;
@@ -424,7 +456,10 @@
       }
     }
 
-    if (nextState.pose === 'petted' && prevPose !== 'petted') {
+    if (
+      (nextState.pose === 'petted' && prevPose !== 'petted') ||
+      (nextAnim === 'petted' && prevAnim !== 'petted')
+    ) {
       triggerHearts();
     }
     if (
@@ -1245,6 +1280,7 @@
                 pose={effectivePose}
                 anim={effectiveAnim}
                 size={spriteWidth}
+                moveSpeed={desktopMoveSpeed}
                 typingPace={petState.typingPace ?? 'normal'}
                 sleeping={isSleeping}
                 onvisualpose={(p) => {
