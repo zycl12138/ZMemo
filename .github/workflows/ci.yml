@@ -12,7 +12,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        # Private repo: macOS minutes cost 10x, and macOS is verified locally before every merge.
+        # The release workflow still builds and tests on macOS.
+        os: [windows-latest]
     runs-on: ${{ matrix.os }}
 
     steps:

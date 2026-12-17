@@ -19,7 +19,8 @@ jobs:
           - label: macOS Universal
             os: macos-latest
             rustTargets: 'aarch64-apple-darwin,x86_64-apple-darwin'
-            args: '--target universal-apple-darwin'
+            # Ad-hoc sign the macOS bundle so downloads show "unverified developer" instead of "damaged".
+            args: '--target universal-apple-darwin --config src-tauri/tauri.adhoc-sign.conf.json'
           - label: Windows x64
             os: windows-latest
             rustTargets: 'x86_64-pc-windows-msvc'
@@ -65,10 +66,16 @@ jobs:
       - name: Build signed bundles & publish GitHub Release with latest.json
         uses: tauri-apps/tauri-action@v0
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # The source repo is private; releases go to the public ZMemo-releases repo so the
+          # updater can fetch latest.json without login. This fine-grained token may only write there.
+          GITHUB_TOKEN: ${{ secrets.RELEASE_REPO_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
+          owner: zycl12138
+          repo: ZMemo-releases
+          releaseCommitish: main
+          updaterJsonPreferNsis: true
           tagName: v__VERSION__
           releaseName: 'ZMemo v__VERSION__'
           releaseBody: |
