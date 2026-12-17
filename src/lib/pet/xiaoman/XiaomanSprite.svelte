@@ -180,8 +180,8 @@
   }
 
   function scheduleWalkVramRelease(): void {
-    clearVramTimer();
-    if (!isWalkFramesReady()) return;
+    // Only resuming locomotion cancels the countdown. Sit/lie changes must not postpone it.
+    if (vramTimer !== undefined || !isWalkFramesReady()) return;
     if (curClip && isLocomotionClip(curClip)) return;
     if (transition && (isLocomotionClip(transition.nameB) || route.some(isLocomotionClip))) return;
     vramTimer = setTimeout(() => {
@@ -587,6 +587,9 @@
             const latestTarget = resolveClip(curScene, lastRestClip);
             if (isLocomotionClip(latestTarget)) {
               void applySceneChange(curScene, false);
+            } else {
+              // A short walk can end before all 23 images finish decoding.
+              scheduleWalkVramRelease();
             }
           })
           .catch((err) => {
@@ -619,6 +622,7 @@
         motionLen = sceneSettleSeconds(nextScene);
         motionT = dormant || reducedMotion ? motionLen : 0;
         renderCurrentFrame();
+        if (!dormant && !isLocomotionClip(targetClip)) scheduleWalkVramRelease();
         if (dormant) {
           clearLoopTimers();
           clearIdleTimer();
