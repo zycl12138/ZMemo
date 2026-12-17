@@ -2422,6 +2422,8 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
             .resizable(false)
             .always_on_top(true)
             .skip_taskbar(true)
+            // Clicking the pet from another app must reach it at once, not just activate ZMemo.
+            .accept_first_mouse(true)
             .visible(true)
             .build()
         {

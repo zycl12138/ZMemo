@@ -88,6 +88,20 @@
 
     void (async () => {
       try {
+        // Subscribe first so an update arriving while the card loads is never missed.
+        const u1 = await onReminderState((nextState) => {
+          applyIncomingState(nextState);
+        });
+        const u2 = await onSettingsChanged((nextSettings) => {
+          settings = nextSettings;
+        });
+        if (!active) {
+          u1();
+          u2();
+          return;
+        }
+        unlisteners.push(u1, u2);
+
         const [initialSettings, initialState] = await Promise.all([
           getSettings(),
           getReminderState()
@@ -95,20 +109,6 @@
         if (!active) return;
         settings = initialSettings;
         applyIncomingState(initialState);
-
-        const u1 = await onReminderState((nextState) => {
-          applyIncomingState(nextState);
-        });
-        const u2 = await onSettingsChanged((nextSettings) => {
-          settings = nextSettings;
-        });
-
-        if (!active) {
-          u1();
-          u2();
-        } else {
-          unlisteners.push(u1, u2);
-        }
       } catch (err) {
         loaded = true;
         console.error('[ZMemo] reminder card init failed:', err);

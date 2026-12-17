@@ -743,6 +743,8 @@ fn present_reminder_window(
         .resizable(false)
         .skip_taskbar(true)
         .focused(false)
+        // The card usually appears over another app: its buttons must work on the very first click.
+        .accept_first_mouse(true)
         .visible(false)
         .build()
         .map_err(|e| format!("failed to build reminder window: {e}"))?;
