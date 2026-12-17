@@ -144,6 +144,10 @@ const XIAOMAN_FEED_LINES: &[&str] = &[
     "吃饱了，等下要把毛理一理 ✨",
 ];
 
+/// Single switch mirroring `src/lib/pet/xiaoman/clips.ts::XIAOMAN_ROLL_ENABLED`.
+/// Keep `false` until real rolling video frames are captured; flip to `true` to restore roll.
+const XIAOMAN_ROLL_ENABLED: bool = false;
+
 const HEALING_MINI_NOTES: &[&str] = &[
     "本喵颁布：现在立刻喝一口水！",
     "偷偷给你塞了一张今日好运券 🎫",
@@ -878,25 +882,29 @@ impl PetRuntime {
             }
         } else {
             // Step 4 -> full non-interruptible big action (minority of clicks), returns to original rest pose
-            let big_seq: [(&str, &str); 4] = match self.habit_profile {
-                HabitProfile::Cat => [
-                    ("stand", "stretch"),
-                    ("sit", "lick-paw"),
-                    ("happy", "roll"),
-                    ("happy", "hop"),
-                ],
-                HabitProfile::Puppy => [
-                    ("happy", "hop"),
-                    ("happy", "chase-tail"),
-                    ("happy", "roll"),
-                    ("happy", "wag"),
-                ],
-                HabitProfile::Pixel => [
-                    ("happy", "pixel-beep"),
-                    ("stand", "pixel-scan"),
-                    ("happy", "hop"),
-                    ("happy", "roll"),
-                ],
+            let big_seq: &[(&str, &str)] = if self.is_xiaoman() && !XIAOMAN_ROLL_ENABLED {
+                &[("stand", "stretch"), ("sit", "lick-paw")]
+            } else {
+                match self.habit_profile {
+                    HabitProfile::Cat => &[
+                        ("stand", "stretch"),
+                        ("sit", "lick-paw"),
+                        ("happy", "roll"),
+                        ("happy", "hop"),
+                    ],
+                    HabitProfile::Puppy => &[
+                        ("happy", "hop"),
+                        ("happy", "chase-tail"),
+                        ("happy", "roll"),
+                        ("happy", "wag"),
+                    ],
+                    HabitProfile::Pixel => &[
+                        ("happy", "pixel-beep"),
+                        ("stand", "pixel-scan"),
+                        ("happy", "hop"),
+                        ("happy", "roll"),
+                    ],
+                }
             };
             let (pose, anim) = big_seq[self.big_click_cycle % big_seq.len()];
             self.big_click_cycle = self.big_click_cycle.wrapping_add(1);
@@ -928,6 +936,9 @@ impl PetRuntime {
     }
 
     fn handle_species_petted(&mut self, now: Instant) -> i64 {
+        if let Some(rp) = RestPose::parse(&self.body.pose) {
+            self.last_rest_pose = rp;
+        }
         self.interrupt_for_user_interaction(now);
         self.last_explicit_interaction_at = Some(now);
         if self
@@ -961,14 +972,27 @@ impl PetRuntime {
                     } else {
                         CAT_PURR_LINES
                     });
+                    let xiaoman_in_place = self.is_xiaoman() && !XIAOMAN_ROLL_ENABLED;
                     self.body.mood = "happy".to_string();
-                    self.body.pose = "petted".to_string();
-                    self.body.anim = "pat".to_string();
+                    self.body.pose = if xiaoman_in_place {
+                        self.last_rest_pose.as_str().to_string()
+                    } else {
+                        "petted".to_string()
+                    };
+                    self.body.anim = if xiaoman_in_place {
+                        "petted".to_string()
+                    } else {
+                        "pat".to_string()
+                    };
                     self.body.bubble_kind = "chat".to_string();
                     self.body.bubble_text = Some(line);
                     self.bubble_clear_at = Some(now + Duration::from_millis(3200));
                     self.pose_reset_at = Some(now + Duration::from_millis(2400));
-                    self.pending_reset_kind = RestSettleKind::Natural;
+                    self.pending_reset_kind = if xiaoman_in_place {
+                        RestSettleKind::Preserve
+                    } else {
+                        RestSettleKind::Natural
+                    };
                     2
                 }
             }
@@ -4362,6 +4386,89 @@ mod tests {
                     assert_eq!(rt.body.anim, "none");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn xiaoman_fifty_clicks_never_roll_and_petted_stays_in_rest_pose_while_other_species_still_roll() {
+        let t0 = Instant::now();
+        // 1. Xiaoman: 50 spaced clicks MUST NEVER emit `roll`, only stretch/lick-paw + small reactions
+        let mut xm = PetRuntime::new_at(t0);
+        xm.pet_id = "xiaoman".to_string();
+        xm.habit_profile = HabitProfile::Cat;
+        xm.body.surface = PetSurface::Floor;
+        xm.body.pose = "lie".to_string();
+        xm.last_rest_pose = RestPose::Lie;
+        let mut xm_big_anims: Vec<String> = Vec::new();
+        let mut now = t0;
+        for _ in 0..50 {
+            if let Some(reset_at) = xm.pose_reset_at {
+                if now >= reset_at {
+                    let kind = xm.pending_reset_kind;
+                    xm.settle_to_rest(reset_at, 14, kind);
+                }
+            }
+            xm.handle_species_click(now);
+            assert_ne!(xm.body.anim, "roll", "xiaoman must never roll while XIAOMAN_ROLL_ENABLED=false");
+            assert_ne!(xm.body.pose, "petted", "xiaoman click must never enter supine petted pose");
+            if xm.big_action_until.map(|u| now < u).unwrap_or(false) {
+                xm_big_anims.push(xm.body.anim.clone());
+                now = xm.big_action_until.unwrap() + Duration::from_millis(50);
+            } else {
+                now += Duration::from_millis(320);
+            }
+        }
+        assert!(xm_big_anims.iter().any(|a| a == "stretch"), "xiaoman should still stretch");
+        assert!(xm_big_anims.iter().any(|a| a == "lick-paw"), "xiaoman should still lick-paw");
+        assert!(xm_big_anims.iter().all(|a| a != "roll" && a != "hop"));
+
+        // 2. Xiaoman petted at high affection stays in current rest pose (`stand`/`sit`/`lie`) with anim `petted`
+        for start_pose in [RestPose::Stand, RestPose::Sit, RestPose::Lie] {
+            let mut xp = PetRuntime::new_at(t0);
+            xp.pet_id = "xiaoman".to_string();
+            xp.habit_profile = HabitProfile::Cat;
+            xp.body.affection = 80;
+            xp.body.pose = start_pose.as_str().to_string();
+            xp.last_rest_pose = start_pose;
+            xp.handle_species_petted(t0);
+            assert_eq!(xp.body.pose, start_pose.as_str(), "xiaoman petted must preserve rest pose");
+            assert_eq!(xp.body.anim, "petted");
+        }
+
+        // 3. Other species (`cat`, `puppy`, `pixel`) MUST still roll across 50 clicks!
+        for (pet_id, profile) in [
+            ("cat", HabitProfile::Cat),
+            ("puppy", HabitProfile::Puppy),
+            ("pixel", HabitProfile::Pixel),
+        ] {
+            let mut rt = PetRuntime::new_at(t0);
+            rt.pet_id = pet_id.to_string();
+            rt.habit_profile = profile;
+            rt.body.surface = PetSurface::Floor;
+            rt.body.pose = "sit".to_string();
+            rt.last_rest_pose = RestPose::Sit;
+            let mut saw_roll = false;
+            let mut t = t0;
+            for _ in 0..50 {
+                if let Some(reset_at) = rt.pose_reset_at {
+                    if t >= reset_at {
+                        let kind = rt.pending_reset_kind;
+                        rt.settle_to_rest(reset_at, 14, kind);
+                    }
+                }
+                rt.handle_species_click(t);
+                if rt.body.anim == "roll" {
+                    saw_roll = true;
+                }
+                if let Some(until) = rt.big_action_until {
+                    if t < until {
+                        t = until + Duration::from_millis(50);
+                        continue;
+                    }
+                }
+                t += Duration::from_millis(320);
+            }
+            assert!(saw_roll, "non-xiaoman species {pet_id} must still perform roll");
         }
     }
 

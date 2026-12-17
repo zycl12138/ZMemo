@@ -1,26 +1,44 @@
-import { CLIPS, type Clip, type ClipId, type Motion, type Rotor } from './clips';
+import {
+  CLIPS,
+  GROUND_Y,
+  WALK_FRAME_COUNT,
+  WALK_FRAME_SRCS,
+  type Clip,
+  type ClipId,
+  type Motion,
+  type Rotor
+} from './clips';
+import {
+  MESH_GRID_INDICES,
+  MESH_STRIDE_FLOATS,
+  MESH_VERTS_COUNT,
+  buildMorphMeshBuffer,
+  fillIdentityMeshBuffer,
+  type Keypoint
+} from './morph';
 
 /**
- * One hidden WebGL canvas per webview bends the photos; each sprite then copies the result into its
- * own 2D canvas. Sharing it avoids the browser's limit on live WebGL contexts, and when WebGL is
- * missing or lost the sprite simply shows the still photo.
+ * One hidden WebGL1 canvas per webview bends the photos and drives 17-keypoint TPS mesh morphs;
+ * each sprite copies the result into its own 2D canvas. Sharing one context avoids browser limits
+ * on live WebGL contexts, and when WebGL is unavailable or lost the sprite falls back to 2D stills.
+ * Strictly WebGL1 + GLSL ES 1.00 for Safari 15 compatibility.
  */
 
-const VERT = `attribute vec2 a;varying vec2 v;void main(){v=vec2(a.x*.5+.5,.5-a.y*.5);gl_Position=vec4(a,0.,1.);}`;
+const POSE_VERT = `attribute vec2 a;varying vec2 v;void main(){v=vec2(a.x*.5+.5,.5-a.y*.5);gl_Position=vec4(a,0.,1.);}`;
 
-const FRAG = `precision highp float;
+const POSE_FRAG = `precision highp float;
 varying vec2 v;
 uniform sampler2D body,lid;
 uniform vec4 rp[4];   // pivot.xy, center.xy
 uniform vec4 rq[4];   // radius.xy, angle, bend
-uniform vec2 wave;    // tail phase, 1 = this is the tail-only back layer
+uniform vec2 wave;    // tail phase, 1 = separate tail-only back layer
 uniform vec4 chest;
-uniform float breath,blink,hasLid;
+uniform float breath,blink,hasLid,liftY,tailDroop,noBottomClip;
 uniform vec4 eye[2];
 uniform vec2 slope;
 uniform vec3 pose;    // rotate, shift.xy
 uniform vec2 scale;
-const float ASP=.866667;
+const float ASP=0.866667;
 vec2 spin(vec2 p,vec2 c,float a){float s=sin(a),k=cos(a);vec2 d=p-c;d.y*=ASP;return c+vec2(k*d.x+s*d.y,(-s*d.x+k*d.y)/ASP)-p;}
 vec2 rotor(vec2 p,vec4 P,vec4 Q,float ph){
   float e=length((p-P.zw)/Q.xy);float w=1.-smoothstep(.55,1.25,e);
@@ -29,18 +47,37 @@ vec2 rotor(vec2 p,vec4 P,vec4 Q,float ph){
   return spin(p,P.xy,a)*w;
 }
 void main(){
-  vec2 foot=vec2(.5,.985);
-  vec2 p=v-pose.yz;p=foot+(p-foot)/scale;p+=spin(p,foot,pose.x);
-  vec2 d=rotor(p,rp[3],rq[3],wave.x);
-  if(wave.y<.5){
-    d+=rotor(p,rp[0],rq[0],-99.)+rotor(p,rp[1],rq[1],-99.)+rotor(p,rp[2],rq[2],-99.);
+  vec2 foot=vec2(.5,${GROUND_Y.toFixed(4)});
+  vec2 p=v-pose.yz;
+  p=foot+(p-foot)/scale;
+  p+=spin(p,foot,pose.x);
+  p.y-=liftY;
+  vec2 d=vec2(0.);
+  if(wave.y>.5){
+    // Separate back layer ONLY (stand-tail.webp): physical droop rotation around tail base -> zero body shear!
+    vec2 piv=rp[3].xy;
+    vec2 pD=p+spin(p,piv,tailDroop);
+    float droopK=clamp(abs(tailDroop)/1.35,0.,1.);
+    pD=piv+(pD-piv)/mix(1.,0.82,droopK);
+    d=(pD-p)+rotor(pD,rp[3],rq[3],wave.x);
+  }else{
+    d=rotor(p,rp[3],rq[3],wave.x)+rotor(p,rp[0],rq[0],-99.)+rotor(p,rp[1],rq[1],-99.)+rotor(p,rp[2],rq[2],-99.);
     vec2 c=(p-chest.xy)/chest.zw;float g=exp(-dot(c,c));
     d-=(p-chest.xy)*g*.035*breath;d.y+=.006*breath*g;
   }
   vec2 q=p+d;
-  vec4 col=texture2D(body,q);
+  // Unconditional clamped texture lookup prevents mipmap derivative dashed-outline artifacts!
+  vec2 qc=clamp(q,vec2(0.001),vec2(0.999));
+  vec4 col=texture2D(body,qc);
+  vec4 L=texture2D(lid,qc);
+  float inTex=smoothstep(0.0,0.002,q.x)*smoothstep(0.0,0.002,1.0-q.x)
+             *smoothstep(0.0,0.002,q.y)*smoothstep(0.0,0.002,1.0-q.y);
+  float botMask=mix(smoothstep(0.019,0.023,1.0-v.y),1.0,noBottomClip);
+  float inCan=smoothstep(0.019,0.023,v.x)*smoothstep(0.019,0.023,1.0-v.x)
+             *smoothstep(0.019,0.023,v.y)*botMask;
+  col*=inTex*inCan;
   if(hasLid>.5&&blink>.01){
-    vec4 L=texture2D(lid,q);float m=0.,line=0.;
+    float m=0.,line=0.;
     for(int i=0;i<2;i++){
       vec4 E=eye[i];if(E.z<=0.)continue;
       float nx=(q.x-E.x)/(E.z*1.2);if(abs(nx)>1.25)continue;
@@ -57,15 +94,98 @@ void main(){
   gl_FragColor=col;
 }`;
 
+const MESH_VERT = `attribute vec2 a_pos;
+attribute vec2 a_uvA;
+attribute vec2 a_uvB;
+varying vec2 v_pos;
+varying vec2 v_uvA;
+varying vec2 v_uvB;
+void main(){
+  v_pos=a_pos;
+  v_uvA=a_uvA;
+  v_uvB=a_uvB;
+  gl_Position=vec4(a_pos.x*2.0-1.0,1.0-a_pos.y*2.0,0.0,1.0);
+}`;
+
+const MESH_FRAG = `precision highp float;
+varying vec2 v_pos;
+varying vec2 v_uvA;
+varying vec2 v_uvB;
+uniform sampler2D texA,texB;
+uniform float blend,useTightOuter,noBottomClip;
+void main(){
+  vec2 cAuv=clamp(v_uvA,vec2(0.001),vec2(0.999));
+  vec2 cBuv=clamp(v_uvB,vec2(0.001),vec2(0.999));
+  vec4 A=texture2D(texA,cAuv);
+  vec4 B=texture2D(texB,cBuv);
+  float inA=smoothstep(0.0,0.003,v_uvA.x)*smoothstep(0.0,0.003,1.0-v_uvA.x)
+           *smoothstep(0.0,0.003,v_uvA.y)*smoothstep(0.0,0.003,1.0-v_uvA.y);
+  float inB=smoothstep(0.0,0.003,v_uvB.x)*smoothstep(0.0,0.003,1.0-v_uvB.x)
+           *smoothstep(0.0,0.003,v_uvB.y)*smoothstep(0.0,0.003,1.0-v_uvB.y);
+  A*=inA;
+  B*=inB;
+
+  float aA=A.a,aB=B.a;
+  vec3 cA=A.rgb/max(aA,1e-4);
+  vec3 cB=B.rgb/max(aB,1e-4);
+
+  // Overlapping cat body ALWAYS stays 100% solid (overlap = min(aA,aB)), NEVER chopped!
+  // For TPS-warped upright pairs (useTightOuter=1), outer-only unmatched fringe exits over [0.36..0.56]
+  // and enters over [0.42..0.62]: translucent window stays <=2 frames while overlapping cleanly at midpoint
+  // so no hole or missing paw can ever open!
+  float overlap=min(aA,aB);
+  float onlyA=max(0.0,aA-aB);
+  float onlyB=max(0.0,aB-aA);
+  float kA=1.0-smoothstep(0.36,0.56,blend);
+  float kB=smoothstep(0.42,0.62,blend);
+  float aTight=clamp(overlap+onlyA*kA+onlyB*kB,0.0,1.0);
+  float sSoft=smoothstep(0.05,0.95,blend);
+  float aSoft=clamp(max(mix(aA,aB,sSoft),overlap),0.0,1.0);
+  float aOut=mix(aSoft,aTight,useTightOuter);
+
+  float sRgb=smoothstep(0.08,0.92,blend);
+  float wA=aA*(1.0-sRgb);
+  float wB=aB*sRgb;
+  vec3 rgb=(cA*wA+cB*wB)/max(wA+wB,1e-4);
+
+  float botMask=mix(smoothstep(0.019,0.023,1.0-v_pos.y),1.0,noBottomClip);
+  float inCan=smoothstep(0.019,0.023,v_pos.x)*smoothstep(0.019,0.023,1.0-v_pos.x)
+             *smoothstep(0.019,0.023,v_pos.y)*botMask;
+  aOut*=inCan;
+  gl_FragColor=vec4(rgb*aOut,aOut);
+}`;
+
+interface CompiledProgram {
+  program: WebGLProgram;
+  at: (name: string) => WebGLUniformLocation | null;
+}
+
 interface Gl {
   canvas: HTMLCanvasElement;
   gl: WebGLRenderingContext;
-  at: (name: string) => WebGLUniformLocation | null;
+  poseP: CompiledProgram;
+  meshP: CompiledProgram;
+  poseALoc: number;
+  meshPosLoc: number;
+  meshUvALoc: number;
+  meshUvBLoc: number;
+  triVbo: WebGLBuffer;
+  meshVbo: WebGLBuffer;
+  meshIbo: WebGLBuffer;
+  dynTexA: WebGLTexture;
+  dynTexB: WebGLTexture;
   textures: Map<string, WebGLTexture>;
+  walkTextureKeys: Set<string>;
 }
 
 let shared: Gl | null | undefined;
 const images = new Map<string, Promise<HTMLImageElement>>();
+let walkFramesCache: HTMLImageElement[] | null = null;
+let walkFramesPromise: Promise<HTMLImageElement[]> | null = null;
+const MESH_BUF = new Float32Array(MESH_VERTS_COUNT * MESH_STRIDE_FLOATS);
+const RP_BUF = new Float32Array(16);
+const RQ_BUF = new Float32Array(16);
+const EYE_BUF = new Float32Array(8);
 
 function loadImage(src: string): Promise<HTMLImageElement> {
   let pending = images.get(src);
@@ -84,6 +204,58 @@ function loadImage(src: string): Promise<HTMLImageElement> {
   return pending;
 }
 
+function compileProgram(
+  gl: WebGLRenderingContext,
+  vsSrc: string,
+  fsSrc: string
+): CompiledProgram | null {
+  const compile = (type: number, source: string): WebGLShader | null => {
+    const shader = gl.createShader(type);
+    if (!shader) return null;
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (gl.getShaderParameter(shader, gl.COMPILE_STATUS)) return shader;
+    console.warn('[ZMemo] pet shader:', gl.getShaderInfoLog(shader));
+    gl.deleteShader(shader);
+    return null;
+  };
+  const vs = compile(gl.VERTEX_SHADER, vsSrc);
+  const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+  const program = gl.createProgram();
+  if (!vs || !fs || !program) {
+    if (vs) gl.deleteShader(vs);
+    if (fs) gl.deleteShader(fs);
+    if (program) gl.deleteProgram(program);
+    return null;
+  }
+  gl.attachShader(program, vs);
+  gl.attachShader(program, fs);
+  gl.linkProgram(program);
+  gl.deleteShader(vs);
+  gl.deleteShader(fs);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+    gl.deleteProgram(program);
+    return null;
+  }
+  const locations = new Map<string, WebGLUniformLocation | null>();
+  const at = (name: string): WebGLUniformLocation | null => {
+    if (!locations.has(name)) locations.set(name, gl.getUniformLocation(program, name));
+    return locations.get(name) ?? null;
+  };
+  return { program, at };
+}
+
+function createDynTex(gl: WebGLRenderingContext): WebGLTexture | null {
+  const tex = gl.createTexture();
+  if (!tex) return null;
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return tex;
+}
+
 function createGl(): Gl | null {
   const canvas = document.createElement('canvas');
   const gl = canvas.getContext('webgl', {
@@ -94,43 +266,57 @@ function createGl(): Gl | null {
     powerPreference: 'low-power'
   });
   if (!gl) return null;
-  const compile = (type: number, source: string): WebGLShader | null => {
-    const shader = gl.createShader(type);
-    if (!shader) return null;
-    gl.shaderSource(shader, source);
-    gl.compileShader(shader);
-    if (gl.getShaderParameter(shader, gl.COMPILE_STATUS)) return shader;
-    console.warn('[ZMemo] pet shader:', gl.getShaderInfoLog(shader));
+
+  const poseP = compileProgram(gl, POSE_VERT, POSE_FRAG);
+  const meshP = compileProgram(gl, MESH_VERT, MESH_FRAG);
+  const triVbo = gl.createBuffer();
+  const meshVbo = gl.createBuffer();
+  const meshIbo = gl.createBuffer();
+  const dynTexA = createDynTex(gl);
+  const dynTexB = createDynTex(gl);
+  if (!poseP || !meshP || !triVbo || !meshVbo || !meshIbo || !dynTexA || !dynTexB) {
     return null;
-  };
-  const vs = compile(gl.VERTEX_SHADER, VERT);
-  const fs = compile(gl.FRAGMENT_SHADER, FRAG);
-  const program = gl.createProgram();
-  if (!vs || !fs || !program) return null;
-  gl.attachShader(program, vs);
-  gl.attachShader(program, fs);
-  gl.linkProgram(program);
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return null;
-  gl.useProgram(program);
-  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  }
+
+  gl.bindBuffer(gl.ARRAY_BUFFER, triVbo);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
-  const a = gl.getAttribLocation(program, 'a');
-  gl.enableVertexAttribArray(a);
-  gl.vertexAttribPointer(a, 2, gl.FLOAT, false, 0, 0);
+
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, meshIbo);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, MESH_GRID_INDICES, gl.STATIC_DRAW);
+
   gl.enable(gl.BLEND);
   gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-  const locations = new Map<string, WebGLUniformLocation | null>();
-  const at = (name: string): WebGLUniformLocation | null => {
-    if (!locations.has(name)) locations.set(name, gl.getUniformLocation(program, name));
-    return locations.get(name) ?? null;
-  };
-  gl.uniform1i(at('body'), 0);
-  gl.uniform1i(at('lid'), 1);
-  canvas.addEventListener('webglcontextlost', () => {
-    // Rebuilt from scratch on the next draw.
+
+  const poseALoc = gl.getAttribLocation(poseP.program, 'a');
+  const meshPosLoc = gl.getAttribLocation(meshP.program, 'a_pos');
+  const meshUvALoc = gl.getAttribLocation(meshP.program, 'a_uvA');
+  const meshUvBLoc = gl.getAttribLocation(meshP.program, 'a_uvB');
+
+  canvas.addEventListener('webglcontextlost', (ev) => {
+    ev.preventDefault();
     shared = undefined;
   });
-  return { canvas, gl, at, textures: new Map() };
+  canvas.addEventListener('webglcontextrestored', () => {
+    shared = undefined;
+  });
+
+  return {
+    canvas,
+    gl,
+    poseP,
+    meshP,
+    poseALoc,
+    meshPosLoc,
+    meshUvALoc,
+    meshUvBLoc,
+    triVbo,
+    meshVbo,
+    meshIbo,
+    dynTexA,
+    dynTexB,
+    textures: new Map(),
+    walkTextureKeys: new Set()
+  };
 }
 
 function getGl(): Gl | null {
@@ -138,7 +324,13 @@ function getGl(): Gl | null {
   return shared;
 }
 
-function bindTexture(g: Gl, unit: number, src: string, img: HTMLImageElement): void {
+function bindTexture(
+  g: Gl,
+  unit: number,
+  src: string,
+  img: HTMLImageElement,
+  isWalkFrame = false
+): void {
   const { gl } = g;
   gl.activeTexture(unit === 0 ? gl.TEXTURE0 : gl.TEXTURE1);
   const known = g.textures.get(src);
@@ -151,48 +343,162 @@ function bindTexture(g: Gl, unit: number, src: string, img: HTMLImageElement): v
   gl.bindTexture(gl.TEXTURE_2D, tex);
   gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
-  // 512x512 textures: mipmaps keep the fur calm at 42px as well as at 180px.
+  // 512x512 textures: mipmaps keep fur crisp at 42px as well as 180px.
   gl.generateMipmap(gl.TEXTURE_2D);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   g.textures.set(src, tex);
+  if (isWalkFrame) g.walkTextureKeys.add(src);
 }
 
 export interface LoadedClip {
+  id: ClipId;
   clip: Clip;
   body: HTMLImageElement;
   lid: HTMLImageElement | null;
   back: HTMLImageElement | null;
 }
 
+const loadedClipCache = new Map<ClipId, LoadedClip>();
+
+export function getCachedClip(id: ClipId): LoadedClip | null {
+  return loadedClipCache.get(id) ?? null;
+}
+
 export async function loadClip(id: ClipId): Promise<LoadedClip> {
+  if (id === 'walk' || id === 'trot') {
+    const frames = await loadWalkFrames();
+    const clip = CLIPS[id];
+    const loaded: LoadedClip = { id, clip, body: frames[5] ?? frames[0], lid: null, back: null };
+    loadedClipCache.set(id, loaded);
+    return loaded;
+  }
+  const cached = loadedClipCache.get(id);
+  if (cached) return cached;
   const clip = CLIPS[id];
   const [body, lid, back] = await Promise.all([
     loadImage(clip.src),
     clip.lid ? loadImage(clip.lid) : null,
     clip.back ? loadImage(clip.back) : null
   ]);
-  return { clip, body, lid, back };
+  const loaded: LoadedClip = { id, clip, body, lid, back };
+  loadedClipCache.set(id, loaded);
+  return loaded;
+}
+
+/** Lazy-load & decode the 23 walk WebPs ONLY on first walk/trot request. */
+export async function loadWalkFrames(): Promise<HTMLImageElement[]> {
+  if (walkFramesCache) return walkFramesCache;
+  if (!walkFramesPromise) {
+    walkFramesPromise = Promise.all(WALK_FRAME_SRCS.map((src) => loadImage(src)))
+      .then((imgs) => {
+        walkFramesCache = imgs;
+        return imgs;
+      })
+      .catch((err) => {
+        walkFramesPromise = null;
+        throw err;
+      });
+  }
+  return walkFramesPromise;
+}
+
+export function isWalkFramesReady(): boolean {
+  return walkFramesCache !== null && walkFramesCache.length === WALK_FRAME_COUNT;
+}
+
+export function getWalkFrameImage(idx: number): HTMLImageElement | null {
+  if (!walkFramesCache || walkFramesCache.length === 0) return null;
+  const i = ((idx % walkFramesCache.length) + walkFramesCache.length) % walkFramesCache.length;
+  return walkFramesCache[i] ?? null;
+}
+
+/**
+ * Release all 23 walk frame GPU textures & decoded image cache when Xiaoman stays off walk/trot
+ * for an idle period or becomes hidden/asleep, dropping VRAM straight back to pre-walk baseline.
+ */
+export function releaseWalkTextures(): number {
+  let released = 0;
+  if (shared && !shared.gl.isContextLost()) {
+    const { gl, textures, walkTextureKeys } = shared;
+    for (const key of walkTextureKeys) {
+      const tex = textures.get(key);
+      if (tex) {
+        gl.deleteTexture(tex);
+        textures.delete(key);
+        released += 1;
+      }
+    }
+    walkTextureKeys.clear();
+  }
+  for (const src of WALK_FRAME_SRCS) {
+    images.delete(src);
+  }
+  walkFramesCache = null;
+  walkFramesPromise = null;
+  loadedClipCache.delete('walk');
+  loadedClipCache.delete('trot');
+  return released;
+}
+
+export interface VramEstimate {
+  webglActive: boolean;
+  totalTextures: number;
+  staticTextures: number;
+  walkTextures: number;
+  walkImagesDecoded: number;
+  /** Approximate GPU VRAM in MB (each 512x512 RGBA8 mipmapped texture ≈ 1.333 MB). */
+  estimatedVramMb: number;
+}
+
+export function getVramEstimate(): VramEstimate {
+  const g = shared;
+  const active = Boolean(g && !g.gl.isContextLost());
+  const total = active && g ? g.textures.size : 0;
+  const walk = active && g ? g.walkTextureKeys.size : 0;
+  const stat = Math.max(0, total - walk);
+  const perTexMb = (512 * 512 * 4 * 1.3333) / (1024 * 1024);
+  const dynMb = active ? (2 * 256 * 256 * 4) / (1024 * 1024) : 0;
+  return {
+    webglActive: active,
+    totalTextures: total,
+    staticTextures: stat,
+    walkTextures: walk,
+    walkImagesDecoded: walkFramesCache ? walkFramesCache.length : 0,
+    estimatedVramMb: Number((total * perTexMb + dynMb).toFixed(2))
+  };
 }
 
 const RAD = Math.PI / 180;
 
-/** Draw one frame. Returns false when only the still photo could be shown. */
-export function drawClip(target: HTMLCanvasElement, loaded: LoadedClip, m: Motion): boolean {
+/** Draw one clip frame onto `target`. Returns false when only the 2D static fallback could be drawn. */
+export function drawClip(
+  target: HTMLCanvasElement,
+  loaded: LoadedClip,
+  m: Motion,
+  walkFrameIdx = 5
+): boolean {
   const ctx = target.getContext('2d');
   if (!ctx) return false;
   const { width, height } = target;
+  const isWalk = loaded.id === 'walk' || loaded.id === 'trot';
+  const safeWalkIdx = ((walkFrameIdx % WALK_FRAME_COUNT) + WALK_FRAME_COUNT) % WALK_FRAME_COUNT;
+  const bodyImg = isWalk ? (getWalkFrameImage(safeWalkIdx) ?? loaded.body) : loaded.body;
+  const bodyKey = isWalk ? WALK_FRAME_SRCS[safeWalkIdx] : loaded.clip.src;
+
   const g = getGl();
   if (!g || g.gl.isContextLost()) {
     ctx.clearRect(0, 0, width, height);
-    if (loaded.back) ctx.drawImage(loaded.back, 0, 0, width, height);
-    ctx.drawImage(loaded.body, 0, 0, width, height);
+    const liftPx = loaded.clip.liftY * height;
+    if (loaded.back) ctx.drawImage(loaded.back, 0, liftPx, width, height);
+    ctx.drawImage(bodyImg, 0, liftPx, width, height);
     return false;
   }
 
-  const { gl, at, canvas } = g;
+  const { gl, poseP, canvas } = g;
+  const { at } = poseP;
   const { clip } = loaded;
   if (canvas.width !== width || canvas.height !== height) {
     canvas.width = width;
@@ -202,47 +508,162 @@ export function drawClip(target: HTMLCanvasElement, loaded: LoadedClip, m: Motio
   gl.clearColor(0, 0, 0, 0);
   gl.clear(gl.COLOR_BUFFER_BIT);
 
-  const rp = new Float32Array(16);
-  const rq = new Float32Array(16);
+  gl.useProgram(poseP.program);
+  // Disable mesh vertex attributes if they differ from poseALoc
+  for (const loc of [g.meshPosLoc, g.meshUvALoc, g.meshUvBLoc]) {
+    if (loc >= 0 && loc !== g.poseALoc) gl.disableVertexAttribArray(loc);
+  }
+  gl.bindBuffer(gl.ARRAY_BUFFER, g.triVbo);
+  gl.enableVertexAttribArray(g.poseALoc);
+  gl.vertexAttribPointer(g.poseALoc, 2, gl.FLOAT, false, 0, 0);
+
+  gl.uniform1i(at('body'), 0);
+  gl.uniform1i(at('lid'), 1);
+
   const put = (i: number, r: Rotor | undefined, degrees: number): void => {
     if (!r) {
-      rp.set([0, 0, 9, 9], i * 4);
-      rq.set([1, 1, 0, 0], i * 4);
+      RP_BUF.set([0, 0, 9, 9], i * 4);
+      RQ_BUF.set([1, 1, 0, 0], i * 4);
       return;
     }
-    rp.set([...r.pivot, ...r.center], i * 4);
-    rq.set([...r.radius, degrees * RAD, r.bend], i * 4);
+    RP_BUF.set([r.pivot[0], r.pivot[1], r.center[0], r.center[1]], i * 4);
+    RQ_BUF.set([r.radius[0], r.radius[1], degrees * RAD, r.bend], i * 4);
   };
   put(0, clip.head, m.head);
   put(1, clip.ear, m.ear);
   put(2, clip.paw, m.paw);
   put(3, clip.tail, m.tailAmp);
-  gl.uniform4fv(at('rp[0]'), rp);
-  gl.uniform4fv(at('rq[0]'), rq);
-  gl.uniform4fv(at('chest'), clip.chest);
+  gl.uniform4fv(at('rp[0]'), RP_BUF);
+  gl.uniform4fv(at('rq[0]'), RQ_BUF);
+  gl.uniform4f(at('chest'), clip.chest[0], clip.chest[1], clip.chest[2], clip.chest[3]);
   gl.uniform1f(at('breath'), m.breath);
   gl.uniform1f(at('blink'), m.blink);
+  gl.uniform1f(at('liftY'), clip.liftY);
+  gl.uniform1f(at('tailDroop'), m.tailDroop * RAD);
+  gl.uniform1f(at('noBottomClip'), clip.noBottomClip ? 1 : 0);
   gl.uniform3f(at('pose'), m.rotate * RAD, m.shiftX, m.shiftY);
   gl.uniform2f(at('scale'), m.scaleX, m.scaleY);
-  const eyes = new Float32Array(8);
-  clip.eyes.forEach((e, i) => eyes.set(e.slice(0, 4), i * 4));
-  gl.uniform4fv(at('eye[0]'), eyes);
+
+  EYE_BUF.fill(0);
+  clip.eyes.forEach((e, i) => {
+    if (i < 2) EYE_BUF.set([e[0], e[1], e[2], e[3]], i * 4);
+  });
+  gl.uniform4fv(at('eye[0]'), EYE_BUF);
   gl.uniform2f(at('slope'), clip.eyes[0]?.[4] ?? 0, clip.eyes[1]?.[4] ?? 0);
 
+  // Always bind a valid texture to unit 1 so sampler2D `lid` is complete on Safari 15 WebGL1.
+  if (loaded.lid && clip.lid) {
+    bindTexture(g, 1, clip.lid, loaded.lid, false);
+  } else {
+    bindTexture(g, 1, bodyKey, bodyImg, isWalk);
+  }
+
   if (loaded.back && clip.back) {
-    bindTexture(g, 0, clip.back, loaded.back);
+    bindTexture(g, 0, clip.back, loaded.back, false);
     gl.uniform1f(at('hasLid'), 0);
     gl.uniform2f(at('wave'), m.tailPhase, 1);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
-    // The body layer of this photo has no tail of its own.
-    rq[14] = 0;
-    gl.uniform4fv(at('rq[0]'), rq);
+    // Body layer of `stand` has no tail of its own.
+    RQ_BUF[14] = 0;
+    gl.uniform4fv(at('rq[0]'), RQ_BUF);
   }
-  bindTexture(g, 0, clip.src, loaded.body);
-  if (loaded.lid && clip.lid) bindTexture(g, 1, clip.lid, loaded.lid);
+
+  bindTexture(g, 0, bodyKey, bodyImg, isWalk);
   gl.uniform1f(at('hasLid'), loaded.lid ? 1 : 0);
   gl.uniform2f(at('wave'), m.tailPhase, 0);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  ctx.clearRect(0, 0, width, height);
+  ctx.drawImage(canvas, 0, 0);
+  return true;
+}
+
+/**
+ * Draw one 17-keypoint TPS mesh-morphed transition frame between `canvasA` and `canvasB`.
+ * Returns false if WebGL is unavailable and a 2D crossfade fallback was used.
+ */
+export function drawMeshMorph(
+  target: HTMLCanvasElement,
+  canvasA: HTMLCanvasElement,
+  kA: readonly Keypoint[],
+  canvasB: HTMLCanvasElement,
+  kB: readonly Keypoint[],
+  kCur: readonly Keypoint[],
+  blend: number,
+  opts: {
+    reduced?: boolean;
+    lambda?: number;
+    tightOuter?: boolean;
+    noBottomClip?: boolean;
+  } = {}
+): boolean {
+  const ctx = target.getContext('2d');
+  if (!ctx) return false;
+  const { width, height } = target;
+  const g = getGl();
+  if (!g || g.gl.isContextLost()) {
+    ctx.clearRect(0, 0, width, height);
+    ctx.globalAlpha = 1 - blend;
+    ctx.drawImage(canvasA, 0, 0, width, height);
+    ctx.globalAlpha = blend;
+    ctx.drawImage(canvasB, 0, 0, width, height);
+    ctx.globalAlpha = 1;
+    return false;
+  }
+
+  const { gl, meshP, canvas } = g;
+  const { at } = meshP;
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
+  }
+  gl.viewport(0, 0, width, height);
+  gl.clearColor(0, 0, 0, 0);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+
+  gl.useProgram(meshP.program);
+
+  if (opts.reduced) {
+    fillIdentityMeshBuffer(MESH_BUF);
+  } else {
+    buildMorphMeshBuffer(MESH_BUF, kCur, kA, kB, opts.lambda ?? 0.0012);
+  }
+
+  if (
+    g.poseALoc >= 0 &&
+    g.poseALoc !== g.meshPosLoc &&
+    g.poseALoc !== g.meshUvALoc &&
+    g.poseALoc !== g.meshUvBLoc
+  ) {
+    gl.disableVertexAttribArray(g.poseALoc);
+  }
+
+  gl.bindBuffer(gl.ARRAY_BUFFER, g.meshVbo);
+  gl.bufferData(gl.ARRAY_BUFFER, MESH_BUF, gl.DYNAMIC_DRAW);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, g.meshIbo);
+
+  gl.enableVertexAttribArray(g.meshPosLoc);
+  gl.enableVertexAttribArray(g.meshUvALoc);
+  gl.enableVertexAttribArray(g.meshUvBLoc);
+  gl.vertexAttribPointer(g.meshPosLoc, 2, gl.FLOAT, false, 24, 0);
+  gl.vertexAttribPointer(g.meshUvALoc, 2, gl.FLOAT, false, 24, 8);
+  gl.vertexAttribPointer(g.meshUvBLoc, 2, gl.FLOAT, false, 24, 16);
+
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, g.dynTexA);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvasA);
+  gl.activeTexture(gl.TEXTURE1);
+  gl.bindTexture(gl.TEXTURE_2D, g.dynTexB);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvasB);
+
+  gl.uniform1i(at('texA'), 0);
+  gl.uniform1i(at('texB'), 1);
+  gl.uniform1f(at('blend'), blend);
+  gl.uniform1f(at('useTightOuter'), opts.tightOuter ? 1 : 0);
+  gl.uniform1f(at('noBottomClip'), opts.noBottomClip ? 1 : 0);
+
+  gl.drawElements(gl.TRIANGLES, MESH_GRID_INDICES.length, gl.UNSIGNED_SHORT, 0);
 
   ctx.clearRect(0, 0, width, height);
   ctx.drawImage(canvas, 0, 0);

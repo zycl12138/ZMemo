@@ -37,6 +37,7 @@ import {
 import { createClickState, evaluateProgressiveClick } from '../pet/clickReaction';
 import { isRestPose, type RestPose } from '../pet/restPose';
 import { normalizePetAnim, resolveHabitProfile, resolvePetSpecies } from '../pet/species';
+import { isRollAllowedForSpecies } from '../pet/xiaoman/clips';
 import { resolveSkinId } from '../skins/registry';
 
 interface MockNoteRecord extends NoteDto {
@@ -1116,17 +1117,26 @@ export async function mockPetTriggerAction(
   }
 
   switch (action) {
-    case 'petted':
+    case 'petted': {
+      const store = readStore();
+      const effectivePetId = urlPetPreview.petId ?? store.settings.petId;
+      const skin = resolveSkinId(store.settings.skinId, store.settings.resolvedPlatform);
+      const sp = resolvePetSpecies(effectivePetId, skin) ?? 'puppy';
+      if (isRestPose(mockDesktopPet.pose)) {
+        mockLastRestPose = mockDesktopPet.pose;
+      }
+      const keepRest = sp === 'xiaoman' && !isRollAllowedForSpecies(sp);
       mockDesktopPet = {
         ...mockDesktopPet,
         sleeping: false,
-        pose: 'petted',
+        pose: keepRest ? mockLastRestPose : 'petted',
         anim: 'petted',
         bubbleText: '呼噜呼噜～好舒服'
       };
       emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
-      scheduleMockPetReset(1800);
+      scheduleMockPetReset(1800, mockLastRestPose);
       break;
+    }
     case 'click': {
       const store = readStore();
       const effectivePetId = urlPetPreview.petId ?? store.settings.petId;

@@ -16,6 +16,7 @@
   } from '../ipc/types';
   import type { ConcreteSkinId } from '../skins/types';
   import PetSprite from './PetSprite.svelte';
+  import { isRollAllowedForSpecies } from './xiaoman/clips';
   import {
     clearPetInstanceActive,
     setPetInstanceActive
@@ -143,6 +144,7 @@
   let petBottom = $state(14);
   let moveDurationMs = $state(0);
   let walkCycles = $state(6);
+  let moveSpeedPx = $state(0);
 
   let eyeX = $state(0);
   let eyeY = $state(0);
@@ -1031,6 +1033,23 @@
     addAffection(2);
     actionTimer = cancelTimer(actionTimer);
     typingTimer = cancelTimer(typingTimer);
+    if (!isRollAllowedForSpecies(species)) {
+      const actionAnim: PetAnim = context === 'compose' ? 'pat' : 'stretch';
+      const dur = resolveAnimDurationMs(actionAnim, species ?? 'xiaoman');
+      clickState.bigActionUntil = Date.now() + dur;
+      pose = context === 'compose' ? 'sit' : 'stand';
+      anim = actionAnim;
+      triggerHearts();
+      showSpeechBubble(
+        context === 'compose' ? '眯眼蹭蹭你～今天也要顺利呀 💖' : '唔——拉个长长的猫猫懒腰～ ✨',
+        2800
+      );
+      actionTimer = scheduleTimer(() => {
+        actionTimer = null;
+        settleToRestPose(context === 'compose' ? 'preserve' : 'natural');
+      }, dur);
+      return;
+    }
     const dur = resolveAnimDurationMs('roll', species ?? 'cat');
     clickState.bigActionUntil = Date.now() + dur;
     pose = 'happy';
@@ -1119,6 +1138,7 @@
     facing = targetX >= petX ? 'right' : 'left';
     petBottom = floorBottom;
     walkCycles = Math.max(2, Math.min(9, Math.ceil(duration / 310)));
+    moveSpeedPx = duration > 0 ? Math.round((dist / duration) * 1000) : 0;
     pose = 'walk';
     anim = 'walk';
     moveDurationMs = duration;
@@ -1127,6 +1147,7 @@
     actionTimer = cancelTimer(actionTimer);
     actionTimer = scheduleTimer(() => {
       actionTimer = null;
+      moveSpeedPx = 0;
       if (onArrived) {
         onArrived();
       } else {
@@ -1234,6 +1255,7 @@
     moveDurationMs = 0;
     petX = startX;
     walkCycles = 4;
+    moveSpeedPx = Math.round((Math.abs(restX - startX) / 760) * 1000);
     pose = 'walk';
     anim = 'walk';
 
@@ -1244,6 +1266,7 @@
 
       actionTimer = scheduleTimer(() => {
         actionTimer = null;
+        moveSpeedPx = 0;
         settleToRestPose('after-move');
         maybeLateNightYawn();
       }, 790);
@@ -1685,6 +1708,7 @@
 
       const instantSpeed = Math.abs(petPosX - prevPosX) / dt;
       smoothedSpeed = smoothedSpeed * 0.72 + instantSpeed * 0.28;
+      moveSpeedPx = ballPatting ? 0 : Math.round(smoothedSpeed);
       if (!ballPatting && ballActive) {
         const nextLocomotion = resolveLocomotionAnim(anim, smoothedSpeed);
         if (pose !== 'walk') pose = 'walk';
@@ -1897,7 +1921,11 @@
     isBeingPetted = true;
     actionTimer = cancelTimer(actionTimer);
     typingTimer = cancelTimer(typingTimer);
-    pose = 'petted';
+    if (isRestPose(pose)) {
+      lastRestPose = pose;
+    }
+    const xiaomanInPlacePet = species === 'xiaoman' && !isRollAllowedForSpecies(species);
+    pose = xiaomanInPlacePet ? (context === 'compose' ? 'sit' : lastRestPose) : 'petted';
     anim = 'petted';
 
     if (!wasAlreadyPetted) {
@@ -1947,10 +1975,10 @@
       strokeLastX = null;
       strokeTotalDist = 0;
       strokeReversals = 0;
-      if (pose === 'petted' || anim === 'snub') {
-        settleToRestPose(anim === 'snub' ? 'preserve' : 'natural');
+      if (pose === 'petted' || anim === 'petted' || anim === 'snub') {
+        settleToRestPose(anim === 'snub' || xiaomanInPlacePet ? 'preserve' : 'natural');
       }
-    }, anim === 'snub' ? 1750 : 680);
+    }, anim === 'snub' ? 1750 : xiaomanInPlacePet ? 1400 : 680);
   }
 
   function handleActorPointerLeave(): void {
@@ -2694,10 +2722,10 @@
             type="button"
             class="pet-compose-menu-btn"
             role="menuitem"
-            title="打滚卖萌 (+2 💖)"
+            title={isRollAllowedForSpecies(species) ? '打滚卖萌 (+2 💖)' : '撒娇蹭蹭 (+2 💖)'}
             onclick={doTummyRoll}
           >
-            🤸
+            {isRollAllowedForSpecies(species) ? '🤸' : '🐾'}
           </button>
           <button
             type="button"
@@ -2854,8 +2882,8 @@
               <span class="pet-menu-badge">+4</span>
             </button>
             <button type="button" class="pet-menu-item" role="menuitem" onclick={doTummyRoll}>
-              <span class="pet-menu-icon">🤸</span>
-              <span class="pet-menu-label">打滚卖萌</span>
+              <span class="pet-menu-icon">{isRollAllowedForSpecies(species) ? '🤸' : '🐾'}</span>
+              <span class="pet-menu-label">{isRollAllowedForSpecies(species) ? '打滚卖萌' : '伸个懒腰'}</span>
               <span class="pet-menu-badge">+2</span>
             </button>
             <button type="button" class="pet-menu-item" role="menuitem" onclick={sayEncouragement}>
@@ -3049,6 +3077,7 @@
                   {eyeX}
                   {eyeY}
                   {walkCycles}
+                  moveSpeed={moveSpeedPx}
                   sleeping={effectiveSleeping}
                   onvisualpose={(p) => {
                     visualPose = p;
