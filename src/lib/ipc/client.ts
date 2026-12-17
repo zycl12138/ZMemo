@@ -6,6 +6,7 @@ import {
   mockCheckForUpdate,
   mockCloseStickyWindow,
   mockCompleteReminderNote,
+  mockConsumePetMealFeed,
   mockCreateGroup,
   mockCreateNote,
   mockDeleteGroup,
@@ -25,6 +26,7 @@ import {
   mockGetDrawerState,
   mockGetInWindowPetHost,
   mockGetPetAffection,
+  mockGetPetMemorySummary,
   mockGetReminderState,
   mockGetSettings,
   mockGetStickyWindow,
@@ -42,6 +44,7 @@ import {
   mockPetSetClickThrough,
   mockPetTriggerAction,
   mockPinNoteToMenubar,
+  mockPollPetLifeEvent,
   mockResizeReminderWindow,
   mockRestoreNote,
   mockRunAutoArchive,
@@ -51,6 +54,7 @@ import {
   mockToggleNoteDone,
   mockTransferInWindowPet,
   mockUpdateNote,
+  mockUpdatePetDates,
   mockUpdateSettings
 } from './mock';
 import {
@@ -61,6 +65,7 @@ import {
   EVENT_INWINDOW_PET_HOST,
   EVENT_NATIVE_HOVER,
   EVENT_NOTES_CHANGED,
+  EVENT_PET_MEMORY_CHANGED,
   EVENT_PET_SIGNAL,
   EVENT_REMINDER_STATE,
   EVENT_SETTINGS_CHANGED,
@@ -84,6 +89,9 @@ import {
   type NoteDto,
   type NotesChangedEvent,
   type OpenStickyInput,
+  type PetLifePollResultDto,
+  type PetMealFeedResultDto,
+  type PetMemorySummaryDto,
   type PetSignalEvent,
   type PetSignalKind,
   type ReminderCardStateDto,
@@ -93,6 +101,7 @@ import {
   type UnlistenFn,
   type UpdateCheckResultDto,
   type UpdateNoteInput,
+  type UpdatePetDatesInput,
   type UpdateProgressEvent,
   type UpdateSettingsInput
 } from './types';
@@ -394,6 +403,43 @@ export async function petSetClickThrough(enabled: boolean): Promise<void> {
   return invoke<void>('pet_set_click_through', { enabled });
 }
 
+export async function getPetMemorySummary(species?: string): Promise<PetMemorySummaryDto> {
+  if (!isTauriRuntime()) return mockGetPetMemorySummary(species);
+  return invoke<PetMemorySummaryDto>(
+    'get_pet_memory_summary',
+    species ? { species } : {}
+  );
+}
+
+export async function updatePetDates(input: UpdatePetDatesInput): Promise<PetMemorySummaryDto> {
+  if (!isTauriRuntime()) return mockUpdatePetDates(input);
+  return invoke<PetMemorySummaryDto>('update_pet_dates', { input });
+}
+
+export async function pollPetLifeEvent(
+  species: string,
+  allowMeal: boolean,
+  isTyping: boolean
+): Promise<PetLifePollResultDto> {
+  if (!isTauriRuntime()) return mockPollPetLifeEvent(species, allowMeal, isTyping);
+  return invoke<PetLifePollResultDto>('poll_pet_life_event', {
+    species,
+    allowMeal,
+    isTyping
+  });
+}
+
+export async function consumePetMealFeed(
+  species: string,
+  mealSlot: string | null = null
+): Promise<PetMealFeedResultDto> {
+  if (!isTauriRuntime()) return mockConsumePetMealFeed(species, mealSlot);
+  return invoke<PetMealFeedResultDto>('consume_pet_meal_feed', {
+    species,
+    mealSlot
+  });
+}
+
 // ============================================================
 // Due Note Reminder Card
 // ============================================================
@@ -509,6 +555,15 @@ export async function onReminderState(
 ): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return mockListen<ReminderCardStateDto>(EVENT_REMINDER_STATE, handler);
   return listen<ReminderCardStateDto>(EVENT_REMINDER_STATE, (event) => handler(event.payload));
+}
+
+export async function onPetMemoryChanged(
+  handler: (payload: PetMemorySummaryDto) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return mockListen<PetMemorySummaryDto>(EVENT_PET_MEMORY_CHANGED, handler);
+  }
+  return listen<PetMemorySummaryDto>(EVENT_PET_MEMORY_CHANGED, (event) => handler(event.payload));
 }
 
 // ============================================================

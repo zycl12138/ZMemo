@@ -62,6 +62,7 @@ pub fn create_note(
     input: CreateNoteInput,
 ) -> Result<NoteDto, String> {
     let note = state.repo.create_note(input)?;
+    crate::window::pet_memory::record_reliable_activity(&app);
     notify_notes_changed(&app, "note-created");
     Ok(note)
 }
@@ -73,6 +74,7 @@ pub fn update_note(
     input: UpdateNoteInput,
 ) -> Result<NoteDto, String> {
     let note = state.repo.update_note(input)?;
+    crate::window::pet_memory::record_reliable_activity(&app);
     notify_notes_changed(&app, "note-updated");
     Ok(note)
 }
@@ -83,7 +85,14 @@ pub fn toggle_note_done(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<NoteDto, String> {
+    let prev_done_at = state
+        .repo
+        .get_note(&id)
+        .ok()
+        .flatten()
+        .and_then(|n| n.done_at);
     let note = state.repo.toggle_note_done(&id)?;
+    crate::window::pet_memory::record_note_done_toggle(&app, note.is_done, prev_done_at);
     notify_notes_changed(&app, "note-toggled");
     Ok(note)
 }
@@ -96,6 +105,7 @@ pub fn set_note_archived(
     archived: bool,
 ) -> Result<NoteDto, String> {
     let note = state.repo.set_note_archived(&id, archived)?;
+    crate::window::pet_memory::record_reliable_activity(&app);
     notify_notes_changed(&app, "note-archived");
     Ok(note)
 }
@@ -118,6 +128,7 @@ pub fn delete_note(
     id: String,
 ) -> Result<(), String> {
     state.repo.delete_note(&id)?;
+    crate::window::pet_memory::record_reliable_activity(&app);
     notify_notes_changed(&app, "note-deleted");
     Ok(())
 }

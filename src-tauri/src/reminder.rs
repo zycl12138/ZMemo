@@ -450,7 +450,11 @@ pub fn complete_reminder_note(app: &AppHandle, id: &str) -> Result<Option<NoteDt
         .ok_or_else(|| "application state unavailable".to_string())?;
 
     let updated = match state.repo.get_note(id)? {
-        Some(existing) if !existing.is_done => Some(state.repo.toggle_note_done(id)?),
+        Some(existing) if !existing.is_done => {
+            let toggled = state.repo.toggle_note_done(id)?;
+            crate::window::pet_memory::record_note_done_toggle(app, true, None);
+            Some(toggled)
+        }
         Some(existing) => Some(existing),
         None => None,
     };

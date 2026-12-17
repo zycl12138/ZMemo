@@ -3548,6 +3548,11 @@
   }
 
   /* Cat: stretch (front low, rump high, tail raised tall, wide open yawn) */
+  .pet-svg.is-stretch .pet-body-group {
+    transform-origin: center bottom;
+    animation: zm-pet-generic-stretch 1800ms cubic-bezier(0.4, 0, 0.2, 1) 1;
+  }
+
   .pet-svg.is-stretch .cat-stretch-group {
     animation: zm-cat-stretch-group 1600ms cubic-bezier(0.4, 0, 0.2, 1) 1;
   }
@@ -4070,6 +4075,18 @@
     }
     45% {
       transform: translate3d(0, 1px, 0);
+    }
+  }
+
+  @keyframes zm-pet-generic-stretch {
+    0%, 100% {
+      transform: scale(1, 1) translate3d(0, 0, 0);
+    }
+    24%, 64% {
+      transform: scale(1.13, 0.87) translate3d(0, 1.5px, 0);
+    }
+    82% {
+      transform: scale(0.97, 1.05) translate3d(0, -1px, 0);
     }
   }
 
@@ -4864,6 +4881,7 @@
     .pet-svg.is-knead .cat-knead-head,
     .pet-svg.is-loaf .cat-loaf-body,
     .pet-svg.is-loaf .cat-loaf-head,
+    .pet-svg.is-stretch .pet-body-group,
     .pet-svg.is-stretch .cat-stretch-group,
     .pet-svg.is-stretch .cat-stretch-tail,
     .pet-svg.is-stretch .cat-stretch-head,

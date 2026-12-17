@@ -3,6 +3,7 @@ import {
   EVENT_DRAWER_STATE,
   EVENT_INWINDOW_PET_HOST,
   EVENT_NOTES_CHANGED,
+  EVENT_PET_MEMORY_CHANGED,
   EVENT_PET_SIGNAL,
   EVENT_REMINDER_STATE,
   EVENT_SETTINGS_CHANGED,
@@ -23,7 +24,11 @@ import {
   type ListNotesQuery,
   type NoteDto,
   type OpenStickyInput,
+  type PetBowlState,
   type PetId,
+  type PetLifePollResultDto,
+  type PetMealFeedResultDto,
+  type PetMemorySummaryDto,
   type PetMode,
   type PetSignalKind,
   type PetSize,
@@ -35,11 +40,41 @@ import {
   type SyncStatusDto,
   type UnlistenFn,
   type UpdateCheckResultDto,
-  type UpdateNoteInput
+  type UpdateNoteInput,
+  type UpdatePetDatesInput
 } from './types';
 import { createClickState, evaluateProgressiveClick } from '../pet/clickReaction';
+import {
+  ANNIVERSARY_ADOPTION_LINES,
+  ANNIVERSARY_BIRTHDAY_LINES,
+  ANNIVERSARY_MILESTONE_LINES,
+  MEAL_EAT_LINES,
+  MEAL_WAIT_LINES,
+  MORNING_STRETCH_LINES,
+  addCivilDays,
+  computeCompanionDays,
+  createEmptyPetMemoryStore,
+  daysBetweenCivil,
+  evaluateAnniversary,
+  evaluateMemoryFact,
+  formatAnniversaryLine,
+  formatCivilDate,
+  formatMemoryFactLine,
+  localCivilDate,
+  logicalDayForDate,
+  parseCivilDate,
+  pickNonRepeatingFromPool,
+  type PetMemoryStore
+} from '../pet/memory';
+import {
+  MEAL_WAIT_DURATION_MS,
+  getActiveMealSlot,
+  isMorningStretchWindow,
+  msUntilNextRoutineCheck,
+  resolveFeedAnimForSpecies
+} from '../pet/routine';
 import { isRestPose, type RestPose } from '../pet/restPose';
-import { normalizePetAnim, resolveHabitProfile, resolvePetSpecies } from '../pet/species';
+import { normalizePetAnim, resolveHabitProfile, resolvePetSpecies, type PetSpecies } from '../pet/species';
 import { resolveSkinId } from '../skins/registry';
 
 interface MockNoteRecord extends NoteDto {
@@ -83,55 +118,156 @@ const VALID_PET_POSES: ReadonlySet<DesktopPetPose> = new Set<DesktopPetPose>([
 function readUrlPetPreview(): {
   petId: PetId | null;
   petMode: PetMode | null;
+  petSize: PetSize | null;
+  facing: 'left' | 'right' | null;
   pose: DesktopPetPose | null;
   anim: string | null;
+  bowl: PetBowlState | null;
+  celebrate: 'birthday' | 'adoption' | 'milestone' | null;
+  days: number | null;
 } {
   if (typeof window === 'undefined') {
-    return { petId: null, petMode: null, pose: null, anim: null };
+    return {
+      petId: null,
+      petMode: null,
+      petSize: null,
+      facing: null,
+      pose: null,
+      anim: null,
+      bowl: null,
+      celebrate: null,
+      days: null
+    };
   }
   try {
     const params = new URLSearchParams(window.location.search);
     const rawPetId = params.get('petId')?.trim().toLowerCase();
     const rawPetMode = params.get('petMode')?.trim().toLowerCase();
+    const rawPetSize = params.get('petSize')?.trim().toLowerCase();
+    const rawFacing = params.get('petFacing')?.trim().toLowerCase();
     const rawPose = params.get('petPose')?.trim().toLowerCase();
     const rawAnim = params.get('petAnim')?.trim().toLowerCase();
+    const rawBowl = params.get('petBowl')?.trim().toLowerCase();
+    const rawCelebrate = params.get('petCelebrate')?.trim().toLowerCase();
+    const rawDays = Number(params.get('petDays') ?? '');
     return {
       petId: rawPetId && VALID_PET_IDS.has(rawPetId as PetId) ? (rawPetId as PetId) : null,
       petMode: rawPetMode && VALID_PET_MODES.has(rawPetMode as PetMode) ? (rawPetMode as PetMode) : null,
+      petSize: rawPetSize && VALID_PET_SIZES.has(rawPetSize as PetSize) ? (rawPetSize as PetSize) : null,
+      facing: rawFacing === 'left' || rawFacing === 'right' ? rawFacing : null,
       pose: rawPose && VALID_PET_POSES.has(rawPose as DesktopPetPose) ? (rawPose as DesktopPetPose) : null,
-      anim: rawAnim && rawAnim.length > 0 ? rawAnim : null
+      anim: rawAnim && rawAnim.length > 0 ? rawAnim : null,
+      bowl: rawBowl === 'waiting' || rawBowl === 'eating' ? rawBowl : null,
+      celebrate:
+        rawCelebrate === 'birthday' || rawCelebrate === 'adoption' || rawCelebrate === 'milestone'
+          ? rawCelebrate
+          : null,
+      days: Number.isFinite(rawDays) && rawDays >= 1 ? Math.floor(rawDays) : null
     };
   } catch {
-    return { petId: null, petMode: null, pose: null, anim: null };
+    return {
+      petId: null,
+      petMode: null,
+      petSize: null,
+      facing: null,
+      pose: null,
+      anim: null,
+      bowl: null,
+      celebrate: null,
+      days: null
+    };
   }
 }
 
 const urlPetPreview = readUrlPetPreview();
-const initialMockSpriteWidth = resolveMockPetSpriteWidth('auto', urlPetPreview.petId ?? 'auto');
+const previewSpeciesForInit: PetSpecies =
+  urlPetPreview.petId && urlPetPreview.petId !== 'auto' && urlPetPreview.petId !== 'none'
+    ? urlPetPreview.petId
+    : 'puppy';
+const initialMockSpriteWidth = resolveMockPetSpriteWidth(
+  urlPetPreview.petSize ?? 'auto',
+  urlPetPreview.petId ?? 'auto'
+);
 const initialMockWindowSize = Math.round(initialMockSpriteWidth + 88);
+
+function resolveInitialPreviewBubble(): {
+  pose: DesktopPetPose;
+  anim: string;
+  bubbleText: string | null;
+  bubbleKind: 'chat' | 'care';
+  bowlState: PetBowlState;
+} {
+  if (urlPetPreview.celebrate) {
+    const text =
+      urlPetPreview.celebrate === 'birthday'
+        ? ANNIVERSARY_BIRTHDAY_LINES[previewSpeciesForInit][0]
+        : urlPetPreview.celebrate === 'adoption'
+          ? ANNIVERSARY_ADOPTION_LINES[previewSpeciesForInit][0].replace(/\{years\}/g, '1')
+          : ANNIVERSARY_MILESTONE_LINES[previewSpeciesForInit][0].replace(
+              /\{days\}/g,
+              String(urlPetPreview.days ?? 100)
+            );
+    return {
+      pose: urlPetPreview.pose ?? 'happy',
+      anim: urlPetPreview.anim ?? 'celebrate',
+      bubbleText: text,
+      bubbleKind: 'care',
+      bowlState: 'none'
+    };
+  }
+  if (urlPetPreview.bowl === 'eating') {
+    return {
+      pose: urlPetPreview.pose ?? 'happy',
+      anim: urlPetPreview.anim ?? resolveFeedAnimForSpecies(previewSpeciesForInit),
+      bubbleText: MEAL_EAT_LINES[previewSpeciesForInit][0],
+      bubbleKind: 'chat',
+      bowlState: 'eating'
+    };
+  }
+  if (urlPetPreview.bowl === 'waiting') {
+    return {
+      pose: urlPetPreview.pose ?? 'sit',
+      anim: urlPetPreview.anim ?? 'none',
+      bubbleText: MEAL_WAIT_LINES[previewSpeciesForInit][0],
+      bubbleKind: 'care',
+      bowlState: 'waiting'
+    };
+  }
+  return {
+    pose: urlPetPreview.pose ?? 'sit',
+    anim: urlPetPreview.anim ?? 'none',
+    bubbleText: null,
+    bubbleKind: 'chat',
+    bowlState: 'none'
+  };
+}
+
+const initialPreviewVisual = resolveInitialPreviewBubble();
 
 let mockDesktopPet: DesktopPetStateDto = {
   x: 320,
   y: 420,
-  facing: 'right',
+  facing: urlPetPreview.facing ?? 'right',
   surface: 'floor',
-  pose: urlPetPreview.pose ?? 'sit',
-  anim: urlPetPreview.anim ?? 'none',
+  pose: initialPreviewVisual.pose,
+  anim: initialPreviewVisual.anim,
   chasingCursor: false,
   sleeping: false,
-  bubbleText: null,
+  bubbleText: initialPreviewVisual.bubbleText,
   ballActive: false,
   ballX: Math.round(initialMockWindowSize * 0.5),
   ballY: initialMockWindowSize - 38,
-  mood: 'cozy',
+  mood: urlPetPreview.celebrate ? 'excited' : 'cozy',
   affection: 20,
-  bubbleKind: 'chat',
+  bubbleKind: initialPreviewVisual.bubbleKind,
   anchoredZmemoType: null,
   spriteWidth: initialMockSpriteWidth,
   windowSize: initialMockWindowSize,
   dragTiltDeg: 0,
   landingImpact: 0,
-  typingPace: 'normal'
+  typingPace: 'normal',
+  bowlState: initialPreviewVisual.bowlState,
+  companionDays: urlPetPreview.days ?? 1
 };
 let mockPetActionTimer: ReturnType<typeof setTimeout> | null = null;
 let mockBubbleClearTimer: ReturnType<typeof setTimeout> | null = null;
@@ -360,6 +496,7 @@ function createSeedStore(): MockStore {
       petMode: 'in-window',
       petSize: 'auto',
       petMischiefEnabled: true,
+      petRoutineEnabled: true,
       autoCheckUpdates: true
     },
     drawer: {
@@ -396,6 +533,10 @@ function readStore(): MockStore {
             petMischiefEnabled:
               typeof (parsed.settings as Partial<AppSettingsDto>).petMischiefEnabled === 'boolean'
                 ? Boolean((parsed.settings as Partial<AppSettingsDto>).petMischiefEnabled)
+                : true,
+            petRoutineEnabled:
+              typeof (parsed.settings as Partial<AppSettingsDto>).petRoutineEnabled === 'boolean'
+                ? Boolean((parsed.settings as Partial<AppSettingsDto>).petRoutineEnabled)
                 : true,
             autoCheckUpdates:
               typeof (parsed.settings as Partial<AppSettingsDto>).autoCheckUpdates === 'boolean'
@@ -872,7 +1013,8 @@ export async function mockGetSettings(): Promise<AppSettingsDto> {
     ...(urlSkin ? { skinId: urlSkin } : {}),
     ...(urlOnboardingOverride ? { onboardingDone: false } : {}),
     ...(urlPetPreview.petId ? { petId: urlPetPreview.petId } : {}),
-    ...(urlPetPreview.petMode ? { petMode: urlPetPreview.petMode } : {})
+    ...(urlPetPreview.petMode ? { petMode: urlPetPreview.petMode } : {}),
+    ...(urlPetPreview.petSize ? { petSize: urlPetPreview.petSize } : {})
   };
 }
 
@@ -1261,20 +1403,39 @@ export async function mockPetTriggerAction(
       };
       emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
       break;
-    case 'feed':
+    case 'feed': {
+      const store = readStore();
+      const effectivePetId = urlPetPreview.petId ?? store.settings.petId;
+      const skin = resolveSkinId(store.settings.skinId, store.settings.resolvedPlatform);
+      const sp = resolvePetSpecies(effectivePetId, skin) ?? 'puppy';
+      const wasWaiting = mockDesktopPet.bowlState === 'waiting';
+      const mem = readMockMemory();
+      const line = pickNonRepeatingFromPool(mem.lastLineIndices, `${sp}:meal_eat`, MEAL_EAT_LINES[sp]);
+      persistMockMemory(mem);
+      const feedAnim = resolveFeedAnimForSpecies(sp);
       mockDesktopPet = {
         ...mockDesktopPet,
         sleeping: false,
         pose: 'happy',
-        anim: 'eat',
+        anim: feedAnim,
         mood: 'happy',
         affection: Math.min(100, mockDesktopPet.affection + 4),
-        bubbleText: '啊呜啊呜～小鱼干真香 🍪',
+        bowlState: wasWaiting ? 'eating' : 'none',
+        bubbleText: line,
         bubbleKind: 'chat'
       };
       emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
       scheduleMockPetReset(2400);
+      if (wasWaiting) {
+        setTimeout(() => {
+          if (mockDesktopPet.bowlState === 'eating') {
+            mockDesktopPet = { ...mockDesktopPet, bowlState: 'none' };
+            emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+          }
+        }, 2400);
+      }
       break;
+    }
     case 'jump-to-zmemo':
       mockDesktopPet = {
         ...mockDesktopPet,
@@ -1663,4 +1824,279 @@ export async function mockDismissReminder(): Promise<void> {
 
 export async function mockResizeReminderWindow(_height: number): Promise<void> {
   // Browser preview adapts height natively via CSS
+}
+
+const MEMORY_STORAGE_KEY = 'zmemo.preview.pet_memory.v1';
+
+function readMockMemory(): PetMemoryStore {
+  if (typeof window === 'undefined') return createEmptyPetMemoryStore();
+  try {
+    const raw = window.localStorage.getItem(MEMORY_STORAGE_KEY);
+    if (!raw) return createEmptyPetMemoryStore();
+    const parsed = JSON.parse(raw) as Partial<PetMemoryStore>;
+    if (!parsed || typeof parsed !== 'object') return createEmptyPetMemoryStore();
+    return {
+      ...createEmptyPetMemoryStore(),
+      ...parsed,
+      pets: parsed.pets && typeof parsed.pets === 'object' ? parsed.pets : {},
+      daily: Array.isArray(parsed.daily) ? parsed.daily : [],
+      celebratedDates: Array.isArray(parsed.celebratedDates) ? parsed.celebratedDates : [],
+      memorySpokenKinds: Array.isArray(parsed.memorySpokenKinds) ? parsed.memorySpokenKinds : [],
+      mealsTriggered: Array.isArray(parsed.mealsTriggered) ? parsed.mealsTriggered : [],
+      mealsFed: Array.isArray(parsed.mealsFed) ? parsed.mealsFed : [],
+      lastLineIndices:
+        parsed.lastLineIndices && typeof parsed.lastLineIndices === 'object'
+          ? parsed.lastLineIndices
+          : {}
+    };
+  } catch {
+    return createEmptyPetMemoryStore();
+  }
+}
+
+function persistMockMemory(mem: PetMemoryStore): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify(mem));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function resolveMockConcreteSpecies(species?: string): PetSpecies {
+  if (species === 'xiaoman' || species === 'cat' || species === 'puppy' || species === 'pixel') {
+    return species;
+  }
+  const store = readStore();
+  const effectivePetId = urlPetPreview.petId ?? store.settings.petId;
+  const skin = resolveSkinId(store.settings.skinId, store.settings.resolvedPlatform);
+  return resolvePetSpecies(effectivePetId, skin) ?? 'puppy';
+}
+
+function buildMockMemorySummary(mem: PetMemoryStore, sp: PetSpecies): PetMemorySummaryDto {
+  const store = readStore();
+  const now = new Date();
+  const today = localCivilDate(now);
+  const todayStr = formatCivilDate(today);
+  const profile = mem.pets[sp];
+  const todayLogical = formatCivilDate(logicalDayForDate(now));
+  const yesterdayLogical = formatCivilDate(addCivilDays(logicalDayForDate(now), -1));
+  const todayRec = mem.daily.find((d) => d.day === todayLogical);
+  const yRec = mem.daily.find((d) => d.day === yesterdayLogical);
+  return {
+    species: sp,
+    birthday: profile?.birthday ?? null,
+    adoptedDate: profile?.adoptedDate ?? null,
+    firstSeenDate: profile?.firstSeenDate ?? todayStr,
+    companionDays: urlPetPreview.days ?? computeCompanionDays(profile, today),
+    todayDate: todayStr,
+    todayCompleted: todayRec?.completedCount ?? 0,
+    yesterdayCompleted: yRec?.completedCount ?? 0,
+    petRoutineEnabled: store.settings.petRoutineEnabled !== false
+  };
+}
+
+export async function mockGetPetMemorySummary(species?: string): Promise<PetMemorySummaryDto> {
+  const sp = resolveMockConcreteSpecies(species);
+  const mem = readMockMemory();
+  const todayStr = formatCivilDate(localCivilDate(new Date()));
+  if (!mem.pets[sp]?.firstSeenDate) {
+    mem.pets[sp] = {
+      birthday: mem.pets[sp]?.birthday ?? null,
+      adoptedDate: mem.pets[sp]?.adoptedDate ?? null,
+      firstSeenDate: todayStr
+    };
+    persistMockMemory(mem);
+  }
+  return buildMockMemorySummary(mem, sp);
+}
+
+export async function mockUpdatePetDates(input: UpdatePetDatesInput): Promise<PetMemorySummaryDto> {
+  const sp = resolveMockConcreteSpecies(input.species);
+  const today = localCivilDate(new Date());
+  const todayStr = formatCivilDate(today);
+
+  const validateOpt = (label: string, raw: string | null): string | null => {
+    if (!raw || !raw.trim()) return null;
+    const parsed = parseCivilDate(raw);
+    if (!parsed) throw new Error(`${label}格式不正确`);
+    if (daysBetweenCivil(today, parsed) < 0) throw new Error(`${label}不能选择未来的日期`);
+    return formatCivilDate(parsed);
+  };
+
+  const birthday = validateOpt('生日', input.birthday);
+  const adoptedDate = validateOpt('到家日', input.adoptedDate);
+  const mem = readMockMemory();
+  mem.pets[sp] = {
+    birthday,
+    adoptedDate,
+    firstSeenDate: mem.pets[sp]?.firstSeenDate ?? todayStr
+  };
+  persistMockMemory(mem);
+  const summary = buildMockMemorySummary(mem, sp);
+  emitEvent(EVENT_PET_MEMORY_CHANGED, summary);
+  return summary;
+}
+
+export async function mockPollPetLifeEvent(
+  species: string,
+  allowMeal: boolean,
+  isTyping: boolean
+): Promise<PetLifePollResultDto> {
+  const sp = resolveMockConcreteSpecies(species);
+  const store = readStore();
+  const routineEnabled = store.settings.petRoutineEnabled !== false;
+  const now = new Date();
+  const today = localCivilDate(now);
+  const todayStr = formatCivilDate(today);
+  const mem = readMockMemory();
+
+  if (!mem.pets[sp]?.firstSeenDate) {
+    mem.pets[sp] = {
+      birthday: mem.pets[sp]?.birthday ?? null,
+      adoptedDate: mem.pets[sp]?.adoptedDate ?? null,
+      firstSeenDate: todayStr
+    };
+    persistMockMemory(mem);
+  }
+
+  const companionDays = urlPetPreview.days ?? computeCompanionDays(mem.pets[sp], today);
+  const nextCheckMs = msUntilNextRoutineCheck(routineEnabled, now);
+
+  if (store.settings.petMode === 'desktop') {
+    return { event: null, companionDays, nextCheckMs };
+  }
+
+  // Priority 3: Anniversary
+  const anniv = evaluateAnniversary(mem, sp, today);
+  if (anniv) {
+    const text = formatAnniversaryLine(mem.lastLineIndices, sp, anniv);
+    const celKey = `${sp}:${todayStr}`;
+    if (!mem.celebratedDates.includes(celKey)) mem.celebratedDates.push(celKey);
+    persistMockMemory(mem);
+    return {
+      event: {
+        kind: 'anniversary',
+        text,
+        pose: 'happy',
+        anim: 'celebrate',
+        bubbleKind: 'care',
+        anniversaryPrimary: anniv.primary,
+        companionDays
+      },
+      companionDays,
+      nextCheckMs
+    };
+  }
+
+  // Priority 4: Meal wait
+  const todayLogical = formatCivilDate(logicalDayForDate(now));
+  if (routineEnabled && allowMeal && !isTyping) {
+    const slot = getActiveMealSlot(now);
+    if (slot) {
+      if (mem.routineDay !== todayLogical) {
+        mem.routineDay = todayLogical;
+        mem.mealsTriggered = [];
+        mem.mealsFed = [];
+      }
+      if (!mem.mealsTriggered.includes(slot)) {
+        mem.mealsTriggered.push(slot);
+        const text = pickNonRepeatingFromPool(mem.lastLineIndices, `${sp}:meal_wait`, MEAL_WAIT_LINES[sp]);
+        persistMockMemory(mem);
+        return {
+          event: {
+            kind: 'meal-wait',
+            text,
+            pose: 'sit',
+            anim: 'perk',
+            bubbleKind: 'care',
+            mealSlot: slot,
+            mealExpiresAtMs: now.getTime() + MEAL_WAIT_DURATION_MS,
+            companionDays
+          },
+          companionDays,
+          nextCheckMs
+        };
+      }
+    }
+  }
+
+  // Priority 4b: Morning stretch
+  if (routineEnabled && !isTyping && isMorningStretchWindow(now) && mem.morningStretchDay !== todayLogical) {
+    mem.morningStretchDay = todayLogical;
+    const text = pickNonRepeatingFromPool(
+      mem.lastLineIndices,
+      `${sp}:morning_stretch`,
+      MORNING_STRETCH_LINES[sp]
+    );
+    persistMockMemory(mem);
+    return {
+      event: {
+        kind: 'morning-stretch',
+        text,
+        pose: 'stand',
+        anim: 'stretch',
+        bubbleKind: 'care',
+        companionDays
+      },
+      companionDays,
+      nextCheckMs
+    };
+  }
+
+  // Priority 5: Memory
+  if (!isTyping) {
+    const fact = evaluateMemoryFact(mem, now);
+    if (fact) {
+      const text = formatMemoryFactLine(mem.lastLineIndices, sp, fact);
+      if (mem.memorySpokenDay !== todayLogical) {
+        mem.memorySpokenDay = todayLogical;
+        mem.memorySpokenCount = 0;
+        mem.memorySpokenKinds = [];
+      }
+      mem.memorySpokenCount += 1;
+      mem.lastMemorySpokenAt = now.getTime();
+      if (!mem.memorySpokenKinds.includes(fact.kind)) mem.memorySpokenKinds.push(fact.kind);
+      persistMockMemory(mem);
+      return {
+        event: {
+          kind: 'memory',
+          text,
+          pose: 'sit',
+          anim: 'perk',
+          bubbleKind: 'care',
+          companionDays
+        },
+        companionDays,
+        nextCheckMs
+      };
+    }
+  }
+
+  return { event: null, companionDays, nextCheckMs };
+}
+
+export async function mockConsumePetMealFeed(
+  species: string,
+  mealSlot: string | null = null
+): Promise<PetMealFeedResultDto> {
+  const sp = resolveMockConcreteSpecies(species);
+  const mem = readMockMemory();
+  const line = pickNonRepeatingFromPool(mem.lastLineIndices, `${sp}:meal_eat`, MEAL_EAT_LINES[sp]);
+  const todayLogical = formatCivilDate(logicalDayForDate(new Date()));
+  if (mealSlot) {
+    if (mem.routineDay !== todayLogical) {
+      mem.routineDay = todayLogical;
+      mem.mealsTriggered = [];
+      mem.mealsFed = [];
+    }
+    if (!mem.mealsTriggered.includes(mealSlot)) mem.mealsTriggered.push(mealSlot);
+    if (!mem.mealsFed.includes(mealSlot)) mem.mealsFed.push(mealSlot);
+  }
+  persistMockMemory(mem);
+  return {
+    line,
+    anim: resolveFeedAnimForSpecies(sp),
+    wasWaiting: Boolean(mealSlot)
+  };
 }

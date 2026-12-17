@@ -183,6 +183,8 @@ pub struct AppSettingsDto {
     #[serde(default = "default_true")]
     pub pet_mischief_enabled: bool,
     #[serde(default = "default_true")]
+    pub pet_routine_enabled: bool,
+    #[serde(default = "default_true")]
     pub auto_check_updates: bool,
 }
 
@@ -251,6 +253,7 @@ impl Default for AppSettingsDto {
             pet_mode: default_pet_mode(),
             pet_size: default_pet_size(),
             pet_mischief_enabled: true,
+            pet_routine_enabled: true,
             auto_check_updates: true,
         }
     }
@@ -377,6 +380,8 @@ pub struct UpdateSettingsInput {
     #[serde(default)]
     pub pet_mischief_enabled: Option<bool>,
     #[serde(default)]
+    pub pet_routine_enabled: Option<bool>,
+    #[serde(default)]
     pub auto_check_updates: Option<bool>,
 }
 
@@ -444,6 +449,10 @@ pub struct DesktopPetStateDto {
     pub landing_impact: f64,
     #[serde(default = "default_typing_pace")]
     pub typing_pace: String,
+    #[serde(default = "default_bowl_state")]
+    pub bowl_state: String,
+    #[serde(default = "default_companion_days")]
+    pub companion_days: u32,
 }
 
 fn default_pet_sprite_width() -> f64 {
@@ -456,6 +465,14 @@ fn default_pet_window_size() -> f64 {
 
 fn default_typing_pace() -> String {
     "normal".to_string()
+}
+
+fn default_bowl_state() -> String {
+    "none".to_string()
+}
+
+fn default_companion_days() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

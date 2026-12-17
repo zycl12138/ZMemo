@@ -70,6 +70,7 @@ pub fn update_settings(
     }
 
     if updated.pet_mischief_enabled != previous.pet_mischief_enabled
+        || updated.pet_routine_enabled != previous.pet_routine_enabled
         || updated.pet_size != previous.pet_size
         || updated.pet_id != previous.pet_id
         || updated.skin_id != previous.skin_id

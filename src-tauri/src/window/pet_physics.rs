@@ -155,6 +155,8 @@ pub struct PetBody {
     pub drag_tilt_vel: f64,
     pub landing_impact: f64,
     pub typing_pace: String,
+    pub bowl_state: String,
+    pub companion_days: u32,
     pub climb_phase: f64,
     pub climb_dir: ClimbDirection,
     pub mantle: Option<MantleState>,
@@ -191,6 +193,8 @@ impl Default for PetBody {
             drag_tilt_vel: 0.0,
             landing_impact: 0.0,
             typing_pace: "normal".to_string(),
+            bowl_state: "none".to_string(),
+            companion_days: 1,
             climb_phase: 0.0,
             climb_dir: ClimbDirection::Up,
             mantle: None,
@@ -240,6 +244,8 @@ impl PetBody {
             drag_tilt_deg: (self.drag_tilt_deg * 10.0).round() / 10.0,
             landing_impact: (self.landing_impact * 100.0).round() / 100.0,
             typing_pace: self.typing_pace.clone(),
+            bowl_state: self.bowl_state.clone(),
+            companion_days: self.companion_days.max(1),
         }
     }
 

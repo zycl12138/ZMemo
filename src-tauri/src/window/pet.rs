@@ -12,6 +12,7 @@ use crate::platform::{self, normalize_zmemo_perch_type, ExternalWindowRect};
 use crate::state::AppState;
 use crate::window::drawer::{collect_monitors, DRAWER_LABEL, EVENT_SETTINGS_CHANGED};
 use crate::window::geometry::{DockSide, MonitorRect};
+use crate::window::pet_memory::{self, MealSlot, PetLifeEventDto, PetMemorySummaryDto};
 #[cfg(not(target_os = "macos"))]
 use crate::window::pet_physics::monitor_scale_at;
 use crate::window::pet_physics::habits::{
@@ -121,13 +122,6 @@ const PIXEL_PAT_LINES: &[&str] = &[
     "BEEP-BEEP! 收到抚摸信号，心情值 MAX 💖",
 ];
 
-const FEED_LINES: &[&str] = &[
-    "咔嚓咔嚓～小零食真好吃！好感度 +4 💖",
-    "啊呜！谢谢投喂，元气满格啦 🍪",
-    "最喜欢你给我带好吃的啦～ ✨",
-    "嚼嚼嚼…幸福感爆棚！",
-];
-
 const XIAOMAN_WARM_LINES: &[&str] = &[
     "小满巡逻完毕，桌面一切正常",
     "小满的尾巴借你看一会儿，看完继续忙哦",
@@ -139,12 +133,6 @@ const XIAOMAN_PURR_LINES: &[&str] = &[
     "呼噜呼噜～小满的肚皮只给你摸",
     "下巴这里，对，就是这里 💖",
     "小满很满意，准许再摸一会儿",
-];
-
-const XIAOMAN_FEED_LINES: &[&str] = &[
-    "舔舔嘴，小满还能再吃一口 💖",
-    "罐头味的！你最懂小满了",
-    "吃饱了，等下要把毛理一理 ✨",
 ];
 
 const HEALING_MINI_NOTES: &[&str] = &[
@@ -272,6 +260,13 @@ struct PetRuntime {
     last_click_bubble_at: Option<Instant>,
     pending_reminder: Option<PendingReminder>,
     last_reminder_signal_at: Option<Instant>,
+    routine_enabled: bool,
+    active_meal_slot: Option<MealSlot>,
+    meal_wait_expires_at_ms: Option<i64>,
+    meal_eating_until: Option<Instant>,
+    next_life_check_at: Instant,
+    life_event_cooldown_until: Option<Instant>,
+    last_wall_ms: i64,
 }
 
 impl PetRuntime {
@@ -335,6 +330,13 @@ impl PetRuntime {
             last_click_bubble_at: None,
             pending_reminder: None,
             last_reminder_signal_at: None,
+            routine_enabled: true,
+            active_meal_slot: None,
+            meal_wait_expires_at_ms: None,
+            meal_eating_until: None,
+            next_life_check_at: now + Duration::from_secs(5),
+            life_event_cooldown_until: None,
+            last_wall_ms: crate::db::now_ms(),
         }
     }
 
@@ -497,9 +499,9 @@ impl PetRuntime {
         }
     }
 
-    fn update_cursor_presence(&mut self, cursor: Option<(f64, f64)>, now: Instant) {
+    fn update_cursor_presence(&mut self, cursor: Option<(f64, f64)>, now: Instant) -> bool {
         let Some(pos) = cursor else {
-            return;
+            return false;
         };
         if let Some(prev) = self.last_cursor_pos {
             if (pos.0 - prev.0).hypot(pos.1 - prev.1) >= 12.0 {
@@ -510,11 +512,125 @@ impl PetRuntime {
                 }
                 self.last_cursor_active_at = now;
                 self.last_cursor_pos = Some(pos);
+                return true;
             }
         } else {
             self.last_cursor_pos = Some(pos);
             self.last_cursor_active_at = now;
         }
+        false
+    }
+
+    fn concrete_species(&self) -> &'static str {
+        pet_memory::resolve_concrete_species(&self.pet_id, &self.skin_id).unwrap_or("puppy")
+    }
+
+    fn is_meal_waiting(&self) -> bool {
+        self.body.bowl_state == "waiting"
+    }
+
+    fn is_meal_active(&self) -> bool {
+        self.body.bowl_state != "none"
+    }
+
+    fn clear_meal_bowl(&mut self) -> bool {
+        let had = self.body.bowl_state != "none"
+            || self.active_meal_slot.is_some()
+            || self.meal_wait_expires_at_ms.is_some()
+            || self.meal_eating_until.is_some();
+        self.body.bowl_state = "none".to_string();
+        self.active_meal_slot = None;
+        self.meal_wait_expires_at_ms = None;
+        self.meal_eating_until = None;
+        had
+    }
+
+    fn can_trigger_life_event(&self, now: Instant, local_hour: u32, is_fullscreen: bool) -> bool {
+        if self.dragging
+            || self.activity != PetActivity::Idle
+            || self.is_meal_active()
+            || self.is_user_typing(now)
+            || is_fullscreen
+            || crate::reminder::has_active_reminders()
+            || self.pending_reminder.is_some()
+            || self.should_suppress_overdue_after_reminder(now)
+            || self.body.bubble_text.is_some()
+            || self.pose_reset_at.is_some()
+            || self.big_action_until.map(|t| now < t).unwrap_or(false)
+            || self.body.pose == "worried"
+            || self.mischief_stage > 0
+            || !matches!(self.body.surface, PetSurface::Floor | PetSurface::WindowTop)
+            || self
+                .life_event_cooldown_until
+                .map(|t| now < t)
+                .unwrap_or(false)
+        {
+            return false;
+        }
+        // Stay peacefully asleep during late-night hours; allow waking for morning/daytime life events.
+        if self.body.sleeping && pet_memory::is_late_night_hour(local_hour as u8) {
+            return false;
+        }
+        true
+    }
+
+    fn apply_life_event(&mut self, now: Instant, event: PetLifeEventDto) {
+        self.body.sleeping = false;
+        self.body.companion_days = event.companion_days.max(1);
+        self.body.bubble_kind = event.bubble_kind;
+        self.body.bubble_text = Some(event.text);
+        self.life_event_cooldown_until = Some(now + Duration::from_secs(20));
+
+        match event.kind.as_str() {
+            "anniversary" => {
+                self.clear_meal_bowl();
+                let dur_ms = anim_visual_duration_ms("celebrate", self.is_xiaoman());
+                self.body.mood = "excited".to_string();
+                self.body.pose = "happy".to_string();
+                self.body.anim = "celebrate".to_string();
+                let until = now + Duration::from_millis(dur_ms);
+                self.pose_reset_at = Some(until);
+                self.big_action_until = Some(until);
+                self.pending_reset_kind = RestSettleKind::Natural;
+                self.bubble_clear_at = Some(now + Duration::from_millis(5400));
+            }
+            "meal-wait" => {
+                self.body.bowl_state = "waiting".to_string();
+                self.active_meal_slot = event.meal_slot.as_deref().and_then(MealSlot::parse);
+                self.meal_wait_expires_at_ms = event.meal_expires_at_ms;
+                self.meal_eating_until = None;
+                let dur_ms = anim_visual_duration_ms("perk", self.is_xiaoman());
+                self.body.mood = "cozy".to_string();
+                self.body.pose = self.last_rest_pose.as_str().to_string();
+                self.body.anim = "perk".to_string();
+                self.pose_reset_at = Some(now + Duration::from_millis(dur_ms));
+                self.pending_reset_kind = RestSettleKind::Preserve;
+                self.bubble_clear_at = Some(now + Duration::from_millis(4800));
+            }
+            "morning-stretch" => {
+                let dur_ms = anim_visual_duration_ms("stretch", self.is_xiaoman());
+                self.body.mood = "cozy".to_string();
+                self.body.pose = "stand".to_string();
+                self.body.anim = "stretch".to_string();
+                let until = now + Duration::from_millis(dur_ms);
+                self.pose_reset_at = Some(until);
+                self.big_action_until = Some(until);
+                self.pending_reset_kind = RestSettleKind::Natural;
+                self.bubble_clear_at = Some(now + Duration::from_millis(4200));
+            }
+            _ => {
+                // Memory line
+                let dur_ms = anim_visual_duration_ms("perk", self.is_xiaoman());
+                self.body.mood = "cozy".to_string();
+                self.body.pose = self.last_rest_pose.as_str().to_string();
+                self.body.anim = "perk".to_string();
+                self.pose_reset_at = Some(now + Duration::from_millis(dur_ms));
+                self.pending_reset_kind = RestSettleKind::Preserve;
+                self.bubble_clear_at = Some(now + Duration::from_millis(5000));
+            }
+        }
+        let delay = self.next_autonomy_delay();
+        self.next_autonomy_at = now + delay;
     }
 
     fn pick_from(&mut self, pool: &[&'static str]) -> String {
@@ -541,11 +657,7 @@ impl PetRuntime {
     }
 
     fn next_feed_bubble(&mut self) -> String {
-        let pool = if self.is_xiaoman() {
-            XIAOMAN_FEED_LINES
-        } else {
-            FEED_LINES
-        };
+        let pool = pet_memory::meal_eat_lines(self.concrete_species());
         let idx = self.feed_line_index % pool.len();
         self.feed_line_index = self.feed_line_index.wrapping_add(1);
         pool[idx].to_string()
@@ -747,6 +859,8 @@ impl PetRuntime {
             || self.dragging
             || self.activity != PetActivity::Idle
             || self.is_user_typing(now)
+            || self.is_meal_active()
+            || crate::reminder::has_active_reminders()
         {
             return false;
         }
@@ -852,6 +966,7 @@ impl PetRuntime {
         target_point: Option<(f64, f64)>,
     ) {
         self.pending_reminder = None;
+        self.clear_meal_bowl();
         self.body.sleeping = false;
         self.body.chasing_cursor = false;
         self.body.ball_active = false;
@@ -1728,52 +1843,7 @@ fn greeting_for_hour(hour: u32) -> &'static str {
 }
 
 fn current_local_hour() -> u32 {
-    #[cfg(unix)]
-    {
-        #[repr(C)]
-        struct LibcTm {
-            tm_sec: i32,
-            tm_min: i32,
-            tm_hour: i32,
-            tm_mday: i32,
-            tm_mon: i32,
-            tm_year: i32,
-            tm_wday: i32,
-            tm_yday: i32,
-            tm_isdst: i32,
-            _pad: [i64; 4],
-        }
-        extern "C" {
-            fn localtime_r(timep: *const i64, result: *mut LibcTm) -> *mut LibcTm;
-        }
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        let mut out = LibcTm {
-            tm_sec: 0,
-            tm_min: 0,
-            tm_hour: 12,
-            tm_mday: 1,
-            tm_mon: 0,
-            tm_year: 0,
-            tm_wday: 0,
-            tm_yday: 0,
-            tm_isdst: 0,
-            _pad: [0; 4],
-        };
-        // SAFETY: `secs` and `out` are valid stack locals; `localtime_r` is thread-safe POSIX API.
-        let ptr = unsafe { localtime_r(&secs, &mut out) };
-        if !ptr.is_null() && (0..24).contains(&out.tm_hour) {
-            return out.tm_hour as u32;
-        }
-    }
-
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    ((secs / 3600) % 24) as u32
+    pet_memory::current_local_datetime().hour as u32
 }
 
 fn pick_zmemo_jump_target(
@@ -2184,23 +2254,65 @@ pub fn notify_zmemo_window_changed() {
     }
 }
 
-/// Synchronize pet settings (`pet_size`, `pet_id`, `skin_id`, `pet_mischief_enabled`) live into the
-/// running desktop pet runtime, resizing immediately with ZERO feet jump!
+/// Synchronize updated pet anniversary dates/companion days into the desktop pet immediately.
+pub fn sync_pet_memory_summary(app: &AppHandle, summary: &PetMemorySummaryDto) {
+    let maybe_dto = {
+        let mut rt = match engine().inner.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if rt.concrete_species() == summary.species {
+            let now = Instant::now();
+            rt.body.companion_days = summary.companion_days.max(1);
+            rt.next_life_check_at = now;
+            if rt.active {
+                Some(rt.body.to_dto())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    engine().wake.notify_all();
+    if let Some(dto) = maybe_dto {
+        emit_state(app, &dto);
+    }
+}
+
+/// Synchronize pet settings (`pet_size`, `pet_id`, `skin_id`, `pet_mischief_enabled`, `pet_routine_enabled`)
+/// live into the running desktop pet runtime, resizing immediately with ZERO feet jump!
 pub fn sync_pet_settings(app: &AppHandle, settings: &AppSettingsDto) {
     let monitors = collect_desktop_monitors(app);
+    let active_species = pet_memory::resolve_concrete_species(&settings.pet_id, &settings.skin_id)
+        .unwrap_or("puppy");
+    let companion_days = pet_memory::read_companion_days(app, active_species);
     let (maybe_move, maybe_dto) = {
         let mut rt = match engine().inner.lock() {
             Ok(g) => g,
             Err(_) => return,
         };
         let now = Instant::now();
+        let species_changed = rt.concrete_species() != active_species;
         rt.pet_id = settings.pet_id.clone();
         rt.skin_id = settings.skin_id.clone();
         rt.pet_size = settings.pet_size.clone();
         rt.habit_profile = resolve_habit_profile(&settings.pet_id, &settings.skin_id);
         rt.mischief_enabled = settings.pet_mischief_enabled;
+        rt.routine_enabled = settings.pet_routine_enabled;
 
         let mut changed = false;
+        if rt.body.companion_days != companion_days {
+            rt.body.companion_days = companion_days.max(1);
+            changed = true;
+        }
+        if species_changed {
+            rt.next_life_check_at = now + Duration::from_secs(2);
+            changed = true;
+        }
+        if !settings.pet_routine_enabled && rt.clear_meal_bowl() {
+            changed = true;
+        }
         if !settings.pet_mischief_enabled && rt.mischief_stage > 0 {
             rt.forgive_and_calm(now);
             rt.body.mood = "cozy".to_string();
@@ -2316,6 +2428,7 @@ fn destroy_desktop_pet(app: &AppHandle) {
         rt.body.mantle = None;
         rt.body.drag_tilt_deg = 0.0;
         rt.body.drag_tilt_vel = 0.0;
+        rt.clear_meal_bowl();
     }
     engine().wake.notify_all();
 
@@ -2346,6 +2459,9 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
         .map(|i| monitors[i].scale_factor.clamp(0.5, 4.0))
         .unwrap_or(1.0);
     let local_hour = current_local_hour();
+    let active_species = pet_memory::resolve_concrete_species(&settings.pet_id, &settings.skin_id)
+        .unwrap_or("puppy");
+    let companion_days = pet_memory::read_companion_days(app, active_species);
 
     let (generation, dto, need_spawn_thread, resized_move) = {
         let mut rt = match engine().inner.lock() {
@@ -2354,6 +2470,7 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
         };
         let was_active = rt.active;
         rt.mischief_enabled = settings.pet_mischief_enabled;
+        rt.routine_enabled = settings.pet_routine_enabled;
         rt.pet_id = settings.pet_id.clone();
         rt.skin_id = settings.skin_id.clone();
         rt.pet_size = settings.pet_size.clone();
@@ -2372,6 +2489,10 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
             rt.pending_return_greeting = false;
             rt.next_care_at = now + CARE_REMINDER_INTERVAL;
             rt.next_monitor_check_at = now + Duration::from_secs(8);
+            rt.next_life_check_at = now + Duration::from_secs(4);
+            rt.life_event_cooldown_until = None;
+            rt.last_wall_ms = crate::db::now_ms();
+            rt.clear_meal_bowl();
             rt.mischief_stage = 0;
             rt.stage1_entered_at = None;
             rt.next_mischief_cooldown_at = None;
@@ -2396,6 +2517,7 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
                 current_scale: init_scale,
                 ball_x: window_size * 0.5,
                 ball_y: window_size - 36.0,
+                companion_days: companion_days.max(1),
                 ..Default::default()
             };
             let delay = rt.next_autonomy_delay();
@@ -2498,6 +2620,7 @@ pub fn pet_drag_start(
             .map_err(|e| format!("pet engine lock poisoned: {e}"))?;
         let now = Instant::now();
         rt.interrupt_for_user_interaction(now);
+        rt.clear_meal_bowl();
         rt.dragging = true;
         let win_size = rt.body.window_size.max(PET_WINDOW_SIZE);
         rt.drag_anchor = (anchor_x.clamp(0.0, win_size), anchor_y.clamp(0.0, win_size));
@@ -2817,6 +2940,26 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
         _ => (Vec::new(), Vec::new()),
     };
 
+    // For "feed", pre-consume meal/feed line from memory outside the engine mutex to avoid lock nesting.
+    let pre_feed = if normalized == "feed" {
+        let (sp, slot_str) = {
+            let rt = engine()
+                .inner
+                .lock()
+                .map_err(|e| format!("pet engine lock poisoned: {e}"))?;
+            let waiting = rt.is_meal_waiting() && rt.routine_enabled;
+            let slot = if waiting {
+                rt.active_meal_slot.map(|s| s.as_str().to_string())
+            } else {
+                None
+            };
+            (rt.concrete_species().to_string(), slot)
+        };
+        pet_memory::consume_meal_feed(app, &sp, slot_str.as_deref()).ok()
+    } else {
+        None
+    };
+
     let (dto, move_to, new_affection) = {
         let mut rt = engine()
             .inner
@@ -2835,17 +2978,37 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
                 new_affection = Some(rt.handle_species_click(now));
             }
             "feed" => {
+                let was_waiting = rt.is_meal_waiting() && rt.routine_enabled;
                 rt.interrupt_for_user_interaction(now);
                 rt.last_explicit_interaction_at = Some(now);
                 new_affection = Some(rt.apply_affection_delta(4));
+                let sp = rt.concrete_species();
+                let (line, feed_anim) = match pre_feed {
+                    Some(res) => (res.line, res.anim),
+                    None => (
+                        rt.next_feed_bubble(),
+                        if sp == "pixel" {
+                            "pixel-charge".to_string()
+                        } else {
+                            "eat".to_string()
+                        },
+                    ),
+                };
+                let dur_ms = anim_visual_duration_ms(&feed_anim, rt.is_xiaoman()).max(2200);
                 rt.body.mood = "happy".to_string();
                 rt.body.pose = "happy".to_string();
-                rt.body.anim = "munch".to_string();
+                rt.body.anim = feed_anim;
                 rt.body.bubble_kind = "chat".to_string();
-                let line = rt.next_feed_bubble();
                 rt.body.bubble_text = Some(line);
-                rt.bubble_clear_at = Some(now + Duration::from_millis(3200));
-                let until = now + Duration::from_millis(2200);
+                rt.bubble_clear_at = Some(now + Duration::from_millis(3600));
+                let until = now + Duration::from_millis(dur_ms);
+                if was_waiting {
+                    rt.body.bowl_state = "eating".to_string();
+                    rt.meal_wait_expires_at_ms = None;
+                    rt.meal_eating_until = Some(until);
+                } else {
+                    rt.clear_meal_bowl();
+                }
                 rt.pose_reset_at = Some(until);
                 rt.big_action_until = Some(until);
                 rt.pending_reset_kind = RestSettleKind::Natural;
@@ -2853,6 +3016,7 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
                 rt.next_autonomy_at = now + delay;
             }
             "ball" => {
+                rt.clear_meal_bowl();
                 rt.forgive_and_calm(now);
                 rt.last_explicit_interaction_at = Some(now);
                 let anim = match rt.habit_profile {
@@ -2862,6 +3026,7 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
                 rt.start_ball_play(now, Some("接球！"), anim, true);
             }
             "wander" => {
+                rt.clear_meal_bowl();
                 rt.body.chasing_cursor = false;
                 rt.body.ball_active = false;
                 rt.body.screen_edge_climb = None;
@@ -2908,24 +3073,29 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
                 }
             }
             "dodge-corner" => {
+                rt.clear_meal_bowl();
                 rt.interrupt_for_user_interaction(now);
                 rt.start_dodge_corner(now, &monitors);
             }
             "climb-nearest" => {
+                rt.clear_meal_bowl();
                 if let Some((x, y)) = rt.start_climb_request(now, &monitors, &all_windows, false) {
                     move_to = Some((x, y, rt.body.window_size));
                 }
             }
             "climb-edge" => {
+                rt.clear_meal_bowl();
                 if let Some((x, y)) = rt.start_climb_request(now, &monitors, &[], true) {
                     move_to = Some((x, y, rt.body.window_size));
                 }
             }
             "jump-to-zmemo" => {
+                rt.clear_meal_bowl();
                 rt.forgive_and_calm(now);
                 rt.launch_jump_to_zmemo(now, &monitors, &zmemo_windows);
             }
             "mischief-now" => {
+                rt.clear_meal_bowl();
                 let choice = rt.prank_cycle % 3;
                 rt.prank_cycle = rt.prank_cycle.wrapping_add(1);
                 rt.trigger_mischief_stage2(now, &monitors, &zmemo_windows, Some(choice));
@@ -2938,6 +3108,9 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
         (rt.body.to_dto(), move_to, new_affection)
     };
 
+    if normalized != "feed" {
+        pet_memory::record_reliable_activity(app);
+    }
     if let Some(score) = new_affection {
         persist_affection(app, score);
     }
@@ -2974,6 +3147,12 @@ pub fn emit_pet_signal(app: &AppHandle, signal: &str, count: Option<i64>) -> Res
         count,
     };
     let _ = app.emit(EVENT_PET_SIGNAL, &payload);
+    if matches!(
+        trimmed.as_str(),
+        "typing" | "note-added" | "note-completed" | "all-done"
+    ) {
+        pet_memory::record_reliable_activity(app);
+    }
 
     let reminder_ctx = if trimmed == "reminder" {
         Some((
@@ -3098,6 +3277,7 @@ pub fn emit_pet_signal(app: &AppHandle, signal: &str, count: Option<i64>) -> Res
                         if rt.should_suppress_overdue_after_reminder(now) {
                             return Ok(());
                         }
+                        rt.clear_meal_bowl();
                         rt.body.mood = "needy".to_string();
                         rt.body.pose = "worried".to_string();
                         rt.body.anim = "worried-shake".to_string();
@@ -3154,7 +3334,34 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             }
 
             let now = Instant::now();
+            let now_wall_ms = crate::db::now_ms();
             let mut expired_emit = false;
+
+            // Detect OS sleep/wake jumps (> 2 min wall-clock gap) so meals expire & life checks catch up cleanly.
+            if now_wall_ms.saturating_sub(rt.last_wall_ms) > 120_000 {
+                rt.last_cursor_pos = None;
+                rt.next_life_check_at = now;
+            }
+            rt.last_wall_ms = now_wall_ms;
+
+            if let Some(until) = rt.meal_eating_until {
+                if now >= until {
+                    rt.clear_meal_bowl();
+                    expired_emit = true;
+                }
+            }
+            if let Some(exp_ms) = rt.meal_wait_expires_at_ms {
+                if rt.is_meal_waiting() && now_wall_ms >= exp_ms {
+                    // Gently stow the bowl after ~20 min waiting — zero guilt, zero penalty.
+                    rt.clear_meal_bowl();
+                    if rt.activity == PetActivity::Idle && !rt.dragging {
+                        rt.settle_to_rest(now, current_local_hour(), RestSettleKind::Natural);
+                        let delay = rt.next_autonomy_delay();
+                        rt.next_autonomy_at = now + delay;
+                    }
+                    expired_emit = true;
+                }
+            }
 
             if let Some(t) = rt.bubble_clear_at {
                 if now >= t {
@@ -3222,8 +3429,9 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         let mut next_wake = rt
                             .next_autonomy_at
                             .min(rt.next_care_at)
-                            .min(rt.next_monitor_check_at);
-                        if now >= rt.next_autonomy_at {
+                            .min(rt.next_monitor_check_at)
+                            .min(rt.next_life_check_at);
+                        if now >= rt.next_autonomy_at || now >= rt.next_life_check_at {
                             need_cursor_for_idle = true;
                             force_perch_refresh = true;
                         }
@@ -3232,6 +3440,13 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         }
                         if let Some(t) = rt.pose_reset_at {
                             next_wake = next_wake.min(t);
+                        }
+                        if let Some(t) = rt.meal_eating_until {
+                            next_wake = next_wake.min(t);
+                        }
+                        if let Some(exp_ms) = rt.meal_wait_expires_at_ms {
+                            let rem_ms = exp_ms.saturating_sub(now_wall_ms).max(0) as u64;
+                            next_wake = next_wake.min(now + Duration::from_millis(rem_ms));
                         }
                         if rt.pending_reminder.is_some() {
                             if !rt.is_busy_for_reminder(now) {
@@ -3416,6 +3631,10 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
         let mut emit_dto: Option<DesktopPetStateDto> = None;
         let mut reward_affection_score: Option<i64> = None;
         let mut extra_chase_sleep = false;
+        let mut cursor_moved_for_memory = false;
+        let mut life_poll_request: Option<(String, bool, bool)> = None;
+        let is_fullscreen_now =
+            pet_memory::is_external_fullscreen_active(&cached_monitors, &cached_all_windows);
 
         {
             let mut rt = match engine().inner.lock() {
@@ -3426,7 +3645,9 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                 continue;
             }
 
-            rt.update_cursor_presence(cursor, now);
+            if rt.update_cursor_presence(cursor, now) {
+                cursor_moved_for_memory = true;
+            }
 
             // Monitor unplug / layout change recovery: never leave pet stranded off-screen!
             if now >= rt.next_monitor_check_at || matches!(activity, PetActivity::Idle) {
@@ -3994,14 +4215,43 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         }
                     }
 
-                    // 2. ~40-minute emotional care / hydration / time-of-day reminder
-                    if rt.activity == PetActivity::Idle && now >= rt.next_care_at {
-                        rt.trigger_care_reminder(now, current_local_hour());
-                        emit_dto = Some(rt.body.to_dto());
+                    // 1b. Priority 3..5: Anniversary > Meal wait > Morning stretch > Memory (deferred if busy/fullscreen)
+                    if rt.activity == PetActivity::Idle && now >= rt.next_life_check_at {
+                        let local_hour = current_local_hour();
+                        if rt.can_trigger_life_event(now, local_hour, is_fullscreen_now) {
+                            life_poll_request = Some((
+                                rt.concrete_species().to_string(),
+                                rt.routine_enabled,
+                                rt.is_user_typing(now),
+                            ));
+                        } else {
+                            // Recheck shortly once busy/fullscreen/bubble clears without tight spinning.
+                            rt.next_life_check_at = now + Duration::from_secs(15);
+                        }
                     }
 
-                    // 3. 2-Stage Idle Mischief (skipped while typing or mischief disabled)
+                    // 2. ~40-minute emotional care / hydration / time-of-day reminder (lowest priority; skips fullscreen & meal wait)
                     if rt.activity == PetActivity::Idle
+                        && now >= rt.next_care_at
+                        && life_poll_request.is_none()
+                    {
+                        if is_fullscreen_now
+                            || rt.is_meal_active()
+                            || rt.body.bubble_text.is_some()
+                            || crate::reminder::has_active_reminders()
+                        {
+                            rt.next_care_at = now + Duration::from_secs(60);
+                        } else {
+                            rt.trigger_care_reminder(now, current_local_hour());
+                            emit_dto = Some(rt.body.to_dto());
+                        }
+                    }
+
+                    // 3. 2-Stage Idle Mischief (skipped while typing, fullscreen, meal wait, or mischief disabled)
+                    if rt.activity == PetActivity::Idle
+                        && !is_fullscreen_now
+                        && !rt.is_meal_active()
+                        && life_poll_request.is_none()
                         && rt.evaluate_idle_mischief(
                             now,
                             &cached_monitors,
@@ -4019,50 +4269,85 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         emit_dto = Some(rt.body.to_dto());
                     }
 
-                    // 4. Low-frequency autonomy wake: species habits + cross-screen exploration + visible climbing
-                    if rt.activity == PetActivity::Idle && now >= rt.next_autonomy_at {
+                    // 4. Low-frequency autonomy wake: late-night drowsiness, species habits, exploration, climbing
+                    if rt.activity == PetActivity::Idle
+                        && now >= rt.next_autonomy_at
+                        && life_poll_request.is_none()
+                    {
                         let local_hour = current_local_hour();
-                        let choice = rt.next_rand() % 10;
-
-                        let triggered_habit_or_jump = ((rt.pending_return_greeting || choice < 5)
-                            && rt.trigger_species_habit(
-                                now,
-                                &cached_monitors,
-                                &cached_zmemo,
-                                cursor.is_some(),
-                                local_hour,
-                            ))
-                            || (choice == 5
-                                && !cached_zmemo.is_empty()
-                                && !rt.is_user_typing(now)
-                                && rt.launch_jump_to_zmemo(now, &cached_monitors, &cached_zmemo));
-
-                        if triggered_habit_or_jump {
+                        if rt.is_meal_active() {
+                            // Guarding the bowl calmly: do not stroll or climb away until fed or 20 min expires.
+                            let delay = rt.next_autonomy_delay();
+                            rt.next_autonomy_at = now + delay;
+                        } else if rt.routine_enabled
+                            && !rt.body.sleeping
+                            && !is_fullscreen_now
+                            && !rt.is_user_typing(now)
+                            && pet_memory::is_late_night_hour(local_hour as u8)
+                            && now.saturating_duration_since(rt.last_interaction_at)
+                                >= Duration::from_secs(90)
+                            && (rt.body.pose == "lie" || (rt.next_rand() % 3 == 0))
+                        {
+                            // Reuse existing sleep state so pet gets drowsy more easily late at night.
+                            rt.body.sleeping = true;
+                            rt.body.mood = "sleepy".to_string();
+                            rt.body.pose = "sleep".to_string();
+                            rt.body.anim = "none".to_string();
+                            rt.next_rest_pose_at = None;
+                            let delay = rt.next_autonomy_delay() + Duration::from_secs(30);
+                            rt.next_autonomy_at = now + delay;
                             emit_dto = Some(rt.body.to_dto());
-                        } else if choice == 6 {
-                            // Climb down from WindowTop OR walk smoothly to a visible window/outer edge
-                            if let Some((cx, cy)) = rt.start_climb_request(
-                                now,
-                                &cached_monitors,
-                                &cached_all_windows,
-                                false,
-                            ) {
-                                moved_to = Some((cx, cy, rt.body.window_size));
+                        } else if !is_fullscreen_now {
+                            let choice = rt.next_rand() % 10;
+
+                            let triggered_habit_or_jump = ((rt.pending_return_greeting
+                                || choice < 5)
+                                && rt.trigger_species_habit(
+                                    now,
+                                    &cached_monitors,
+                                    &cached_zmemo,
+                                    cursor.is_some(),
+                                    local_hour,
+                                ))
+                                || (choice == 5
+                                    && !cached_zmemo.is_empty()
+                                    && !rt.is_user_typing(now)
+                                    && rt.launch_jump_to_zmemo(
+                                        now,
+                                        &cached_monitors,
+                                        &cached_zmemo,
+                                    ));
+
+                            if triggered_habit_or_jump {
+                                emit_dto = Some(rt.body.to_dto());
+                            } else if choice == 6 {
+                                // Climb down from WindowTop OR walk smoothly to a visible window/outer edge
+                                if let Some((cx, cy)) = rt.start_climb_request(
+                                    now,
+                                    &cached_monitors,
+                                    &cached_all_windows,
+                                    false,
+                                ) {
+                                    moved_to = Some((cx, cy, rt.body.window_size));
+                                }
+                                emit_dto = Some(rt.body.to_dto());
+                            } else {
+                                // Natural stroll (long enough to cross screens smoothly!)
+                                if (rt.next_rand() & 1) == 0 {
+                                    rt.body.facing = rt.body.facing.flipped();
+                                }
+                                let walk_ms = 3200 + (rt.next_rand() % 3400);
+                                rt.activity = PetActivity::Strolling {
+                                    until: now + Duration::from_millis(walk_ms),
+                                };
+                                rt.body.sleeping = false;
+                                rt.body.pose = "walk".to_string();
+                                rt.body.anim = "walk".to_string();
+                                emit_dto = Some(rt.body.to_dto());
                             }
-                            emit_dto = Some(rt.body.to_dto());
                         } else {
-                            // Natural stroll (long enough to cross screens smoothly!)
-                            if (rt.next_rand() & 1) == 0 {
-                                rt.body.facing = rt.body.facing.flipped();
-                            }
-                            let walk_ms = 3200 + (rt.next_rand() % 3400);
-                            rt.activity = PetActivity::Strolling {
-                                until: now + Duration::from_millis(walk_ms),
-                            };
-                            rt.body.sleeping = false;
-                            rt.body.pose = "walk".to_string();
-                            rt.body.anim = "walk".to_string();
-                            emit_dto = Some(rt.body.to_dto());
+                            let delay = rt.next_autonomy_delay();
+                            rt.next_autonomy_at = now + delay;
                         }
                     }
                 }
@@ -4084,6 +4369,27 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             }
         }
 
+        if cursor_moved_for_memory {
+            pet_memory::record_reliable_activity(&app);
+        }
+        if let Some((sp, routine_enabled, is_typing)) = life_poll_request {
+            let (maybe_event, companion_days, next_check_ms) =
+                pet_memory::desktop_poll_life_event(&app, &sp, routine_enabled, true, is_typing);
+            if let Ok(mut rt) = engine().inner.lock() {
+                if rt.active && rt.generation == my_gen {
+                    let apply_now = Instant::now();
+                    rt.body.companion_days = companion_days.max(1);
+                    rt.next_life_check_at =
+                        apply_now + Duration::from_millis(next_check_ms.max(15_000));
+                    if let Some(ev) = maybe_event {
+                        if !rt.dragging && rt.activity == PetActivity::Idle {
+                            rt.apply_life_event(apply_now, ev);
+                            emit_dto = Some(rt.body.to_dto());
+                        }
+                    }
+                }
+            }
+        }
         if let Some(score) = reward_affection_score {
             persist_affection(&app, score);
         }

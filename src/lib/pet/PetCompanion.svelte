@@ -2,21 +2,42 @@
   import { untrack } from 'svelte';
   import {
     bumpPetAffection,
+    consumePetMealFeed,
     getPetAffection,
+    getPetMemorySummary,
     getSettings,
     isTauriRuntime,
+    onPetMemoryChanged,
     onPetSignal,
     onSettingsChanged,
+    pollPetLifeEvent,
     updateSettings
   } from '../ipc';
   import type {
     InWindowPetTargetDto,
     InWindowPetTargetKind,
+    PetBowlState,
+    PetLifeEventDto,
     PetSize,
     UnlistenFn
   } from '../ipc/types';
   import type { ConcreteSkinId } from '../skins/types';
   import PetSprite from './PetSprite.svelte';
+  import PetBowl from './PetBowl.svelte';
+  import {
+    ANNIVERSARY_ADOPTION_LINES,
+    ANNIVERSARY_BIRTHDAY_LINES,
+    ANNIVERSARY_MILESTONE_LINES,
+    MEAL_EAT_LINES,
+    MEAL_WAIT_LINES,
+    formatCompanionDaysLabel
+  } from './memory';
+  import {
+    computeBowlGeometry,
+    resolveFeedAnimForSpecies,
+    resolveIdleSleepDelayMs,
+    type MealSlot
+  } from './routine';
   import {
     clearPetInstanceActive,
     setPetInstanceActive
@@ -111,7 +132,6 @@
   const IDLE_WANDER_MIN_MS = 32_000;
   const IDLE_WANDER_RANGE_MS = 32_000;
   const IDLE_NEEDY_MS = 150_000;
-  const IDLE_SLEEP_MS = 240_000;
   const AUTONOMOUS_SHUTTLE_MIN_MS = 38_000;
   const AUTONOMOUS_SHUTTLE_RANGE_MS = 22_000;
   const EYE_TRACK_RADIUS = 92;
@@ -124,6 +144,9 @@
 
   let petSize = $state<PetSize>('auto');
   let petMischiefEnabled = $state(true);
+  let petRoutineEnabled = $state(true);
+  let companionDays = $state(1);
+  let bowlState = $state<PetBowlState>('none');
   let typingPace = $state<'normal' | 'fast'>('normal');
 
   const species = $derived(resolvePetSpecies(petId, skinId));
@@ -165,6 +188,35 @@
 
   const affectionTier = $derived(getAffectionTierLabel(affection));
   const affectionHearts = $derived(getAffectionHearts(affection));
+  const companionDaysText = $derived(formatCompanionDaysLabel(companionDays));
+  const effectiveBowlState = $derived.by((): PetBowlState => {
+    if (
+      !isStageContext ||
+      !petRoutineEnabled ||
+      effectiveSleeping ||
+      petAsleep ||
+      isDragging ||
+      isAirborne ||
+      ballActive ||
+      isShuttleDeparting ||
+      overdueCount > 0
+    ) {
+      return 'none';
+    }
+    return bowlState;
+  });
+  const safeBowlSide = $derived.by((): 'left' | 'right' => {
+    if (!species) return facing;
+    const geom = computeBowlGeometry(species, petWidth, context === 'sticky' ? 'sticky' : 'drawer');
+    const pad = geom.protrudeX + 4;
+    if (facing === 'right' && petX + petWidth + pad > stageWidth) {
+      return 'left';
+    }
+    if (facing === 'left' && petX - pad < 0) {
+      return 'right';
+    }
+    return facing;
+  });
 
   // Shimeji drag, dangle & throw physics state
   let isDragging = $state(false);
@@ -219,6 +271,11 @@
   let typingTimer: ReturnType<typeof setTimeout> | null = null;
   let pettedTimer: ReturnType<typeof setTimeout> | null = null;
   let dblClickBallTimer: ReturnType<typeof setTimeout> | null = null;
+  let lifeCheckTimer: ReturnType<typeof setTimeout> | null = null;
+  let mealExpireTimer: ReturnType<typeof setTimeout> | null = null;
+  let activeMealSlot: MealSlot | null = null;
+  let mealExpiresAtMs: number | null = null;
+  let lifeEventCooldownUntil = 0;
 
   let physicsRaf: number | null = null;
   let ballRaf: number | null = null;
@@ -361,6 +418,8 @@
     typingTimer = null;
     pettedTimer = null;
     dblClickBallTimer = null;
+    lifeCheckTimer = null;
+    mealExpireTimer = null;
     isShuttleDeparting = false;
     isShuttleArriving = false;
     bubbleLeaving = false;
@@ -372,6 +431,176 @@
     clickState.smallLockUntil = 0;
     pendingReminder = null;
     activeTimerCount = 0;
+  }
+
+  function clearMealBowl(): void {
+    mealExpireTimer = cancelTimer(mealExpireTimer);
+    bowlState = 'none';
+    activeMealSlot = null;
+    mealExpiresAtMs = null;
+  }
+
+  function armMealExpireTimer(): void {
+    mealExpireTimer = cancelTimer(mealExpireTimer);
+    if (bowlState !== 'waiting' || mealExpiresAtMs === null) return;
+    const remaining = mealExpiresAtMs - Date.now();
+    if (remaining <= 0) {
+      // Gently stow the bowl after 20 min (or after computer sleep) — zero guilt, zero penalty.
+      clearMealBowl();
+      if (!petAsleep && !effectiveSleeping && isRestPose(pose)) {
+        settleToRestPose('natural');
+        scheduleIdleCycle();
+      }
+      return;
+    }
+    mealExpireTimer = scheduleTimer(() => {
+      mealExpireTimer = null;
+      if (bowlState === 'waiting') {
+        clearMealBowl();
+        if (!petAsleep && !effectiveSleeping) {
+          settleToRestPose('natural');
+          scheduleIdleCycle();
+        }
+      }
+    }, Math.min(remaining, 21_600_000));
+  }
+
+  function applyInWindowLifeEvent(ev: PetLifeEventDto): void {
+    if (!species || effectiveSleeping) return;
+    companionDays = Math.max(1, ev.companionDays);
+    lifeEventCooldownUntil = Date.now() + 20_000;
+    wakeIfAsleep();
+    actionTimer = cancelTimer(actionTimer);
+    typingTimer = cancelTimer(typingTimer);
+
+    if (ev.kind === 'anniversary') {
+      clearMealBowl();
+      const dur = resolveAnimDurationMs('celebrate', species);
+      clickState.bigActionUntil = Date.now() + dur;
+      pose = 'happy';
+      anim = 'celebrate';
+      triggerHearts();
+      showSpeechBubble(ev.text, 5400);
+      actionTimer = scheduleTimer(() => {
+        actionTimer = null;
+        if (!petAsleep) settleToRestPose('natural');
+      }, dur);
+      return;
+    }
+
+    if (ev.kind === 'meal-wait' && isStageContext && petRoutineEnabled) {
+      // Ensure pet faces inward with clearance so the bowl sits right in front without edge clipping.
+      const geom = computeBowlGeometry(species, petWidth, context === 'sticky' ? 'sticky' : 'drawer');
+      const pad = geom.protrudeX + 6;
+      if (facing === 'right' && petX + petWidth + pad > stageWidth) {
+        facing = 'left';
+      } else if (facing === 'left' && petX - pad < 0) {
+        facing = 'right';
+      }
+      bowlState = 'waiting';
+      activeMealSlot = ev.mealSlot ?? null;
+      mealExpiresAtMs = ev.mealExpiresAtMs ?? Date.now() + 20 * 60 * 1000;
+      armMealExpireTimer();
+      const dur = resolveAnimDurationMs('perk', species);
+      pose = isRestPose(pose) ? pose : lastRestPose;
+      anim = 'perk';
+      showSpeechBubble(ev.text, 4800);
+      actionTimer = scheduleTimer(() => {
+        actionTimer = null;
+        if (!petAsleep) settleToRestPose('preserve');
+      }, dur);
+      return;
+    }
+
+    if (ev.kind === 'morning-stretch' && petRoutineEnabled) {
+      const dur = resolveAnimDurationMs('stretch', species);
+      clickState.bigActionUntil = Date.now() + dur;
+      pose = context === 'compose' ? 'sit' : 'stand';
+      anim = 'stretch';
+      showSpeechBubble(ev.text, 4200);
+      actionTimer = scheduleTimer(() => {
+        actionTimer = null;
+        if (!petAsleep) settleToRestPose('natural');
+      }, dur);
+      return;
+    }
+
+    // Memory line
+    const dur = resolveAnimDurationMs('perk', species);
+    pose = isRestPose(pose) ? pose : lastRestPose;
+    anim = 'perk';
+    showSpeechBubble(ev.text, 5000);
+    actionTimer = scheduleTimer(() => {
+      actionTimer = null;
+      if (!petAsleep) settleToRestPose('preserve');
+    }, dur);
+  }
+
+  function scheduleLifeEventCheck(delayMs: number): void {
+    lifeCheckTimer = cancelTimer(lifeCheckTimer);
+    if (
+      context === 'empty' ||
+      !interactive ||
+      effectiveSleeping ||
+      !species ||
+      readBrowserPreviewOverride() !== null
+    ) {
+      return;
+    }
+    const clamped = Math.max(1200, Math.min(10 * 60 * 1000, Math.round(delayMs)));
+    lifeCheckTimer = scheduleTimer(() => {
+      lifeCheckTimer = null;
+      void runLifeEventPoll();
+    }, clamped);
+  }
+
+  async function runLifeEventPoll(): Promise<void> {
+    if (context === 'empty' || !interactive || effectiveSleeping || !species) return;
+    if (readBrowserPreviewOverride() !== null) return;
+
+    // Catch up expired meal waiting first (e.g. after computer sleep).
+    if (bowlState === 'waiting' && mealExpiresAtMs !== null && Date.now() >= mealExpiresAtMs) {
+      clearMealBowl();
+      if (!petAsleep) settleToRestPose('natural');
+    }
+
+    const now = Date.now();
+    const userTyping = now - lastTypingAt < 8000;
+    const busy =
+      menuOpen ||
+      isDragging ||
+      isAirborne ||
+      ballActive ||
+      isBeingPetted ||
+      isShuttleDeparting ||
+      mischiefActive ||
+      bowlState !== 'none' ||
+      bubbleText !== '' ||
+      overdueCount > 0 ||
+      pendingReminder !== null ||
+      shouldSuppressOverdueAfterReminder(lastReminderSignalAt, now) ||
+      now < clickState.bigActionUntil ||
+      now < lifeEventCooldownUntil ||
+      (petAsleep && isLateNight());
+
+    if (busy) {
+      scheduleLifeEventCheck(18_000);
+      return;
+    }
+
+    try {
+      const res = await pollPetLifeEvent(species, isStageContext, userTyping);
+      if (effectiveSleeping || !species) return;
+      companionDays = Math.max(1, res.companionDays);
+      if (res.event) {
+        applyInWindowLifeEvent(res.event);
+        scheduleLifeEventCheck(Math.max(25_000, res.nextCheckMs));
+      } else {
+        scheduleLifeEventCheck(res.nextCheckMs);
+      }
+    } catch {
+      scheduleLifeEventCheck(60_000);
+    }
   }
 
   function addAffection(delta: number): void {
@@ -543,7 +772,8 @@
 
     // If already lying down in drawer and sleep is about to arrive, stay cozy until sleepTimer takes over.
     if (context === 'drawer' && curRest === 'lie' && !afterMove) {
-      const remainingToSleep = IDLE_SLEEP_MS - (Date.now() - lastActivityAt);
+      const sleepThreshold = resolveIdleSleepDelayMs(petRoutineEnabled);
+      const remainingToSleep = sleepThreshold - (Date.now() - lastActivityAt);
       if (remainingToSleep <= dwellMs + 10_000) {
         return;
       }
@@ -561,7 +791,12 @@
       return;
     }
 
-    if (context === 'drawer' && pose === 'lie' && Date.now() - lastActivityAt >= IDLE_SLEEP_MS) {
+    if (
+      context === 'drawer' &&
+      pose === 'lie' &&
+      bowlState === 'none' &&
+      Date.now() - lastActivityAt >= resolveIdleSleepDelayMs(petRoutineEnabled)
+    ) {
       enterSleepPose();
       return;
     }
@@ -585,13 +820,24 @@
     }
   }
 
-  function readBrowserPreviewOverride(): { pose: PetPose; anim: PetAnim } | null {
+  function readBrowserPreviewOverride(): {
+    pose: PetPose;
+    anim: PetAnim;
+    facing?: 'left' | 'right';
+    bowl?: PetBowlState;
+    celebrate?: 'birthday' | 'adoption' | 'milestone';
+    days?: number;
+  } | null {
     if (isTauriRuntime() || typeof window === 'undefined') return null;
     try {
       const params = new URLSearchParams(window.location.search);
       const rawPose = params.get('petPose')?.trim().toLowerCase();
       const rawAnim = params.get('petAnim')?.trim().toLowerCase();
-      if (!rawPose && !rawAnim) return null;
+      const rawFacing = params.get('petFacing')?.trim().toLowerCase();
+      const rawBowl = params.get('petBowl')?.trim().toLowerCase();
+      const rawCelebrate = params.get('petCelebrate')?.trim().toLowerCase();
+      const rawDays = Number(params.get('petDays') ?? '');
+      if (!rawPose && !rawAnim && !rawBowl && !rawCelebrate) return null;
       const validPoses: readonly PetPose[] = [
         'sit',
         'stand',
@@ -605,10 +851,31 @@
         'fall',
         'petted'
       ];
+      const bowl: PetBowlState | undefined =
+        rawBowl === 'waiting' || rawBowl === 'eating' ? rawBowl : undefined;
+      const celebrate =
+        rawCelebrate === 'birthday' || rawCelebrate === 'adoption' || rawCelebrate === 'milestone'
+          ? rawCelebrate
+          : undefined;
+      const fallbackPose: PetPose = celebrate || bowl === 'eating' ? 'happy' : 'sit';
       const nextPose: PetPose =
-        rawPose && validPoses.includes(rawPose as PetPose) ? (rawPose as PetPose) : 'sit';
-      const nextAnim: PetAnim = rawAnim ? normalizePetAnim(rawAnim) : 'none';
-      return { pose: nextPose, anim: nextAnim };
+        rawPose && validPoses.includes(rawPose as PetPose) ? (rawPose as PetPose) : fallbackPose;
+      const fallbackAnim: PetAnim = celebrate
+        ? 'celebrate'
+        : bowl === 'eating'
+          ? species
+            ? resolveFeedAnimForSpecies(species)
+            : 'eat'
+          : 'none';
+      const nextAnim: PetAnim = rawAnim ? normalizePetAnim(rawAnim) : fallbackAnim;
+      return {
+        pose: nextPose,
+        anim: nextAnim,
+        facing: rawFacing === 'left' || rawFacing === 'right' ? rawFacing : undefined,
+        bowl,
+        celebrate,
+        days: Number.isFinite(rawDays) && rawDays >= 1 ? Math.floor(rawDays) : undefined
+      };
     } catch {
       return null;
     }
@@ -749,8 +1016,9 @@
     }
 
     const elapsed = Date.now() - lastActivityAt;
+    const sleepThreshold = resolveIdleSleepDelayMs(petRoutineEnabled);
     const remainingToNeedy = IDLE_NEEDY_MS - elapsed;
-    if (remainingToNeedy > 4000) {
+    if (remainingToNeedy > 4000 && remainingToNeedy < sleepThreshold - 8000) {
       needyTimer = scheduleTimer(() => {
         needyTimer = null;
         if (
@@ -760,6 +1028,7 @@
           isDragging ||
           isAirborne ||
           ballActive ||
+          bowlState !== 'none' ||
           overdueCount > 0
         ) {
           return;
@@ -777,11 +1046,13 @@
       }, remainingToNeedy);
     }
 
-    const remainingToSleep = Math.max(1000, IDLE_SLEEP_MS - elapsed);
+    const remainingToSleep = Math.max(1000, sleepThreshold - elapsed);
 
     sleepTimer = scheduleTimer(() => {
       sleepTimer = null;
-      enterSleepPose();
+      if (bowlState === 'none') {
+        enterSleepPose();
+      }
     }, remainingToSleep);
 
     const wanderDelay = Math.round(IDLE_WANDER_MIN_MS + Math.random() * IDLE_WANDER_RANGE_MS);
@@ -805,6 +1076,7 @@
       ballActive ||
       isBeingPetted ||
       mischiefActive ||
+      bowlState !== 'none' ||
       anim !== 'none' ||
       overdueCount > 0
     ) {
@@ -923,6 +1195,7 @@
   ): void {
     if (!onshuttle || isShuttleDeparting) return;
     menuOpen = false;
+    clearMealBowl();
     isShuttleDeparting = true;
     stopPhysicsLoops();
     actionTimer = cancelTimer(actionTimer);
@@ -1000,6 +1273,7 @@
   function enterSleepPose(): void {
     if (context === 'empty' || !interactive || effectiveSleeping || !species) return;
     clearAllTimers();
+    clearMealBowl();
 
     if (isStageContext) {
       const { width, floorBottom } = measurePromenade();
@@ -1023,37 +1297,75 @@
   }
 
   function feedSnack(): void {
-    if (!interactive || effectiveSleeping) return;
+    if (!interactive || effectiveSleeping || !species) return;
     menuOpen = false;
     markExplicitInteraction();
     markUserActivity();
     addAffection(4);
     actionTimer = cancelTimer(actionTimer);
     typingTimer = cancelTimer(typingTimer);
-    const dur = resolveAnimDurationMs('eat', species ?? 'cat');
+
+    const wasWaiting = bowlState === 'waiting' && petRoutineEnabled;
+    const slotToConsume = wasWaiting ? activeMealSlot : null;
+    const feedAnim = resolveFeedAnimForSpecies(species);
+    const dur = Math.max(2200, resolveAnimDurationMs(feedAnim, species));
+
     clickState.bigActionUntil = Date.now() + dur;
     pose = 'happy';
-    anim = 'eat';
+    anim = feedAnim;
+    if (wasWaiting) {
+      mealExpireTimer = cancelTimer(mealExpireTimer);
+      mealExpiresAtMs = null;
+      bowlState = 'eating';
+    } else {
+      clearMealBowl();
+    }
     triggerSnackBurst();
     triggerHearts();
-    const picked = pickRandomLine(species === 'xiaoman' ? XIAOMAN_FEED_LINES : FEED_LINES, lastFeedLineIdx);
-    lastFeedLineIdx = picked.index;
-    showSpeechBubble(`${picked.text} (+4 💖)`, 3200);
+
+    const pool = MEAL_EAT_LINES[species] ?? (species === 'xiaoman' ? XIAOMAN_FEED_LINES : FEED_LINES);
+    const fallbackPicked = pickRandomLine(pool, lastFeedLineIdx);
+    lastFeedLineIdx = fallbackPicked.index;
+    showSpeechBubble(`${fallbackPicked.text} (+4 💖)`, 3400);
+
+    void consumePetMealFeed(species, slotToConsume)
+      .then((res) => {
+        if (!effectiveSleeping && res.line) {
+          showSpeechBubble(`${res.line} (+4 💖)`, 3400);
+        }
+      })
+      .catch(() => {});
+
     actionTimer = scheduleTimer(() => {
       actionTimer = null;
+      clearMealBowl();
       settleToRestPose('natural');
     }, dur);
   }
 
   function doTummyRoll(): void {
-    if (!interactive || effectiveSleeping) return;
+    if (!interactive || effectiveSleeping || !species) return;
     menuOpen = false;
     markExplicitInteraction();
     markUserActivity();
     addAffection(2);
     actionTimer = cancelTimer(actionTimer);
     typingTimer = cancelTimer(typingTimer);
-    const dur = resolveAnimDurationMs('roll', species ?? 'cat');
+    if (species === 'xiaoman') {
+      // Xiaoman does not roll; perform a cozy stretch instead.
+      const dur = resolveAnimDurationMs('stretch', species);
+      clickState.bigActionUntil = Date.now() + dur;
+      pose = context === 'compose' ? 'sit' : 'stand';
+      anim = 'stretch';
+      triggerHearts();
+      showSpeechBubble('唔——伸个大懒腰，小满最优雅啦 ✨', 2800);
+      actionTimer = scheduleTimer(() => {
+        actionTimer = null;
+        settleToRestPose('natural');
+      }, dur);
+      return;
+    }
+    const dur = resolveAnimDurationMs('roll', species);
     clickState.bigActionUntil = Date.now() + dur;
     pose = 'happy';
     anim = 'roll';
@@ -1160,6 +1472,7 @@
   function triggerManualStroll(): void {
     menuOpen = false;
     if (!interactive || effectiveSleeping || !isStageContext) return;
+    clearMealBowl();
     markExplicitInteraction();
     markUserActivity();
     stopPhysicsLoops();
@@ -1184,6 +1497,7 @@
       isAirborne ||
       ballActive ||
       isBeingPetted ||
+      bowlState !== 'none' ||
       anim !== 'none' ||
       overdueCount > 0
     ) {
@@ -1200,7 +1514,8 @@
 
     walkToX(targetX, 72, () => {
       settleToRestPose('after-move');
-      const remainingToSleep = IDLE_SLEEP_MS - (Date.now() - lastActivityAt);
+      const remainingToSleep =
+        resolveIdleSleepDelayMs(petRoutineEnabled) - (Date.now() - lastActivityAt);
       if (!effectiveSleeping && interactive && !petAsleep && remainingToSleep > 50_000) {
         const nextDelay = Math.round(IDLE_WANDER_MIN_MS + Math.random() * IDLE_WANDER_RANGE_MS);
         if (nextDelay + 3500 < remainingToSleep) {
@@ -1234,6 +1549,7 @@
         : clampPromenadeX(48, width);
 
     stopPhysicsLoops();
+    clearMealBowl();
     actionTimer = cancelTimer(actionTimer);
     stepTimer = cancelTimer(stepTimer);
     mischiefTimer = cancelTimer(mischiefTimer);
@@ -1409,6 +1725,7 @@
       isAirborne ||
       ballActive ||
       isBeingPetted ||
+      bowlState !== 'none' ||
       anim !== 'none'
     ) {
       return;
@@ -1468,6 +1785,7 @@
     if (shouldSuppressOverdueAfterReminder(lastReminderSignalAt, Date.now())) return;
 
     wakeIfAsleep();
+    clearMealBowl();
     if (mischiefActive || isDragging || isAirborne || ballActive || anim === 'walk' || anim === 'run') return;
     if (prevCount === 0 || pose !== 'worried') {
       actionTimer = cancelTimer(actionTimer);
@@ -1500,6 +1818,7 @@
     }
 
     pendingReminder = null;
+    clearMealBowl();
     wakeIfAsleep();
     actionTimer = cancelTimer(actionTimer);
     restPoseTimer = cancelTimer(restPoseTimer);
@@ -1627,6 +1946,7 @@
     }
 
     stopPhysicsLoops();
+    clearMealBowl();
     actionTimer = cancelTimer(actionTimer);
     stepTimer = cancelTimer(stepTimer);
     mischiefTimer = cancelTimer(mischiefTimer);
@@ -1851,6 +2171,7 @@
       if (!isDragging && Math.hypot(dx, dy) > 5) {
         isDragging = true;
         didDragThisPointer = true;
+        clearMealBowl();
         dblClickBallTimer = cancelTimer(dblClickBallTimer);
         stopPhysicsLoops();
         actionTimer = cancelTimer(actionTimer);
@@ -2189,6 +2510,7 @@
         if (interactive) {
           runDrawerOpenedWalkIn();
           scheduleIdleCycle();
+          scheduleLifeEventCheck(1800);
         }
         break;
       }
@@ -2322,7 +2644,7 @@
     };
   });
 
-  // Load persisted affection & live petSize / petMischiefEnabled settings
+  // Load persisted affection & live petSize / petMischiefEnabled / petRoutineEnabled settings
   $effect(() => {
     if (context === 'empty') return;
     let alive = true;
@@ -2335,12 +2657,21 @@
         }
         petSize = normalizePetSize(cfg.petSize);
         petMischiefEnabled = cfg.petMischiefEnabled !== false;
+        petRoutineEnabled = cfg.petRoutineEnabled !== false;
+        if (!petRoutineEnabled) clearMealBowl();
       })
       .catch(() => {});
     void onSettingsChanged((cfg) => {
       if (!alive) return;
       petSize = normalizePetSize(cfg.petSize);
       petMischiefEnabled = cfg.petMischiefEnabled !== false;
+      const nextRoutine = cfg.petRoutineEnabled !== false;
+      petRoutineEnabled = nextRoutine;
+      if (!nextRoutine) {
+        clearMealBowl();
+      } else if (!effectiveSleeping && interactive) {
+        scheduleLifeEventCheck(2000);
+      }
     })
       .then((fn) => {
         if (!alive) {
@@ -2353,6 +2684,38 @@
     return () => {
       alive = false;
       unlistenSettings?.();
+    };
+  });
+
+  // Load companion days and keep in sync when user updates dates in Settings
+  $effect(() => {
+    const sp = species;
+    if (context === 'empty' || !sp) return;
+    let alive = true;
+    let unlistenMem: UnlistenFn | null = null;
+    void getPetMemorySummary(sp)
+      .then((summary) => {
+        if (alive) companionDays = Math.max(1, summary.companionDays);
+      })
+      .catch(() => {});
+    void onPetMemoryChanged((summary) => {
+      if (!alive || summary.species !== sp) return;
+      companionDays = Math.max(1, summary.companionDays);
+      if (!effectiveSleeping && interactive) {
+        scheduleLifeEventCheck(1200);
+      }
+    })
+      .then((fn) => {
+        if (alive) {
+          unlistenMem = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+      unlistenMem?.();
     };
   });
 
@@ -2401,10 +2764,15 @@
   });
 
   // Track document visibility so background tabs immediately clear all timers & rAF loops
+  // and resume life-event checks upon wake / computer sleep resume.
   $effect(() => {
     if (typeof document === 'undefined' || context === 'empty') return;
     const onVisibility = (): void => {
       docHidden = document.hidden;
+      if (!document.hidden && interactive && !sleeping && species) {
+        armMealExpireTimer();
+        scheduleLifeEventCheck(1500);
+      }
     };
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
@@ -2496,18 +2864,49 @@
             petX = clampPromenadeX(width - petWidth - (curSkin === 'craft-paper' ? 22 : 8), width);
           } else if (context === 'drawer') {
             const side = getDockSide();
-            petX = clampPromenadeX(side === 'right' ? width - petWidth - 52 : 48, width);
+            // Leave comfortable room for preview bowl beside the pet
+            petX = clampPromenadeX(side === 'right' ? width - petWidth - 58 : 54, width);
           } else {
             petX = clampPromenadeX(petX, width);
           }
           petBottom = floorBottom;
         }
+        if (previewOverride.facing) {
+          facing = previewOverride.facing;
+        } else if (previewOverride.bowl) {
+          facing = 'left';
+        }
+        if (previewOverride.days) {
+          companionDays = previewOverride.days;
+        }
         pose = previewOverride.pose;
         anim = previewOverride.anim;
+        if (previewOverride.bowl) {
+          bowlState = previewOverride.bowl;
+          bubbleText =
+            previewOverride.bowl === 'eating'
+              ? MEAL_EAT_LINES[curSpecies][0]
+              : MEAL_WAIT_LINES[curSpecies][0];
+          if (previewOverride.bowl === 'eating') {
+            showHearts = true;
+          }
+        } else if (previewOverride.celebrate) {
+          bowlState = 'none';
+          showHearts = true;
+          bubbleText =
+            previewOverride.celebrate === 'birthday'
+              ? ANNIVERSARY_BIRTHDAY_LINES[curSpecies][0]
+              : previewOverride.celebrate === 'adoption'
+                ? ANNIVERSARY_ADOPTION_LINES[curSpecies][0].replace(/\{years\}/g, '1')
+                : ANNIVERSARY_MILESTONE_LINES[curSpecies][0].replace(
+                    /\{days\}/g,
+                    String(previewOverride.days ?? 100)
+                  );
+        }
         if (isRestPose(previewOverride.pose)) {
           lastRestPose = previewOverride.pose;
         }
-        if (curInteractive) {
+        if (curInteractive && !previewOverride.bowl && !previewOverride.celebrate) {
           lastActivityAt = Date.now();
           scheduleIdleCycle();
         }
@@ -2552,6 +2951,8 @@
 
         lastActivityAt = Date.now();
         scheduleIdleCycle();
+        armMealExpireTimer();
+        scheduleLifeEventCheck(2400);
       } else if (context === 'sticky') {
         const { width, floorBottom } = measurePromenade();
         if (!stickyInitialized) {
@@ -2579,6 +2980,8 @@
             }
           }
           scheduleIdleCycle();
+          armMealExpireTimer();
+          scheduleLifeEventCheck(2800);
         }
       } else if (context === 'compose') {
         if (!curInteractive) {
@@ -2630,6 +3033,7 @@
         context === 'drawer' &&
         !ballActive &&
         !mischiefActive &&
+        bowlState === 'none' &&
         anim === 'none' &&
         overdueCount === 0 &&
         distFromBottom >= 4 &&
@@ -2773,10 +3177,10 @@
             type="button"
             class="pet-compose-menu-btn"
             role="menuitem"
-            title="打滚卖萌 (+2 💖)"
+            title={species === 'xiaoman' ? '伸个懒腰 (+2 💖)' : '打滚卖萌 (+2 💖)'}
             onclick={doTummyRoll}
           >
-            🤸
+            {species === 'xiaoman' ? '✨' : '🤸'}
           </button>
           <button
             type="button"
@@ -2923,6 +3327,7 @@
                   <span class="pet-menu-heart" class:is-filled={slot <= affectionHearts}>♥</span>
                 {/each}
               </div>
+              <div class="pet-menu-days">{companionDaysText}</div>
             </div>
 
             <div class="pet-menu-divider"></div>
@@ -2933,8 +3338,8 @@
               <span class="pet-menu-badge">+4</span>
             </button>
             <button type="button" class="pet-menu-item" role="menuitem" onclick={doTummyRoll}>
-              <span class="pet-menu-icon">🤸</span>
-              <span class="pet-menu-label">打滚卖萌</span>
+              <span class="pet-menu-icon">{species === 'xiaoman' ? '✨' : '🤸'}</span>
+              <span class="pet-menu-label">{species === 'xiaoman' ? '伸个懒腰' : '打滚卖萌'}</span>
               <span class="pet-menu-badge">+2</span>
             </button>
             <button type="button" class="pet-menu-item" role="menuitem" onclick={sayEncouragement}>
@@ -3086,6 +3491,17 @@
         <!-- Playful paw-pat sparkle indicator -->
         {#if showPatPuff}
           <span class="pet-pat-puff" aria-hidden="true">✦</span>
+        {/if}
+
+        <!-- Meal bowl / pixel charging dock (outside PetSprite morph wrapper so pose swaps never deform it) -->
+        {#if effectiveBowlState !== 'none'}
+          <PetBowl
+            {species}
+            bowlState={effectiveBowlState}
+            side={safeBowlSide}
+            spriteWidth={petWidth}
+            context={context === 'sticky' ? 'sticky' : 'drawer'}
+          />
         {/if}
 
         <button
@@ -3472,6 +3888,13 @@
 
   .pet-menu-heart.is-filled {
     color: #ff6b93;
+  }
+
+  .pet-menu-days {
+    font-size: 9.5px;
+    font-weight: 500;
+    color: var(--text-muted);
+    line-height: 1.25;
   }
 
   .pet-menu-divider {

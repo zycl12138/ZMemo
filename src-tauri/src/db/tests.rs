@@ -693,6 +693,8 @@ fn v2_event_payloads_serialize_in_exact_contract_camel_case() {
         drag_tilt_deg: 0.0,
         landing_impact: 0.0,
         typing_pace: "normal".to_string(),
+        bowl_state: "waiting".to_string(),
+        companion_days: 7,
     })
     .unwrap();
     assert_eq!(pet["chasingCursor"], false);
@@ -709,6 +711,8 @@ fn v2_event_payloads_serialize_in_exact_contract_camel_case() {
     assert_eq!(pet["dragTiltDeg"], 0.0);
     assert_eq!(pet["landingImpact"], 0.0);
     assert_eq!(pet["typingPace"], "normal");
+    assert_eq!(pet["bowlState"], "waiting");
+    assert_eq!(pet["companionDays"], 7);
 
     let sig = serde_json::to_value(PetSignalPayload {
         signal: "overdue".to_string(),
@@ -1126,6 +1130,7 @@ fn legacy_settings_and_pet_state_json_deserialize_losslessly_with_lie_and_run() 
     assert_eq!(parsed_settings.pet_mode, "in-window");
     assert_eq!(parsed_settings.pet_size, "auto");
     assert!(parsed_settings.pet_mischief_enabled);
+    assert!(parsed_settings.pet_routine_enabled);
     assert!(parsed_settings.pet_interactive);
 
     // 2. Legacy DesktopPetStateDto JSON (missing spriteWidth, windowSize, dragTiltDeg, landingImpact, typingPace)
@@ -1153,6 +1158,8 @@ fn legacy_settings_and_pet_state_json_deserialize_losslessly_with_lie_and_run() 
     assert_eq!(parsed_legacy_pet.sprite_width, 68.0);
     assert_eq!(parsed_legacy_pet.window_size, 156.0);
     assert_eq!(parsed_legacy_pet.typing_pace, "normal");
+    assert_eq!(parsed_legacy_pet.bowl_state, "none");
+    assert_eq!(parsed_legacy_pet.companion_days, 1);
 
     // 3. New `lie` pose and `run` anim round-trip cleanly in exact camelCase contract
     let mut running_pet = parsed_legacy_pet.clone();
@@ -1169,4 +1176,28 @@ fn legacy_settings_and_pet_state_json_deserialize_losslessly_with_lie_and_run() 
         serde_json::from_str(&serde_json::to_string(&lying_pet).unwrap()).unwrap();
     assert_eq!(roundtrip.pose, "lie");
     assert_eq!(roundtrip.anim, "none");
+}
+
+#[test]
+fn pet_routine_enabled_defaults_true_and_persists_independently() {
+    let repo = NoteRepository::open_in_memory().expect("open mem db");
+    let initial = repo.get_settings().expect("get initial settings");
+    assert!(initial.pet_routine_enabled);
+
+    let disabled = repo
+        .update_settings(UpdateSettingsInput {
+            pet_routine_enabled: Some(false),
+            ..Default::default()
+        })
+        .expect("disable pet routine");
+    assert!(!disabled.pet_routine_enabled);
+    assert!(!repo.get_settings().expect("reload").pet_routine_enabled);
+
+    let reenabled = repo
+        .update_settings(UpdateSettingsInput {
+            pet_routine_enabled: Some(true),
+            ..Default::default()
+        })
+        .expect("reenable pet routine");
+    assert!(reenabled.pet_routine_enabled);
 }

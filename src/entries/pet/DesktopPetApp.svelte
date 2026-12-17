@@ -2,9 +2,11 @@
   import { untrack } from 'svelte';
   import {
     getDesktopPetState,
+    getPetMemorySummary,
     getSettings,
     isTauriRuntime,
     onDesktopPetState,
+    onPetMemoryChanged,
     onPetSignal,
     onSettingsChanged,
     petDragEnd,
@@ -26,6 +28,9 @@
     UnlistenFn
   } from '../../lib/ipc/types';
   import PetSprite from '../../lib/pet/PetSprite.svelte';
+  import PetBowl from '../../lib/pet/PetBowl.svelte';
+  import { formatCompanionDaysLabel } from '../../lib/pet/memory';
+  import { normalizeBowlState } from '../../lib/pet/routine';
   import {
     getAffectionHearts,
     getAffectionTierLabel,
@@ -83,6 +88,7 @@
     petInteractive: true,
     petMode: 'desktop',
     petMischiefEnabled: true,
+    petRoutineEnabled: true,
     petSize: 'auto',
     autoCheckUpdates: true
   });
@@ -108,8 +114,11 @@
     windowSize: 156,
     dragTiltDeg: 0,
     landingImpact: 0,
-    typingPace: 'normal'
+    typingPace: 'normal',
+    bowlState: 'none',
+    companionDays: 1
   });
+  let companionDaysOverride = $state<number | null>(null);
 
   let docHidden = $state(typeof document !== 'undefined' ? document.hidden : false);
   let menuOpen = $state(false);
@@ -220,8 +229,24 @@
   const safeAffection = $derived(
     Math.max(0, Math.min(100, Math.round(Number(petState.affection ?? 20))))
   );
+  const companionDays = $derived(
+    Math.max(1, Math.round(Number(companionDaysOverride ?? petState.companionDays ?? 1)))
+  );
+  const companionDaysText = $derived(formatCompanionDaysLabel(companionDays));
   const affectionTier = $derived(getAffectionTierLabel(safeAffection));
   const affectionHearts = $derived(getAffectionHearts(safeAffection));
+  const effectiveBowlState = $derived.by(() => {
+    if (
+      settings.petRoutineEnabled === false ||
+      isSleeping ||
+      effectiveDragging ||
+      isClimbingSurface ||
+      petState.surface === 'air'
+    ) {
+      return 'none' as const;
+    }
+    return normalizeBowlState(petState.bowlState);
+  });
 
   const safeBubbleKind = $derived<PetBubbleKind>(petState.bubbleKind ?? 'chat');
   const perchLabel = $derived(getZmemoPerchLabel(petState.anchoredZmemoType));
@@ -402,9 +427,17 @@
     if (nextState.pose === 'petted' && prevPose !== 'petted') {
       triggerHearts();
     }
-    if (nextAnim === 'eat' && prevAnim !== 'eat') {
+    if (
+      (nextAnim === 'eat' && prevAnim !== 'eat') ||
+      (nextAnim === 'pixel-charge' &&
+        nextState.bowlState === 'eating' &&
+        prevAnim !== 'pixel-charge')
+    ) {
       triggerSnackBurst();
       triggerHearts();
+    }
+    if (typeof nextState.companionDays === 'number' && nextState.companionDays >= 1) {
+      companionDaysOverride = nextState.companionDays;
     }
     if (
       (nextAnim === 'alert' && prevAnim !== 'alert') ||
@@ -645,12 +678,16 @@
 
     void (async () => {
       try {
-        const [initialSettings, initialPetState] = await Promise.all([
+        const [initialSettings, initialPetState, initialMem] = await Promise.all([
           getSettings(),
-          getDesktopPetState()
+          getDesktopPetState(),
+          getPetMemorySummary().catch(() => null)
         ]);
         if (!active) return;
         settings = initialSettings;
+        if (initialMem) {
+          companionDaysOverride = initialMem.companionDays;
+        }
         applyIncomingPetState(initialPetState);
 
         const u1 = await onDesktopPetState((nextState) => {
@@ -662,13 +699,19 @@
         const u3 = await onPetSignal((evt) => {
           handleIncomingSignal(evt);
         });
+        const u4 = await onPetMemoryChanged((summary) => {
+          if (species && summary.species === species) {
+            companionDaysOverride = summary.companionDays;
+          }
+        });
 
         if (!active) {
           u1();
           u2();
           u3();
+          u4();
         } else {
-          unlisteners.push(u1, u2, u3);
+          unlisteners.push(u1, u2, u3, u4);
         }
       } catch (err) {
         console.error('[ZMemo] desktop-pet init failed:', err);
@@ -1158,6 +1201,16 @@
         {/key}
       {/if}
 
+      {#if effectiveBowlState !== 'none'}
+        <PetBowl
+          {species}
+          bowlState={effectiveBowlState}
+          side={facingLeft ? 'left' : 'right'}
+          {spriteWidth}
+          context="desktop"
+        />
+      {/if}
+
       <button
         bind:this={actorEl}
         type="button"
@@ -1243,6 +1296,7 @@
               {/each}
             </span>
           </div>
+          <div class="pet-companion-days">{companionDaysText}</div>
         </div>
 
         <div class="pet-menu-list">
@@ -1849,6 +1903,13 @@
     font-weight: 500;
     color: var(--text-secondary);
     line-height: 1.2;
+  }
+
+  .pet-companion-days {
+    font-size: 9.5px;
+    font-weight: 500;
+    color: var(--text-muted);
+    line-height: 1.25;
   }
 
   .pet-heart-meter {

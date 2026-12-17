@@ -67,6 +67,7 @@ export interface AppSettingsDto {
   petMode: PetMode;
   petSize?: PetSize;
   petMischiefEnabled: boolean;
+  petRoutineEnabled?: boolean;
   autoCheckUpdates: boolean;
 }
 
@@ -171,6 +172,7 @@ export type DesktopPetPose =
 
 export type PetMoodKind = 'happy' | 'cozy' | 'needy' | 'mischief' | 'sleepy' | 'excited';
 export type PetBubbleKind = 'chat' | 'note' | 'care' | 'mischief';
+export type PetBowlState = 'none' | 'waiting' | 'eating';
 export type ZMemoPerchKind = 'compose' | 'list' | 'note' | 'group' | 'drawer';
 
 export interface DesktopPetStateDto {
@@ -195,6 +197,8 @@ export interface DesktopPetStateDto {
   dragTiltDeg?: number;
   landingImpact?: number;
   typingPace?: 'normal' | 'fast';
+  bowlState?: PetBowlState;
+  companionDays?: number;
 }
 
 export type PetSignalKind =
@@ -278,6 +282,48 @@ export interface ReminderCardStateDto {
   revision: number;
 }
 
+export interface PetMemorySummaryDto {
+  species: 'xiaoman' | 'cat' | 'puppy' | 'pixel';
+  birthday: string | null;
+  adoptedDate: string | null;
+  firstSeenDate: string;
+  companionDays: number;
+  todayDate: string;
+  todayCompleted: number;
+  yesterdayCompleted: number;
+  petRoutineEnabled: boolean;
+}
+
+export interface UpdatePetDatesInput {
+  species: 'xiaoman' | 'cat' | 'puppy' | 'pixel';
+  birthday: string | null;
+  adoptedDate: string | null;
+}
+
+export interface PetLifeEventDto {
+  kind: 'anniversary' | 'meal-wait' | 'memory' | 'morning-stretch';
+  text: string;
+  pose: DesktopPetPose;
+  anim: string;
+  bubbleKind: PetBubbleKind;
+  mealSlot?: 'breakfast' | 'lunch' | 'dinner';
+  mealExpiresAtMs?: number;
+  anniversaryPrimary?: 'birthday' | 'adoption' | 'milestone';
+  companionDays: number;
+}
+
+export interface PetLifePollResultDto {
+  event: PetLifeEventDto | null;
+  companionDays: number;
+  nextCheckMs: number;
+}
+
+export interface PetMealFeedResultDto {
+  line: string;
+  anim: 'eat' | 'pixel-charge';
+  wasWaiting: boolean;
+}
+
 export const EVENT_NOTES_CHANGED = 'zmemo://notes-changed' as const;
 export const EVENT_DRAWER_STATE = 'zmemo://drawer-state' as const;
 export const EVENT_DRAWER_FOCUS = 'zmemo://drawer-focus' as const;
@@ -290,5 +336,6 @@ export const EVENT_PET_SIGNAL = 'zmemo://pet-signal' as const;
 export const EVENT_INWINDOW_PET_HOST = 'zmemo://inwindow-pet-host' as const;
 export const EVENT_UPDATE_PROGRESS = 'zmemo://update-progress' as const;
 export const EVENT_REMINDER_STATE = 'zmemo://reminder-state' as const;
+export const EVENT_PET_MEMORY_CHANGED = 'zmemo://pet-memory-changed' as const;
 
 export type UnlistenFn = () => void;

@@ -200,6 +200,7 @@
     petInteractive: true,
     petMode: 'in-window',
     petMischiefEnabled: true,
+    petRoutineEnabled: true,
     autoCheckUpdates: true
   });
 
@@ -217,7 +218,13 @@
   let notes = $state<NoteDto[]>([]);
   let selectedGroupId = $state<string | null>(null);
   let viewMode = $state<'list' | 'archive'>('list');
-  let activePopover = $state<'none' | 'more' | 'skins' | 'settings' | 'new-group'>('none');
+  let activePopover = $state<'none' | 'more' | 'skins' | 'settings' | 'new-group'>(
+    !isTauriRuntime() &&
+      typeof window !== 'undefined' &&
+      new URLSearchParams(window.location.search).get('openSettings') === '1'
+      ? 'settings'
+      : 'none'
+  );
   let expandedNoteId = $state<string | null>(null);
   let expandedNoteDirty = $state(false);
   let doneCollapsed = $state(false);

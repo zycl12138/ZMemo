@@ -5,14 +5,19 @@
     exportDiagnostics,
     exportNotes,
     getAppVersion,
+    getPetMemorySummary,
     installUpdate,
+    isTauriRuntime,
+    onPetMemoryChanged,
     onUpdateProgress,
-    runAutoArchive
+    runAutoArchive,
+    updatePetDates
   } from '../../../lib/ipc';
   import type {
     AppSettingsDto,
     ExportFormat,
     PetId,
+    PetMemorySummaryDto,
     PetMode,
     PetSize,
     SyncStatusDto,
@@ -24,8 +29,12 @@
     PET_OPTIONS,
     PET_SIZE_OPTIONS,
     normalizePetId,
-    normalizePetSize
+    normalizePetSize,
+    resolvePetSpecies,
+    type PetSpecies
   } from '../../../lib/pet/species';
+  import { formatCompanionDaysLabel, getTodayDateString } from '../../../lib/pet/memory';
+  import { resolveSkinId } from '../../../lib/skins/registry';
   import {
     PET_AVATAR_AUTO_SVG,
     PET_AVATAR_CAT_SVG,
@@ -78,10 +87,63 @@
   let updateProgress = $state<UpdateProgressEvent | null>(null);
   let exportingDiag = $state(false);
   let manualCheckedOnce = $state(false);
+  let petMemory = $state<PetMemorySummaryDto | null>(null);
+  let birthdayInput = $state('');
+  let adoptedDateInput = $state('');
+  let savingDates = $state(false);
+  let petDatesCardEl = $state<HTMLDivElement | null>(null);
+
+  const SPECIES_DISPLAY_NAMES: Readonly<Record<PetSpecies, string>> = {
+    xiaoman: '小满',
+    cat: '奶猫',
+    puppy: '小狗',
+    pixel: '像素'
+  };
 
   const currentPetId = $derived<PetId>(normalizePetId(settings.petId));
   const currentPetMode = $derived<PetMode>(settings.petMode === 'desktop' ? 'desktop' : 'in-window');
   const currentPetSize = $derived<PetSize>(normalizePetSize(settings.petSize));
+  const resolvedSkin = $derived(resolveSkinId(settings.skinId, settings.resolvedPlatform));
+  const activePetSpecies = $derived<PetSpecies | null>(resolvePetSpecies(currentPetId, resolvedSkin));
+  const routineEnabled = $derived(settings.petRoutineEnabled !== false);
+  const maxDateValue = $derived(petMemory?.todayDate || getTodayDateString());
+  const activePetHeading = $derived.by(() => {
+    if (!activePetSpecies) return '';
+    const name = SPECIES_DISPLAY_NAMES[activePetSpecies];
+    return currentPetId === 'auto' ? `${name}的纪念日（跟随皮肤）` : `${name}的纪念日`;
+  });
+
+  async function savePetDates(nextBirthday: string, nextAdopted: string): Promise<void> {
+    if (!activePetSpecies || savingDates) return;
+    const todayMax = maxDateValue;
+    if (nextBirthday && nextBirthday > todayMax) {
+      birthdayInput = petMemory?.birthday ?? '';
+      onnotify('生日不能选择未来的日期');
+      return;
+    }
+    if (nextAdopted && nextAdopted > todayMax) {
+      adoptedDateInput = petMemory?.adoptedDate ?? '';
+      onnotify('到家日不能选择未来的日期');
+      return;
+    }
+    savingDates = true;
+    try {
+      const updated = await updatePetDates({
+        species: activePetSpecies,
+        birthday: nextBirthday ? nextBirthday : null,
+        adoptedDate: nextAdopted ? nextAdopted : null
+      });
+      petMemory = updated;
+      birthdayInput = updated.birthday ?? '';
+      adoptedDateInput = updated.adoptedDate ?? '';
+    } catch (err) {
+      birthdayInput = petMemory?.birthday ?? '';
+      adoptedDateInput = petMemory?.adoptedDate ?? '';
+      onnotify(err instanceof Error ? err.message : '保存宠物日期失败');
+    } finally {
+      savingDates = false;
+    }
+  }
 
   async function handleSelectPet(petId: PetId): Promise<void> {
     if (petId === currentPetId) return;
@@ -108,6 +170,52 @@
     leaveDelay = settings.leaveCollapseDelayMs;
     archiveHours = settings.autoArchiveDoneHours;
     shortcutText = settings.globalShortcut;
+  });
+
+  $effect(() => {
+    const card = petDatesCardEl;
+    if (!card || isTauriRuntime() || typeof window === 'undefined') return;
+    if (new URLSearchParams(window.location.search).get('focusDates') === '1') {
+      card.scrollIntoView({ block: 'center' });
+    }
+  });
+
+  $effect(() => {
+    const sp = activePetSpecies;
+    if (!sp) {
+      petMemory = null;
+      birthdayInput = '';
+      adoptedDateInput = '';
+      return;
+    }
+    let alive = true;
+    let unlistenMem: UnlistenFn | null = null;
+    void getPetMemorySummary(sp)
+      .then((summary) => {
+        if (!alive) return;
+        petMemory = summary;
+        birthdayInput = summary.birthday ?? '';
+        adoptedDateInput = summary.adoptedDate ?? '';
+      })
+      .catch(() => {});
+    void onPetMemoryChanged((summary) => {
+      if (!alive || summary.species !== sp) return;
+      petMemory = summary;
+      birthdayInput = summary.birthday ?? '';
+      adoptedDateInput = summary.adoptedDate ?? '';
+    })
+      .then((fn) => {
+        if (alive) {
+          unlistenMem = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+      unlistenMem?.();
+    };
   });
 
   $effect(() => {
@@ -361,6 +469,96 @@
           })}
       />
     </label>
+
+    <label class="toggle-row">
+      <span>作息与小需求（饭点小碗/早安伸懒腰/深夜犯困）</span>
+      <input
+        type="checkbox"
+        checked={routineEnabled}
+        onchange={() =>
+          void onupdatesettings({
+            petRoutineEnabled: !routineEnabled
+          })}
+      />
+    </label>
+
+    {#if activePetSpecies}
+      <div bind:this={petDatesCardEl} class="pet-dates-card">
+        <div class="pet-dates-head">
+          <span class="pet-mode-head">{activePetHeading}</span>
+          <span class="pet-days-pill">
+            {formatCompanionDaysLabel(petMemory?.companionDays ?? 1)}
+          </span>
+        </div>
+
+        <div class="pet-date-row">
+          <label class="pet-date-label" for="zm-pet-birthday">生日</label>
+          <div class="pet-date-controls">
+            <input
+              id="zm-pet-birthday"
+              type="date"
+              class="pet-date-input"
+              max={maxDateValue}
+              disabled={savingDates}
+              value={birthdayInput}
+              onchange={(e) => {
+                const val = (e.currentTarget as HTMLInputElement).value;
+                birthdayInput = val;
+                void savePetDates(val, adoptedDateInput);
+              }}
+            />
+            {#if birthdayInput}
+              <button
+                type="button"
+                class="pet-date-clear"
+                disabled={savingDates}
+                onclick={() => {
+                  birthdayInput = '';
+                  void savePetDates('', adoptedDateInput);
+                }}
+              >
+                清空
+              </button>
+            {/if}
+          </div>
+        </div>
+
+        <div class="pet-date-row">
+          <label class="pet-date-label" for="zm-pet-adopted">到家日</label>
+          <div class="pet-date-controls">
+            <input
+              id="zm-pet-adopted"
+              type="date"
+              class="pet-date-input"
+              max={maxDateValue}
+              disabled={savingDates}
+              value={adoptedDateInput}
+              onchange={(e) => {
+                const val = (e.currentTarget as HTMLInputElement).value;
+                adoptedDateInput = val;
+                void savePetDates(birthdayInput, val);
+              }}
+            />
+            {#if adoptedDateInput}
+              <button
+                type="button"
+                class="pet-date-clear"
+                disabled={savingDates}
+                onclick={() => {
+                  adoptedDateInput = '';
+                  void savePetDates(birthdayInput, '');
+                }}
+              >
+                清空
+              </button>
+            {/if}
+          </div>
+        </div>
+        <p class="pet-mode-note">
+          仅保存在本机，用于计算陪伴天数与纪念日庆祝；关闭作息开关不影响纪念日与回忆
+        </p>
+      </div>
+    {/if}
 
     <button
       type="button"
@@ -953,6 +1151,84 @@
     font-size: 10.5px;
     line-height: 1.45;
     color: var(--text-muted);
+  }
+
+  .pet-dates-card {
+    padding: 8px 9px;
+    border-radius: 9px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .pet-dates-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .pet-days-pill {
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 10px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .pet-date-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .pet-date-label {
+    font-size: 11.5px;
+    color: var(--text-primary);
+    flex-shrink: 0;
+  }
+
+  .pet-date-controls {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .pet-date-input {
+    width: 126px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    background: var(--bg-input);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: 11px;
+    padding: 3px 6px;
+    outline: none;
+  }
+
+  .pet-date-input:focus {
+    border-color: var(--accent);
+  }
+
+  .pet-date-clear {
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    background: var(--bg-chip);
+    color: var(--text-secondary);
+    font-size: 10.5px;
+    padding: 3px 7px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .pet-date-clear:hover {
+    border-color: var(--accent);
+    color: var(--accent);
   }
 
   .guide-replay-btn {

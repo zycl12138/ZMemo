@@ -148,6 +148,10 @@ pub fn run() {
             commands::pet::pet_set_chase_cursor,
             commands::pet::pet_trigger_action,
             commands::pet::pet_set_click_through,
+            commands::pet::get_pet_memory_summary,
+            commands::pet::update_pet_dates,
+            commands::pet::poll_pet_life_event,
+            commands::pet::consume_pet_meal_feed,
             // Note reminder card & background scheduler
             commands::reminder::get_reminder_state,
             commands::reminder::complete_reminder_note,

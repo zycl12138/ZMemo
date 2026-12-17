@@ -1146,6 +1146,9 @@ impl NoteRepository {
         if let Some(v) = input.pet_mischief_enabled {
             settings.pet_mischief_enabled = v;
         }
+        if let Some(v) = input.pet_routine_enabled {
+            settings.pet_routine_enabled = v;
+        }
         if let Some(v) = input.auto_check_updates {
             settings.auto_check_updates = v;
         }

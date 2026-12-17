@@ -80,9 +80,11 @@ export const XIAOMAN_PETTED_LINES: readonly string[] = [
 ];
 
 export const XIAOMAN_FEED_LINES: readonly string[] = [
-  '舔舔嘴，小满还能再吃一口',
-  '罐头味的！你最懂小满了',
-  '吃饱了，等下要把毛理一理'
+  '舔舔嘴，小满吃得很满意，等下要把毛理一理',
+  '罐头味的！你最懂小满了，吃完更有力气巡逻',
+  '吧唧吧唧～吃饱了，小满宣布这顿满分',
+  '舔干净最后一口，小满心满意足地收碗啦',
+  '好吃！吃饱喝足，小满继续在旁边稳稳陪着你'
 ];
 
 export const LATE_NIGHT_LINE = '夜深啦，早点休息哦';
