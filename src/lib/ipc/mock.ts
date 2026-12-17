@@ -4,6 +4,7 @@ import {
   EVENT_INWINDOW_PET_HOST,
   EVENT_NOTES_CHANGED,
   EVENT_PET_SIGNAL,
+  EVENT_REMINDER_STATE,
   EVENT_SETTINGS_CHANGED,
   type AppSettingsDto,
   type CreateGroupInput,
@@ -27,6 +28,8 @@ import {
   type PetSignalKind,
   type PetSize,
   type PlatformKind,
+  type ReminderCardItemDto,
+  type ReminderCardStateDto,
   type StickyTargetType,
   type StickyWindowDto,
   type SyncStatusDto,
@@ -596,6 +599,7 @@ export async function mockUpdateNote(input: UpdateNoteInput): Promise<NoteDto> {
   target.syncStatus = 'pending';
   persistStore(store);
   emitEvent(EVENT_NOTES_CHANGED, { reason: 'note-updated' });
+  syncMockRemindersAfterNoteMutation();
   return stripDeleted(target);
 }
 
@@ -613,6 +617,7 @@ export async function mockToggleNoteDone(id: string): Promise<NoteDto> {
   target.syncStatus = 'pending';
   persistStore(store);
   emitEvent(EVENT_NOTES_CHANGED, { reason: 'note-toggled' });
+  syncMockRemindersAfterNoteMutation();
   return stripDeleted(target);
 }
 
@@ -628,6 +633,7 @@ export async function mockSetNoteArchived(id: string, archived: boolean): Promis
   target.syncStatus = 'pending';
   persistStore(store);
   emitEvent(EVENT_NOTES_CHANGED, { reason: 'note-archived' });
+  syncMockRemindersAfterNoteMutation();
   return stripDeleted(target);
 }
 
@@ -656,6 +662,7 @@ export async function mockDeleteNote(id: string): Promise<void> {
   target.version += 1;
   persistStore(store);
   emitEvent(EVENT_NOTES_CHANGED, { reason: 'note-deleted' });
+  syncMockRemindersAfterNoteMutation();
 }
 
 export async function mockRestoreNote(id: string): Promise<NoteDto> {
@@ -859,8 +866,10 @@ export async function mockSetStickyAlwaysOnTop(
 
 export async function mockGetSettings(): Promise<AppSettingsDto> {
   const store = readStore();
+  const urlSkin = readUrlSkinOverride();
   return {
     ...store.settings,
+    ...(urlSkin ? { skinId: urlSkin } : {}),
     ...(urlOnboardingOverride ? { onboardingDone: false } : {}),
     ...(urlPetPreview.petId ? { petId: urlPetPreview.petId } : {}),
     ...(urlPetPreview.petMode ? { petMode: urlPetPreview.petMode } : {})
@@ -1026,6 +1035,20 @@ export async function mockEmitPetSignal(signal: PetSignalKind, count?: number): 
       bubbleText: '有事过期啦'
     };
     emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+  } else if (signal === 'reminder') {
+    const n = count ?? 1;
+    mockDesktopPet = {
+      ...mockDesktopPet,
+      sleeping: false,
+      pose: 'happy',
+      anim: 'perk',
+      mood: 'cozy',
+      bubbleKind: 'care',
+      bubbleText: n > 1 ? `到点啦，有 ${n} 件事要做哦` : '到点啦，有件事要做哦'
+    };
+    emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+    scheduleMockPetReset(1800);
+    scheduleMockBubbleClear(4800);
   }
 }
 
@@ -1436,4 +1459,208 @@ export async function mockBumpPetAffection(delta: number): Promise<number> {
     affection: Math.max(0, Math.min(100, mockDesktopPet.affection + delta))
   };
   return mockDesktopPet.affection;
+}
+
+const VALID_PREVIEW_SKINS: ReadonlySet<string> = new Set([
+  'auto',
+  'macos-native',
+  'windows-native',
+  'creamy-puppy',
+  'strawberry-journal',
+  'pixel-pet',
+  'cloud-cat',
+  'aurora-glass',
+  'craft-paper',
+  'cyber-neon'
+]);
+
+function readUrlSkinOverride(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = new URLSearchParams(window.location.search).get('skin')?.trim().toLowerCase();
+    return raw && VALID_PREVIEW_SKINS.has(raw) ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+interface MockReminderEntry {
+  noteId: string;
+  triggeredRemindAt: number;
+}
+
+let mockReminderEntries: MockReminderEntry[] | null = null;
+let mockReminderRevision = 0;
+
+function seedMockRemindersFromUrl(): MockReminderEntry[] {
+  const store = readStore();
+  const now = Date.now();
+  const params =
+    typeof window !== 'undefined'
+      ? new URLSearchParams(window.location.search)
+      : new URLSearchParams();
+  const mode = (params.get('mode') ?? 'single').trim().toLowerCase();
+  const rawCount = Number(params.get('count') ?? '');
+  const workGroup = store.groups[0] ?? null;
+  const lifeGroup = store.groups[1] ?? null;
+  const ideaGroup = store.groups[2] ?? null;
+
+  const ensureNote = (
+    id: string,
+    title: string,
+    remindAt: number,
+    groupId: string | null
+  ): MockReminderEntry => {
+    const existing = store.notes.find((n) => n.id === id);
+    if (existing) {
+      existing.title = title;
+      existing.remindAt = remindAt;
+      existing.isDone = false;
+      existing.isArchived = false;
+      existing.deletedAt = null;
+      existing.groupId = groupId;
+    } else {
+      store.notes.unshift({
+        id,
+        groupId,
+        title,
+        content: '',
+        isDone: false,
+        doneAt: null,
+        isPinned: false,
+        isMenubarPinned: false,
+        isArchived: false,
+        sortOrder: store.notes.length + 10,
+        remindAt,
+        createdAt: now - 3600_000,
+        updatedAt: now - 60_000,
+        version: 1,
+        deviceId: store.deviceId,
+        syncStatus: 'pending',
+        deletedAt: null
+      });
+    }
+    return { noteId: id, triggeredRemindAt: remindAt };
+  };
+
+  let entries: MockReminderEntry[];
+  if (mode === 'long') {
+    entries = [
+      ensureNote(
+        'rem_preview_long_1',
+        '【发版前核对】请确认灰度配置 https://release.example.com/2026-q4/checklist-without-spaces-0123456789 以及支付回调验签、监控告警阈值与回滚演练记录全部无误',
+        now - 30_000,
+        workGroup?.id ?? null
+      )
+    ];
+  } else if (mode === 'multi') {
+    const total = Number.isFinite(rawCount) && rawCount >= 2 ? Math.min(12, Math.floor(rawCount)) : 6;
+    const sampleSpecs: Array<{ title: string; offsetMs: number; groupId: string | null }> = [
+      { title: '参加下午产品需求评审会', offsetMs: 12 * 60_000, groupId: workGroup?.id ?? null },
+      { title: '回复客户接口联调进度邮件', offsetMs: 8 * 60_000, groupId: workGroup?.id ?? null },
+      { title: '下楼取快递顺便买一杯热美式', offsetMs: 5 * 60_000, groupId: lifeGroup?.id ?? null },
+      { title: '整理周五复盘文档的遗留问题清单与改进方案', offsetMs: 2 * 60_000, groupId: ideaGroup?.id ?? null },
+      { title: '给妈妈打个电话确认周末聚餐时间', offsetMs: 60_000, groupId: lifeGroup?.id ?? null },
+      { title: '核对下周迭代排期并同步测试同学', offsetMs: 15_000, groupId: workGroup?.id ?? null }
+    ];
+    entries = [];
+    for (let i = 0; i < total; i += 1) {
+      const spec = sampleSpecs[i % sampleSpecs.length];
+      const suffix = i >= sampleSpecs.length ? ` (${i + 1})` : '';
+      entries.push(
+        ensureNote(
+          `rem_preview_multi_${i + 1}`,
+          `${spec.title}${suffix}`,
+          now - spec.offsetMs,
+          spec.groupId
+        )
+      );
+    }
+  } else {
+    entries = [
+      ensureNote(
+        'rem_preview_single_1',
+        '核对本周发版清单与接口字段',
+        now - 10_000,
+        workGroup?.id ?? null
+      )
+    ];
+  }
+
+  persistStore(store);
+  return entries;
+}
+
+function buildMockReminderState(): ReminderCardStateDto {
+  if (mockReminderEntries === null) {
+    mockReminderEntries = seedMockRemindersFromUrl();
+    mockReminderRevision += 1;
+  }
+  const store = readStore();
+  const groupMap = new Map(store.groups.map((g) => [g.id, g]));
+  const kept: MockReminderEntry[] = [];
+  const items: ReminderCardItemDto[] = [];
+
+  for (const entry of mockReminderEntries) {
+    const note = store.notes.find((n) => n.id === entry.noteId);
+    if (!note || note.deletedAt !== null || note.isDone || note.isArchived) continue;
+    if (note.remindAt !== entry.triggeredRemindAt) continue;
+    const group = note.groupId ? groupMap.get(note.groupId) : undefined;
+    kept.push(entry);
+    items.push({
+      id: note.id,
+      title: note.title,
+      remindAt: entry.triggeredRemindAt,
+      groupColor: group?.color ?? null,
+      groupName: group?.name ?? null
+    });
+  }
+
+  mockReminderEntries = kept;
+  return { items, revision: mockReminderRevision };
+}
+
+function syncMockRemindersAfterNoteMutation(): void {
+  if (mockReminderEntries === null) return;
+  mockReminderRevision += 1;
+  emitEvent(EVENT_REMINDER_STATE, buildMockReminderState());
+}
+
+export async function mockGetReminderState(): Promise<ReminderCardStateDto> {
+  return buildMockReminderState();
+}
+
+export async function mockCompleteReminderNote(id: string): Promise<NoteDto | null> {
+  const store = readStore();
+  const target = store.notes.find((n) => n.id === id && n.deletedAt === null);
+  let result: NoteDto | null = null;
+  if (target) {
+    if (!target.isDone) {
+      const now = Date.now();
+      target.isDone = true;
+      target.doneAt = now;
+      target.updatedAt = now;
+      target.version += 1;
+      target.syncStatus = 'pending';
+      persistStore(store);
+      emitEvent(EVENT_NOTES_CHANGED, { reason: 'note-toggled' });
+    }
+    result = stripDeleted(target);
+  }
+  if (mockReminderEntries !== null) {
+    mockReminderEntries = mockReminderEntries.filter((e) => e.noteId !== id);
+    mockReminderRevision += 1;
+    emitEvent(EVENT_REMINDER_STATE, buildMockReminderState());
+  }
+  return result;
+}
+
+export async function mockDismissReminder(): Promise<void> {
+  mockReminderEntries = [];
+  mockReminderRevision += 1;
+  emitEvent(EVENT_REMINDER_STATE, { items: [], revision: mockReminderRevision });
+}
+
+export async function mockResizeReminderWindow(_height: number): Promise<void> {
+  // Browser preview adapts height natively via CSS
 }

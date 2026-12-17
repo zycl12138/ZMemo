@@ -9,7 +9,7 @@ use crate::state::AppState;
 
 const EVENT_NOTES_CHANGED: &str = "zmemo://notes-changed";
 
-fn notify_notes_changed(app: &AppHandle, reason: &str) {
+pub(crate) fn notify_notes_changed(app: &AppHandle, reason: &str) {
     let _ = app.emit(
         EVENT_NOTES_CHANGED,
         NotesChangedPayload {
@@ -17,6 +17,7 @@ fn notify_notes_changed(app: &AppHandle, reason: &str) {
         },
     );
     refresh_tray_badge(app);
+    crate::reminder::on_notes_changed(app);
 }
 
 #[tauri::command]

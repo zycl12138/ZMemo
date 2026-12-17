@@ -519,3 +519,20 @@ pub struct UpdateProgressPayload {
     pub total: Option<u64>,
     pub percent: Option<u8>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReminderCardItemDto {
+    pub id: String,
+    pub title: String,
+    pub remind_at: i64,
+    pub group_color: Option<String>,
+    pub group_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReminderCardStateDto {
+    pub items: Vec<ReminderCardItemDto>,
+    pub revision: u64,
+}

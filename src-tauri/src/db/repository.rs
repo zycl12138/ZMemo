@@ -15,8 +15,8 @@ use crate::db::models::{
 };
 use crate::db::schema::{
     init_schema, META_APP_SETTINGS_JSON, META_DEVICE_ID, META_LAST_SYNC_CURSOR,
-    META_ONBOARDING_PENDING, META_PET_AFFECTION_SCORE, META_STICKY_COORDS_V2_MIGRATED,
-    META_SYNC_PROVIDER,
+    META_ONBOARDING_PENDING, META_PET_AFFECTION_SCORE, META_REMINDER_WATERMARK_MS,
+    META_STICKY_COORDS_V2_MIGRATED, META_SYNC_PROVIDER,
 };
 
 pub struct NoteRepository {
@@ -667,6 +667,70 @@ impl NoteRepository {
             pinned_title,
             active_undone_count,
         })
+    }
+
+    // ==================== Reminders ====================
+
+    pub fn get_reminder_watermark(&self) -> Result<Option<i64>, String> {
+        Ok(self
+            .get_meta(META_REMINDER_WATERMARK_MS)?
+            .and_then(|raw| raw.trim().parse::<i64>().ok()))
+    }
+
+    pub fn set_reminder_watermark(&self, ms: i64) -> Result<(), String> {
+        self.set_meta(META_REMINDER_WATERMARK_MS, &ms.to_string())
+    }
+
+    pub fn list_due_reminders(
+        &self,
+        watermark_ms: i64,
+        now_ms: i64,
+    ) -> Result<Vec<NoteDto>, String> {
+        if now_ms <= watermark_ms {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, group_id, title, content, is_done, done_at, is_pinned,
+                        is_menubar_pinned, is_archived, sort_order, remind_at,
+                        created_at, updated_at, version, device_id, sync_status
+                 FROM notes
+                 WHERE deleted_at IS NULL
+                   AND is_archived = 0
+                   AND is_done = 0
+                   AND remind_at IS NOT NULL
+                   AND remind_at > ?1
+                   AND remind_at <= ?2
+                 ORDER BY remind_at ASC, created_at ASC",
+            )
+            .map_err(|e| format!("failed to prepare list_due_reminders: {e}"))?;
+
+        let rows = stmt
+            .query_map(params![watermark_ms, now_ms], map_note_row)
+            .map_err(|e| format!("failed to query due reminders: {e}"))?;
+
+        let mut notes = Vec::new();
+        for row in rows {
+            notes.push(row.map_err(|e| format!("failed to decode due reminder row: {e}"))?);
+        }
+        Ok(notes)
+    }
+
+    pub fn get_next_reminder_at(&self, watermark_ms: i64) -> Result<Option<i64>, String> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT MIN(remind_at)
+             FROM notes
+             WHERE deleted_at IS NULL
+               AND is_archived = 0
+               AND is_done = 0
+               AND remind_at IS NOT NULL
+               AND remind_at > ?1",
+            params![watermark_ms],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .map_err(|e| format!("failed to query next reminder timestamp: {e}"))
     }
 
     // ==================== Sticky Windows ====================

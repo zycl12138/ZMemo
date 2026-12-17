@@ -56,6 +56,9 @@ const CLICK_BUBBLE_THROTTLE: Duration = Duration::from_millis(650);
 const TYPING_QUIET_GUARD: Duration = Duration::from_secs(8);
 const TYPING_BURST_WINDOW: Duration = Duration::from_millis(1200);
 const RETURN_ABSENCE_THRESHOLD: Duration = Duration::from_secs(90);
+const REMINDER_APPROACH_MAX_DURATION: Duration = Duration::from_millis(4500);
+const REMINDER_PENDING_TTL: Duration = Duration::from_secs(30);
+const REMINDER_OVERDUE_SUPPRESS_WINDOW: Duration = Duration::from_secs(90);
 
 const WARM_LINES_TIER_0: &[&str] = &[
     "摸摸头，今天也很棒呀",
@@ -193,12 +196,25 @@ enum PetActivity {
         is_prank: bool,
         end_anim: Option<&'static str>,
     },
+    ApproachReminder {
+        target_x: f64,
+        target_y: f64,
+        until: Instant,
+        count: i64,
+    },
     PlayingBall {
         until: Instant,
         volleys: u8,
         reward_affection: bool,
         pat_until: Option<Instant>,
     },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingReminder {
+    count: i64,
+    target_point: Option<(f64, f64)>,
+    expires_at: Instant,
 }
 
 struct PetRuntime {
@@ -254,6 +270,8 @@ struct PetRuntime {
     small_click_lock_until: Option<Instant>,
     big_action_until: Option<Instant>,
     last_click_bubble_at: Option<Instant>,
+    pending_reminder: Option<PendingReminder>,
+    last_reminder_signal_at: Option<Instant>,
 }
 
 impl PetRuntime {
@@ -315,6 +333,8 @@ impl PetRuntime {
             small_click_lock_until: None,
             big_action_until: None,
             last_click_bubble_at: None,
+            pending_reminder: None,
+            last_reminder_signal_at: None,
         }
     }
 
@@ -547,6 +567,7 @@ impl PetRuntime {
         self.forgive_and_calm(now);
         self.big_action_until = None;
         self.small_click_lock_until = None;
+        self.pending_reminder = None;
         self.body.chasing_cursor = false;
         self.body.ball_active = false;
         self.body.mantle = None;
@@ -562,6 +583,7 @@ impl PetRuntime {
                 | PetActivity::PlayingBall { .. }
                 | PetActivity::Chasing { .. }
                 | PetActivity::ApproachCursor { .. }
+                | PetActivity::ApproachReminder { .. }
                 | PetActivity::Mantling
         ) {
             self.body.vx = 0.0;
@@ -777,6 +799,95 @@ impl PetRuntime {
         self.bubble_clear_at = Some(now + Duration::from_millis(4800));
         self.pose_reset_at = Some(now + Duration::from_millis(2200));
         self.pending_reset_kind = RestSettleKind::Preserve;
+    }
+
+    fn is_busy_for_reminder(&self, now: Instant) -> bool {
+        self.dragging
+            || matches!(
+                self.activity,
+                PetActivity::Climbing
+                    | PetActivity::Mantling
+                    | PetActivity::ScreenEdgePause { .. }
+                    | PetActivity::Airborne { .. }
+                    | PetActivity::PlayingBall { .. }
+            )
+            || matches!(
+                self.body.surface,
+                PetSurface::ClimbLeft | PetSurface::ClimbRight | PetSurface::Air
+            )
+            || self.big_action_until.map(|t| now < t).unwrap_or(false)
+    }
+
+    fn should_suppress_overdue_after_reminder(&self, now: Instant) -> bool {
+        crate::reminder::has_active_reminders()
+            || self.pending_reminder.is_some()
+            || matches!(self.activity, PetActivity::ApproachReminder { .. })
+            || self
+                .last_reminder_signal_at
+                .map(|t| now.saturating_duration_since(t) < REMINDER_OVERDUE_SUPPRESS_WINDOW)
+                .unwrap_or(false)
+    }
+
+    fn present_reminder_bubble(&mut self, now: Instant, count: i64, reset_kind: RestSettleKind) {
+        self.activity = PetActivity::Idle;
+        self.body.sleeping = false;
+        self.body.chasing_cursor = false;
+        self.body.ball_active = false;
+        self.body.mood = "cozy".to_string();
+        self.body.pose = "happy".to_string();
+        self.body.anim = "perk".to_string();
+        self.body.typing_pace = "normal".to_string();
+        self.body.bubble_kind = "care".to_string();
+        self.body.bubble_text = Some(crate::reminder::format_reminder_bubble_text(Some(count)));
+        self.bubble_clear_at = Some(now + Duration::from_millis(5200));
+        self.pose_reset_at = Some(now + Duration::from_millis(1900));
+        self.pending_reset_kind = reset_kind;
+        self.next_autonomy_at = now + Duration::from_secs(12);
+    }
+
+    fn start_reminder_reaction(
+        &mut self,
+        now: Instant,
+        count: i64,
+        target_point: Option<(f64, f64)>,
+    ) {
+        self.pending_reminder = None;
+        self.body.sleeping = false;
+        self.body.chasing_cursor = false;
+        self.body.ball_active = false;
+        self.body.typing_pace = "normal".to_string();
+
+        if let Some((tx, ty)) = target_point {
+            let scale = self.body.current_scale.clamp(0.5, 4.0);
+            let pet_size = self.body.effective_window_size();
+            let cx = self.body.x + pet_size * 0.5;
+            let cy = self.body.y + pet_size * 0.65;
+            let logical_dist = (tx - cx).hypot(ty - cy) / scale;
+            if logical_dist > 88.0 {
+                self.body.facing = if tx < cx {
+                    PetFacing::Left
+                } else {
+                    PetFacing::Right
+                };
+                self.body.mood = "cozy".to_string();
+                self.body.pose = "walk".to_string();
+                self.body.anim = "walk".to_string();
+                self.body.bubble_kind = "care".to_string();
+                self.body.bubble_text =
+                    Some(crate::reminder::format_reminder_bubble_text(Some(count)));
+                self.bubble_clear_at = Some(now + Duration::from_millis(6400));
+                self.pose_reset_at = None;
+                self.activity = PetActivity::ApproachReminder {
+                    target_x: tx,
+                    target_y: ty,
+                    until: now + REMINDER_APPROACH_MAX_DURATION,
+                    count,
+                };
+                return;
+            }
+        }
+
+        self.present_reminder_bubble(now, count, RestSettleKind::Natural);
     }
 
     fn handle_species_click(&mut self, now: Instant) -> i64 {
@@ -2196,6 +2307,7 @@ fn destroy_desktop_pet(app: &AppHandle) {
         rt.generation = rt.generation.wrapping_add(1);
         rt.dragging = false;
         rt.activity = PetActivity::Idle;
+        rt.pending_reminder = None;
         rt.body.chasing_cursor = false;
         rt.body.ball_active = false;
         rt.body.bubble_text = None;
@@ -2845,6 +2957,13 @@ pub fn pet_set_click_through(app: &AppHandle, enabled: bool) -> Result<(), Strin
     Ok(())
 }
 
+/// Clear any deferred reminder waiting for the desktop pet to become idle (e.g. card dismissed).
+pub fn clear_pending_reminder() {
+    if let Ok(mut rt) = engine().inner.lock() {
+        rt.pending_reminder = None;
+    }
+}
+
 /// Broadcast `zmemo://pet-signal` to all windows AND animate the desktop pet if active.
 pub fn emit_pet_signal(app: &AppHandle, signal: &str, count: Option<i64>) -> Result<(), String> {
     let trimmed = signal.trim().to_string();
@@ -2854,12 +2973,41 @@ pub fn emit_pet_signal(app: &AppHandle, signal: &str, count: Option<i64>) -> Res
     };
     let _ = app.emit(EVENT_PET_SIGNAL, &payload);
 
+    let reminder_ctx = if trimmed == "reminder" {
+        Some((
+            collect_desktop_monitors(app),
+            platform::get_cursor_logical_position(),
+        ))
+    } else {
+        None
+    };
+
     let (maybe_dto, new_affection) = {
         let mut rt = engine()
             .inner
             .lock()
             .map_err(|e| format!("pet engine lock poisoned: {e}"))?;
-        if !rt.active || rt.dragging {
+        if !rt.active {
+            (None, None)
+        } else if trimmed == "reminder" {
+            let now = Instant::now();
+            rt.last_reminder_signal_at = Some(now);
+            let cnt = count.unwrap_or(1).max(1);
+            let target_point = reminder_ctx.as_ref().and_then(|(monitors, cursor)| {
+                crate::reminder::compute_pet_reminder_target(monitors, *cursor, rt.body.window_size)
+            });
+            if rt.is_busy_for_reminder(now) {
+                rt.pending_reminder = Some(PendingReminder {
+                    count: cnt,
+                    target_point,
+                    expires_at: now + REMINDER_PENDING_TTL,
+                });
+                (None, None)
+            } else {
+                rt.start_reminder_reaction(now, cnt, target_point);
+                (Some(rt.body.to_dto()), None)
+            }
+        } else if rt.dragging {
             (None, None)
         } else {
             let now = Instant::now();
@@ -2945,6 +3093,9 @@ pub fn emit_pet_signal(app: &AppHandle, signal: &str, count: Option<i64>) -> Res
                             return Ok(());
                         }
                     } else {
+                        if rt.should_suppress_overdue_after_reminder(now) {
+                            return Ok(());
+                        }
                         rt.body.mood = "needy".to_string();
                         rt.body.pose = "worried".to_string();
                         rt.body.anim = "worried-shake".to_string();
@@ -3053,7 +3204,8 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     | PetActivity::Mantling
                     | PetActivity::DodgeCorner { .. }
                     | PetActivity::Chasing { .. }
-                    | PetActivity::ApproachCursor { .. } => Some(Duration::from_millis(16)),
+                    | PetActivity::ApproachCursor { .. }
+                    | PetActivity::ApproachReminder { .. } => Some(Duration::from_millis(16)),
                     PetActivity::ScreenEdgePause { until } | PetActivity::AlertThen { until, .. } => {
                         if until > now {
                             let dur = until.saturating_duration_since(now);
@@ -3078,6 +3230,13 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         }
                         if let Some(t) = rt.pose_reset_at {
                             next_wake = next_wake.min(t);
+                        }
+                        if rt.pending_reminder.is_some() {
+                            if !rt.is_busy_for_reminder(now) {
+                                next_wake = now;
+                            } else if let Some(t) = rt.big_action_until {
+                                next_wake = next_wake.min(t);
+                            }
                         }
                         if rt.can_rotate_rest_pose_at(now) {
                             if let Some(t) = rt.next_rest_pose_at {
@@ -3704,6 +3863,46 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         emit_dto = Some(rt.body.to_dto());
                     }
                 }
+                PetActivity::ApproachReminder {
+                    target_x,
+                    target_y,
+                    until,
+                    count,
+                } => {
+                    let reached_or_expired = if now >= until {
+                        true
+                    } else {
+                        let moved = step_chase_cursor_with_stop_dist(
+                            &mut rt.body,
+                            (target_x, target_y),
+                            dt,
+                            &cached_monitors,
+                            42.0,
+                        );
+                        if moved {
+                            moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size));
+                        }
+                        !moved
+                    };
+
+                    if reached_or_expired {
+                        if rt.body.surface == PetSurface::Air {
+                            rt.body.vx = 0.0;
+                            rt.body.vy = 20.0;
+                            rt.activity = PetActivity::Airborne {
+                                allow_wall_catch: false,
+                            };
+                            rt.pending_reminder = Some(PendingReminder {
+                                count,
+                                target_point: None,
+                                expires_at: now + Duration::from_secs(10),
+                            });
+                        } else {
+                            rt.present_reminder_bubble(now, count, RestSettleKind::AfterMove);
+                        }
+                        emit_dto = Some(rt.body.to_dto());
+                    }
+                }
                 PetActivity::PlayingBall {
                     until,
                     mut volleys,
@@ -3759,8 +3958,22 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     emit_dto = Some(rt.body.to_dto());
                 }
                 PetActivity::Idle => {
+                    // 0. Deliver any deferred due reminder once drag/climb/big-action finishes
+                    if let Some(pending) = rt.pending_reminder {
+                        if !rt.is_busy_for_reminder(now) {
+                            rt.pending_reminder = None;
+                            if now <= pending.expires_at {
+                                rt.start_reminder_reaction(now, pending.count, pending.target_point);
+                                emit_dto = Some(rt.body.to_dto());
+                            }
+                        }
+                    }
+
                     // 1. Check perched window stability (and smoothly follow ZMemo / OS window movement)
-                    if rt.body.surface == PetSurface::WindowTop && now >= rt.next_window_check_at {
+                    if rt.activity == PetActivity::Idle
+                        && rt.body.surface == PetSurface::WindowTop
+                        && now >= rt.next_window_check_at
+                    {
                         rt.next_window_check_at = now + Duration::from_millis(1200);
                         if validate_supporting_surface(
                             &mut rt.body,
@@ -4389,5 +4602,48 @@ mod tests {
                 required
             );
         }
+    }
+
+    #[test]
+    fn reminder_signal_defers_while_dragging_climbing_or_in_big_action_and_suppresses_duplicate_overdue()
+    {
+        let t0 = Instant::now();
+        let mut rt = PetRuntime::new_at(t0);
+        rt.active = true;
+        rt.body.x = 120.0;
+        rt.body.y = 924.0;
+        rt.body.surface = PetSurface::Floor;
+
+        // Dragging -> busy
+        rt.dragging = true;
+        assert!(rt.is_busy_for_reminder(t0));
+        rt.dragging = false;
+
+        // Climbing -> busy
+        rt.activity = PetActivity::Climbing;
+        assert!(rt.is_busy_for_reminder(t0));
+        rt.activity = PetActivity::Idle;
+
+        // Big action in flight -> busy until deadline
+        rt.big_action_until = Some(t0 + Duration::from_millis(1200));
+        assert!(rt.is_busy_for_reminder(t0 + Duration::from_millis(500)));
+        assert!(!rt.is_busy_for_reminder(t0 + Duration::from_millis(1201)));
+        rt.big_action_until = None;
+
+        // Far target starts ApproachReminder instead of teleporting
+        rt.last_reminder_signal_at = Some(t0);
+        rt.start_reminder_reaction(t0, 2, Some((1600.0, 1025.0)));
+        assert!(matches!(rt.activity, PetActivity::ApproachReminder { count: 2, .. }));
+        assert_eq!(
+            rt.body.bubble_text.as_deref(),
+            Some("到点啦，有 2 件事要做哦")
+        );
+        assert!(rt.should_suppress_overdue_after_reminder(t0 + Duration::from_secs(10)));
+
+        // Arriving uses RestSettleKind::AfterMove rather than hardcoded sit
+        rt.present_reminder_bubble(t0 + Duration::from_secs(2), 1, RestSettleKind::AfterMove);
+        assert_eq!(rt.activity, PetActivity::Idle);
+        assert_eq!(rt.pending_reset_kind, RestSettleKind::AfterMove);
+        assert_eq!(rt.body.bubble_text.as_deref(), Some("到点啦，有件事要做哦"));
     }
 }
