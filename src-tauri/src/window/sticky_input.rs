@@ -1,4 +1,6 @@
 //! The WebView reports visible surfaces in CSS pixels. Opacity never affects input.
+use std::collections::HashMap as PerchMap;
+use std::sync::{Mutex, OnceLock};
 use tauri::WebviewWindow;
 
 #[derive(Debug, serde::Deserialize)]
@@ -42,6 +44,7 @@ pub fn update(window: &WebviewWindow, mut regions: Vec<Region>) -> Result<(), St
     for r in &mut regions {
         r.radius = r.radius.clamp(0.0, r.width.min(r.height) * 0.5);
     }
+    remember_perch(window.label(), &regions[0]);
     #[cfg(target_os = "macos")]
     return mac::apply(window, regions);
     #[cfg(target_os = "windows")]
@@ -55,6 +58,35 @@ pub fn update(window: &WebviewWindow, mut regions: Vec<Region>) -> Result<(), St
 
 #[cfg(target_os = "macos")]
 pub use mac::remove;
+
+/// Main visible surface per sticky window (CSS px relative to the window content), used by the
+/// desktop pet so it lands on the visible capsule/card instead of the transparent window frame.
+fn perch_surfaces() -> &'static Mutex<PerchMap<String, (f64, f64, f64, f64)>> {
+    static PERCHES: OnceLock<Mutex<PerchMap<String, (f64, f64, f64, f64)>>> = OnceLock::new();
+    PERCHES.get_or_init(|| Mutex::new(PerchMap::new()))
+}
+
+fn remember_perch(label: &str, main: &Region) {
+    let next = (main.x, main.y, main.width, main.height);
+    let changed = match perch_surfaces().lock() {
+        Ok(mut map) => map.insert(label.to_string(), next) != Some(next),
+        Err(_) => false,
+    };
+    if changed {
+        crate::window::pet::notify_zmemo_window_changed();
+    }
+}
+
+/// Visible main surface `(x, y, width, height)` in CSS px for a sticky window, if reported.
+pub fn perch_surface(label: &str) -> Option<(f64, f64, f64, f64)> {
+    perch_surfaces().lock().ok()?.get(label).copied()
+}
+
+pub fn forget_perch(label: &str) {
+    if let Ok(mut map) = perch_surfaces().lock() {
+        map.remove(label);
+    }
+}
 
 #[cfg(target_os = "macos")]
 mod mac {

@@ -487,6 +487,7 @@ fn spawn_sticky_webview(app: &AppHandle, dto: &StickyWindowDto) -> Result<Webvie
         WindowEvent::Destroyed => {
             #[cfg(target_os = "macos")]
             super::sticky_input::remove(&label_clone);
+            super::sticky_input::forget_perch(&label_clone);
             if let Some(state) = app_handle.try_state::<AppState>() {
                 let _ = state.repo.set_sticky_open(&sticky_id, false);
             }

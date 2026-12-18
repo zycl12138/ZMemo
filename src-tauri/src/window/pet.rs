@@ -2104,16 +2104,33 @@ pub fn collect_zmemo_perch_windows(app: &AppHandle) -> Vec<ExternalWindowRect> {
                 continue;
             };
             let key = fnv1a_window_key(&label);
+            // Prefer the measured visible surface (compose: input capsule when frameless, full card
+            // while hovered) so the pet never stands on the transparent window padding above it.
+            let measured = crate::window::sticky_input::perch_surface(&label).and_then(
+                |(rx, ry, rw, rh)| {
+                    let px = x + rx.max(0.0) * scale;
+                    let py = y + ry.max(0.0) * scale;
+                    let pw = (rw * scale).min(x + w - px);
+                    let ph = (rh * scale).min(y + h - py);
+                    (pw > 0.0 && ph > 0.0).then_some((px, py, pw, ph))
+                },
+            );
             if kind == "compose" {
-                let focused = win.is_focused().unwrap_or(false);
-                let top_inset = if focused { 28.0 } else { 52.0 } * scale;
-                let perch_y = y + top_inset;
-                let perch_h = (h - top_inset).max(28.0 * scale);
-                compose_perches.push(ExternalWindowRect::zmemo(
-                    x, perch_y, w, perch_h, kind, key,
-                ));
+                let (px, py, pw, ph) = measured.unwrap_or_else(|| {
+                    // Fallback before the WebView reports: 48px viewport padding + hidden toolbar
+                    let top_inset = 80.0 * scale;
+                    let side_inset = 14.0 * scale;
+                    (
+                        x + side_inset,
+                        y + top_inset,
+                        (w - side_inset * 2.0).max(140.0 * scale),
+                        (h - top_inset).max(28.0 * scale),
+                    )
+                });
+                compose_perches.push(ExternalWindowRect::zmemo(px, py, pw, ph, kind, key));
             } else {
-                other_sticky_perches.push(ExternalWindowRect::zmemo(x, y, w, h, kind, key));
+                let (px, py, pw, ph) = measured.unwrap_or((x, y, w, h));
+                other_sticky_perches.push(ExternalWindowRect::zmemo(px, py, pw, ph, kind, key));
             }
         }
     }

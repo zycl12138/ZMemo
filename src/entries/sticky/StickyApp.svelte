@@ -104,7 +104,11 @@
   let composeGroupId = $state<string | null>(null);
   let composeSavedFlash = $state(false);
   let composeHovered = $state(false);
-  let composeFocused = $state(false);
+  // Hover-intent reveal of the compose chrome; typing hides it until the mouse moves again
+  let composeChromeArmed = $state(false);
+  let composeHoverTimer: ReturnType<typeof setTimeout> | null = null;
+  let composeTypingQuietAt: { x: number; y: number } | null = null;
+  let composeLastPointer = { x: 0, y: 0 };
   let resizeOrigin = $state<{ x: number; y: number } | null>(null);
   let cardHovered = $state(false);
   let petVisible = $state(readInitialPetVisible());
@@ -131,12 +135,10 @@
   let docHidden = $state(typeof document !== 'undefined' ? document.hidden : false);
 
   let cardEl = $state<HTMLDivElement | null>(null);
-  let composeShellEl = $state<HTMLDivElement | null>(null);
   let composeInputEl = $state<HTMLInputElement | null>(null);
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
   let celebrateTimer: ReturnType<typeof setTimeout> | null = null;
   let composeFlashTimer: ReturnType<typeof setTimeout> | null = null;
-  let composeBlurRaf: number | null = null;
   let spotlightRaf: number | null = null;
   let lastTypingSignalAt = 0;
   let singleDirty = false;
@@ -147,9 +149,9 @@
   const isSleeping = $derived(
     docHidden || ((remoteSleeping || windowBlurred) && !composeHovered && !cardHovered)
   );
+  // Chrome only appears while the mouse hovers the capsule, never just because the input is focused
   const composeChromeVisible = $derived(
-    composeHovered || skinPickerOpen || resizeOrigin !== null ||
-      (composeFocused && !windowBlurred && !remoteSleeping)
+    (composeHovered && composeChromeArmed) || skinPickerOpen || resizeOrigin !== null
   );
   const effectiveSkinSetting = $derived(sticky?.skinId ?? settings.skinId);
   const resolvedSkin = $derived(resolveSkinId(effectiveSkinSetting, settings.resolvedPlatform));
@@ -348,18 +350,9 @@
     const onBlur = (): void => {
       windowBlurred = true;
       skinPickerOpen = false;
-      composeFocused = false;
     };
     const onFocus = (): void => {
       windowBlurred = false;
-      if (
-        typeof document !== 'undefined' &&
-        composeShellEl &&
-        document.activeElement &&
-        composeShellEl.contains(document.activeElement)
-      ) {
-        composeFocused = true;
-      }
     };
     const onVisibility = (): void => {
       docHidden = document.hidden;
@@ -410,7 +403,6 @@
           if (!evt.label || evt.label === windowLabel || evt.label === `sticky-${stickyId}`) {
             remoteSleeping = evt.sleeping;
             if (evt.sleeping) {
-              composeFocused = false;
               skinPickerOpen = false;
             }
           }
@@ -443,7 +435,7 @@
       if (saveTimer) clearTimeout(saveTimer);
       if (celebrateTimer) clearTimeout(celebrateTimer);
       if (composeFlashTimer) clearTimeout(composeFlashTimer);
-      if (composeBlurRaf !== null) cancelAnimationFrame(composeBlurRaf);
+      if (composeHoverTimer) clearTimeout(composeHoverTimer);
       if (spotlightRaf !== null) cancelAnimationFrame(spotlightRaf);
     };
   });
@@ -457,35 +449,57 @@
     }, 900);
   }
 
-  function handleComposeMouseEnter(): void {
+  function armComposeChromeSoon(): void {
+    if (composeChromeArmed || composeHoverTimer) return;
+    composeHoverTimer = setTimeout(() => {
+      composeHoverTimer = null;
+      if (composeHovered && !composeTypingQuietAt) {
+        composeChromeArmed = true;
+      }
+    }, 160);
+  }
+
+  function disarmComposeChrome(): void {
+    if (composeHoverTimer) {
+      clearTimeout(composeHoverTimer);
+      composeHoverTimer = null;
+    }
+    composeChromeArmed = false;
+  }
+
+  function handleComposeMouseEnter(event: MouseEvent): void {
     composeHovered = true;
+    composeLastPointer = { x: event.screenX, y: event.screenY };
+    composeTypingQuietAt = null;
+    armComposeChromeSoon();
+  }
+
+  function handleComposeMouseMove(event: MouseEvent): void {
+    composeLastPointer = { x: event.screenX, y: event.screenY };
+    if (composeTypingQuietAt) {
+      // WebKit can synthesize tiny mousemoves on layout changes; require a real nudge
+      const moved = Math.hypot(
+        event.screenX - composeTypingQuietAt.x,
+        event.screenY - composeTypingQuietAt.y
+      );
+      if (moved < 4) return;
+      composeTypingQuietAt = null;
+    }
+    if (!composeHovered) composeHovered = true;
+    armComposeChromeSoon();
   }
 
   function handleComposeMouseLeave(): void {
     composeHovered = false;
+    composeTypingQuietAt = null;
+    disarmComposeChrome();
   }
 
-  function handleComposeFocusIn(): void {
-    if (composeBlurRaf !== null) {
-      cancelAnimationFrame(composeBlurRaf);
-      composeBlurRaf = null;
-    }
-    composeFocused = true;
-  }
-
-  function handleComposeFocusOut(event: FocusEvent): void {
-    const nextTarget = event.relatedTarget as Node | null;
-    if (nextTarget && composeShellEl?.contains(nextTarget)) {
-      return;
-    }
-    if (composeBlurRaf !== null) cancelAnimationFrame(composeBlurRaf);
-    composeBlurRaf = requestAnimationFrame(() => {
-      composeBlurRaf = null;
-      const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
-      if (!activeEl || !composeShellEl?.contains(activeEl)) {
-        composeFocused = false;
-      }
-    });
+  // Typing inside the capsule keeps it frameless, even if the cursor rests over it
+  function quietComposeChromeForTyping(): void {
+    if (skinPickerOpen) return;
+    composeTypingQuietAt = { ...composeLastPointer };
+    disarmComposeChrome();
   }
 
   function handleToolbarMouseDown(event: MouseEvent): void {
@@ -791,12 +805,10 @@
     <!-- Ultra-Minimal Pinned Quick Compose Capsule with Top Perch Space for Peeking Pet -->
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
-      bind:this={composeShellEl}
       class="compose-shell-wrap"
       onmouseenter={handleComposeMouseEnter}
+      onmousemove={handleComposeMouseMove}
       onmouseleave={handleComposeMouseLeave}
-      onfocusin={handleComposeFocusIn}
-      onfocusout={handleComposeFocusOut}
     >
       {#if showWindowPet}
         <PetCompanion
@@ -1022,6 +1034,7 @@
               : '随手速记一条，回车直存…'}
             oncompositionstart={() => {
               isComposing = true;
+              quietComposeChromeForTyping();
             }}
             oncompositionend={() => {
               isComposing = false;
@@ -1034,6 +1047,9 @@
                 void handleQuickAddNote();
               } else if (e.key === 'Escape') {
                 skinPickerOpen = false;
+              }
+              if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key !== 'Escape' && e.key !== 'Shift') {
+                quietComposeChromeForTyping();
               }
             }}
           />
