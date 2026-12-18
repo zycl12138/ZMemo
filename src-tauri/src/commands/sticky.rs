@@ -3,6 +3,22 @@ use tauri::{AppHandle, State};
 use crate::db::{OpenStickyWindowInput, StickyWindowDto};
 use crate::state::AppState;
 use crate::window::sticky;
+use crate::window::sticky_input::{self, Region};
+
+#[tauri::command]
+pub fn set_sticky_regions(window: tauri::WebviewWindow, regions: Vec<Region>) -> Result<(), String> {
+    if !window.label().starts_with("sticky-") {
+        return Err("expected a sticky window".into());
+    }
+    sticky_input::update(&window, regions)
+}
+
+#[tauri::command]
+pub fn set_sticky_backdrop(window: tauri::WebviewWindow, skin: Option<String>) {
+    if window.label().starts_with("sticky-") {
+        crate::platform::apply_skin_vibrancy(&window, skin.as_deref());
+    }
+}
 
 #[tauri::command]
 pub fn list_sticky_windows(state: State<'_, AppState>) -> Result<Vec<StickyWindowDto>, String> {

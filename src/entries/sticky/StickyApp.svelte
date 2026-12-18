@@ -19,7 +19,9 @@
     onNotesChanged,
     onSettingsChanged,
     onStickySleep,
+    resizeSticky,
     setStickyAlwaysOnTop,
+    setStickyBackdrop,
     setStickySkin,
     startStickyDrag,
     toggleNoteDone,
@@ -40,6 +42,7 @@
   import { SKIN_MANIFESTS, applySkinAttributes, resolveSkinId } from '../../lib/skins/registry';
   import { playSkinSound } from '../../lib/skins/sound';
   import { formatShortDateTime } from '../../lib/utils/format';
+  import { readAppearance, saveAppearance, trackSurfaces } from './appearance';
 
   const runtimeKind = isTauriRuntime() ? 'tauri' : 'browser';
   const stickyId =
@@ -47,6 +50,7 @@
       ? new URLSearchParams(window.location.search).get('id') ?? ''
       : '';
   const windowLabel = getCurrentWindowLabel();
+  let appearance = $state(readAppearance(stickyId));
   const PET_TOGGLE_STORAGE_KEY = stickyId ? `zmemo.sticky.pet.${stickyId}` : '';
 
   function readInitialPetVisible(): boolean {
@@ -99,6 +103,7 @@
   let composeSavedFlash = $state(false);
   let composeHovered = $state(false);
   let composeFocused = $state(false);
+  let resizeOrigin = $state<{ x: number; y: number } | null>(null);
   let cardHovered = $state(false);
   let petVisible = $state(readInitialPetVisible());
   let inWindowPetHost = $state<InWindowPetHostDto>({
@@ -139,11 +144,16 @@
     docHidden || ((remoteSleeping || windowBlurred) && !composeHovered && !cardHovered)
   );
   const composeChromeVisible = $derived(
-    composeHovered || skinPickerOpen || (composeFocused && !windowBlurred && !remoteSleeping)
+    composeHovered || skinPickerOpen || resizeOrigin !== null ||
+      (composeFocused && !windowBlurred && !remoteSleeping)
   );
   const effectiveSkinSetting = $derived(sticky?.skinId ?? settings.skinId);
   const resolvedSkin = $derived(resolveSkinId(effectiveSkinSetting, settings.resolvedPlatform));
   const isComposeMode = $derived(sticky?.targetType === 'compose');
+  const windowOpacity = $derived(
+    skinPickerOpen || resizeOrigin || (appearance.restoreOnHover && (composeHovered || cardHovered))
+      ? 100 : appearance.opacity
+  );
   const isListMode = $derived(sticky?.targetType === 'list');
   const isGroupMode = $derived(sticky?.targetType === 'group');
 
@@ -267,6 +277,26 @@
       cancelAnimationFrame(spotlightRaf);
       spotlightRaf = null;
     }
+  });
+
+  // CSS opacity alone leaves the OS blur layer obscuring the app below.
+  let backdropDisabled = false;
+  const dimmed = $derived(windowOpacity < 100);
+  $effect(() => {
+    if (!sticky || isComposeMode || runtimeKind !== 'tauri') return;
+    const skin = effectiveSkinSetting;
+    if (!dimmed && !backdropDisabled) return;
+    backdropDisabled = dimmed;
+    void setStickyBackdrop(dimmed ? null : skin).catch(console.warn);
+  });
+
+  $effect(() => {
+    if (!sticky || !cardEl || runtimeKind !== 'tauri') return;
+    // Re-measure after Svelte commits a skin, panel or pet change.
+    void resolvedSkin;
+    void showWindowPet;
+    void skinPickerOpen;
+    return trackSurfaces(cardEl, isComposeMode && !composeChromeVisible);
   });
 
   async function refreshContent(): Promise<void> {
@@ -648,10 +678,50 @@
   }
 </script>
 
+{#snippet transparencyControls()}
+  <div class="opacity-controls">
+    <label class="opacity-slider">
+      <span>不透明度</span>
+      <input
+        type="range" min="10" max="100" step="1"
+        aria-label="不透明度"
+        aria-valuetext={appearance.opacity + '%'}
+        bind:value={appearance.opacity}
+        onchange={() => saveAppearance(stickyId, appearance)}
+      />
+      <output>{appearance.opacity}%</output>
+    </label>
+    <label class="hover-restore">
+      <input
+        type="checkbox"
+        checked={appearance.restoreOnHover}
+        onchange={(event) => {
+          appearance.restoreOnHover = event.currentTarget.checked;
+          saveAppearance(stickyId, appearance);
+        }}
+      />
+      鼠标移入时恢复正常显示
+    </label>
+  </div>
+{/snippet}
+
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
   class="sticky-viewport"
   class:is-compose-viewport={isComposeMode}
+  class:is-dimmed={dimmed}
+  style:opacity={windowOpacity / 100}
+  onpointerover={(event) => {
+    // Removing a hovered popover can skip mouseleave on its parent.
+    if (event.target === event.currentTarget) {
+      composeHovered = false;
+      cardHovered = false;
+    }
+  }}
+  onpointerleave={() => {
+    composeHovered = false;
+    cardHovered = false;
+  }}
   oncontextmenu={handleStickyContextMenu}
 >
   {#if isComposeMode}
@@ -683,6 +753,40 @@
             void transferInWindowPet(target, reason).catch(() => {});
           }}
         />
+      {/if}
+
+      {#if skinPickerOpen && sticky}
+        <div class="compose-skin-strip" role="group" aria-label="皮肤与透明度">
+          <div class="compose-swatches">
+            <button
+              type="button"
+              class="compose-swatch-btn"
+              class:is-selected={sticky.skinId === null}
+              title="跟随全局皮肤"
+              onclick={() => void handleSelectSkin(null)}
+            >
+              <span class="opt-swatch is-auto"></span>
+            </button>
+            {#each SKIN_MANIFESTS as skin (skin.id)}
+              <button
+                type="button"
+                class="compose-swatch-btn"
+                class:is-selected={sticky.skinId === skin.id}
+                title={skin.name}
+                onclick={() => void handleSelectSkin(skin.id)}
+              >
+                <span class="opt-swatch" style={`background:${skin.swatches[1]}`}></span>
+              </button>
+            {/each}
+            <button type="button" class="mini-tool is-compact-tool" aria-label="关闭外观设置"
+              onclick={() => { skinPickerOpen = false; }}>
+              <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+                <path d={ICONS.close} />
+              </svg>
+            </button>
+          </div>
+          {@render transparencyControls()}
+        </div>
       {/if}
 
       <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -770,7 +874,8 @@
               type="button"
               class="mini-tool is-compact-tool"
               class:is-active={skinPickerOpen}
-              title="独立切换皮肤"
+              title="皮肤与透明度"
+              aria-expanded={skinPickerOpen}
               onclick={() => {
                 skinPickerOpen = !skinPickerOpen;
               }}
@@ -805,30 +910,23 @@
           </div>
         </header>
 
-        <!-- Compact Skin Swatch Strip (fits cleanly inside short 112px compose window!) -->
-        {#if skinPickerOpen && sticky}
-          <div class="compose-skin-strip" role="menu" aria-label="选择皮肤">
-            <button
-              type="button"
-              class="compose-swatch-btn"
-              class:is-selected={sticky.skinId === null}
-              title="跟随全局皮肤"
-              onclick={() => void handleSelectSkin(null)}
-            >
-              <span class="opt-swatch is-auto"></span>
-            </button>
-            {#each SKIN_MANIFESTS as skin (skin.id)}
-              <button
-                type="button"
-                class="compose-swatch-btn"
-                class:is-selected={sticky.skinId === skin.id}
-                title={skin.name}
-                onclick={() => void handleSelectSkin(skin.id)}
-              >
-                <span class="opt-swatch" style={`background:${skin.swatches[1]}`}></span>
-              </button>
-            {/each}
-          </div>
+        {#if composeChromeVisible && runtimeKind === 'tauri'}
+          <button type="button" class="compose-resize" title="拖动调整窗口大小"
+            onpointerdown={(event) => {
+              if (event.button !== 0) return;
+              event.currentTarget.setPointerCapture(event.pointerId);
+              resizeOrigin = { x: event.screenX - window.innerWidth, y: event.screenY - window.innerHeight };
+            }}
+            onpointermove={(event) => {
+              if (!resizeOrigin) return;
+              void resizeSticky(Math.max(260, event.screenX - resizeOrigin.x),
+                Math.max(132, event.screenY - resizeOrigin.y)).catch(console.warn);
+            }}
+            onlostpointercapture={() => { resizeOrigin = null; }}>
+            <svg width="10" height="10" viewBox="0 0 10 10" stroke="currentColor" stroke-linecap="round">
+              <path d="M2 8L8 2M6 8L8 6" />
+            </svg>
+          </button>
         {/if}
 
         <!-- Main Quick Input Row -->
@@ -960,7 +1058,8 @@
             type="button"
             class="mini-tool"
             class:is-active={skinPickerOpen}
-            title="独立切换此便签皮肤"
+            title="皮肤与透明度"
+            aria-expanded={skinPickerOpen}
             onclick={() => {
               skinPickerOpen = !skinPickerOpen;
             }}
@@ -1006,7 +1105,8 @@
 
       <!-- Independent Per-Sticky Skin Picker -->
       {#if skinPickerOpen && sticky}
-        <div class="skin-mini-popover zm-scroll" role="menu" aria-label="选择便签皮肤">
+        <div class="skin-mini-popover zm-scroll" role="group" aria-label="皮肤与透明度">
+          {@render transparencyControls()}
           <button
             type="button"
             class="skin-opt"
@@ -1286,6 +1386,13 @@
     display: flex;
     align-items: stretch;
     justify-content: stretch;
+    transition: opacity 120ms ease;
+  }
+
+  .is-dimmed .sticky-card,
+  .is-dimmed .sticky-card .compose-input-row {
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
   }
 
   .sticky-viewport.is-compose-viewport {
@@ -1330,6 +1437,28 @@
     height: 100%;
     display: flex;
     flex-direction: column;
+    pointer-events: none;
+  }
+
+  .sticky-card.is-compose-card:not(.is-frameless),
+  .compose-input-row,
+  .compose-skin-strip {
+    pointer-events: auto;
+  }
+
+  .compose-resize {
+    position: absolute;
+    bottom: 2px;
+    right: 2px;
+    z-index: 5;
+    width: 14px;
+    height: 14px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--text-muted);
+    cursor: nwse-resize;
+    touch-action: none;
   }
 
   .sticky-card {
@@ -1444,19 +1573,69 @@
 
   .compose-skin-strip {
     position: absolute;
-    top: 25px;
-    right: 7px;
+    bottom: 0;
+    left: 0;
+    right: 0;
     z-index: 25;
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    padding: 4px 6px;
-    border-radius: 999px;
+    padding: 6px 9px;
+    border-radius: 12px;
+    color: var(--text-primary);
     background: var(--bg-popover);
     -webkit-backdrop-filter: blur(22px);
     backdrop-filter: blur(22px);
     border: 1px solid var(--border-subtle);
     box-shadow: var(--shadow-popover);
+  }
+
+  .compose-swatches {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding-bottom: 4px;
+    margin-bottom: 5px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .opacity-controls {
+    display: grid;
+    gap: 5px;
+    color: var(--text-primary);
+    font-size: 11.5px;
+    line-height: 16px;
+  }
+
+  .opacity-slider,
+  .hover-restore {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .opacity-controls input {
+    margin: 0;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+
+  .opacity-slider input {
+    flex: 1;
+    min-width: 0;
+    width: 0;
+  }
+
+  .opacity-slider output {
+    min-width: 34px;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+  }
+
+  .skin-mini-popover .opacity-controls {
+    padding: 5px 7px 8px;
+    border-bottom: 1px solid var(--border-subtle);
+    margin-bottom: 2px;
   }
 
   .compose-swatch-btn {
@@ -1679,8 +1858,8 @@
     position: absolute;
     top: 34px;
     right: 8px;
-    width: 158px;
-    max-height: 215px;
+    width: min(218px, calc(100% - 16px));
+    max-height: min(272px, calc(100% - 42px));
     z-index: 25;
     background: var(--bg-popover);
     -webkit-backdrop-filter: blur(24px);

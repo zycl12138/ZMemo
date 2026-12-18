@@ -674,6 +674,7 @@ fn v2_event_payloads_serialize_in_exact_contract_camel_case() {
     let pet = serde_json::to_value(DesktopPetStateDto {
         x: 100.0,
         y: 200.0,
+        move_speed: 0.0,
         facing: "right".to_string(),
         surface: "window-top".to_string(),
         pose: "sit".to_string(),
@@ -698,6 +699,7 @@ fn v2_event_payloads_serialize_in_exact_contract_camel_case() {
     })
     .unwrap();
     assert_eq!(pet["chasingCursor"], false);
+    assert_eq!(pet["moveSpeed"], 0.0);
     assert!(pet["bubbleText"].is_null());
     assert_eq!(pet["ballActive"], false);
     assert_eq!(pet["ballX"], 78.0);
@@ -1155,6 +1157,7 @@ fn legacy_settings_and_pet_state_json_deserialize_losslessly_with_lie_and_run() 
     let parsed_legacy_pet: DesktopPetStateDto =
         serde_json::from_str(legacy_pet_json).expect("legacy pet state deserialize");
     assert_eq!(parsed_legacy_pet.pose, "sit");
+    assert_eq!(parsed_legacy_pet.move_speed, 0.0);
     assert_eq!(parsed_legacy_pet.sprite_width, 68.0);
     assert_eq!(parsed_legacy_pet.window_size, 156.0);
     assert_eq!(parsed_legacy_pet.typing_pace, "normal");

@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { LogicalSize } from '@tauri-apps/api/dpi';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
@@ -280,6 +281,23 @@ export async function startStickyDrag(): Promise<void> {
 // ============================================================
 // Torn-Off Desktop Sticky Windows
 // ============================================================
+
+export function resizeSticky(width: number, height: number): Promise<void> {
+  if (!isTauriRuntime()) return Promise.resolve();
+  return getCurrentWindow().setSize(new LogicalSize(width, height));
+}
+
+export function setStickyBackdrop(skin: string | null): Promise<void> {
+  if (!isTauriRuntime()) return Promise.resolve();
+  return invoke('set_sticky_backdrop', { skin });
+}
+
+export function setStickyRegions(
+  regions: { x: number; y: number; width: number; height: number; radius: number }[]
+): Promise<void> {
+  if (!isTauriRuntime()) return Promise.resolve();
+  return invoke('set_sticky_regions', { regions });
+}
 
 export async function listStickyWindows(): Promise<StickyWindowDto[]> {
   if (!isTauriRuntime()) return mockListStickyWindows();

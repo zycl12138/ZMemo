@@ -221,10 +221,27 @@ impl PetBody {
         win * scale
     }
 
+    pub fn gait_speed(&self) -> f64 {
+        if self.sleeping || self.pose != "walk" {
+            return 0.0;
+        }
+        if self.ball_active {
+            // Ball play is animated in place, inside the logical pet canvas.
+            return self.ball_vx.abs();
+        }
+        let speed = if self.chasing_cursor || self.surface == PetSurface::Air {
+            self.vx.hypot(self.vy)
+        } else {
+            self.vx.abs()
+        };
+        speed / sanitize_scale(self.current_scale)
+    }
+
     pub fn to_dto(&self) -> DesktopPetStateDto {
         DesktopPetStateDto {
             x: self.x,
             y: self.y,
+            move_speed: self.gait_speed(),
             facing: self.facing.as_str().to_string(),
             surface: self.surface.as_str().to_string(),
             pose: self.pose.clone(),
@@ -4662,6 +4679,53 @@ mod tests {
 
         let (px_st, px_si, px_li) = simulate_time(HabitProfile::Pixel, HabitTimeBand::Daytime);
         assert!(px_st > px_si && px_si > px_li, "pixel time share: stand={px_st} sit={px_si} lie={px_li}");
+    }
+
+    #[test]
+    fn gait_follows_the_full_stroll_and_brakes_on_mixed_dpi_desktops() {
+        for scale in [1.0, 1.5, 2.0] {
+            let mut monitor = MonitorRect::simple(0.0, 0.0, 3840.0, 2160.0, true);
+            monitor.scale_factor = scale;
+            let mut body = PetBody {
+                x: 200.0,
+                y: monitor.height - PET_WINDOW_SIZE * scale,
+                current_scale: scale,
+                facing: PetFacing::Right,
+                ..Default::default()
+            };
+            for tick in 0..396 {
+                let braking = tick >= 380;
+                let previous = body.gait_speed();
+                step_floor_walk_with_braking(&mut body, 1.0 / 60.0, &[monitor], braking);
+                let speed = body.to_dto().move_speed;
+                if braking {
+                    assert!(speed < previous || speed == 0.0);
+                } else if tick >= 16 {
+                    assert_eq!(speed, PET_WALK_SPEED);
+                } else {
+                    assert!(speed > 0.0 && speed >= previous);
+                }
+            }
+            assert_eq!(body.gait_speed(), 0.0);
+            assert_eq!(body.pose, "stand");
+        }
+    }
+
+    #[test]
+    fn chase_uses_both_axes_but_perch_walk_ignores_vertical_velocity() {
+        let mut body = PetBody {
+            pose: "walk".into(),
+            surface: PetSurface::Air,
+            vx: -120.0,
+            vy: 160.0,
+            current_scale: 2.0,
+            ..Default::default()
+        };
+        assert_eq!(body.to_dto().move_speed, 100.0);
+        body.surface = PetSurface::WindowTop;
+        assert_eq!(body.to_dto().move_speed, 60.0);
+        body.sleeping = true;
+        assert_eq!(body.to_dto().move_speed, 0.0);
     }
 
     #[test]

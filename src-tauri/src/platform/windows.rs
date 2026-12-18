@@ -33,6 +33,50 @@ const DWMWA_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
 static DRAWER_ACRYLIC_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DRAG_SUSPENDED_ACRYLIC: AtomicBool = AtomicBool::new(false);
 
+/// Subscribe once on the permanent drawer HWND. Defer actual window moves until
+/// Windows has finished the display change and any associated DPI transitions.
+pub fn install_display_tracking(app: &tauri::AppHandle, window: &WebviewWindow) {
+    use windows_sys::Win32::Foundation::{LRESULT, WPARAM};
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_DISPLAYCHANGE, WM_NCDESTROY};
+
+    thread_local! {
+        static OWNER: std::cell::RefCell<Option<tauri::AppHandle>> = const { std::cell::RefCell::new(None) };
+    }
+
+    unsafe extern "system" fn on_message(
+        hwnd: HWND,
+        msg: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+        id: usize,
+        _: usize,
+    ) -> LRESULT {
+        match msg {
+            WM_DISPLAYCHANGE => OWNER.with(|slot| {
+                if let Some(app) = slot.borrow().as_ref() {
+                    crate::window::sticky::schedule_display_recovery(app);
+                }
+            }),
+            WM_NCDESTROY => {
+                RemoveWindowSubclass(hwnd, Some(on_message), id);
+                OWNER.with(|slot| slot.take());
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
+
+    let Ok(hwnd) = window.hwnd() else { return };
+    // SAFETY: setup and the subclass procedure both run on the owner UI thread.
+    // The callback forwards every message and holds no borrowed pointers.
+    if unsafe { SetWindowSubclass(hwnd.0 as HWND, Some(on_message), 1, 0) } != 0 {
+        OWNER.with(|slot| slot.replace(Some(app.clone())));
+    } else {
+        crate::diagnostics::record_log("WARN", "sticky", "failed to track display changes");
+    }
+}
+
 /// Apply or clear Win11 Mica / Win10 Acrylic based on whether the active skin is translucent.
 /// Opaque rounded skins and collapsed/peek transparent states clear vibrancy and disable Win11
 /// rectangular DWM border/corner artifacts.

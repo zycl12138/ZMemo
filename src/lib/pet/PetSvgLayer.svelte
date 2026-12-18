@@ -13,7 +13,7 @@
     compact?: boolean;
     size?: number;
     sleeping?: boolean;
-    walkCycles?: number;
+    walkCycles?: number | 'infinite';
     typingPace?: 'normal' | 'fast';
   }
 
@@ -81,8 +81,8 @@
       (species === 'pixel' && (isPixelBeep || isPixelScan || isPixelCharge))
   );
 
-  const isWalking = $derived(!hasCustomHabitPose && (pose === 'walk' || anim === 'walk' || anim === 'run'));
-  const isRunning = $derived(!hasCustomHabitPose && anim === 'run');
+  const isWalking = $derived(!sleeping && !hasCustomHabitPose && (pose === 'walk' || anim === 'walk' || anim === 'run'));
+  const isRunning = $derived(isWalking && anim === 'run');
   const isWagging = $derived(
     !hasCustomHabitPose && (anim === 'wag' || anim === 'celebrate' || anim === 'hop')
   );

@@ -178,6 +178,7 @@ export type ZMemoPerchKind = 'compose' | 'list' | 'note' | 'group' | 'drawer';
 export interface DesktopPetStateDto {
   x: number;
   y: number;
+  moveSpeed?: number;
   facing: 'left' | 'right';
   surface: PetSurfaceKind;
   pose: DesktopPetPose;

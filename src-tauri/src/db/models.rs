@@ -425,6 +425,9 @@ pub struct DockProximityPayload {
 pub struct DesktopPetStateDto {
     pub x: f64,
     pub y: f64,
+    /// Logical pixels per second, independent of display scale.
+    #[serde(default)]
+    pub move_speed: f64,
     pub facing: String,
     pub surface: String,
     pub pose: String,

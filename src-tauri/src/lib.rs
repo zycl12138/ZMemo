@@ -62,6 +62,8 @@ pub fn run() {
             if let Some(drawer_win) = app.get_webview_window(DRAWER_LABEL) {
                 platform::apply_window_effects(&drawer_win, true, false, &settings.skin_id);
                 platform::install_drawer_hover_tracking(&handle, &drawer_win);
+                #[cfg(target_os = "windows")]
+                platform::windows::install_display_tracking(&handle, &drawer_win);
                 let side = DockSide::parse(&settings.dock_side).unwrap_or(DockSide::Right);
                 let _ = drawer::snap_drawer_window(&drawer_win, side, false);
                 let _ = drawer_win.set_content_protected(settings.content_protected);
@@ -135,6 +137,8 @@ pub fn run() {
             commands::sticky::close_sticky_window,
             commands::sticky::set_sticky_skin,
             commands::sticky::set_sticky_always_on_top,
+            commands::sticky::set_sticky_regions,
+            commands::sticky::set_sticky_backdrop,
             // Desktop pet & cross-window companion signals
             commands::pet::emit_pet_signal,
             commands::pet::get_inwindow_pet_host,

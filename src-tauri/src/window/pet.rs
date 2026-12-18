@@ -3494,6 +3494,7 @@ pub fn emit_pet_signal(app: &AppHandle, signal: &str, count: Option<i64>) -> Res
 fn controller_loop(app: AppHandle, my_gen: u64) {
     let mut last_tick = Instant::now();
     let mut last_emit = Instant::now();
+    let mut last_gait_speed = 0.0;
     let mut cached_monitors: Vec<MonitorRect> = collect_desktop_monitors(&app);
     let mut monitors_refreshed_at = Instant::now();
     let mut cached_zmemo: Vec<ExternalWindowRect> = Vec::new();
@@ -4563,8 +4564,14 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     || rt.body.anchored_zmemo_type() != prev_zmemo;
                 let pos_changed =
                     (rt.body.x - prev_x).abs() >= 1.5 || (rt.body.y - prev_y).abs() >= 1.5;
+                // At 60 fps even full-speed strolls move less than 1.5 px per tick.
+                // Report acceleration and braking independently of that position threshold.
+                let speed = rt.body.gait_speed();
+                let gait_changed = (speed - last_gait_speed).abs() >= 1.0;
                 if state_changed
-                    || (pos_changed && now.duration_since(last_emit) >= Duration::from_millis(50))
+                    || ((speed > 0.0) != (last_gait_speed > 0.0))
+                    || ((pos_changed || gait_changed)
+                        && now.duration_since(last_emit) >= Duration::from_millis(50))
                 {
                     emit_dto = Some(rt.dto());
                 }
@@ -4601,6 +4608,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             move_pet_window(&win, &cached_monitors, x, y, win_size);
         }
         if let Some(dto) = emit_dto {
+            last_gait_speed = dto.move_speed;
             emit_state(&app, &dto);
             last_emit = Instant::now();
         }

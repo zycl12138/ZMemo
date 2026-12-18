@@ -23,7 +23,9 @@ use objc2_core_graphics::{
     CGMainDisplayID, CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo,
     CGWindowListOption,
 };
-use objc2_foundation::{MainThreadMarker, NSObject, NSPoint, NSRect, NSSize};
+use objc2_foundation::{
+    MainThreadMarker, NSNotification, NSNotificationCenter, NSObject, NSPoint, NSRect, NSSize,
+};
 use objc2_quartz_core::{kCAMediaTimingFunctionEaseOut, CAMediaTimingFunction};
 use tauri::{AppHandle, Emitter, WebviewWindow};
 use window_vibrancy::{apply_vibrancy, clear_vibrancy, NSVisualEffectMaterial};
@@ -446,6 +448,11 @@ define_class!(
     struct ZMemoDrawerHoverTracker;
 
     impl ZMemoDrawerHoverTracker {
+        #[unsafe(method(screenParametersChanged:))]
+        fn screen_parameters_changed(&self, _notification: &NSNotification) {
+            crate::window::sticky::schedule_display_recovery(&self.ivars().app);
+        }
+
         #[unsafe(method(mouseEntered:))]
         fn mouse_entered(&self, event: Option<&NSEvent>) {
             self.handle_pointer_inside(event, true);
@@ -588,7 +595,8 @@ pub fn install_drawer_hover_tracking(app: &AppHandle, window: &WebviewWindow) {
 
             // Remove any previously installed tracking area before attaching a fresh one
             DRAWER_HOVER_TRACKING.with(|slot| {
-                if let Some((_old_owner, old_area)) = slot.borrow_mut().take() {
+                if let Some((old_owner, old_area)) = slot.borrow_mut().take() {
+                    NSNotificationCenter::defaultCenter().removeObserver(&old_owner);
                     content_view.removeTrackingArea(&old_area);
                 }
             });
@@ -599,6 +607,13 @@ pub fn install_drawer_hover_tracking(app: &AppHandle, window: &WebviewWindow) {
                 | NSTrackingAreaOptions::MouseMoved
                 | NSTrackingAreaOptions::InVisibleRect;
             let owner_ref: &AnyObject = &tracker;
+            // The drawer tracker lives on the main thread for the lifetime of the app.
+            NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                owner_ref,
+                objc2::sel!(screenParametersChanged:),
+                Some(objc2_app_kit::NSApplicationDidChangeScreenParametersNotification),
+                None,
+            );
             let area = NSTrackingArea::initWithRect_options_owner_userInfo(
                 NSTrackingArea::alloc(),
                 content_view.bounds(),

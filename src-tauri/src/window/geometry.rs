@@ -674,6 +674,15 @@ pub fn clamp_window_to_monitors(
         };
         let pw = w * scale;
         let ph = h * scale;
+        // A higher-DPI neighbour can appear to overlap more pixels when the
+        // window is already fully inside the lower-DPI screen at their seam.
+        if x >= m.work_x
+            && y >= m.work_y
+            && x + pw <= m.work_x + m.work_width
+            && y + ph <= m.work_y + m.work_height
+        {
+            return (x, y, w, h);
+        }
         let ox = ((x + pw).min(m.work_x + m.work_width) - x.max(m.work_x)).max(0.0);
         let oy = ((y + ph).min(m.work_y + m.work_height) - y.max(m.work_y)).max(0.0);
         let area = ox * oy;
