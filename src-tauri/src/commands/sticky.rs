@@ -34,11 +34,14 @@ pub fn get_sticky_window(
 }
 
 #[tauri::command]
-pub fn open_sticky_window(
+pub async fn open_sticky_window(
     app: AppHandle,
     input: OpenStickyWindowInput,
 ) -> Result<StickyWindowDto, String> {
-    sticky::open_sticky_window(&app, input)
+    // Creating a WebView2 window synchronously inside a command deadlocks the Win32 UI thread.
+    tauri::async_runtime::spawn_blocking(move || sticky::open_sticky_window(&app, input))
+        .await
+        .map_err(|e| format!("failed to join open_sticky_window task: {e}"))?
 }
 
 #[tauri::command]

@@ -1637,10 +1637,11 @@
     onboardingAwaitingReopen = false;
     onboardingFeedback = null;
     activePopover = 'none';
+    settings = { ...settings, onboardingDone: true };
 
     let deletedNoteId: string | null = null;
     if (!keepSampleNote && onboardingSessionNoteIsSample) {
-      const cleaned = await cleanupOnboardingPractice();
+      const cleaned = await cleanupOnboardingPractice().catch(() => ({ deletedNoteId: null }));
       deletedNoteId = cleaned.deletedNoteId;
     } else {
       onboardingSessionNoteId = null;
@@ -1669,8 +1670,12 @@
     onboardingAwaitingReopen = false;
     onboardingFeedback = null;
     activePopover = 'none';
+    // Dismiss the overlay immediately so a slow or failing cleanup/IPC never traps the drawer UI.
+    settings = { ...settings, onboardingDone: true };
     void (async () => {
-      const { deletedNoteId } = await cleanupOnboardingPractice();
+      const { deletedNoteId } = await cleanupOnboardingPractice().catch(() => ({
+        deletedNoteId: null
+      }));
       await handleUpdateSettings({ onboardingDone: true });
       if (deletedNoteId) {
         showToast('已跳过入门指引（已清理示例便签）', {
@@ -1955,21 +1960,33 @@
   }
 
   async function handleTearOffGroup(group: GroupDto): Promise<void> {
-    await openStickyWindow({ targetType: 'group', targetId: group.id });
-    showToast(`已撕出「${group.name}」分组便签`);
+    try {
+      await openStickyWindow({ targetType: 'group', targetId: group.id });
+      showToast(`已撕出「${group.name}」分组便签`);
+    } catch (err) {
+      showToast(formatErrorMessage(err, '打开分组便签失败'));
+    }
   }
 
   async function handlePinCurrentList(): Promise<void> {
-    const targetType = selectedGroupId ? 'group' : 'list';
-    const targetId = selectedGroupId ?? 'all';
-    await openStickyWindow({ targetType, targetId });
-    const groupName = selectedGroupId ? groupMap.get(selectedGroupId)?.name : null;
-    showToast(groupName ? `已将「${groupName}」列表钉在桌面` : '已将当前待办列表钉在桌面');
+    try {
+      const targetType = selectedGroupId ? 'group' : 'list';
+      const targetId = selectedGroupId ?? 'all';
+      await openStickyWindow({ targetType, targetId });
+      const groupName = selectedGroupId ? groupMap.get(selectedGroupId)?.name : null;
+      showToast(groupName ? `已将「${groupName}」列表钉在桌面` : '已将当前待办列表钉在桌面');
+    } catch (err) {
+      showToast(formatErrorMessage(err, '将列表钉在桌面失败'));
+    }
   }
 
   async function handlePinQuickCompose(): Promise<void> {
-    await openStickyWindow({ targetType: 'compose', targetId: 'quick' });
-    showToast('已将极速输入框钉在桌面');
+    try {
+      await openStickyWindow({ targetType: 'compose', targetId: 'quick' });
+      showToast('已将极速输入框钉在桌面');
+    } catch (err) {
+      showToast(formatErrorMessage(err, '将极速输入框钉在桌面失败'));
+    }
   }
 
   async function handlePinMenubar(note: NoteDto): Promise<void> {
@@ -2038,7 +2055,9 @@
 
   function handleWindowKeydown(event: KeyboardEvent): void {
     if (event.key === 'Escape') {
-      if (activePopover !== 'none') {
+      if (onboardingActive) {
+        handleOnboardingSkip();
+      } else if (activePopover !== 'none') {
         activePopover = 'none';
       } else if (expandedNoteId !== null) {
         expandedNoteId = null;

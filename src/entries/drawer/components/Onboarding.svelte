@@ -493,7 +493,7 @@
   .onboarding-layer {
     position: absolute;
     inset: 0;
-    z-index: 30;
+    z-index: 31;
     pointer-events: none;
   }
 
