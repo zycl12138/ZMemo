@@ -38,7 +38,7 @@ export function trackSurfaces(card: HTMLElement, compact: boolean): () => void {
   const measure = () => {
     frame = 0;
     const surfaces = [main, ...Array.from(root.querySelectorAll<HTMLElement>(
-      '.pet-compose-stage, .pet-compose-menu, .is-compose-bubble, .compose-skin-strip'
+      '.pet-compose-stage, .pet-compose-menu, .is-compose-bubble, .compose-skin-strip, .group-picker-menu'
     ))];
     const regions = surfaces.map((el) => {
       const { x, y, width, height } = el.getBoundingClientRect();

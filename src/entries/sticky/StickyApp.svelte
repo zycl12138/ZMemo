@@ -1,5 +1,6 @@
 <script lang="ts">
   import RemindEditor from '../../lib/components/RemindEditor.svelte';
+  import GroupPicker from '../../lib/components/GroupPicker.svelte';
   import RichNoteEditor from '../../lib/components/RichNoteEditor.svelte';
   import SkinDecorations from '../../lib/components/SkinDecorations.svelte';
   import SkinHeaderAccent from '../../lib/components/SkinHeaderAccent.svelte';
@@ -102,6 +103,12 @@
   let listFilterInitialized = false;
   let listDoneCollapsed = $state(false);
   let composeGroupId = $state<string | null>(null);
+  let composeGroupPickerOpen = $state(false);
+  // Per-entry group override for the pinned list quick input; resets when the filter tab changes
+  let listQuickGroupOverride = $state<{ forTab: string | null; groupId: string | null } | null>(
+    null
+  );
+  let listGroupPickerOpen = $state(false);
   let composeSavedFlash = $state(false);
   let composeHovered = $state(false);
   // Hover-intent reveal of the compose chrome; typing hides it until the mouse moves again
@@ -136,6 +143,7 @@
 
   let cardEl = $state<HTMLDivElement | null>(null);
   let composeInputEl = $state<HTMLInputElement | null>(null);
+  let listQuickInputEl = $state<HTMLInputElement | null>(null);
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
   let celebrateTimer: ReturnType<typeof setTimeout> | null = null;
   let composeFlashTimer: ReturnType<typeof setTimeout> | null = null;
@@ -157,8 +165,12 @@
   const resolvedSkin = $derived(resolveSkinId(effectiveSkinSetting, settings.resolvedPlatform));
   const isComposeMode = $derived(sticky?.targetType === 'compose');
   const windowOpacity = $derived(
-    skinPickerOpen || resizeOrigin || (appearance.restoreOnHover && (composeHovered || cardHovered))
-      ? 100 : appearance.opacity
+    skinPickerOpen ||
+      composeGroupPickerOpen ||
+      resizeOrigin ||
+      (appearance.restoreOnHover && (composeHovered || cardHovered))
+      ? 100
+      : appearance.opacity
   );
   const isListMode = $derived(sticky?.targetType === 'list');
   const isGroupMode = $derived(sticky?.targetType === 'group');
@@ -177,6 +189,13 @@
   const hideSkinMascot = $derived(settings.petId !== 'none' || isComposeMode);
 
   const groupMap = $derived(new Map(groups.map((g) => [g.id, g])));
+  const listQuickGroupId = $derived.by(() => {
+    if (!listQuickGroupOverride || listQuickGroupOverride.forTab !== selectedGroupFilterId) {
+      return selectedGroupFilterId;
+    }
+    const picked = listQuickGroupOverride.groupId;
+    return picked === null || groupMap.has(picked) ? picked : selectedGroupFilterId;
+  });
 
   const targetGroup = $derived.by(() => {
     if (!sticky) return undefined;
@@ -302,6 +321,7 @@
     void resolvedSkin;
     void showWindowPet;
     void skinPickerOpen;
+    void composeGroupPickerOpen;
     return trackSurfaces(cardEl, isComposeMode && !composeChromeVisible);
   });
 
@@ -625,6 +645,22 @@
     await refreshContent();
   }
 
+  async function handleSetNoteGroup(note: NoteDto, groupId: string | null): Promise<void> {
+    if (groupId === note.groupId) return;
+    if (noteItem && noteItem.id === note.id && saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+      await flushSingleNoteEdits();
+    }
+    const payload: UpdateNoteInput =
+      groupId === null ? { id: note.id, clearGroup: true } : { id: note.id, groupId };
+    const updated = await updateNote(payload);
+    if (noteItem && noteItem.id === updated.id) {
+      noteItem = updated;
+    }
+    await refreshContent();
+  }
+
   async function handleToggle(note: NoteDto): Promise<void> {
     if (sticky?.targetType === 'note' && noteItem?.id === note.id) {
       await flushSingleNoteEdits();
@@ -666,7 +702,7 @@
       sticky.targetType === 'group'
         ? sticky.targetId
         : sticky.targetType === 'list'
-          ? selectedGroupFilterId
+          ? listQuickGroupId
           : sticky.targetType === 'compose'
             ? composeGroupId
             : null;
@@ -869,6 +905,7 @@
         bind:this={cardEl}
         class="sticky-card is-compose-card skin-surface"
         class:is-frameless={!composeChromeVisible}
+        class:is-picker-open={composeGroupPickerOpen}
         onmousemove={handleCardMouseMove}
       >
         {#if composeChromeVisible}
@@ -888,39 +925,10 @@
           class:is-hidden={!composeChromeVisible}
           onmousedown={handleToolbarMouseDown}
         >
-          <div class="compose-groups" title="拖动胶囊，点击色点切换写入分组">
+          <div class="compose-groups" title="拖动胶囊">
             <svg viewBox="0 0 16 16" width="11" height="11" fill="currentColor" class="grip-icon" aria-hidden="true">
               <path d={ICONS.grip} />
             </svg>
-
-            <button
-              type="button"
-              class="compose-dot-btn is-none"
-              class:is-picked={composeGroupId === null}
-              title="无分组（默认）"
-              aria-label="无分组"
-              onclick={() => {
-                composeGroupId = null;
-              }}
-            ></button>
-
-            {#each groups as group (group.id)}
-              <button
-                type="button"
-                class="compose-dot-btn"
-                class:is-picked={composeGroupId === group.id}
-                style={`background:${group.color}`}
-                title={`写入「${group.name}」分组`}
-                aria-label={`选择分组 ${group.name}`}
-                onclick={() => {
-                  composeGroupId = group.id;
-                }}
-              ></button>
-            {/each}
-
-            {#if selectedComposeGroup}
-              <span class="compose-group-tag">{selectedComposeGroup.name}</span>
-            {/if}
           </div>
 
           <div class="toolbar-actions is-compose-actions" class:is-visible={skinPickerOpen}>
@@ -1005,24 +1013,22 @@
         {/if}
 
         <!-- Main Quick Input Row -->
-        <div class="compose-input-row">
+        <div class="compose-input-row" class:is-picker-open={composeGroupPickerOpen}>
           {#if resolvedSkin === 'cyber-neon'}
             <span class="compose-prefix" aria-hidden="true">&gt;_</span>
-          {:else}
-            <svg
-              class="compose-plus"
-              viewBox="0 0 16 16"
-              width="13"
-              height="13"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.7"
-              stroke-linecap="round"
-              aria-hidden="true"
-            >
-              <path d={ICONS.plus} />
-            </svg>
           {/if}
+          <GroupPicker
+            {groups}
+            value={composeGroupId}
+            menu="strip"
+            onopenchange={(open) => {
+              composeGroupPickerOpen = open;
+            }}
+            onchange={(groupId) => {
+              composeGroupId = groupId;
+              queueMicrotask(() => composeInputEl?.focus());
+            }}
+          />
 
           <input
             bind:this={composeInputEl}
@@ -1245,6 +1251,54 @@
                 />
               </div>
 
+              <div class="single-meta-row">
+                <GroupPicker
+                  {groups}
+                  value={noteItem.groupId}
+                  variant="chip"
+                  noneLabel="无分组"
+                  onchange={(groupId) => {
+                    if (noteItem) void handleSetNoteGroup(noteItem, groupId);
+                  }}
+                />
+
+                {#if remindEditingId !== noteItem.id}
+                  {#if noteItem.remindAt}
+                    <button
+                      type="button"
+                      class="single-remind-chip"
+                      class:is-overdue={isRemindOverdue(noteItem)}
+                      class:is-done={noteItem.isDone}
+                      data-remind-trigger
+                      title="点击修改或清除提醒时间"
+                      onclick={() => {
+                        if (noteItem) toggleRemindEditor(noteItem.id);
+                      }}
+                    >
+                      <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d={ICONS.clock} />
+                      </svg>
+                      <span>提醒：{formatShortDateTime(noteItem.remindAt)}</span>
+                    </button>
+                  {:else if !noteItem.isDone}
+                    <button
+                      type="button"
+                      class="single-remind-add"
+                      data-remind-trigger
+                      title="给这条备忘添加到点提醒"
+                      onclick={() => {
+                        if (noteItem) toggleRemindEditor(noteItem.id);
+                      }}
+                    >
+                      <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d={ICONS.clock} />
+                      </svg>
+                      <span>添加提醒</span>
+                    </button>
+                  {/if}
+                {/if}
+              </div>
+
               {#if remindEditingId === noteItem.id}
                 <RemindEditor
                   value={noteItem.remindAt}
@@ -1255,38 +1309,6 @@
                     remindEditingId = null;
                   }}
                 />
-              {:else if noteItem.remindAt}
-                <button
-                  type="button"
-                  class="single-remind-chip"
-                  class:is-overdue={isRemindOverdue(noteItem)}
-                  class:is-done={noteItem.isDone}
-                  data-remind-trigger
-                  title="点击修改或清除提醒时间"
-                  onclick={() => {
-                    if (noteItem) toggleRemindEditor(noteItem.id);
-                  }}
-                >
-                  <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d={ICONS.clock} />
-                  </svg>
-                  <span>提醒：{formatShortDateTime(noteItem.remindAt)}</span>
-                </button>
-              {:else if !noteItem.isDone}
-                <button
-                  type="button"
-                  class="single-remind-add"
-                  data-remind-trigger
-                  title="给这条备忘添加到点提醒"
-                  onclick={() => {
-                    if (noteItem) toggleRemindEditor(noteItem.id);
-                  }}
-                >
-                  <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d={ICONS.clock} />
-                  </svg>
-                  <span>添加提醒</span>
-                </button>
               {/if}
 
               <RichNoteEditor
@@ -1345,28 +1367,42 @@
               {/each}
             </div>
 
-            <input
-              type="text"
-              class="group-quick-input"
-              bind:value={quickAdd}
-              placeholder={selectedGroupFilterId && groupMap.get(selectedGroupFilterId)
-                ? `记到「${groupMap.get(selectedGroupFilterId)?.name}」，回车即存…`
-                : '快速新增一条，回车即存…'}
-              oncompositionstart={() => {
-                isComposing = true;
-              }}
-              oncompositionend={() => {
-                isComposing = false;
-                compositionEndedAt = Date.now();
-              }}
-              oninput={notifyTyping}
-              onkeydown={(e) => {
-                if (isQuickAddEnter(e)) {
-                  e.preventDefault();
-                  void handleQuickAddNote();
-                }
-              }}
-            />
+            <div class="group-quick-row" class:is-picker-open={listGroupPickerOpen}>
+              <GroupPicker
+                {groups}
+                value={listQuickGroupId}
+                onopenchange={(open) => {
+                  listGroupPickerOpen = open;
+                }}
+                onchange={(groupId) => {
+                  listQuickGroupOverride = { forTab: selectedGroupFilterId, groupId };
+                  queueMicrotask(() => listQuickInputEl?.focus());
+                }}
+              />
+              <input
+                bind:this={listQuickInputEl}
+                type="text"
+                class="group-quick-input"
+                bind:value={quickAdd}
+                placeholder={listQuickGroupId && groupMap.get(listQuickGroupId)
+                  ? `记到「${groupMap.get(listQuickGroupId)?.name}」，回车即存…`
+                  : '快速新增一条，回车即存…'}
+                oncompositionstart={() => {
+                  isComposing = true;
+                }}
+                oncompositionend={() => {
+                  isComposing = false;
+                  compositionEndedAt = Date.now();
+                }}
+                oninput={notifyTyping}
+                onkeydown={(e) => {
+                  if (isQuickAddEnter(e)) {
+                    e.preventDefault();
+                    void handleQuickAddNote();
+                  }
+                }}
+              />
+            </div>
 
             {#if activeListNotes.length === 0 && doneListNotes.length === 0}
               <div class="sticky-empty">当前列表暂无条目</div>
@@ -1633,6 +1669,10 @@
     overflow: visible;
   }
 
+  .sticky-card.is-compose-card.is-picker-open {
+    overflow: visible;
+  }
+
   .sticky-toolbar {
     position: relative;
     z-index: 4;
@@ -1678,44 +1718,6 @@
     padding: 4px 4px 4px 2px;
     min-width: 0;
     overflow: visible;
-  }
-
-  .compose-dot-btn {
-    width: 9px;
-    height: 9px;
-    padding: 0;
-    border-radius: 50%;
-    border: 1.5px solid transparent;
-    background: var(--text-muted);
-    cursor: pointer;
-    flex-shrink: 0;
-    opacity: 0.72;
-    transition: transform 130ms ease, opacity 130ms ease, border-color 130ms ease;
-  }
-
-  .compose-dot-btn.is-none {
-    background: transparent;
-    border-color: var(--text-muted);
-  }
-
-  .compose-dot-btn:hover {
-    opacity: 1;
-    transform: scale(1.15);
-  }
-
-  .compose-dot-btn.is-picked {
-    opacity: 1;
-    transform: scale(1.18);
-    box-shadow: 0 0 0 1.5px var(--bg-popover), 0 0 0 2.5px var(--accent);
-  }
-
-  .compose-group-tag {
-    font-size: 10px;
-    color: var(--text-muted);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    max-width: 68px;
   }
 
   .compose-skin-strip {
@@ -1835,13 +1837,8 @@
     box-shadow: var(--focus-ring, 0 0 0 3px var(--accent-soft));
   }
 
-  .compose-plus {
-    color: var(--text-muted);
-    flex-shrink: 0;
-  }
-
-  .compose-input-row:focus-within .compose-plus {
-    color: var(--accent);
+  .compose-input-row.is-picker-open {
+    z-index: 30;
   }
 
   .compose-prefix {
@@ -2113,6 +2110,13 @@
     text-decoration: line-through;
   }
 
+  .single-meta-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+
   .single-remind-chip,
   .single-remind-add {
     align-self: flex-start;
@@ -2285,6 +2289,55 @@
     font-weight: 500;
   }
 
+  .group-quick-row {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    height: 30px;
+    padding: 0 8px 0 6px;
+    border: 1px solid var(--input-border-idle, transparent);
+    border-radius: var(--radius-input);
+    background: var(--input-bg-idle, transparent);
+    flex-shrink: 0;
+    transition: background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      box-shadow 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .group-quick-row.is-picker-open {
+    z-index: 30;
+  }
+
+  .group-quick-row:hover {
+    background: var(--row-bg-hover, var(--bg-chip, rgba(15, 23, 42, 0.045)));
+  }
+
+  .group-quick-row:focus-within {
+    background: var(--bg-input);
+    border-color: var(--border-subtle);
+    box-shadow: var(--focus-ring, 0 0 0 3px var(--accent-soft));
+  }
+
+  .group-quick-row .group-quick-input {
+    flex: 1;
+    min-width: 0;
+    width: auto;
+    height: 100%;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+
+  .group-quick-row .group-quick-input:hover,
+  .group-quick-row .group-quick-input:focus {
+    background: transparent;
+    border-color: transparent;
+    box-shadow: none;
+  }
+
   .group-quick-input {
     width: 100%;
     height: 30px;
@@ -2412,10 +2465,10 @@
     .toolbar-actions,
     .mini-tool,
     .skin-opt,
-    .compose-dot-btn,
     .compose-swatch-btn,
     .compose-input-row,
     .list-filter-chip,
+    .group-quick-row,
     .group-quick-input,
     .group-row,
     .single-remind-chip,

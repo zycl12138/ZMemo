@@ -3,6 +3,7 @@
   import { cubicOut } from 'svelte/easing';
   import { fade, slide } from 'svelte/transition';
   import SkinDecorations from '../../lib/components/SkinDecorations.svelte';
+  import GroupPicker from '../../lib/components/GroupPicker.svelte';
   import SkinHeaderAccent from '../../lib/components/SkinHeaderAccent.svelte';
   import { ICONS } from '../../lib/components/icons';
   import {
@@ -217,6 +218,9 @@
   let groups = $state<GroupDto[]>([]);
   let notes = $state<NoteDto[]>([]);
   let selectedGroupId = $state<string | null>(null);
+  // Per-entry group override for the quick input; auto-resets whenever the group tab changes
+  let quickGroupOverride = $state<{ forTab: string | null; groupId: string | null } | null>(null);
+  let quickGroupPickerOpen = $state(false);
   let viewMode = $state<'list' | 'archive'>('list');
   let activePopover = $state<'none' | 'more' | 'skins' | 'settings' | 'new-group'>(
     !isTauriRuntime() &&
@@ -356,6 +360,13 @@
         !isDraggingDrawer)
   );
   const groupMap = $derived(new Map(groups.map((g) => [g.id, g])));
+  const quickGroupId = $derived.by(() => {
+    if (!quickGroupOverride || quickGroupOverride.forTab !== selectedGroupId) {
+      return selectedGroupId;
+    }
+    const picked = quickGroupOverride.groupId;
+    return picked === null || groupMap.has(picked) ? picked : selectedGroupId;
+  });
   const dropletPath = $derived(buildDropletPath(drawerState.dockSide, dropletY));
   const dropletCenterX = $derived(drawerState.dockSide === 'right' ? 16.2 : 19.8);
   const dropletClampedY = $derived(Math.max(PEEK_MIN_Y, Math.min(PEEK_MAX_Y, dropletY)));
@@ -1739,11 +1750,16 @@
         onboardingStep === 1 &&
         onboardingExampleFilledText !== null &&
         text === onboardingExampleFilledText;
+      const targetGroupId = quickGroupId;
       const created = await createNote({
         title: text,
-        groupId: selectedGroupId
+        groupId: targetGroupId
       });
       quickInput = '';
+      if (selectedGroupId !== null && targetGroupId !== selectedGroupId) {
+        const targetName = targetGroupId ? groupMap.get(targetGroupId)?.name : null;
+        showToast(targetName ? `已记到「${targetName}」` : '已记到默认收件箱');
+      }
       onboardingExampleFilledText = null;
       if (onboardingActive && onboardingStep === 1) {
         onboardingSessionNoteId = created.id;
@@ -2405,32 +2421,31 @@
         <div
           bind:this={quickComposeEl}
           class="quick-compose"
+          class:is-picker-open={quickGroupPickerOpen}
           class:is-onboarding-step1={onboardingActive && onboardingStep === 1 && viewMode === 'list'}
         >
           {#if resolvedSkin === 'cyber-neon'}
             <span class="compose-prefix" aria-hidden="true">&gt;_</span>
-          {:else}
-            <svg
-              class="compose-plus"
-              viewBox="0 0 16 16"
-              width="13"
-              height="13"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.6"
-              stroke-linecap="round"
-              aria-hidden="true"
-            >
-              <path d={ICONS.plus} />
-            </svg>
           {/if}
+          <GroupPicker
+            {groups}
+            value={quickGroupId}
+            noneLabel="默认收件箱"
+            onopenchange={(open) => {
+              quickGroupPickerOpen = open;
+            }}
+            onchange={(groupId) => {
+              quickGroupOverride = { forTab: selectedGroupId, groupId };
+              queueMicrotask(() => quickInputEl?.focus());
+            }}
+          />
           <input
             bind:this={quickInputEl}
             type="text"
             class="quick-input"
             bind:value={quickInput}
-            placeholder={selectedGroupId && groupMap.get(selectedGroupId)
-              ? `记到「${groupMap.get(selectedGroupId)?.name}」`
+            placeholder={quickGroupId && groupMap.get(quickGroupId)
+              ? `记到「${groupMap.get(quickGroupId)?.name}」`
               : '记一条，回车保存'}
             oncompositionstart={() => {
               isComposingInput = true;
@@ -3585,6 +3600,10 @@
       box-shadow 160ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
+  .quick-compose.is-picker-open {
+    z-index: 30;
+  }
+
   .quick-compose:hover {
     background: var(--row-bg-hover, var(--bg-chip, rgba(15, 23, 42, 0.045)));
   }
@@ -3616,19 +3635,6 @@
 
   .pet-host-layer.is-onboarding-reveal {
     z-index: 32;
-  }
-
-  .compose-plus {
-    color: var(--text-muted);
-    opacity: 0.72;
-    flex-shrink: 0;
-    transition: color 160ms cubic-bezier(0.22, 1, 0.36, 1),
-      opacity 160ms cubic-bezier(0.22, 1, 0.36, 1);
-  }
-
-  .quick-compose:focus-within .compose-plus {
-    color: var(--accent);
-    opacity: 0.95;
   }
 
   .compose-prefix {
@@ -3983,7 +3989,6 @@
     .color-dot-opt,
     .new-group-confirm,
     .quick-compose,
-    .compose-plus,
     .quick-submit-btn,
     .quick-pin-btn,
     .todo-card,
