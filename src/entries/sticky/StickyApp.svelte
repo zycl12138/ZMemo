@@ -1,4 +1,5 @@
 <script lang="ts">
+  import RemindEditor from '../../lib/components/RemindEditor.svelte';
   import RichNoteEditor from '../../lib/components/RichNoteEditor.svelte';
   import SkinDecorations from '../../lib/components/SkinDecorations.svelte';
   import SkinHeaderAccent from '../../lib/components/SkinHeaderAccent.svelte';
@@ -34,7 +35,8 @@
     InWindowPetHostDto,
     NoteDto,
     StickyWindowDto,
-    UnlistenFn
+    UnlistenFn,
+    UpdateNoteInput
   } from '../../lib/ipc/types';
   import PetCompanion from '../../lib/pet/PetCompanion.svelte';
   import { emitPet } from '../../lib/pet/bus';
@@ -120,6 +122,8 @@
   let draftTitle = $state('');
   let draftContent = $state('');
   let noteEditing = $state(false);
+  // Note id whose inline remind-time editor is open (single note, list & group rows)
+  let remindEditingId = $state<string | null>(null);
 
   // Sleep & focus state for 0% idle CPU
   let remoteSleeping = $state(false);
@@ -581,6 +585,32 @@
     event.preventDefault();
   }
 
+  function isRemindOverdue(note: NoteDto): boolean {
+    return note.remindAt !== null && !note.isDone && note.remindAt < Date.now();
+  }
+
+  function toggleRemindEditor(noteId: string): void {
+    remindEditingId = remindEditingId === noteId ? null : noteId;
+  }
+
+  async function handleSetRemind(note: NoteDto, next: number | null): Promise<void> {
+    remindEditingId = null;
+    if (next === note.remindAt) return;
+    // Flush pending single-note title/content edits first so a refresh never clobbers drafts
+    if (noteItem && noteItem.id === note.id && saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+      await flushSingleNoteEdits();
+    }
+    const payload: UpdateNoteInput =
+      next === null ? { id: note.id, clearRemind: true } : { id: note.id, remindAt: next };
+    const updated = await updateNote(payload);
+    if (noteItem && noteItem.id === updated.id) {
+      noteItem = updated;
+    }
+    await refreshContent();
+  }
+
   async function handleToggle(note: NoteDto): Promise<void> {
     if (sticky?.targetType === 'note' && noteItem?.id === note.id) {
       await flushSingleNoteEdits();
@@ -677,6 +707,39 @@
     await closeStickyWindow(sticky.id);
   }
 </script>
+
+{#snippet rowRemindTrigger(item: NoteDto)}
+  {#if item.remindAt}
+    <button
+      type="button"
+      class="row-remind-chip"
+      class:is-overdue={isRemindOverdue(item)}
+      class:is-done={item.isDone}
+      data-remind-trigger
+      title="点击修改或清除提醒时间"
+      onclick={() => toggleRemindEditor(item.id)}
+    >
+      <svg viewBox="0 0 16 16" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d={ICONS.clock} />
+      </svg>
+      <span>{formatShortDateTime(item.remindAt)}</span>
+    </button>
+  {:else if !item.isDone}
+    <button
+      type="button"
+      class="row-remind-add"
+      class:is-active={remindEditingId === item.id}
+      data-remind-trigger
+      title="添加提醒"
+      aria-label="添加提醒"
+      onclick={() => toggleRemindEditor(item.id)}
+    >
+      <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d={ICONS.clock} />
+      </svg>
+    </button>
+  {/if}
+{/snippet}
 
 {#snippet transparencyControls()}
   <div class="opacity-controls">
@@ -1166,10 +1229,48 @@
                 />
               </div>
 
-              {#if noteItem.remindAt}
-                <div class="single-remind-chip">
-                  提醒：{formatShortDateTime(noteItem.remindAt)}
-                </div>
+              {#if remindEditingId === noteItem.id}
+                <RemindEditor
+                  value={noteItem.remindAt}
+                  onsave={(next) => {
+                    if (noteItem) void handleSetRemind(noteItem, next);
+                  }}
+                  oncancel={() => {
+                    remindEditingId = null;
+                  }}
+                />
+              {:else if noteItem.remindAt}
+                <button
+                  type="button"
+                  class="single-remind-chip"
+                  class:is-overdue={isRemindOverdue(noteItem)}
+                  class:is-done={noteItem.isDone}
+                  data-remind-trigger
+                  title="点击修改或清除提醒时间"
+                  onclick={() => {
+                    if (noteItem) toggleRemindEditor(noteItem.id);
+                  }}
+                >
+                  <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d={ICONS.clock} />
+                  </svg>
+                  <span>提醒：{formatShortDateTime(noteItem.remindAt)}</span>
+                </button>
+              {:else if !noteItem.isDone}
+                <button
+                  type="button"
+                  class="single-remind-add"
+                  data-remind-trigger
+                  title="给这条备忘添加到点提醒"
+                  onclick={() => {
+                    if (noteItem) toggleRemindEditor(noteItem.id);
+                  }}
+                >
+                  <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d={ICONS.clock} />
+                  </svg>
+                  <span>添加提醒</span>
+                </button>
               {/if}
 
               <RichNoteEditor
@@ -1264,15 +1365,29 @@
                     />
                     <div class="list-row-content">
                       <span class="todo-title-text group-row-text">{item.title}</span>
-                      {#if selectedGroupFilterId === null && item.groupId && groupMap.get(item.groupId)}
-                        <span
-                          class="list-row-dot"
-                          style={`background:${groupMap.get(item.groupId)?.color}`}
-                          title={groupMap.get(item.groupId)?.name}
-                        ></span>
-                      {/if}
+                      <span class="row-meta">
+                        {@render rowRemindTrigger(item)}
+                        {#if selectedGroupFilterId === null && item.groupId && groupMap.get(item.groupId)}
+                          <span
+                            class="list-row-dot"
+                            style={`background:${groupMap.get(item.groupId)?.color}`}
+                            title={groupMap.get(item.groupId)?.name}
+                          ></span>
+                        {/if}
+                      </span>
                     </div>
                   </div>
+                  {#if remindEditingId === item.id}
+                    <div class="row-remind-editor">
+                      <RemindEditor
+                        value={item.remindAt}
+                        onsave={(next) => void handleSetRemind(item, next)}
+                        oncancel={() => {
+                          remindEditingId = null;
+                        }}
+                      />
+                    </div>
+                  {/if}
                 {/each}
               </div>
 
@@ -1346,10 +1461,26 @@
                       skinId={resolvedSkin}
                       ontoggle={() => void handleToggle(item)}
                     />
-                    <span class="todo-title-text group-row-text" class:is-done={item.isDone}>
-                      {item.title}
-                    </span>
+                    <div class="list-row-content">
+                      <span class="todo-title-text group-row-text" class:is-done={item.isDone}>
+                        {item.title}
+                      </span>
+                      <span class="row-meta">
+                        {@render rowRemindTrigger(item)}
+                      </span>
+                    </div>
                   </div>
+                  {#if remindEditingId === item.id}
+                    <div class="row-remind-editor">
+                      <RemindEditor
+                        value={item.remindAt}
+                        onsave={(next) => void handleSetRemind(item, next)}
+                        oncancel={() => {
+                          remindEditingId = null;
+                        }}
+                      />
+                    </div>
+                  {/if}
                 {/each}
               </div>
             {/if}
@@ -1966,13 +2097,127 @@
     text-decoration: line-through;
   }
 
-  .single-remind-chip {
+  .single-remind-chip,
+  .single-remind-add {
     align-self: flex-start;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
     font-size: 10.5px;
-    padding: 1px 7px;
+    line-height: 1.5;
+    padding: 1px 8px 1px 6px;
+    border: 1px solid transparent;
+    border-radius: 999px;
+    cursor: pointer;
+    font-family: inherit;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease,
+      opacity 140ms ease;
+  }
+
+  .single-remind-chip {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .single-remind-chip:hover {
+    border-color: var(--accent);
+  }
+
+  .single-remind-chip.is-overdue {
+    background: rgba(255, 59, 48, 0.12);
+    color: var(--danger, #ff3b30);
+  }
+
+  .single-remind-chip.is-overdue:hover {
+    border-color: var(--danger, #ff3b30);
+  }
+
+  .single-remind-chip.is-done {
+    background: var(--bg-chip);
+    color: var(--text-muted);
+  }
+
+  .single-remind-add {
+    background: transparent;
+    color: var(--text-muted);
+    opacity: 0.6;
+  }
+
+  .single-remind-add:hover,
+  .single-remind-add:focus-visible {
+    opacity: 1;
+    background: var(--bg-chip);
+    color: var(--accent);
+  }
+
+  /* Per-row remind chip / hover alarm button in list & group stickies */
+  .row-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+
+  .row-remind-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 0 6px 0 4px;
+    border: 1px solid transparent;
     border-radius: 999px;
     background: var(--accent-soft);
     color: var(--accent);
+    font-size: 10px;
+    line-height: 16px;
+    font-family: inherit;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: border-color 140ms ease;
+  }
+
+  .row-remind-chip:hover {
+    border-color: var(--accent);
+  }
+
+  .row-remind-chip.is-overdue {
+    background: rgba(255, 59, 48, 0.12);
+    color: var(--danger, #ff3b30);
+  }
+
+  .row-remind-chip.is-done {
+    background: var(--bg-chip);
+    color: var(--text-muted);
+  }
+
+  .row-remind-add {
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity 140ms ease, background-color 140ms ease, color 140ms ease;
+  }
+
+  .group-row:hover .row-remind-add,
+  .row-remind-add:focus-visible,
+  .row-remind-add.is-active {
+    opacity: 1;
+  }
+
+  .row-remind-add:hover {
+    background: var(--bg-chip);
+    color: var(--accent);
+  }
+
+  .row-remind-editor {
+    padding: 2px 0 6px 26px;
   }
 
   /* Group & Independent List Checklist Mode */
@@ -2157,6 +2402,10 @@
     .list-filter-chip,
     .group-quick-input,
     .group-row,
+    .single-remind-chip,
+    .single-remind-add,
+    .row-remind-chip,
+    .row-remind-add,
     .todo-card + :global(.todo-card::after) {
       transition-duration: 0ms;
     }
