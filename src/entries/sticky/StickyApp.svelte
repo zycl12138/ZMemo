@@ -20,6 +20,7 @@
     onInWindowPetHost,
     onNotesChanged,
     onSettingsChanged,
+    onStickyHover,
     onStickySleep,
     resizeSticky,
     setStickyAlwaysOnTop,
@@ -86,7 +87,10 @@
     petInteractive: true,
     petMode: 'in-window',
     petMischiefEnabled: true,
-    autoCheckUpdates: true
+    autoCheckUpdates: true,
+    updateCheckIntervalMinutes: 10,
+    autoInstallUpdates: false,
+    launchAtLogin: false
   });
 
   let groups = $state<GroupDto[]>([]);
@@ -430,14 +434,31 @@
         const u4 = await onInWindowPetHost((host) => {
           inWindowPetHost = host;
         });
+        const u5 = await onStickyHover((evt) => {
+          if (!evt.label || evt.label === windowLabel || evt.label === `sticky-${stickyId}`) {
+            if (isComposeMode) {
+              if (evt.hovered) {
+                composeHovered = true;
+                if (!composeTypingQuietAt) {
+                  armComposeChromeSoon();
+                }
+              } else {
+                handleComposeMouseLeave();
+              }
+            } else {
+              cardHovered = evt.hovered;
+            }
+          }
+        });
 
         if (!active) {
           u1();
           u2();
           u3();
           u4();
+          u5();
         } else {
-          unlisteners.push(u1, u2, u3, u4);
+          unlisteners.push(u1, u2, u3, u4, u5);
         }
       } finally {
         if (active) loading = false;

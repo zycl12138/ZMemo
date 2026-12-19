@@ -498,7 +498,10 @@ function createSeedStore(): MockStore {
       petSize: 'auto',
       petMischiefEnabled: true,
       petRoutineEnabled: true,
-      autoCheckUpdates: true
+      autoCheckUpdates: true,
+      updateCheckIntervalMinutes: 10,
+      autoInstallUpdates: false,
+      launchAtLogin: false
     },
     drawer: {
       collapsed: false,
@@ -542,7 +545,29 @@ function readStore(): MockStore {
             autoCheckUpdates:
               typeof (parsed.settings as Partial<AppSettingsDto>).autoCheckUpdates === 'boolean'
                 ? Boolean((parsed.settings as Partial<AppSettingsDto>).autoCheckUpdates)
-                : true
+                : true,
+            updateCheckIntervalMinutes:
+              typeof (parsed.settings as Partial<AppSettingsDto>).updateCheckIntervalMinutes ===
+                'number' &&
+              Number.isFinite((parsed.settings as Partial<AppSettingsDto>).updateCheckIntervalMinutes)
+                ? Math.min(
+                    1440,
+                    Math.max(
+                      5,
+                      Math.round(
+                        Number((parsed.settings as Partial<AppSettingsDto>).updateCheckIntervalMinutes)
+                      )
+                    )
+                  )
+                : 10,
+            autoInstallUpdates:
+              typeof (parsed.settings as Partial<AppSettingsDto>).autoInstallUpdates === 'boolean'
+                ? Boolean((parsed.settings as Partial<AppSettingsDto>).autoInstallUpdates)
+                : false,
+            launchAtLogin:
+              typeof (parsed.settings as Partial<AppSettingsDto>).launchAtLogin === 'boolean'
+                ? Boolean((parsed.settings as Partial<AppSettingsDto>).launchAtLogin)
+                : false
           };
           parsed.drawer = {
             ...parsed.drawer,

@@ -3,6 +3,12 @@ use std::collections::HashMap as PerchMap;
 use std::sync::{Mutex, OnceLock};
 use tauri::WebviewWindow;
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use tauri::{Emitter, Manager};
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub const EVENT_STICKY_HOVER: &str = "zmemo://sticky-hover";
+
 #[derive(Debug, serde::Deserialize)]
 pub struct Region {
     x: f64,
@@ -59,6 +65,9 @@ pub fn update(window: &WebviewWindow, mut regions: Vec<Region>) -> Result<(), St
 #[cfg(target_os = "macos")]
 pub use mac::remove;
 
+#[cfg(target_os = "windows")]
+pub use windows::remove;
+
 /// Main visible surface per sticky window (CSS px relative to the window content), used by the
 /// desktop pet so it lands on the visible capsule/card instead of the transparent window frame.
 fn perch_surfaces() -> &'static Mutex<PerchMap<String, (f64, f64, f64, f64)>> {
@@ -95,13 +104,20 @@ mod mac {
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
     use objc2_app_kit::{NSEvent, NSEventMask, NSWindow};
-    use std::cell::RefCell;
+    use objc2_foundation::MainThreadMarker;
+    use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
     use std::ptr::NonNull;
+    use tauri::AppHandle;
+
+    use crate::db::StickyHoverPayload;
 
     struct Surface {
+        label: String,
+        app: AppHandle,
         window: Retained<NSWindow>,
         regions: Vec<Region>,
+        hovered: Cell<bool>,
     }
 
     impl Surface {
@@ -109,13 +125,38 @@ mod mac {
             let p = self.window.mouseLocationOutsideOfEventStream();
             let size = self.window.frame().size;
             let y = size.height - p.y;
-            let ignore = p.x >= 0.0
-                && p.x < size.width
-                && y >= 0.0
-                && y < size.height
-                && !self.regions.iter().any(|r| r.contains(p.x, y));
-            if self.window.ignoresMouseEvents() != ignore {
+            let in_bounds = p.x >= 0.0 && p.x < size.width && y >= 0.0 && y < size.height;
+            let hit_surface = in_bounds && self.regions.iter().any(|r| r.contains(p.x, y));
+            let ignore = in_bounds && !hit_surface;
+            let was_ignoring = self.window.ignoresMouseEvents();
+            if was_ignoring != ignore {
                 self.window.setIgnoresMouseEvents(ignore);
+            }
+
+            let mut hovered = hit_surface && self.window.isVisible();
+            if hovered && !was_ignoring {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    let top_num = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(
+                        NSEvent::mouseLocation(),
+                        0,
+                        mtm,
+                    );
+                    if top_num != self.window.windowNumber() {
+                        hovered = false;
+                    }
+                }
+            }
+
+            if self.hovered.get() != hovered {
+                self.hovered.set(hovered);
+                let _ = self.app.emit_to(
+                    &self.label,
+                    EVENT_STICKY_HOVER,
+                    StickyHoverPayload {
+                        label: self.label.clone(),
+                        hovered,
+                    },
+                );
             }
         }
     }
@@ -142,6 +183,9 @@ mod mac {
         // SAFETY: synchronous window commands run on the AppKit main thread.
         // Keep the NSWindow alive only until its Tauri Destroyed event.
         let window = unsafe { Retained::retain(raw.cast::<NSWindow>()) }.ok_or("missing window")?;
+        window.setAcceptsMouseMovedEvents(true);
+        let label = win.label().to_owned();
+        let app = win.app_handle().clone();
         TRACKING.with(|state| {
             let mut state = state.borrow_mut();
             if state.monitors.is_empty() {
@@ -163,9 +207,20 @@ mod mac {
                 };
                 state.monitors.extend([global, local]);
             }
-            let surface = Surface { window, regions };
+            let prev_hovered = state
+                .surfaces
+                .get(&label)
+                .map(|s| s.hovered.get())
+                .unwrap_or(false);
+            let surface = Surface {
+                label: label.clone(),
+                app,
+                window,
+                regions,
+                hovered: Cell::new(prev_hovered),
+            };
             surface.refresh();
-            state.surfaces.insert(win.label().to_owned(), surface);
+            state.surfaces.insert(label, surface);
             Ok(())
         })
     }
@@ -187,12 +242,161 @@ mod mac {
 #[cfg(target_os = "windows")]
 mod windows {
     use super::*;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use tauri::AppHandle;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, RGN_OR,
     };
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetCursorPos, IsWindowVisible, KillTimer, SetTimer, WindowFromPoint, GA_ROOT,
+        WM_NCDESTROY, WM_SETCURSOR, WM_TIMER,
+    };
+
+    use crate::db::StickyHoverPayload;
+
+    const HOVER_SUBCLASS_ID: usize = 2;
+    const HOVER_LEAVE_TIMER_ID: usize = 0x5A4D;
+    const HOVER_LEAVE_POLL_MS: u32 = 120;
+
+    struct HoverEntry {
+        label: String,
+        app: AppHandle,
+        hovered: bool,
+        timer_active: bool,
+    }
+
+    thread_local! {
+        static STICKY_HOVERS: RefCell<HashMap<isize, HoverEntry>> = RefCell::new(HashMap::new());
+    }
+
+    unsafe fn is_cursor_over_root(hwnd: HWND) -> bool {
+        if IsWindowVisible(hwnd) == 0 {
+            return false;
+        }
+        let mut pt = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut pt) == 0 {
+            return false;
+        }
+        let hit = WindowFromPoint(pt);
+        if hit.is_null() {
+            return false;
+        }
+        hit == hwnd || GetAncestor(hit, GA_ROOT) == hwnd
+    }
+
+    unsafe extern "system" fn on_sticky_message(
+        hwnd: HWND,
+        msg: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+        id: usize,
+        _: usize,
+    ) -> LRESULT {
+        let key = hwnd as isize;
+        match msg {
+            WM_SETCURSOR => {
+                if is_cursor_over_root(hwnd) {
+                    let emit = STICKY_HOVERS.with(|map| {
+                        let mut map = map.borrow_mut();
+                        let entry = map.get_mut(&key)?;
+                        if !entry.timer_active {
+                            if SetTimer(hwnd, HOVER_LEAVE_TIMER_ID, HOVER_LEAVE_POLL_MS, None) != 0
+                            {
+                                entry.timer_active = true;
+                            }
+                        }
+                        if !entry.hovered {
+                            entry.hovered = true;
+                            return Some((entry.app.clone(), entry.label.clone()));
+                        }
+                        None
+                    });
+                    if let Some((app, label)) = emit {
+                        let _ = app.emit_to(
+                            &label,
+                            EVENT_STICKY_HOVER,
+                            StickyHoverPayload {
+                                label: label.clone(),
+                                hovered: true,
+                            },
+                        );
+                    }
+                }
+            }
+            WM_TIMER if wp == HOVER_LEAVE_TIMER_ID => {
+                if !is_cursor_over_root(hwnd) {
+                    let emit = STICKY_HOVERS.with(|map| {
+                        let mut map = map.borrow_mut();
+                        let entry = map.get_mut(&key)?;
+                        if entry.timer_active {
+                            let _ = KillTimer(hwnd, HOVER_LEAVE_TIMER_ID);
+                            entry.timer_active = false;
+                        }
+                        if entry.hovered {
+                            entry.hovered = false;
+                            return Some((entry.app.clone(), entry.label.clone()));
+                        }
+                        None
+                    });
+                    if let Some((app, label)) = emit {
+                        let _ = app.emit_to(
+                            &label,
+                            EVENT_STICKY_HOVER,
+                            StickyHoverPayload {
+                                label: label.clone(),
+                                hovered: false,
+                            },
+                        );
+                    }
+                }
+            }
+            WM_NCDESTROY => {
+                STICKY_HOVERS.with(|map| {
+                    if let Some(entry) = map.borrow_mut().remove(&key) {
+                        if entry.timer_active {
+                            let _ = KillTimer(hwnd, HOVER_LEAVE_TIMER_ID);
+                        }
+                    }
+                });
+                let _ = RemoveWindowSubclass(hwnd, Some(on_sticky_message), id);
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
+
+    fn ensure_hover_tracking(window: &WebviewWindow, hwnd: HWND) {
+        let key = hwnd as isize;
+        let already_installed = STICKY_HOVERS.with(|map| map.borrow().contains_key(&key));
+        if already_installed {
+            return;
+        }
+        let label = window.label().to_owned();
+        let app = window.app_handle().clone();
+        // SAFETY: synchronous `set_sticky_regions` runs on the owner UI thread; subclass forwards
+        // every message and cleans itself up on `WM_NCDESTROY`.
+        if unsafe { SetWindowSubclass(hwnd, Some(on_sticky_message), HOVER_SUBCLASS_ID, 0) } != 0 {
+            STICKY_HOVERS.with(|map| {
+                map.borrow_mut().insert(
+                    key,
+                    HoverEntry {
+                        label,
+                        app,
+                        hovered: false,
+                        timer_active: false,
+                    },
+                );
+            });
+        }
+    }
 
     pub fn apply(window: &WebviewWindow, regions: &[Region]) -> Result<(), String> {
-        let hwnd = window.hwnd().map_err(|e| e.to_string())?;
+        let raw_hwnd = window.hwnd().map_err(|e| e.to_string())?;
+        let hwnd = raw_hwnd.0 as HWND;
+        ensure_hover_tracking(window, hwnd);
         let scale = window.scale_factor().map_err(|e| e.to_string())?;
         let px = |n: f64| (n * scale).round() as i32;
         // SAFETY: the OS takes ownership of the combined HRGN only on success.
@@ -223,12 +427,18 @@ mod windows {
                     return Err("failed to combine sticky surfaces".into());
                 }
             }
-            if SetWindowRgn(hwnd.0.cast(), shape, 1) == 0 {
+            if SetWindowRgn(hwnd, shape, 1) == 0 {
                 DeleteObject(shape);
                 return Err("failed to apply sticky surfaces".into());
             }
         }
         Ok(())
+    }
+
+    pub fn remove(label: &str) {
+        STICKY_HOVERS.with(|map| {
+            map.borrow_mut().retain(|_, entry| entry.label != label);
+        });
     }
 }
 

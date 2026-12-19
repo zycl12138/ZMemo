@@ -21,6 +21,10 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec!["--autostart"]),
+        ))
         .setup(|app| {
             let app_data_dir = app
                 .path()
@@ -50,7 +54,24 @@ pub fn run() {
             // Silently archive done items past configured threshold on launch
             let _ = repo.run_auto_archive();
 
-            app.manage(AppState::new(repo, settings.dock_side.clone()));
+            let started_by_autostart = std::env::args().any(|arg| arg == "--autostart");
+            let start_collapsed = started_by_autostart && settings.onboarding_done;
+
+            let app_state = AppState::new(repo, settings.dock_side.clone());
+            if start_collapsed {
+                if let Ok(mut guard) = app_state.drawer_state.lock() {
+                    guard.collapsed = true;
+                    guard.pinned = false;
+                    guard.docked = true;
+                    guard.sleeping = true;
+                }
+                diagnostics::record_log(
+                    "INFO",
+                    "boot",
+                    "launched via autostart: starting collapsed to screen edge",
+                );
+            }
+            app.manage(app_state);
 
             let handle = app.handle().clone();
 
@@ -61,11 +82,14 @@ pub fn run() {
 
             if let Some(drawer_win) = app.get_webview_window(DRAWER_LABEL) {
                 platform::apply_window_effects(&drawer_win, true, false, &settings.skin_id);
+                if start_collapsed {
+                    platform::apply_skin_vibrancy(&drawer_win, None);
+                }
                 platform::install_drawer_hover_tracking(&handle, &drawer_win);
                 #[cfg(target_os = "windows")]
                 platform::windows::install_display_tracking(&handle, &drawer_win);
                 let side = DockSide::parse(&settings.dock_side).unwrap_or(DockSide::Right);
-                let _ = drawer::snap_drawer_window(&drawer_win, side, false);
+                let _ = drawer::snap_drawer_window(&drawer_win, side, start_collapsed);
                 let _ = drawer_win.set_content_protected(settings.content_protected);
 
                 let event_handle = handle.clone();

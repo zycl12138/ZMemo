@@ -27,6 +27,7 @@
     getInWindowPetHost,
     getSettings,
     getSyncStatus,
+    installUpdate,
     isTauriRuntime,
     listGroups,
     listNotes,
@@ -37,6 +38,7 @@
     onNativeHover,
     onNotesChanged,
     onSettingsChanged,
+    onUpdateProgress,
     openStickyWindow,
     pinNoteToMenubar,
     restoreNote,
@@ -59,7 +61,8 @@
     SyncStatusDto,
     UnlistenFn,
     UpdateCheckResultDto,
-    UpdateNoteInput
+    UpdateNoteInput,
+    UpdateProgressEvent
   } from '../../lib/ipc/types';
   import { emitPet } from '../../lib/pet/bus';
   import PetCompanion from '../../lib/pet/PetCompanion.svelte';
@@ -202,10 +205,19 @@
     petMode: 'in-window',
     petMischiefEnabled: true,
     petRoutineEnabled: true,
-    autoCheckUpdates: true
+    autoCheckUpdates: true,
+    updateCheckIntervalMinutes: 10,
+    autoInstallUpdates: false,
+    launchAtLogin: false
   });
 
   let updateCheck = $state<UpdateCheckResultDto | null>(null);
+  let settingsLoaded = $state(false);
+  let checkingMenuUpdate = $state(false);
+  let settingsInitialTab = $state<'general' | 'pet' | 'data' | 'about'>('general');
+  let updateModalOpen = $state(false);
+  let modalInstallingUpdate = $state(false);
+  let modalUpdateProgress = $state<UpdateProgressEvent | null>(null);
 
   let syncStatus = $state<SyncStatusDto>({
     enabled: false,
@@ -309,6 +321,13 @@
   let expandAnimTimer: ReturnType<typeof setTimeout> | null = null;
   let collapseAnimTimer: ReturnType<typeof setTimeout> | null = null;
   let updateCheckTimer: ReturnType<typeof setTimeout> | null = null;
+  let autoUpdateTimer: ReturnType<typeof setTimeout> | null = null;
+  let hasRunInitialUpdateCheck = false;
+  let updateCheckInFlight = false;
+  let autoInstallingUpdate = false;
+  let autoInstallAttemptedVersion: string | null = null;
+  let autoInstallCancelledVersion: string | null = null;
+  let promptedUpdateVersion: string | null = null;
   let stripPopTimer: ReturnType<typeof setTimeout> | null = null;
   let onboardingAdvanceTimer: ReturnType<typeof setTimeout> | null = null;
   let onboardingMeasureTimer: ReturnType<typeof setTimeout> | null = null;
@@ -889,6 +908,7 @@
         !drawerState.pinned &&
         !isDraggingDrawer &&
         !onboardingActive &&
+        !updateModalOpen &&
         activePopover !== 'skins' &&
         !isComposingInput &&
         !expandedNoteDirty &&
@@ -903,6 +923,7 @@
             drawerState.pinned ||
             isDraggingDrawer ||
             onboardingActive ||
+            updateModalOpen ||
             activePopover === 'skins' ||
             isComposingInput ||
             expandedNoteDirty ||
@@ -944,6 +965,7 @@
         drawerState = initialDrawer;
         wasCollapsed = initialDrawer.collapsed;
         settings = initialSettings;
+        settingsLoaded = true;
         if (initialPetHost) {
           inWindowPetHost = initialPetHost;
         }
@@ -962,22 +984,6 @@
           if (initialSettings.onboardingDone) {
             queueMicrotask(() => quickInputEl?.focus());
           }
-        }
-
-        if (active && initialSettings.autoCheckUpdates && isTauriRuntime()) {
-          updateCheckTimer = setTimeout(() => {
-            updateCheckTimer = null;
-            if (!active) return;
-            void checkForUpdate()
-              .then((res) => {
-                // Silent startup check only surfaces available updates or clean status;
-                // never pollute Settings with a stale background network error.
-                if (active && (res.available || !res.error)) {
-                  updateCheck = res;
-                }
-              })
-              .catch(() => {});
-          }, 8000);
         }
 
         const u1 = await onNotesChanged(() => {
@@ -1051,6 +1057,7 @@
     if (toastTimer) clearTimeout(toastTimer);
     if (celebrateTimer) clearTimeout(celebrateTimer);
     if (updateCheckTimer) clearTimeout(updateCheckTimer);
+    if (autoUpdateTimer) clearTimeout(autoUpdateTimer);
     if (cascadeTimer) clearTimeout(cascadeTimer);
     if (completingTimer) clearTimeout(completingTimer);
     if (expandAnimTimer) clearTimeout(expandAnimTimer);
@@ -1067,6 +1074,7 @@
     toastTimer = null;
     celebrateTimer = null;
     updateCheckTimer = null;
+    autoUpdateTimer = null;
     cascadeTimer = null;
     completingTimer = null;
     expandAnimTimer = null;
@@ -1077,6 +1085,201 @@
     dropletRaf = null;
     dragRaf = null;
   }
+
+  function isSafeForAutoUpdateRestart(): boolean {
+    return (
+      !onboardingActive &&
+      !isComposingInput &&
+      quickInput.trim().length === 0 &&
+      !expandedNoteDirty
+    );
+  }
+
+  function scheduleAutoInstall(version: string): void {
+    if (
+      !isTauriRuntime() ||
+      !settings.autoInstallUpdates ||
+      autoInstallingUpdate ||
+      autoInstallAttemptedVersion === version ||
+      autoInstallCancelledVersion === version
+    ) {
+      return;
+    }
+    if (autoUpdateTimer) {
+      clearTimeout(autoUpdateTimer);
+      autoUpdateTimer = null;
+    }
+    if (!isSafeForAutoUpdateRestart()) {
+      autoUpdateTimer = setTimeout(() => {
+        autoUpdateTimer = null;
+        scheduleAutoInstall(version);
+      }, 5000);
+      return;
+    }
+
+    autoInstallAttemptedVersion = version;
+    showToast(`发现新版本 v${version}，3 秒后自动下载更新`, {
+      undoLabel: '暂不',
+      durationMs: 3200,
+      onUndo: async () => {
+        autoInstallCancelledVersion = version;
+        if (autoUpdateTimer) {
+          clearTimeout(autoUpdateTimer);
+          autoUpdateTimer = null;
+        }
+        showToast('已暂缓自动更新，可在菜单随时手动更新');
+      }
+    });
+
+    autoUpdateTimer = setTimeout(() => {
+      autoUpdateTimer = null;
+      if (!settings.autoInstallUpdates || autoInstallCancelledVersion === version) return;
+      if (!isSafeForAutoUpdateRestart()) {
+        autoInstallAttemptedVersion = null;
+        scheduleAutoInstall(version);
+        return;
+      }
+      autoInstallingUpdate = true;
+      showToast(`正在后台下载并安装 v${version}…`, { durationMs: 4000 });
+      void installUpdate()
+        .catch((err) => {
+          showToast(formatErrorMessage(err, '自动更新失败，请稍后手动检查更新'), {
+            durationMs: 4000
+          });
+        })
+        .finally(() => {
+          autoInstallingUpdate = false;
+        });
+    }, 3000);
+  }
+
+  function openSettingsPopover(tab: 'general' | 'pet' | 'data' | 'about' = 'general'): void {
+    settingsInitialTab = tab;
+    activePopover = 'settings';
+    // Refresh live OS state (e.g. launchAtLogin) whenever Settings opens
+    void getSettings()
+      .then((fresh) => {
+        settings = fresh;
+      })
+      .catch(() => {});
+  }
+
+  async function handleModalInstallUpdate(): Promise<void> {
+    if (modalInstallingUpdate || autoInstallingUpdate) return;
+    modalInstallingUpdate = true;
+    modalUpdateProgress = { phase: 'downloading', downloaded: 0, total: null, percent: 0 };
+    let unlisten: UnlistenFn | null = null;
+    try {
+      unlisten = await onUpdateProgress((evt) => {
+        modalUpdateProgress = evt;
+      });
+      await installUpdate();
+    } catch (err) {
+      modalInstallingUpdate = false;
+      modalUpdateProgress = null;
+      showToast(formatErrorMessage(err, '下载或安装更新失败，请稍后重试'), { durationMs: 4000 });
+    } finally {
+      unlisten?.();
+    }
+  }
+
+  async function runSilentUpdateCheck(): Promise<void> {
+    if (!isTauriRuntime() || updateCheckInFlight || autoInstallingUpdate || modalInstallingUpdate) {
+      return;
+    }
+    updateCheckInFlight = true;
+    try {
+      const res = await checkForUpdate();
+      // Silent background check only surfaces available updates or clean status;
+      // never pollute Settings with a stale background network error.
+      if (res.available || !res.error) {
+        updateCheck = res;
+      }
+      if (res.available && res.version) {
+        if (settings.autoInstallUpdates) {
+          scheduleAutoInstall(res.version);
+        } else if (promptedUpdateVersion !== res.version && !onboardingActive) {
+          promptedUpdateVersion = res.version;
+          updateModalOpen = true;
+          if (drawerState.collapsed) {
+            void drawerExpand()
+              .then((state) => {
+                drawerState = state;
+              })
+              .catch(() => {});
+          }
+        }
+      }
+    } catch {
+      // Ignore silent network failure
+    } finally {
+      updateCheckInFlight = false;
+    }
+  }
+
+  async function handleMenuCheckUpdate(): Promise<void> {
+    if (updateCheck?.available && updateCheck.version) {
+      openSettingsPopover('about');
+      return;
+    }
+    if (checkingMenuUpdate || updateCheckInFlight) return;
+    checkingMenuUpdate = true;
+    updateCheckInFlight = true;
+    try {
+      const res = await checkForUpdate();
+      updateCheck = res;
+      if (res.available && res.version) {
+        openSettingsPopover('about');
+        showToast(`发现新版本 v${res.version}`);
+      } else if (res.error) {
+        showToast(res.error, { durationMs: 3600 });
+      } else {
+        showToast(`当前已是最新版本 v${res.currentVersion}`);
+      }
+    } catch (err) {
+      showToast(formatErrorMessage(err, '检查更新失败'), { durationMs: 3600 });
+    } finally {
+      checkingMenuUpdate = false;
+      updateCheckInFlight = false;
+    }
+  }
+
+  // Periodic silent update checker (default every 10 minutes) + optional auto-install
+  $effect(() => {
+    if (!settingsLoaded || !settings.autoCheckUpdates || !isTauriRuntime()) {
+      return;
+    }
+    const intervalMinutes = Math.min(
+      1440,
+      Math.max(5, Number(settings.updateCheckIntervalMinutes) || 10)
+    );
+    const intervalMs = intervalMinutes * 60_000;
+    let initialTimer: ReturnType<typeof setTimeout> | null = null;
+
+    if (!hasRunInitialUpdateCheck) {
+      hasRunInitialUpdateCheck = true;
+      initialTimer = setTimeout(() => {
+        initialTimer = null;
+        void runSilentUpdateCheck();
+      }, 8000);
+    }
+
+    const periodicId = setInterval(() => {
+      void runSilentUpdateCheck();
+    }, intervalMs);
+
+    return () => {
+      if (initialTimer) clearTimeout(initialTimer);
+      clearInterval(periodicId);
+    };
+  });
+
+  // If user turns on auto-install when an update is already known, schedule it safely
+  $effect(() => {
+    if (settings.autoInstallUpdates && updateCheck?.available && updateCheck.version) {
+      scheduleAutoInstall(updateCheck.version);
+    }
+  });
 
   function showToast(
     message: string,
@@ -1324,6 +1527,7 @@
     if (
       isDraggingDrawer ||
       onboardingActive ||
+      updateModalOpen ||
       drawerState.pinned ||
       activePopover !== 'none' ||
       expandedNoteId !== null ||
@@ -1345,6 +1549,7 @@
         drawerState.pinned ||
         isDraggingDrawer ||
         onboardingActive ||
+        updateModalOpen ||
         activePopover !== 'none' ||
         expandedNoteId !== null ||
         isComposingInput ||
@@ -2055,7 +2260,9 @@
 
   function handleWindowKeydown(event: KeyboardEvent): void {
     if (event.key === 'Escape') {
-      if (onboardingActive) {
+      if (updateModalOpen && !modalInstallingUpdate) {
+        updateModalOpen = false;
+      } else if (onboardingActive) {
         handleOnboardingSkip();
       } else if (activePopover !== 'none') {
         activePopover = 'none';
@@ -2731,7 +2938,7 @@
             onclick={() => {
               activePopover = 'none';
               finishOnboardingForMenuAction(() => {
-                activePopover = 'settings';
+                openSettingsPopover('general');
               });
             }}
           >
@@ -2739,8 +2946,26 @@
               <path d={ICONS.settings} />
             </svg>
             <span>偏好设置</span>
-            {#if updateCheck?.available}
-              <span class="menu-update-badge">新版本</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            class="more-menu-item"
+            disabled={checkingMenuUpdate}
+            onclick={() => {
+              activePopover = 'none';
+              finishOnboardingForMenuAction(() => {
+                void handleMenuCheckUpdate();
+              });
+            }}
+          >
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d={ICONS.download} />
+            </svg>
+            <span>{checkingMenuUpdate ? '检查更新中…' : '检查更新'}</span>
+            {#if updateCheck?.available && updateCheck.version}
+              <span class="menu-update-badge">v{updateCheck.version}</span>
             {/if}
           </button>
         </div>
@@ -2776,6 +3001,7 @@
           {settings}
           {syncStatus}
           updateResult={updateCheck}
+          initialTab={settingsInitialTab}
           onupdatechecked={(res) => {
             updateCheck = res;
           }}
@@ -2789,6 +3015,91 @@
             activePopover = 'none';
           }}
         />
+      {/if}
+
+      <!-- Automatic Update Discovery Notification Modal -->
+      {#if updateModalOpen && updateCheck?.available && updateCheck.version}
+        <div
+          class="update-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="发现新版本"
+          transition:fade={{ duration: motionDuration(150) }}
+        >
+          <div class="update-modal-card">
+            <div class="update-modal-head">
+              <div class="update-modal-title-wrap">
+                <span class="update-modal-title">发现新版本</span>
+                <span class="update-modal-ver">
+                  v{updateCheck.currentVersion} → v{updateCheck.version}
+                </span>
+              </div>
+              {#if !modalInstallingUpdate}
+                <button
+                  type="button"
+                  class="update-modal-close"
+                  aria-label="稍后再说"
+                  onclick={() => {
+                    updateModalOpen = false;
+                  }}
+                >
+                  <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+                    <path d={ICONS.close} />
+                  </svg>
+                </button>
+              {/if}
+            </div>
+
+            {#if updateCheck.body}
+              <div class="update-modal-notes zm-scroll">{updateCheck.body}</div>
+            {:else}
+              <p class="update-modal-desc">
+                ZMemo v{updateCheck.version} 已发布，点击下方按钮将自动校验签名并重启升级。
+              </p>
+            {/if}
+
+            {#if modalInstallingUpdate && modalUpdateProgress}
+              <div class="update-modal-progress">
+                <div class="update-modal-track">
+                  <div
+                    class="update-modal-fill"
+                    style={`width:${modalUpdateProgress.percent ?? 15}%`}
+                  ></div>
+                </div>
+                <span class="update-modal-status">
+                  {#if modalUpdateProgress.phase === 'restarting'}
+                    正在重启应用…
+                  {:else if modalUpdateProgress.phase === 'installing'}
+                    正在校验并安装…
+                  {:else if modalUpdateProgress.percent !== null}
+                    正在下载更新 {modalUpdateProgress.percent}%
+                  {:else}
+                    正在下载更新…
+                  {/if}
+                </span>
+              </div>
+            {:else}
+              <div class="update-modal-actions">
+                <button
+                  type="button"
+                  class="update-modal-btn is-secondary"
+                  onclick={() => {
+                    updateModalOpen = false;
+                  }}
+                >
+                  稍后再说
+                </button>
+                <button
+                  type="button"
+                  class="update-modal-btn is-primary"
+                  onclick={() => void handleModalInstallUpdate()}
+                >
+                  立即更新并重启
+                </button>
+              </div>
+            {/if}
+          </div>
+        </div>
       {/if}
 
       <!-- Drag-and-Drop Overlay -->
@@ -3913,6 +4224,164 @@
   .preview-collapse-btn:hover {
     opacity: 1;
     background: var(--bg-chip);
+    color: var(--text-secondary);
+  }
+
+  /* Automatic Update Discovery Modal */
+  .update-modal-backdrop {
+    position: absolute;
+    inset: 0;
+    z-index: 38;
+    background: rgba(10, 14, 24, 0.42);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+  }
+
+  .update-modal-card {
+    width: 100%;
+    border-radius: 13px;
+    background: var(--bg-popover);
+    -webkit-backdrop-filter: blur(24px);
+    backdrop-filter: blur(24px);
+    border: 1px solid var(--border-outer, var(--border-subtle));
+    box-shadow: var(--shadow-popover);
+    padding: 13px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .update-modal-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .update-modal-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+
+  .update-modal-title {
+    font-size: 13.5px;
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+
+  .update-modal-ver {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--accent);
+    background: var(--accent-soft);
+    border-radius: 999px;
+    padding: 1px 7px;
+    white-space: nowrap;
+  }
+
+  .update-modal-close {
+    width: 22px;
+    height: 22px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .update-modal-close:hover {
+    background: var(--bg-chip);
+    color: var(--text-primary);
+  }
+
+  .update-modal-notes {
+    max-height: 150px;
+    font-size: 11.5px;
+    line-height: 1.5;
+    color: var(--text-secondary);
+    white-space: pre-wrap;
+    word-break: break-word;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    padding: 8px 9px;
+  }
+
+  .update-modal-desc {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--text-secondary);
+  }
+
+  .update-modal-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+
+  .update-modal-btn {
+    border-radius: 8px;
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 6px 12px;
+    cursor: pointer;
+    transition: opacity 140ms ease, background-color 140ms ease, border-color 140ms ease;
+  }
+
+  .update-modal-btn.is-secondary {
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-card);
+    color: var(--text-secondary);
+  }
+
+  .update-modal-btn.is-secondary:hover {
+    color: var(--text-primary);
+    border-color: var(--accent);
+  }
+
+  .update-modal-btn.is-primary {
+    border: 0;
+    background: var(--accent);
+    color: var(--accent-contrast);
+  }
+
+  .update-modal-btn.is-primary:hover {
+    opacity: 0.92;
+  }
+
+  .update-modal-progress {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .update-modal-track {
+    height: 6px;
+    border-radius: 999px;
+    background: var(--bg-chip);
+    overflow: hidden;
+  }
+
+  .update-modal-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--accent);
+    transition: width 160ms ease;
+  }
+
+  .update-modal-status {
+    font-size: 11px;
     color: var(--text-secondary);
   }
 

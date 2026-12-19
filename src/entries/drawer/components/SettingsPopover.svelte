@@ -54,10 +54,13 @@
     none: PET_AVATAR_NONE_SVG
   };
 
+  type SettingsTab = 'general' | 'pet' | 'data' | 'about';
+
   interface Props {
     settings: AppSettingsDto;
     syncStatus: SyncStatusDto;
     updateResult: UpdateCheckResultDto | null;
+    initialTab?: SettingsTab;
     onupdatechecked: (result: UpdateCheckResultDto) => void;
     onupdatesettings: (patch: Partial<AppSettingsDto>) => Promise<void>;
     onarchived: () => Promise<void>;
@@ -69,12 +72,31 @@
     settings,
     syncStatus,
     updateResult,
+    initialTab = 'general',
     onupdatechecked,
     onupdatesettings,
     onarchived,
     onnotify,
     onclose
   }: Props = $props();
+
+  const SETTINGS_TABS: readonly { id: SettingsTab; label: string }[] = [
+    { id: 'general', label: '常规' },
+    { id: 'pet', label: '宠物' },
+    { id: 'data', label: '数据' },
+    { id: 'about', label: '关于' }
+  ];
+
+  const UPDATE_INTERVAL_OPTIONS = [
+    { value: 10, label: '每 10 分钟' },
+    { value: 30, label: '每 30 分钟' },
+    { value: 60, label: '每 1 小时' },
+    { value: 360, label: '每 6 小时' },
+    { value: 1440, label: '每 24 小时' }
+  ] as const;
+
+  let activeTab = $state<SettingsTab>('general');
+  let lastInitialTab: SettingsTab | null = null;
 
   let hoverDelay = $state(180);
   let leaveDelay = $state(450);
@@ -170,6 +192,22 @@
     leaveDelay = settings.leaveCollapseDelayMs;
     archiveHours = settings.autoArchiveDoneHours;
     shortcutText = settings.globalShortcut;
+  });
+
+  $effect(() => {
+    const requested = initialTab;
+    if (requested !== lastInitialTab) {
+      lastInitialTab = requested;
+      if (
+        !isTauriRuntime() &&
+        typeof window !== 'undefined' &&
+        new URLSearchParams(window.location.search).get('focusDates') === '1'
+      ) {
+        activeTab = 'pet';
+      } else {
+        activeTab = requested;
+      }
+    }
   });
 
   $effect(() => {
@@ -354,7 +392,7 @@
   }
 </script>
 
-<div class="popover-panel zm-scroll" role="dialog" aria-label="偏好设置">
+<div class="popover-panel" role="dialog" aria-label="偏好设置">
   <div class="popover-head">
     <span class="popover-title">偏好设置</span>
     <button type="button" class="icon-close" onclick={onclose} aria-label="关闭">
@@ -364,462 +402,557 @@
     </button>
   </div>
 
-  <!-- Sync Reservation Status Badge -->
-  <div class="sync-card">
-    <div class="sync-badge-row">
-      <span class="sync-dot" aria-hidden="true"></span>
-      <span class="sync-label">纯本地离线 · 已预留同步口子</span>
-    </div>
-    <div class="sync-meta">
-      <span title={syncStatus.deviceId}>设备 {shortDeviceId(syncStatus.deviceId)}</span>
-      <span>待同步变更 {syncStatus.pendingCount} 条</span>
-    </div>
-  </div>
-
-  <!-- Desktop Pet Companion -->
-  <div class="setting-group">
-    <div class="group-heading">桌面宠物</div>
-    <div class="pet-option-grid" role="radiogroup" aria-label="选择桌面宠物">
-      {#each PET_OPTIONS as opt (opt.id)}
-        <button
-          type="button"
-          role="radio"
-          aria-checked={currentPetId === opt.id}
-          class="pet-option-card"
-          class:is-selected={currentPetId === opt.id}
-          title={opt.title}
-          onclick={() => void handleSelectPet(opt.id)}
-        >
-          <span class="pet-option-avatar" aria-hidden="true">
-            {@html PET_AVATARS[opt.id]}
-          </span>
-          <span class="pet-option-label">{opt.label}</span>
-        </button>
-      {/each}
-    </div>
-
-    <div class="pet-mode-box">
-      <div class="pet-mode-head">栖息模式</div>
-      <div class="pet-mode-segment" role="radiogroup" aria-label="宠物栖息模式">
-        <button
-          type="button"
-          role="radio"
-          aria-checked={currentPetMode === 'in-window'}
-          class="pet-mode-btn"
-          class:is-selected={currentPetMode === 'in-window'}
-          onclick={() => void handleSelectPetMode('in-window')}
-        >
-          仅窗口内
-        </button>
-        <button
-          type="button"
-          role="radio"
-          aria-checked={currentPetMode === 'desktop'}
-          class="pet-mode-btn"
-          class:is-selected={currentPetMode === 'desktop'}
-          onclick={() => void handleSelectPetMode('desktop')}
-        >
-          全桌面跨屏 (Shimeji 爬窗)
-        </button>
-      </div>
-      <p class="pet-mode-note">
-        全桌面模式可自由跨屏漫步、拎起抛投并爬上其他软件窗口，切回窗口内立即释放内存
-      </p>
-    </div>
-
-    <div class="pet-mode-box">
-      <div class="pet-mode-head">宠物大小</div>
-      <div class="pet-size-segment" role="radiogroup" aria-label="宠物大小">
-        {#each PET_SIZE_OPTIONS as sizeOpt (sizeOpt.id)}
-          <button
-            type="button"
-            role="radio"
-            aria-checked={currentPetSize === sizeOpt.id}
-            class="pet-mode-btn pet-size-btn"
-            class:is-selected={currentPetSize === sizeOpt.id}
-            title={sizeOpt.title}
-            onclick={() => void handleSelectPetSize(sizeOpt.id)}
-          >
-            {sizeOpt.label}
-          </button>
-        {/each}
-      </div>
-    </div>
-
-    <label class="toggle-row">
-      <span>宠物互动</span>
-      <input
-        type="checkbox"
-        checked={settings.petInteractive}
-        onchange={(e) =>
-          void onupdatesettings({
-            petInteractive: (e.currentTarget as HTMLInputElement).checked
-          })}
-      />
-    </label>
-
-    <label class="toggle-row">
-      <span>久不互动轻捣乱（求摸/小纸条/跳便签）</span>
-      <input
-        type="checkbox"
-        checked={settings.petMischiefEnabled}
-        onchange={() =>
-          void onupdatesettings({
-            petMischiefEnabled: !settings.petMischiefEnabled
-          })}
-      />
-    </label>
-
-    <label class="toggle-row">
-      <span>作息与小需求（饭点小碗/早安伸懒腰/深夜犯困）</span>
-      <input
-        type="checkbox"
-        checked={routineEnabled}
-        onchange={() =>
-          void onupdatesettings({
-            petRoutineEnabled: !routineEnabled
-          })}
-      />
-    </label>
-
-    {#if activePetSpecies}
-      <div bind:this={petDatesCardEl} class="pet-dates-card">
-        <div class="pet-dates-head">
-          <span class="pet-mode-head">{activePetHeading}</span>
-          <span class="pet-days-pill">
-            {formatCompanionDaysLabel(petMemory?.companionDays ?? 1)}
-          </span>
-        </div>
-
-        <div class="pet-date-row">
-          <label class="pet-date-label" for="zm-pet-birthday">生日</label>
-          <div class="pet-date-controls">
-            <input
-              id="zm-pet-birthday"
-              type="date"
-              class="pet-date-input"
-              max={maxDateValue}
-              disabled={savingDates}
-              value={birthdayInput}
-              onchange={(e) => {
-                const val = (e.currentTarget as HTMLInputElement).value;
-                birthdayInput = val;
-                void savePetDates(val, adoptedDateInput);
-              }}
-            />
-            {#if birthdayInput}
-              <button
-                type="button"
-                class="pet-date-clear"
-                disabled={savingDates}
-                onclick={() => {
-                  birthdayInput = '';
-                  void savePetDates('', adoptedDateInput);
-                }}
-              >
-                清空
-              </button>
-            {/if}
-          </div>
-        </div>
-
-        <div class="pet-date-row">
-          <label class="pet-date-label" for="zm-pet-adopted">到家日</label>
-          <div class="pet-date-controls">
-            <input
-              id="zm-pet-adopted"
-              type="date"
-              class="pet-date-input"
-              max={maxDateValue}
-              disabled={savingDates}
-              value={adoptedDateInput}
-              onchange={(e) => {
-                const val = (e.currentTarget as HTMLInputElement).value;
-                adoptedDateInput = val;
-                void savePetDates(birthdayInput, val);
-              }}
-            />
-            {#if adoptedDateInput}
-              <button
-                type="button"
-                class="pet-date-clear"
-                disabled={savingDates}
-                onclick={() => {
-                  adoptedDateInput = '';
-                  void savePetDates(birthdayInput, '');
-                }}
-              >
-                清空
-              </button>
-            {/if}
-          </div>
-        </div>
-        <p class="pet-mode-note">
-          仅保存在本机，用于计算陪伴天数与纪念日庆祝；关闭作息开关不影响纪念日与回忆
-        </p>
-      </div>
-    {/if}
-
-    <button
-      type="button"
-      class="guide-replay-btn"
-      onclick={() => void handleReplayOnboarding()}
-    >
-      重新查看入门指引
-    </button>
-  </div>
-
-  <!-- Docking & Auto-Archive Timers -->
-  <div class="setting-group">
-    <div class="group-heading">贴边磁吸与归档</div>
-
-    <label class="setting-row">
-      <span>悬停滑出延迟 (ms)</span>
-      <input
-        type="number"
-        min="0"
-        max="1200"
-        step="20"
-        bind:value={hoverDelay}
-        onblur={() => void commitNumber('hoverExpandDelayMs', hoverDelay, 0, 1200)}
-      />
-    </label>
-
-    <label class="setting-row">
-      <span>移开收起延迟 (ms)</span>
-      <input
-        type="number"
-        min="100"
-        max="3000"
-        step="50"
-        bind:value={leaveDelay}
-        onblur={() => void commitNumber('leaveCollapseDelayMs', leaveDelay, 100, 3000)}
-      />
-    </label>
-
-    <div class="setting-row">
-      <span>已完成自动归档 (小时)</span>
-      <div class="inline-pair">
-        <input
-          type="number"
-          min="1"
-          max="720"
-          step="1"
-          bind:value={archiveHours}
-          onblur={() => void commitNumber('autoArchiveDoneHours', archiveHours, 1, 720)}
-        />
-        <button
-          type="button"
-          class="mini-btn"
-          disabled={busy}
-          onclick={() => void handleRunAutoArchive()}
-        >
-          立即归档
-        </button>
-      </div>
-    </div>
-
-    <label class="setting-row">
-      <span>全局呼出快捷键</span>
-      <input
-        type="text"
-        class="shortcut-input"
-        bind:value={shortcutText}
-        onblur={() => void commitShortcut()}
-        onkeydown={(e) => {
-          if (e.key === 'Enter') {
-            (e.currentTarget as HTMLInputElement).blur();
-          }
+  <!-- 4-Tab Segmented Switcher -->
+  <div class="settings-tabs" role="tablist" aria-label="设置分类">
+    {#each SETTINGS_TABS as tab (tab.id)}
+      <button
+        type="button"
+        role="tab"
+        aria-selected={activeTab === tab.id}
+        class="settings-tab-btn"
+        class:is-active={activeTab === tab.id}
+        onclick={() => {
+          activeTab = tab.id;
         }}
-      />
-    </label>
+      >
+        <span>{tab.label}</span>
+        {#if tab.id === 'about' && updateResult?.available}
+          <span class="tab-update-dot" aria-hidden="true"></span>
+        {/if}
+      </button>
+    {/each}
   </div>
 
-  <!-- Toggles -->
-  <div class="setting-group">
-    <div class="group-heading">交互与隐私</div>
+  <div class="settings-tab-body zm-scroll">
+    {#if activeTab === 'general'}
+      <!-- Launch & System Presence -->
+      <div class="setting-group">
+        <div class="group-heading">启动与外观</div>
 
-    <label class="toggle-row">
-      <span>打勾轻音效（Web Audio）</span>
-      <input
-        type="checkbox"
-        checked={settings.soundEnabled}
-        onchange={(e) =>
-          void onupdatesettings({ soundEnabled: (e.currentTarget as HTMLInputElement).checked })}
-      />
-    </label>
+        <div class="privacy-box">
+          <label class="toggle-row">
+            <span>开机自动启动</span>
+            <input
+              type="checkbox"
+              checked={settings.launchAtLogin}
+              onchange={(e) =>
+                void onupdatesettings({
+                  launchAtLogin: (e.currentTarget as HTMLInputElement).checked
+                })}
+            />
+          </label>
+          <p class="privacy-note">
+            开机自启时自动收起成贴边细条，不遮挡开机桌面（默认关闭）。
+          </p>
+        </div>
 
-    <label class="toggle-row">
-      <span>在程序坞 / 任务栏显示图标</span>
-      <input
-        type="checkbox"
-        checked={settings.showInDockOrTaskbar}
-        onchange={(e) =>
-          void onupdatesettings({
-            showInDockOrTaskbar: (e.currentTarget as HTMLInputElement).checked
-          })}
-      />
-    </label>
+        <label class="toggle-row">
+          <span>在程序坞 / 任务栏显示图标</span>
+          <input
+            type="checkbox"
+            checked={settings.showInDockOrTaskbar}
+            onchange={(e) =>
+              void onupdatesettings({
+                showInDockOrTaskbar: (e.currentTarget as HTMLInputElement).checked
+              })}
+          />
+        </label>
 
-    <div class="privacy-box">
-      <label class="toggle-row">
-        <span>防录屏 / 共享屏幕隐藏</span>
-        <input
-          type="checkbox"
-          checked={settings.contentProtected}
-          onchange={(e) =>
-            void onupdatesettings({
-              contentProtected: (e.currentTarget as HTMLInputElement).checked
-            })}
-        />
-      </label>
-      <p class="privacy-note">
-        诚实说明：macOS 15+ 下部分基于 ScreenCaptureKit 的录屏或会议软件可能忽略系统的窗口防共享保护标记，敏感内容仍建议收起抽屉。
-      </p>
-    </div>
-  </div>
-
-  <!-- Data Export -->
-  <div class="setting-group">
-    <div class="group-heading">数据导出（离线明文备份）</div>
-    <div class="export-grid">
-      <button
-        type="button"
-        class="export-btn"
-        disabled={busy}
-        onclick={() => void handleExport('markdown', 'copy')}
-      >
-        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-          <path d={ICONS.copy} />
-        </svg>
-        复制 MD
-      </button>
-      <button
-        type="button"
-        class="export-btn"
-        disabled={busy}
-        onclick={() => void handleExport('markdown', 'download')}
-      >
-        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-          <path d={ICONS.download} />
-        </svg>
-        下载 MD
-      </button>
-      <button
-        type="button"
-        class="export-btn"
-        disabled={busy}
-        onclick={() => void handleExport('json', 'copy')}
-      >
-        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-          <path d={ICONS.copy} />
-        </svg>
-        复制 JSON
-      </button>
-      <button
-        type="button"
-        class="export-btn"
-        disabled={busy}
-        onclick={() => void handleExport('json', 'download')}
-      >
-        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-          <path d={ICONS.download} />
-        </svg>
-        下载 JSON
-      </button>
-    </div>
-  </div>
-
-  <!-- About, Auto-Updates & Zero-SSD-Wear Diagnostics -->
-  <div class="setting-group">
-    <div class="group-heading-row">
-      <span class="group-heading">关于与更新</span>
-      <span class="version-pill">v{updateResult?.currentVersion || appVersion}</span>
-    </div>
-
-    <div class="about-card">
-      <label class="toggle-row">
-        <span>启动时静默检查更新</span>
-        <input
-          type="checkbox"
-          checked={settings.autoCheckUpdates}
-          onchange={(e) =>
-            void onupdatesettings({
-              autoCheckUpdates: (e.currentTarget as HTMLInputElement).checked
-            })}
-        />
-      </label>
-
-      <div class="export-grid">
-        <button
-          type="button"
-          class="export-btn"
-          disabled={checkingUpdate || installingUpdate}
-          onclick={() => void handleCheckUpdate()}
-        >
-          {checkingUpdate ? '检查中…' : '检查更新'}
-        </button>
-        <button
-          type="button"
-          class="export-btn"
-          disabled={exportingDiag}
-          onclick={() => void handleExportDiagnostics()}
-        >
-          {exportingDiag ? '导出中…' : '导出诊断日志'}
-        </button>
+        <label class="setting-row">
+          <span>全局呼出快捷键</span>
+          <input
+            type="text"
+            class="shortcut-input"
+            bind:value={shortcutText}
+            onblur={() => void commitShortcut()}
+            onkeydown={(e) => {
+              if (e.key === 'Enter') {
+                (e.currentTarget as HTMLInputElement).blur();
+              }
+            }}
+          />
+        </label>
       </div>
 
-      {#if updateResult?.available && updateResult.version}
-        <div class="update-banner">
-          <div class="update-banner-head">
-            <span class="update-banner-title">发现新版本 v{updateResult.version}</span>
-            {#if updateResult.date}
-              <span class="update-banner-date">{updateResult.date.slice(0, 10)}</span>
-            {/if}
-          </div>
-          {#if updateResult.body}
-            <div class="update-notes zm-scroll">{updateResult.body}</div>
-          {/if}
-          {#if installingUpdate && updateProgress}
-            <div class="update-progress-wrap">
-              <div class="update-progress-track">
-                <div
-                  class="update-progress-fill"
-                  style={`width:${updateProgress.percent ?? 15}%`}
-                ></div>
-              </div>
-              <span class="update-progress-label">
-                {#if updateProgress.phase === 'restarting'}
-                  正在重启应用…
-                {:else if updateProgress.phase === 'installing'}
-                  正在校验并安装…
-                {:else if updateProgress.percent !== null}
-                  正在下载更新 {updateProgress.percent}%
-                {:else}
-                  正在下载更新…
-                {/if}
-              </span>
-            </div>
-          {:else}
+      <!-- Edge Docking Timers -->
+      <div class="setting-group">
+        <div class="group-heading">贴边磁吸</div>
+
+        <label class="setting-row">
+          <span>悬停滑出延迟 (ms)</span>
+          <input
+            type="number"
+            min="0"
+            max="1200"
+            step="20"
+            bind:value={hoverDelay}
+            onblur={() => void commitNumber('hoverExpandDelayMs', hoverDelay, 0, 1200)}
+          />
+        </label>
+
+        <label class="setting-row">
+          <span>移开收起延迟 (ms)</span>
+          <input
+            type="number"
+            min="100"
+            max="3000"
+            step="50"
+            bind:value={leaveDelay}
+            onblur={() => void commitNumber('leaveCollapseDelayMs', leaveDelay, 100, 3000)}
+          />
+        </label>
+      </div>
+
+      <!-- Interaction & Privacy -->
+      <div class="setting-group">
+        <div class="group-heading">交互与隐私</div>
+
+        <label class="toggle-row">
+          <span>打勾轻音效（Web Audio）</span>
+          <input
+            type="checkbox"
+            checked={settings.soundEnabled}
+            onchange={(e) =>
+              void onupdatesettings({ soundEnabled: (e.currentTarget as HTMLInputElement).checked })}
+          />
+        </label>
+
+        <div class="privacy-box">
+          <label class="toggle-row">
+            <span>防录屏 / 共享屏幕隐藏</span>
+            <input
+              type="checkbox"
+              checked={settings.contentProtected}
+              onchange={(e) =>
+                void onupdatesettings({
+                  contentProtected: (e.currentTarget as HTMLInputElement).checked
+                })}
+            />
+          </label>
+          <p class="privacy-note">
+            诚实说明：macOS 15+ 下部分基于 ScreenCaptureKit 的录屏或会议软件可能忽略系统的窗口防共享保护标记，敏感内容仍建议收起抽屉。
+          </p>
+        </div>
+      </div>
+    {:else if activeTab === 'pet'}
+      <!-- Desktop Pet Companion -->
+      <div class="setting-group">
+        <div class="group-heading">宠物选择</div>
+        <div class="pet-option-grid" role="radiogroup" aria-label="选择桌面宠物">
+          {#each PET_OPTIONS as opt (opt.id)}
             <button
               type="button"
-              class="update-install-btn"
-              onclick={() => void handleInstallUpdate()}
+              role="radio"
+              aria-checked={currentPetId === opt.id}
+              class="pet-option-card"
+              class:is-selected={currentPetId === opt.id}
+              title={opt.title}
+              onclick={() => void handleSelectPet(opt.id)}
             >
-              立即更新并重启
+              <span class="pet-option-avatar" aria-hidden="true">
+                {@html PET_AVATARS[opt.id]}
+              </span>
+              <span class="pet-option-label">{opt.label}</span>
             </button>
-          {/if}
+          {/each}
         </div>
-      {:else if updateResult?.error}
-        <p class="update-status is-error">{updateResult.error}</p>
-      {:else if manualCheckedOnce && updateResult && !updateResult.available}
-        <p class="update-status is-ok">当前已是最新版本 v{updateResult.currentVersion || appVersion}</p>
-      {/if}
 
-      <p class="privacy-note">
-        诊断日志仅保存在内存环形缓冲区（平时零写盘、不损伤硬盘）；点击导出时才生成一份脱敏文本，绝不包含任何便签标题、正文或自定义贴纸。
-      </p>
-    </div>
+        <div class="pet-mode-box">
+          <div class="pet-mode-head">栖息模式</div>
+          <div class="pet-mode-segment" role="radiogroup" aria-label="宠物栖息模式">
+            <button
+              type="button"
+              role="radio"
+              aria-checked={currentPetMode === 'in-window'}
+              class="pet-mode-btn"
+              class:is-selected={currentPetMode === 'in-window'}
+              onclick={() => void handleSelectPetMode('in-window')}
+            >
+              仅窗口内
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={currentPetMode === 'desktop'}
+              class="pet-mode-btn"
+              class:is-selected={currentPetMode === 'desktop'}
+              onclick={() => void handleSelectPetMode('desktop')}
+            >
+              全桌面跨屏 (Shimeji 爬窗)
+            </button>
+          </div>
+          <p class="pet-mode-note">
+            全桌面模式可自由跨屏漫步、拎起抛投并爬上其他软件窗口，切回窗口内立即释放内存
+          </p>
+        </div>
+
+        <div class="pet-mode-box">
+          <div class="pet-mode-head">宠物大小</div>
+          <div class="pet-size-segment" role="radiogroup" aria-label="宠物大小">
+            {#each PET_SIZE_OPTIONS as sizeOpt (sizeOpt.id)}
+              <button
+                type="button"
+                role="radio"
+                aria-checked={currentPetSize === sizeOpt.id}
+                class="pet-mode-btn pet-size-btn"
+                class:is-selected={currentPetSize === sizeOpt.id}
+                title={sizeOpt.title}
+                onclick={() => void handleSelectPetSize(sizeOpt.id)}
+              >
+                {sizeOpt.label}
+              </button>
+            {/each}
+          </div>
+        </div>
+
+        <label class="toggle-row">
+          <span>宠物互动</span>
+          <input
+            type="checkbox"
+            checked={settings.petInteractive}
+            onchange={(e) =>
+              void onupdatesettings({
+                petInteractive: (e.currentTarget as HTMLInputElement).checked
+              })}
+          />
+        </label>
+
+        <label class="toggle-row">
+          <span>久不互动轻捣乱（求摸/小纸条/跳便签）</span>
+          <input
+            type="checkbox"
+            checked={settings.petMischiefEnabled}
+            onchange={() =>
+              void onupdatesettings({
+                petMischiefEnabled: !settings.petMischiefEnabled
+              })}
+          />
+        </label>
+
+        <label class="toggle-row">
+          <span>作息与小需求（饭点小碗/早安伸懒腰/深夜犯困）</span>
+          <input
+            type="checkbox"
+            checked={routineEnabled}
+            onchange={() =>
+              void onupdatesettings({
+                petRoutineEnabled: !routineEnabled
+              })}
+          />
+        </label>
+
+        {#if activePetSpecies}
+          <div bind:this={petDatesCardEl} class="pet-dates-card">
+            <div class="pet-dates-head">
+              <span class="pet-mode-head">{activePetHeading}</span>
+              <span class="pet-days-pill">
+                {formatCompanionDaysLabel(petMemory?.companionDays ?? 1)}
+              </span>
+            </div>
+
+            <div class="pet-date-row">
+              <label class="pet-date-label" for="zm-pet-birthday">生日</label>
+              <div class="pet-date-controls">
+                <input
+                  id="zm-pet-birthday"
+                  type="date"
+                  class="pet-date-input"
+                  max={maxDateValue}
+                  disabled={savingDates}
+                  value={birthdayInput}
+                  onchange={(e) => {
+                    const val = (e.currentTarget as HTMLInputElement).value;
+                    birthdayInput = val;
+                    void savePetDates(val, adoptedDateInput);
+                  }}
+                />
+                {#if birthdayInput}
+                  <button
+                    type="button"
+                    class="pet-date-clear"
+                    disabled={savingDates}
+                    onclick={() => {
+                      birthdayInput = '';
+                      void savePetDates('', adoptedDateInput);
+                    }}
+                  >
+                    清空
+                  </button>
+                {/if}
+              </div>
+            </div>
+
+            <div class="pet-date-row">
+              <label class="pet-date-label" for="zm-pet-adopted">到家日</label>
+              <div class="pet-date-controls">
+                <input
+                  id="zm-pet-adopted"
+                  type="date"
+                  class="pet-date-input"
+                  max={maxDateValue}
+                  disabled={savingDates}
+                  value={adoptedDateInput}
+                  onchange={(e) => {
+                    const val = (e.currentTarget as HTMLInputElement).value;
+                    adoptedDateInput = val;
+                    void savePetDates(birthdayInput, val);
+                  }}
+                />
+                {#if adoptedDateInput}
+                  <button
+                    type="button"
+                    class="pet-date-clear"
+                    disabled={savingDates}
+                    onclick={() => {
+                      adoptedDateInput = '';
+                      void savePetDates(birthdayInput, '');
+                    }}
+                  >
+                    清空
+                  </button>
+                {/if}
+              </div>
+            </div>
+            <p class="pet-mode-note">
+              仅保存在本机，用于计算陪伴天数与纪念日庆祝；关闭作息开关不影响纪念日与回忆
+            </p>
+          </div>
+        {/if}
+      </div>
+    {:else if activeTab === 'data'}
+      <!-- Sync Reservation Status Badge -->
+      <div class="setting-group">
+        <div class="group-heading">存储状态</div>
+        <div class="sync-card">
+          <div class="sync-badge-row">
+            <span class="sync-dot" aria-hidden="true"></span>
+            <span class="sync-label">纯本地离线 · 已预留同步口子</span>
+          </div>
+          <div class="sync-meta">
+            <span title={syncStatus.deviceId}>设备 {shortDeviceId(syncStatus.deviceId)}</span>
+            <span>待同步变更 {syncStatus.pendingCount} 条</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Auto Archive -->
+      <div class="setting-group">
+        <div class="group-heading">自动归档</div>
+        <div class="setting-row">
+          <span>已完成自动归档 (小时)</span>
+          <div class="inline-pair">
+            <input
+              type="number"
+              min="1"
+              max="720"
+              step="1"
+              bind:value={archiveHours}
+              onblur={() => void commitNumber('autoArchiveDoneHours', archiveHours, 1, 720)}
+            />
+            <button
+              type="button"
+              class="mini-btn"
+              disabled={busy}
+              onclick={() => void handleRunAutoArchive()}
+            >
+              立即归档
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Data Export -->
+      <div class="setting-group">
+        <div class="group-heading">数据导出（离线明文备份）</div>
+        <div class="export-grid">
+          <button
+            type="button"
+            class="export-btn"
+            disabled={busy}
+            onclick={() => void handleExport('markdown', 'copy')}
+          >
+            <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d={ICONS.copy} />
+            </svg>
+            复制 MD
+          </button>
+          <button
+            type="button"
+            class="export-btn"
+            disabled={busy}
+            onclick={() => void handleExport('markdown', 'download')}
+          >
+            <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d={ICONS.download} />
+            </svg>
+            下载 MD
+          </button>
+          <button
+            type="button"
+            class="export-btn"
+            disabled={busy}
+            onclick={() => void handleExport('json', 'copy')}
+          >
+            <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d={ICONS.copy} />
+            </svg>
+            复制 JSON
+          </button>
+          <button
+            type="button"
+            class="export-btn"
+            disabled={busy}
+            onclick={() => void handleExport('json', 'download')}
+          >
+            <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d={ICONS.download} />
+            </svg>
+            下载 JSON
+          </button>
+        </div>
+      </div>
+    {:else}
+      <!-- About, Auto-Updates & Zero-SSD-Wear Diagnostics -->
+      <div class="setting-group">
+        <div class="group-heading-row">
+          <span class="group-heading">版本与更新</span>
+          <span class="version-pill">v{updateResult?.currentVersion || appVersion}</span>
+        </div>
+
+        <div class="about-card">
+          <label class="toggle-row">
+            <span>定时静默检查更新</span>
+            <input
+              type="checkbox"
+              checked={settings.autoCheckUpdates}
+              onchange={(e) =>
+                void onupdatesettings({
+                  autoCheckUpdates: (e.currentTarget as HTMLInputElement).checked
+                })}
+            />
+          </label>
+
+          {#if settings.autoCheckUpdates}
+            <label class="update-interval-row">
+              <span>检查频率</span>
+              <select
+                class="update-interval-select"
+                value={String(settings.updateCheckIntervalMinutes || 10)}
+                onchange={(e) => {
+                  const minutes = Number((e.currentTarget as HTMLSelectElement).value);
+                  if (Number.isFinite(minutes) && minutes >= 5) {
+                    void onupdatesettings({ updateCheckIntervalMinutes: minutes });
+                  }
+                }}
+              >
+                {#each UPDATE_INTERVAL_OPTIONS as opt (opt.value)}
+                  <option value={String(opt.value)}>{opt.label}</option>
+                {/each}
+              </select>
+            </label>
+
+            <label class="toggle-row">
+              <span>发现新版本时自动更新</span>
+              <input
+                type="checkbox"
+                checked={settings.autoInstallUpdates}
+                onchange={(e) =>
+                  void onupdatesettings({
+                    autoInstallUpdates: (e.currentTarget as HTMLInputElement).checked
+                  })}
+              />
+            </label>
+            {#if settings.autoInstallUpdates}
+              <p class="update-auto-hint">空闲时自动下载校验并重启应用，打字或编辑便签时不打断。</p>
+            {:else}
+              <p class="update-auto-hint">检测到新版本时会弹窗提醒，由你决定是否立即更新。</p>
+            {/if}
+          {/if}
+
+          <div class="export-grid">
+            <button
+              type="button"
+              class="export-btn"
+              disabled={checkingUpdate || installingUpdate}
+              onclick={() => void handleCheckUpdate()}
+            >
+              {checkingUpdate ? '检查中…' : '检查更新'}
+            </button>
+            <button
+              type="button"
+              class="export-btn"
+              disabled={exportingDiag}
+              onclick={() => void handleExportDiagnostics()}
+            >
+              {exportingDiag ? '导出中…' : '导出诊断日志'}
+            </button>
+          </div>
+
+          {#if updateResult?.available && updateResult.version}
+            <div class="update-banner">
+              <div class="update-banner-head">
+                <span class="update-banner-title">发现新版本 v{updateResult.version}</span>
+                {#if updateResult.date}
+                  <span class="update-banner-date">{updateResult.date.slice(0, 10)}</span>
+                {/if}
+              </div>
+              {#if updateResult.body}
+                <div class="update-notes zm-scroll">{updateResult.body}</div>
+              {/if}
+              {#if installingUpdate && updateProgress}
+                <div class="update-progress-wrap">
+                  <div class="update-progress-track">
+                    <div
+                      class="update-progress-fill"
+                      style={`width:${updateProgress.percent ?? 15}%`}
+                    ></div>
+                  </div>
+                  <span class="update-progress-label">
+                    {#if updateProgress.phase === 'restarting'}
+                      正在重启应用…
+                    {:else if updateProgress.phase === 'installing'}
+                      正在校验并安装…
+                    {:else if updateProgress.percent !== null}
+                      正在下载更新 {updateProgress.percent}%
+                    {:else}
+                      正在下载更新…
+                    {/if}
+                  </span>
+                </div>
+              {:else}
+                <button
+                  type="button"
+                  class="update-install-btn"
+                  onclick={() => void handleInstallUpdate()}
+                >
+                  立即更新并重启
+                </button>
+              {/if}
+            </div>
+          {:else if updateResult?.error}
+            <p class="update-status is-error">{updateResult.error}</p>
+          {:else if manualCheckedOnce && updateResult && !updateResult.available}
+            <p class="update-status is-ok">当前已是最新版本 v{updateResult.currentVersion || appVersion}</p>
+          {/if}
+
+          <p class="privacy-note">
+            诊断日志仅保存在内存环形缓冲区（平时零写盘、不损伤硬盘）；点击导出时才生成一份脱敏文本，绝不包含任何便签标题、正文或自定义贴纸。
+          </p>
+        </div>
+      </div>
+
+      <!-- Help & Onboarding Replay -->
+      <div class="setting-group">
+        <div class="group-heading">帮助与引导</div>
+        <button
+          type="button"
+          class="guide-replay-btn"
+          onclick={() => void handleReplayOnboarding()}
+        >
+          重新查看入门指引
+        </button>
+      </div>
+    {/if}
   </div>
 </div>
 
@@ -847,6 +980,64 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    flex-shrink: 0;
+  }
+
+  .settings-tabs {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 3px;
+    padding: 3px;
+    border-radius: 9px;
+    background: var(--bg-chip);
+    border: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+  }
+
+  .settings-tab-btn {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    padding: 5px 4px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-family: inherit;
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+  }
+
+  .settings-tab-btn:hover {
+    color: var(--text-primary);
+  }
+
+  .settings-tab-btn.is-active {
+    background: var(--bg-card);
+    color: var(--text-primary);
+    font-weight: 600;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+  }
+
+  .tab-update-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+    flex-shrink: 0;
+  }
+
+  .settings-tab-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding-right: 2px;
   }
 
   .popover-title {
@@ -1274,6 +1465,38 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
+  }
+
+  .update-interval-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .update-interval-select {
+    border: 1px solid var(--border-subtle);
+    border-radius: 7px;
+    background: var(--bg-input);
+    color: var(--text-primary);
+    font-family: inherit;
+    font-size: 11.5px;
+    padding: 3px 8px;
+    cursor: pointer;
+    outline: none;
+  }
+
+  .update-interval-select:focus {
+    border-color: var(--accent);
+  }
+
+  .update-auto-hint {
+    margin: -3px 0 0;
+    font-size: 10.5px;
+    line-height: 1.4;
+    color: var(--text-muted);
   }
 
   .update-banner {

@@ -186,6 +186,12 @@ pub struct AppSettingsDto {
     pub pet_routine_enabled: bool,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    #[serde(default = "default_update_check_interval_minutes")]
+    pub update_check_interval_minutes: u64,
+    #[serde(default)]
+    pub auto_install_updates: bool,
+    #[serde(default)]
+    pub launch_at_login: bool,
 }
 
 fn default_skin_id() -> String {
@@ -232,6 +238,17 @@ fn default_pet_size() -> String {
     "auto".to_string()
 }
 
+fn default_update_check_interval_minutes() -> u64 {
+    10
+}
+
+pub fn normalize_update_check_interval_minutes(minutes: u64) -> u64 {
+    if minutes == 0 {
+        return default_update_check_interval_minutes();
+    }
+    minutes.clamp(5, 1440)
+}
+
 impl Default for AppSettingsDto {
     fn default() -> Self {
         Self {
@@ -255,6 +272,9 @@ impl Default for AppSettingsDto {
             pet_mischief_enabled: true,
             pet_routine_enabled: true,
             auto_check_updates: true,
+            update_check_interval_minutes: default_update_check_interval_minutes(),
+            auto_install_updates: false,
+            launch_at_login: false,
         }
     }
 }
@@ -383,6 +403,12 @@ pub struct UpdateSettingsInput {
     pub pet_routine_enabled: Option<bool>,
     #[serde(default)]
     pub auto_check_updates: Option<bool>,
+    #[serde(default)]
+    pub update_check_interval_minutes: Option<u64>,
+    #[serde(default)]
+    pub auto_install_updates: Option<bool>,
+    #[serde(default)]
+    pub launch_at_login: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -396,6 +422,13 @@ pub struct NotesChangedPayload {
 pub struct StickySleepPayload {
     pub label: String,
     pub sleeping: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StickyHoverPayload {
+    pub label: String,
+    pub hovered: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

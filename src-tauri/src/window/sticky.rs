@@ -402,7 +402,8 @@ fn spawn_sticky_webview(app: &AppHandle, dto: &StickyWindowDto) -> Result<Webvie
         .decorations(false)
         .always_on_top(dto.always_on_top)
         .resizable(true)
-        .skip_taskbar(true);
+        .skip_taskbar(true)
+        .accept_first_mouse(true);
     #[cfg(target_os = "macos")]
     {
         builder = builder.position(dto.x, dto.y);
@@ -485,7 +486,7 @@ fn spawn_sticky_webview(app: &AppHandle, dto: &StickyWindowDto) -> Result<Webvie
             crate::window::pet::notify_zmemo_window_changed();
         }
         WindowEvent::Destroyed => {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             super::sticky_input::remove(&label_clone);
             super::sticky_input::forget_perch(&label_clone);
             if let Some(state) = app_handle.try_state::<AppState>() {

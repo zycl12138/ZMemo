@@ -280,8 +280,11 @@ pub fn format_diagnostics_report(snap: &DiagnosticsSnapshot) -> String {
             cfg.pet_id, cfg.pet_mode, cfg.pet_interactive, cfg.pet_mischief_enabled
         ));
         out.push_str(&format!(
-            "  autoCheckUpdates={} hasCustomSticker={}\n",
+            "  autoCheckUpdates={} updateCheckIntervalMinutes={} autoInstallUpdates={} launchAtLogin={} hasCustomSticker={}\n",
             cfg.auto_check_updates,
+            cfg.update_check_interval_minutes,
+            cfg.auto_install_updates,
+            cfg.launch_at_login,
             cfg.custom_sticker_data_url.is_some()
         ));
     } else {

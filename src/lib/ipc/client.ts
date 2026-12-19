@@ -70,6 +70,7 @@ import {
   EVENT_PET_SIGNAL,
   EVENT_REMINDER_STATE,
   EVENT_SETTINGS_CHANGED,
+  EVENT_STICKY_HOVER,
   EVENT_STICKY_SLEEP,
   EVENT_UPDATE_PROGRESS,
   type AppSettingsDto,
@@ -96,6 +97,7 @@ import {
   type PetSignalEvent,
   type PetSignalKind,
   type ReminderCardStateDto,
+  type StickyHoverEvent,
   type StickySleepEvent,
   type StickyWindowDto,
   type SyncStatusDto,
@@ -524,6 +526,13 @@ export async function onStickySleep(
 ): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return mockListen<StickySleepEvent>(EVENT_STICKY_SLEEP, handler);
   return listen<StickySleepEvent>(EVENT_STICKY_SLEEP, (event) => handler(event.payload));
+}
+
+export async function onStickyHover(
+  handler: (payload: StickyHoverEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return mockListen<StickyHoverEvent>(EVENT_STICKY_HOVER, handler);
+  return listen<StickyHoverEvent>(EVENT_STICKY_HOVER, (event) => handler(event.payload));
 }
 
 export async function onNativeHover(

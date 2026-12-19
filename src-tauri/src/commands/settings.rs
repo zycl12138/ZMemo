@@ -1,4 +1,6 @@
 use tauri::{AppHandle, Emitter, Manager, State};
+#[cfg(not(debug_assertions))]
+use tauri_plugin_autostart::ManagerExt;
 
 use crate::db::{AppSettingsDto, SyncStatusDto, UpdateSettingsInput};
 use crate::platform;
@@ -6,9 +8,60 @@ use crate::state::AppState;
 use crate::window::drawer::{self, EVENT_SETTINGS_CHANGED};
 use crate::window::pet;
 
+fn sync_autostart_from_os(app: &AppHandle, settings: &mut AppSettingsDto) {
+    #[cfg(not(debug_assertions))]
+    {
+        if let Ok(enabled) = app.autolaunch().is_enabled() {
+            settings.launch_at_login = enabled;
+        }
+    }
+    #[cfg(debug_assertions)]
+    {
+        let _ = (app, settings);
+    }
+}
+
+fn apply_os_autostart(app: &AppHandle, enabled: bool) -> Result<(), String> {
+    #[cfg(not(debug_assertions))]
+    {
+        let manager = app.autolaunch();
+        let res = if enabled {
+            manager.enable()
+        } else {
+            manager.disable()
+        };
+        if let Err(err) = res {
+            crate::diagnostics::record_log(
+                "WARN",
+                "settings",
+                format!("failed to update autostart ({enabled}): {err}"),
+            );
+            return Err(format!("设置开机自启失败：{err}"));
+        }
+        crate::diagnostics::record_log(
+            "INFO",
+            "settings",
+            format!("updated OS autostart to {enabled}"),
+        );
+        Ok(())
+    }
+    #[cfg(debug_assertions)]
+    {
+        let _ = app;
+        crate::diagnostics::record_log(
+            "INFO",
+            "settings",
+            format!("debug build: skipped writing OS autostart ({enabled})"),
+        );
+        Ok(())
+    }
+}
+
 #[tauri::command]
-pub fn get_settings(state: State<'_, AppState>) -> Result<AppSettingsDto, String> {
-    state.repo.get_settings()
+pub fn get_settings(app: AppHandle, state: State<'_, AppState>) -> Result<AppSettingsDto, String> {
+    let mut settings = state.repo.get_settings()?;
+    sync_autostart_from_os(&app, &mut settings);
+    Ok(settings)
 }
 
 #[tauri::command]
@@ -28,6 +81,14 @@ fn update_settings_inner(
 ) -> Result<AppSettingsDto, String> {
     let state = app.state::<AppState>();
     let previous = state.repo.get_settings()?;
+    let autostart_changed = input
+        .launch_at_login
+        .filter(|next| *next != previous.launch_at_login);
+
+    if let Some(next_autostart) = autostart_changed {
+        apply_os_autostart(app, next_autostart)?;
+    }
+
     let shortcut_changed = input
         .global_shortcut
         .as_deref()
@@ -39,6 +100,9 @@ fn update_settings_inner(
         if let Err(err) =
             drawer::replace_global_shortcut(app, next_shortcut, &previous.global_shortcut)
         {
+            if autostart_changed.is_some() {
+                let _ = apply_os_autostart(app, previous.launch_at_login);
+            }
             crate::diagnostics::record_log(
                 "WARN",
                 "settings",
@@ -54,6 +118,9 @@ fn update_settings_inner(
         Err(err) => {
             if shortcut_changed.is_some() {
                 let _ = drawer::apply_global_shortcut(app, &previous.global_shortcut);
+            }
+            if autostart_changed.is_some() {
+                let _ = apply_os_autostart(app, previous.launch_at_login);
             }
             return Err(err);
         }

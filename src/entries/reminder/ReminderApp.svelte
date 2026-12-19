@@ -46,7 +46,10 @@
     petMode: 'in-window',
     petSize: 'auto',
     petMischiefEnabled: true,
-    autoCheckUpdates: true
+    autoCheckUpdates: true,
+    updateCheckIntervalMinutes: 10,
+    autoInstallUpdates: false,
+    launchAtLogin: false
   });
 
   let items = $state<ReminderCardItemDto[]>([]);

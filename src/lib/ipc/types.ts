@@ -69,6 +69,9 @@ export interface AppSettingsDto {
   petMischiefEnabled: boolean;
   petRoutineEnabled?: boolean;
   autoCheckUpdates: boolean;
+  updateCheckIntervalMinutes: number;
+  autoInstallUpdates: boolean;
+  launchAtLogin: boolean;
 }
 
 export type UpdateSettingsInput = Partial<AppSettingsDto>;
@@ -131,6 +134,11 @@ export interface NotesChangedEvent {
 export interface StickySleepEvent {
   label: string;
   sleeping: boolean;
+}
+
+export interface StickyHoverEvent {
+  label: string;
+  hovered: boolean;
 }
 
 export interface NativeHoverEvent {
@@ -330,6 +338,7 @@ export const EVENT_DRAWER_STATE = 'zmemo://drawer-state' as const;
 export const EVENT_DRAWER_FOCUS = 'zmemo://drawer-focus' as const;
 export const EVENT_SETTINGS_CHANGED = 'zmemo://settings-changed' as const;
 export const EVENT_STICKY_SLEEP = 'zmemo://sticky-sleep' as const;
+export const EVENT_STICKY_HOVER = 'zmemo://sticky-hover' as const;
 export const EVENT_NATIVE_HOVER = 'zmemo://native-hover' as const;
 export const EVENT_DOCK_PROXIMITY = 'zmemo://dock-proximity' as const;
 export const EVENT_DESKTOP_PET_STATE = 'zmemo://desktop-pet-state' as const;

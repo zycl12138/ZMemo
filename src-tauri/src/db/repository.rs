@@ -9,9 +9,9 @@ use ulid::Ulid;
 
 use crate::db::models::{
     current_platform, is_valid_pet_id, is_valid_pet_mode, is_valid_pet_size, is_valid_skin_id,
-    now_ms, AppSettingsDto,
-    CreateGroupInput, CreateNoteInput, GroupDto, ListNotesQuery, NoteDto, StickyWindowDto,
-    TrayBadgeInfo, UpdateNoteInput, UpdateSettingsInput,
+    normalize_update_check_interval_minutes, now_ms, AppSettingsDto, CreateGroupInput,
+    CreateNoteInput, GroupDto, ListNotesQuery, NoteDto, StickyWindowDto, TrayBadgeInfo,
+    UpdateNoteInput, UpdateSettingsInput,
 };
 use crate::db::schema::{
     init_schema, META_APP_SETTINGS_JSON, META_DEVICE_ID, META_LAST_SYNC_CURSOR,
@@ -1066,6 +1066,8 @@ impl NoteRepository {
         } else {
             settings.pet_size = "auto".to_string();
         }
+        settings.update_check_interval_minutes =
+            normalize_update_check_interval_minutes(settings.update_check_interval_minutes);
         settings.resolved_platform = current_platform().to_string();
         Ok(settings)
     }
@@ -1151,6 +1153,15 @@ impl NoteRepository {
         }
         if let Some(v) = input.auto_check_updates {
             settings.auto_check_updates = v;
+        }
+        if let Some(v) = input.update_check_interval_minutes {
+            settings.update_check_interval_minutes = normalize_update_check_interval_minutes(v);
+        }
+        if let Some(v) = input.auto_install_updates {
+            settings.auto_install_updates = v;
+        }
+        if let Some(v) = input.launch_at_login {
+            settings.launch_at_login = v;
         }
 
         settings.resolved_platform = current_platform().to_string();

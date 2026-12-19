@@ -840,18 +840,58 @@ fn rich_text_html_exports_clean_markdown_while_json_preserves_raw_html() {
 #[test]
 fn auto_check_updates_setting_defaults_true_and_persists() {
     let repo = NoteRepository::open_in_memory().expect("in-memory repo");
-    assert!(repo.get_settings().expect("defaults").auto_check_updates);
+    let defaults = repo.get_settings().expect("defaults");
+    assert!(defaults.auto_check_updates);
+    assert_eq!(defaults.update_check_interval_minutes, 10);
+    assert!(!defaults.auto_install_updates);
+    assert!(!defaults.launch_at_login);
 
-    let patch: UpdateSettingsInput =
-        serde_json::from_str(r#"{"autoCheckUpdates": false}"#).expect("deserialize");
-    let updated = repo.update_settings(patch).expect("disable auto check");
+    let patch: UpdateSettingsInput = serde_json::from_str(
+        r#"{"autoCheckUpdates": false, "updateCheckIntervalMinutes": 30, "autoInstallUpdates": true, "launchAtLogin": true}"#,
+    )
+    .expect("deserialize");
+    let updated = repo.update_settings(patch).expect("update updater settings");
     assert!(!updated.auto_check_updates);
-    assert!(!repo.get_settings().expect("reload").auto_check_updates);
+    assert_eq!(updated.update_check_interval_minutes, 30);
+    assert!(updated.auto_install_updates);
+    assert!(updated.launch_at_login);
+    let reloaded = repo.get_settings().expect("reload");
+    assert!(!reloaded.auto_check_updates);
+    assert_eq!(reloaded.update_check_interval_minutes, 30);
+    assert!(reloaded.auto_install_updates);
+    assert!(reloaded.launch_at_login);
 
-    // Legacy settings JSON missing autoCheckUpdates defaults safely to true
+    // Interval clamps safely to [5, 1440] and maps 0 -> default 10
+    let clamped_low = repo
+        .update_settings(UpdateSettingsInput {
+            update_check_interval_minutes: Some(1),
+            ..Default::default()
+        })
+        .expect("clamp low");
+    assert_eq!(clamped_low.update_check_interval_minutes, 5);
+    let clamped_zero = repo
+        .update_settings(UpdateSettingsInput {
+            update_check_interval_minutes: Some(0),
+            ..Default::default()
+        })
+        .expect("clamp zero");
+    assert_eq!(clamped_zero.update_check_interval_minutes, 10);
+    let clamped_high = repo
+        .update_settings(UpdateSettingsInput {
+            update_check_interval_minutes: Some(99_999),
+            ..Default::default()
+        })
+        .expect("clamp high");
+    assert_eq!(clamped_high.update_check_interval_minutes, 1440);
+
+    // Legacy settings JSON missing updater fields defaults safely
     repo.set_meta(META_APP_SETTINGS_JSON, r#"{"skinId":"macos-native"}"#)
         .expect("seed legacy");
-    assert!(repo.get_settings().expect("legacy fallback").auto_check_updates);
+    let legacy = repo.get_settings().expect("legacy fallback");
+    assert!(legacy.auto_check_updates);
+    assert_eq!(legacy.update_check_interval_minutes, 10);
+    assert!(!legacy.auto_install_updates);
+    assert!(!legacy.launch_at_login);
 }
 
 #[test]

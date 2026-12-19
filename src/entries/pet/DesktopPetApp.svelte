@@ -90,7 +90,10 @@
     petMischiefEnabled: true,
     petRoutineEnabled: true,
     petSize: 'auto',
-    autoCheckUpdates: true
+    autoCheckUpdates: true,
+    updateCheckIntervalMinutes: 10,
+    autoInstallUpdates: false,
+    launchAtLogin: false
   });
 
   let petState = $state<DesktopPetStateDto>({
