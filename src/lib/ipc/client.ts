@@ -98,6 +98,7 @@ import {
   type NoteDto,
   type NotesChangedEvent,
   type OpenStickyInput,
+  type PetBackupExportDto,
   type PetCatalogDto,
   type PetFocusChangedPayload,
   type PetFocusMode,
@@ -608,6 +609,21 @@ export async function petTestHookEvent(
     state,
     note: note ?? null
   });
+}
+
+export async function petClaimMicroEvent(eventId: string): Promise<PetRpgStateDto> {
+  if (!isTauriRuntime()) return (await import('./mockRpg')).mockPetClaimMicroEvent(eventId);
+  return invoke<PetRpgStateDto>('pet_claim_micro_event', { eventId });
+}
+
+export async function petExportBackup(): Promise<PetBackupExportDto> {
+  if (!isTauriRuntime()) return (await import('./mockRpg')).mockPetExportBackup();
+  return invoke<PetBackupExportDto>('pet_export_backup');
+}
+
+export async function petImportBackup(json: string): Promise<PetRpgStateDto> {
+  if (!isTauriRuntime()) return (await import('./mockRpg')).mockPetImportBackup(json);
+  return invoke<PetRpgStateDto>('pet_import_backup', { json });
 }
 
 // ============================================================

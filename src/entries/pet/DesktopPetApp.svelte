@@ -13,6 +13,7 @@
     onPetRpgChanged,
     onPetSignal,
     onSettingsChanged,
+    petClaimMicroEvent,
     petCompletePomodoroNote,
     petDragEnd,
     petDragMove,
@@ -143,6 +144,9 @@
     petDoubleClickAction: 'ball',
     petRpgEnabled: true,
     petHookEnabled: false,
+    petSystemMetricsEnabled: false,
+    petEventFrequency: 'low',
+    petSedentaryMinutes: 0,
     autoCheckUpdates: true,
     updateCheckIntervalMinutes: 10,
     autoInstallUpdates: false,
@@ -176,7 +180,8 @@
     activeProps: [],
     expeditionActive: false,
     hookState: null,
-    hookSummary: null
+    hookSummary: null,
+    activeMicroEvent: null
   });
   let companionDaysOverride = $state<number | null>(null);
   let focusMode = $state<PetFocusMode>('normal');
@@ -239,6 +244,7 @@
   let ballLeaveTimer: ReturnType<typeof setTimeout> | null = null;
   let zzzLeaveTimer: ReturnType<typeof setTimeout> | null = null;
   let openingMysteryBox = false;
+  let claimingMicroEvent = false;
   let completingPomodoroNote = false;
   let quickFeeding = false;
 
@@ -424,6 +430,21 @@
       !menuOpen &&
       !effectiveDragging
   );
+  const activeCoinMicroEvent = $derived(
+    petState.activeMicroEvent && petState.activeMicroEvent.kind === 'coin'
+      ? petState.activeMicroEvent
+      : null
+  );
+  const showMicroEventCoinBadge = $derived(
+    rpgEnabled &&
+      activeCoinMicroEvent !== null &&
+      focusMode !== 'ghost' &&
+      focusMode !== 'muted' &&
+      focusMode !== 'hidden' &&
+      !isSleeping &&
+      !menuOpen &&
+      !effectiveDragging
+  );
   const perchLabel = $derived(getZmemoPerchLabel(petState.anchoredZmemoType));
   const isPerchedOnZmemo = $derived(petState.anchoredZmemoType !== null);
 
@@ -491,6 +512,11 @@
   });
   const mysteryBoxOnLeft = $derived(
     wallOnRight || (!wallOnLeft && !facingLeft && effectiveBowlState !== 'none')
+  );
+  const microEventCoinOnLeft = $derived(
+    showMysteryBox
+      ? !mysteryBoxOnLeft
+      : wallOnRight || (!wallOnLeft && !facingLeft && effectiveBowlState !== 'none')
   );
 
   const landImpactVars = $derived.by(() => {
@@ -1354,6 +1380,33 @@
     }
   }
 
+  async function handleMicroEventCoinClick(event: MouseEvent): Promise<void> {
+    event.stopPropagation();
+    const target = activeCoinMicroEvent;
+    if (claimingMicroEvent || !target || isGhostFocus || isMutedFocus || isSleeping) return;
+    claimingMicroEvent = true;
+    try {
+      const nextRpg = await petClaimMicroEvent(target.id);
+      applyIncomingRpgState(nextRpg);
+      petState = { ...petState, activeMicroEvent: null };
+      triggerSnackBurst();
+      triggerHearts();
+      const reward =
+        typeof target.coinReward === 'number' && Number.isFinite(target.coinReward) && target.coinReward > 0
+          ? Math.round(target.coinReward)
+          : 0;
+      const line =
+        reward > 0
+          ? `🪙 捡到 +${reward} 小鱼干！真好运～`
+          : target.bubbleText?.trim() || '🪙 捡到闪亮小鱼干啦！';
+      showLocalBubble(line, 'care', 3200);
+    } catch (err) {
+      console.error('[ZMemo] desktop-pet claim micro event failed:', err);
+    } finally {
+      claimingMicroEvent = false;
+    }
+  }
+
   function handlePomodoroPillClick(event: MouseEvent): void {
     event.stopPropagation();
     void petOpenHub('status').catch((err) => {
@@ -1855,6 +1908,23 @@
             <span class="mystery-box-count">{pendingBoxesCount}</span>
           {/if}
         </button>
+      {/if}
+
+      {#if showMicroEventCoinBadge && activeCoinMicroEvent}
+        {#key activeCoinMicroEvent.id}
+          <button
+            type="button"
+            class="desktop-coin-badge"
+            class:is-left={microEventCoinOnLeft}
+            title={activeCoinMicroEvent.coinReward > 0
+              ? `${activeCoinMicroEvent.title}（+${activeCoinMicroEvent.coinReward} 小鱼干）· 点击拾取`
+              : `${activeCoinMicroEvent.title} · 点击拾取`}
+            aria-label={`拾取微事件奖励：${activeCoinMicroEvent.title}`}
+            onclick={handleMicroEventCoinClick}
+          >
+            🪙 +小鱼干
+          </button>
+        {/key}
       {/if}
 
       <button
@@ -2785,6 +2855,49 @@
     line-height: 14px;
     text-align: center;
     box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+  }
+
+  /* P2 Clickable Micro-Event Coin Badge (strictly finite 1.6s pop entrance, 0 infinite, 0 backdrop-filter) */
+  .desktop-coin-badge {
+    position: absolute;
+    right: -36px;
+    bottom: 22px;
+    max-width: 76px;
+    padding: 3px 6px;
+    margin: 0;
+    border-radius: 999px;
+    border: 1px solid var(--coin-badge-border);
+    background: var(--coin-badge-bg);
+    color: var(--coin-badge-text);
+    box-shadow: var(--coin-badge-shadow);
+    font-size: 9.5px;
+    font-weight: 700;
+    line-height: 1.25;
+    white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    cursor: pointer;
+    pointer-events: auto;
+    z-index: 12;
+    outline: none;
+    -webkit-tap-highlight-color: transparent;
+    transition: transform 140ms ease, box-shadow 140ms ease;
+    animation: zm-dp-coin-pop 1600ms cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
+  }
+
+  .desktop-coin-badge.is-left {
+    right: auto;
+    left: -36px;
+  }
+
+  .desktop-coin-badge:hover {
+    transform: translate3d(0, -2px, 0) scale(1.06);
+  }
+
+  .desktop-coin-badge:active {
+    transform: scale(0.94);
   }
 
   .desktop-tilt-wrap {
@@ -3786,6 +3899,29 @@
     }
   }
 
+  @keyframes zm-dp-coin-pop {
+    0% {
+      opacity: 0;
+      transform: translate3d(0, 7px, 0) scale(0.5);
+    }
+    28% {
+      opacity: 1;
+      transform: translate3d(0, -4px, 0) scale(1.1);
+    }
+    54% {
+      opacity: 1;
+      transform: translate3d(0, 1px, 0) scale(0.97);
+    }
+    76% {
+      opacity: 1;
+      transform: translate3d(0, -1.5px, 0) scale(1.02);
+    }
+    100% {
+      opacity: 1;
+      transform: translate3d(0, 0, 0) scale(1);
+    }
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .desktop-pet-stage,
     .desktop-pet-anchor,
@@ -3793,6 +3929,7 @@
     .desktop-tilt-wrap,
     .desktop-actor,
     .desktop-mystery-box,
+    .desktop-coin-badge,
     .desktop-pomo-pill,
     .desktop-expedition-pill,
     .desktop-hook-badge,
@@ -3814,6 +3951,7 @@
     .desktop-hook-badge,
     .desktop-pomo-done-wrap,
     .desktop-mystery-box,
+    .desktop-coin-badge,
     .desktop-perch-tip,
     .desktop-emote,
     .pet-mini-menu,

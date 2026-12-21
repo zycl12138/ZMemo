@@ -7,6 +7,8 @@ import {
   type ExpeditionRouteSummaryDto,
   type MysteryBoxRewardDto,
   type NoteDto,
+  type PetBackupExportDto,
+  type PetBackupSummaryDto,
   type PetCatalogDto,
   type PetCatalogItemDto,
   type PetHookStatusDto,
@@ -15,10 +17,13 @@ import {
 } from './types';
 import {
   emitMockEvent,
+  getMockActiveMicroEvent,
+  getMockPetMemorySnapshot,
   mockCreateNote,
   mockGetSettings,
   mockListNotes,
   mockToggleNoteDone,
+  restoreMockPetMemorySnapshot,
   syncMockDesktopPetP1
 } from './mock';
 
@@ -883,4 +888,170 @@ export async function mockPetTestHookEvent(
   });
   emitMockEvent(EVENT_PET_HOOK_CHANGED, status);
   return status;
+}
+
+// ============================================================
+// P2: Micro-Event Claim & Pet Save Backup / Restore (Mock)
+// ============================================================
+
+export async function mockPetClaimMicroEvent(eventId: string): Promise<PetRpgStateDto> {
+  const cleanId = eventId.trim();
+  if (!cleanId) {
+    throw new Error('无效的微事件 ID');
+  }
+  const state = readMockRpgState();
+  const active = getMockActiveMicroEvent();
+  const reward =
+    active && active.id === cleanId && Number.isFinite(active.coinReward) && active.coinReward > 0
+      ? Math.round(active.coinReward)
+      : 8;
+
+  state.coins += reward;
+  state.bond += 1;
+  state.moodScore = clampRpgStat(state.moodScore + 4);
+  applyMockXp(state, 6);
+  syncMockEnergized(state);
+  persistMockRpgState(state);
+  syncMockDesktopPetP1({ activeMicroEvent: null });
+
+  const snapshot = cloneRpgState(state);
+  emitMockEvent(EVENT_PET_RPG_CHANGED, snapshot);
+  return snapshot;
+}
+
+function buildMockBackupFileName(date: Date = new Date()): string {
+  const pad = (n: number): string => String(n).padStart(2, '0');
+  const stamp = `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
+  return `zmemo-pet-backup-${stamp}.json`;
+}
+
+export async function mockPetExportBackup(): Promise<PetBackupExportDto> {
+  const state = readMockRpgState();
+  const memory = getMockPetMemorySnapshot();
+  const postcards = Array.isArray(state.postcards) ? state.postcards : [];
+  const speciesCount = Math.max(1, Object.keys(memory.pets ?? {}).length);
+  const summary: PetBackupSummaryDto = {
+    level: state.level,
+    bond: state.bond,
+    coins: state.coins,
+    postcardsCount: postcards.length,
+    companionSpeciesCount: speciesCount
+  };
+  const payload = {
+    format: 'zmemo-pet-backup',
+    schemaVersion: 1,
+    exportedAtMs: Date.now(),
+    summary,
+    rpg: cloneRpgState(state),
+    memory
+  };
+  return {
+    json: JSON.stringify(payload, null, 2),
+    fileName: buildMockBackupFileName(),
+    summary
+  };
+}
+
+export async function mockPetImportBackup(json: string): Promise<PetRpgStateDto> {
+  const trimmed = json.trim();
+  if (!trimmed) {
+    throw new Error('存档内容为空，请粘贴或选择有效的 JSON 备份文件');
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    throw new Error('JSON 格式有误，请检查存档文件是否完整');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('存档格式不正确，必须是合法的宠物备份 JSON 对象');
+  }
+
+  const root = parsed as Record<string, unknown>;
+  const rawRpg =
+    root.rpg && typeof root.rpg === 'object' && !Array.isArray(root.rpg)
+      ? (root.rpg as Partial<PetRpgStateDto>)
+      : root.rpgState && typeof root.rpgState === 'object' && !Array.isArray(root.rpgState)
+        ? (root.rpgState as Partial<PetRpgStateDto>)
+        : typeof root.level === 'number' && typeof root.coins === 'number'
+          ? (root as Partial<PetRpgStateDto>)
+          : null;
+
+  if (!rawRpg || typeof rawRpg.level !== 'number' || typeof rawRpg.coins !== 'number') {
+    throw new Error('未在 JSON 中找到有效的宠物养成存档字段');
+  }
+
+  const base = createInitialMockRpgState();
+  const sanitizedInventory: Record<string, number> = {};
+  if (rawRpg.inventory && typeof rawRpg.inventory === 'object' && !Array.isArray(rawRpg.inventory)) {
+    for (const [key, val] of Object.entries(rawRpg.inventory)) {
+      const qty = Math.max(0, Math.floor(Number(val) || 0));
+      if (key.trim() && qty > 0) {
+        sanitizedInventory[key.trim()] = Math.min(999, qty);
+      }
+    }
+  }
+  const sanitizedProps = Array.isArray(rawRpg.activeProps)
+    ? rawRpg.activeProps
+        .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+        .slice(0, 2)
+    : [];
+  const sanitizedPostcards: PetPostcardDto[] = Array.isArray(rawRpg.postcards)
+    ? rawRpg.postcards
+        .filter((item): item is PetPostcardDto => Boolean(item && typeof item === 'object' && typeof item.id === 'string'))
+        .slice(0, 100)
+        .map((c) => ({ ...c }))
+    : [];
+
+  const nextState: PetRpgStateDto = {
+    ...base,
+    schemaVersion: Math.max(1, Math.floor(Number(rawRpg.schemaVersion) || 1)),
+    level: Math.max(1, Math.floor(rawRpg.level)),
+    xp: Math.max(0, Math.floor(Number(rawRpg.xp) || 0)),
+    xpForNextLevel: Math.max(60, Math.floor(Number(rawRpg.xpForNextLevel) || 100)),
+    bond: Math.max(0, Math.floor(Number(rawRpg.bond) || 0)),
+    coins: Math.max(0, Math.floor(rawRpg.coins)),
+    hunger: clampRpgStat(typeof rawRpg.hunger === 'number' ? rawRpg.hunger : 80),
+    moodScore: clampRpgStat(typeof rawRpg.moodScore === 'number' ? rawRpg.moodScore : 80),
+    energized: false,
+    energy: clampRpgStat(typeof rawRpg.energy === 'number' ? rawRpg.energy : 80),
+    chargeProgress: Math.max(0, Math.floor(Number(rawRpg.chargeProgress) || 0)),
+    chargeCycleTarget: Math.max(100, Math.floor(Number(rawRpg.chargeCycleTarget) || 500)),
+    boxCycleProgress: Math.max(0, Math.floor(Number(rawRpg.boxCycleProgress) || 0)),
+    boxCycleTarget: Math.max(500, Math.floor(Number(rawRpg.boxCycleTarget) || 3000)),
+    pendingBoxes: Math.max(0, Math.floor(Number(rawRpg.pendingBoxes) || 0)),
+    inventory: sanitizedInventory,
+    activeProps: sanitizedProps,
+    pomodoro:
+      rawRpg.pomodoro && typeof rawRpg.pomodoro === 'object'
+        ? { ...base.pomodoro, ...rawRpg.pomodoro, active: false, startedAtMs: 0, endsAtMs: 0 }
+        : { ...base.pomodoro, active: false, startedAtMs: 0, endsAtMs: 0 },
+    totalPomodoroMinutes: Math.max(0, Math.floor(Number(rawRpg.totalPomodoroMinutes) || 0)),
+    totalPomodoroCount: Math.max(0, Math.floor(Number(rawRpg.totalPomodoroCount) || 0)),
+    totalBoxesOpened: Math.max(0, Math.floor(Number(rawRpg.totalBoxesOpened) || 0)),
+    activeExpedition: rawRpg.activeExpedition ?? null,
+    postcards: sanitizedPostcards,
+    totalExpeditions: Math.max(
+      sanitizedPostcards.length,
+      Math.floor(Number(rawRpg.totalExpeditions) || sanitizedPostcards.length)
+    )
+  };
+
+  syncMockEnergized(nextState);
+  persistMockRpgState(nextState);
+
+  if (root.memory && typeof root.memory === 'object') {
+    restoreMockPetMemorySnapshot(root.memory);
+  } else if (root.petMemory && typeof root.petMemory === 'object') {
+    restoreMockPetMemorySnapshot(root.petMemory);
+  }
+
+  syncMockDesktopPetP1({
+    activeProps: [...nextState.activeProps],
+    expeditionActive: Boolean(nextState.activeExpedition)
+  });
+
+  const snapshot = cloneRpgState(nextState);
+  emitMockEvent(EVENT_PET_RPG_CHANGED, snapshot);
+  return snapshot;
 }

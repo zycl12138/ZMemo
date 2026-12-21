@@ -21,6 +21,7 @@
     PetActivityLevel,
     PetDesktopZoneMode,
     PetDoubleClickAction,
+    PetEventFrequency,
     PetFocusMode,
     PetId,
     PetMemorySummaryDto,
@@ -155,6 +156,18 @@
     { id: 'ghost', label: '防打扰穿透' }
   ];
 
+  const PET_EVENT_FREQ_OPTIONS: readonly { id: PetEventFrequency; label: string }[] = [
+    { id: 'off', label: '静默' },
+    { id: 'low', label: '低频' },
+    { id: 'active', label: '活跃' }
+  ];
+
+  const PET_SEDENTARY_OPTIONS: readonly { minutes: number; label: string }[] = [
+    { minutes: 0, label: '关闭' },
+    { minutes: 60, label: '60 分钟' },
+    { minutes: 90, label: '90 分钟' }
+  ];
+
   let stripWidthInput = $state(60);
 
   const currentPetId = $derived<PetId>(normalizePetId(settings.petId));
@@ -165,6 +178,16 @@
   const currentPetZoneMode = $derived<PetDesktopZoneMode>(settings.petDesktopZoneMode ?? 'free');
   const currentPetStripAlign = $derived<PetStripAlign>(settings.petStripAlign ?? 'center');
   const currentPetDblClick = $derived<PetDoubleClickAction>(settings.petDoubleClickAction ?? 'ball');
+  const currentPetEventFreq = $derived<PetEventFrequency>(
+    settings.petEventFrequency === 'off' || settings.petEventFrequency === 'active'
+      ? settings.petEventFrequency
+      : 'low'
+  );
+  const currentPetSedentaryMinutes = $derived<number>(
+    settings.petSedentaryMinutes === 60 || settings.petSedentaryMinutes === 90
+      ? settings.petSedentaryMinutes
+      : 0
+  );
   const rpgEnabled = $derived(settings.petRpgEnabled !== false);
   const hookEnabled = $derived(Boolean(settings.petHookEnabled));
   const resolvedSkin = $derived(resolveSkinId(settings.skinId, settings.resolvedPlatform));
@@ -273,6 +296,16 @@
   async function handleSelectDoubleClick(action: PetDoubleClickAction): Promise<void> {
     if (action === currentPetDblClick) return;
     await onupdatesettings({ petDoubleClickAction: action });
+  }
+
+  async function handleSelectEventFrequency(freq: PetEventFrequency): Promise<void> {
+    if (freq === currentPetEventFreq) return;
+    await onupdatesettings({ petEventFrequency: freq });
+  }
+
+  async function handleSelectSedentaryMinutes(minutes: number): Promise<void> {
+    if (minutes === currentPetSedentaryMinutes) return;
+    await onupdatesettings({ petSedentaryMinutes: minutes });
   }
 
   async function handleReplayOnboarding(): Promise<void> {
@@ -850,6 +883,45 @@
               </button>
             {/each}
           </div>
+        </div>
+
+        <div class="pet-mode-box">
+          <div class="pet-mode-head">桌面微事件</div>
+          <div class="pet-grid-3" role="radiogroup" aria-label="桌面微事件频率">
+            {#each PET_EVENT_FREQ_OPTIONS as opt (opt.id)}
+              <button
+                type="button"
+                role="radio"
+                aria-checked={currentPetEventFreq === opt.id}
+                class="pet-mode-btn pet-compact-btn"
+                class:is-selected={currentPetEventFreq === opt.id}
+                onclick={() => void handleSelectEventFrequency(opt.id)}
+              >
+                {opt.label}
+              </button>
+            {/each}
+          </div>
+        </div>
+
+        <div class="pet-mode-box">
+          <div class="pet-mode-head">久坐温和提醒</div>
+          <div class="pet-grid-3" role="radiogroup" aria-label="久坐温和提醒">
+            {#each PET_SEDENTARY_OPTIONS as opt (opt.minutes)}
+              <button
+                type="button"
+                role="radio"
+                aria-checked={currentPetSedentaryMinutes === opt.minutes}
+                class="pet-mode-btn pet-compact-btn"
+                class:is-selected={currentPetSedentaryMinutes === opt.minutes}
+                onclick={() => void handleSelectSedentaryMinutes(opt.minutes)}
+              >
+                {opt.label}
+              </button>
+            {/each}
+          </div>
+          <p class="pet-mode-note">
+            系统状态感知与宠物存档备份可在「养成中心 → 联动与存档」中管理
+          </p>
         </div>
 
         <label class="toggle-row">

@@ -57,7 +57,6 @@
   import { getHabitTimeBand, selectInWindowHabit } from './habits';
   import {
     ALL_DONE_LINES,
-    CARE_LINES,
     EMPTY_STATE_TEXT,
     FEED_LINES,
     LATE_NIGHT_LINE,
@@ -72,6 +71,7 @@
     getAffectionTierLabel,
     pickRandomLine
   } from './lines';
+  import { getDialogueProvider } from './dialogueProvider';
   import {
     PET_SIZE_OPTIONS,
     isLateNight,
@@ -359,7 +359,6 @@
   let lastPettedLineIdx = -1;
   let lastAllDoneLineIdx = -1;
   let lastFeedLineIdx = -1;
-  let lastCareLineIdx = -1;
   let lastNeedyLineIdx = -1;
   const clickState = createClickState();
   let lastActorClickAt = 0;
@@ -1528,27 +1527,67 @@
     addAffection(1);
     actionTimer = cancelTimer(actionTimer);
     typingTimer = cancelTimer(typingTimer);
-    const dur = resolveAnimDurationMs('wave', species ?? 'cat');
+    const activeSpecies = species ?? 'puppy';
+    const dur = resolveAnimDurationMs('wave', activeSpecies);
     clickState.bigActionUntil = Date.now() + dur;
     pose = context === 'compose' ? 'sit' : 'stand';
     anim = 'wave';
-    let line: string;
-    if (isLateNight()) {
-      line = LATE_NIGHT_LINE;
-    } else if (todoStats.active > 0 && Math.random() < 0.45) {
-      line = `还有 ${todoStats.active} 项待办，我陪你一件件慢慢划掉～`;
-    } else if (todoStats.done > 0 && todoStats.active === 0 && Math.random() < 0.5) {
-      line = `今天已经清空 ${todoStats.done} 项啦，超级棒！✨`;
-    } else if (Math.random() < 0.35) {
-      const picked = pickRandomLine(CARE_LINES, lastCareLineIdx);
-      lastCareLineIdx = picked.index;
-      line = picked.text;
-    } else {
-      const picked = pickRandomLine(species === 'xiaoman' ? XIAOMAN_WARM_LINES : WARM_LINES, lastWarmLineIdx);
+
+    let lastPostcardTitle: string | null = null;
+    if (rpgState && Array.isArray(rpgState.postcards) && rpgState.postcards.length > 0) {
+      let newest = rpgState.postcards[0];
+      for (const card of rpgState.postcards) {
+        if ((card.createdAtMs || 0) > (newest.createdAtMs || 0)) {
+          newest = card;
+        }
+      }
+      lastPostcardTitle = newest?.title ?? null;
+    }
+
+    let line = '';
+    try {
+      line = getDialogueProvider().speak({
+        species: activeSpecies,
+        hunger: rpgState?.hunger ?? 75,
+        moodScore: rpgState?.moodScore ?? 75,
+        energized: rpgState?.energized ?? false,
+        energy: rpgState?.energy ?? 75,
+        level: rpgState?.level ?? 1,
+        bond: rpgState?.bond ?? affection,
+        companionDays,
+        lastPostcardTitle,
+        activeHookSummary: null,
+        pomodoroActive: Boolean(rpgState?.pomodoro?.active),
+        hourOfDay: new Date().getHours(),
+        pendingTodoCount: todoStats.active
+      });
+    } catch {
+      const picked = pickRandomLine(
+        activeSpecies === 'xiaoman' ? XIAOMAN_WARM_LINES : WARM_LINES,
+        lastWarmLineIdx
+      );
       lastWarmLineIdx = picked.index;
       line = picked.text;
     }
-    showSpeechBubble(line, 3600);
+
+    if (!line.trim()) {
+      const picked = pickRandomLine(
+        activeSpecies === 'xiaoman' ? XIAOMAN_WARM_LINES : WARM_LINES,
+        lastWarmLineIdx
+      );
+      lastWarmLineIdx = picked.index;
+      line = picked.text;
+    }
+
+    if (petRpgEnabled && !rpgState) {
+      void getPetRpgState()
+        .then((next) => {
+          rpgState = next;
+        })
+        .catch(() => {});
+    }
+
+    showSpeechBubble(line, 3800);
     actionTimer = scheduleTimer(() => {
       actionTimer = null;
       settleToRestPose('preserve');

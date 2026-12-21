@@ -119,6 +119,12 @@ button {
   --hook-work-border: rgba(14, 165, 233, 0.48);
   --hook-work-text: #075985;
   --hook-work-dot: #0ea5e9;
+
+  /* P2 clickable micro-event coin badge (zero backdrop-filter) */
+  --coin-badge-bg: rgba(255, 250, 232, 0.98);
+  --coin-badge-border: rgba(245, 158, 11, 0.62);
+  --coin-badge-text: #92400e;
+  --coin-badge-shadow: 0 4px 12px rgba(180, 108, 18, 0.24);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -197,6 +203,11 @@ button {
     --hook-work-border: rgba(56, 189, 248, 0.5);
     --hook-work-text: #e0f2fe;
     --hook-work-dot: #38bdf8;
+
+    --coin-badge-bg: rgba(68, 48, 18, 0.97);
+    --coin-badge-border: rgba(251, 191, 36, 0.64);
+    --coin-badge-text: #fef08a;
+    --coin-badge-shadow: 0 5px 14px rgba(0, 0, 0, 0.44);
   }
 }
 
@@ -276,6 +287,10 @@ html[data-skin="aurora-glass"] {
   --hook-work-border: rgba(56, 189, 248, 0.52);
   --hook-work-text: #e0f2fe;
   --hook-work-dot: #38bdf8;
+  --coin-badge-bg: rgba(64, 46, 18, 0.97);
+  --coin-badge-border: rgba(251, 191, 36, 0.62);
+  --coin-badge-text: #fef08a;
+  --coin-badge-shadow: 0 5px 14px rgba(0, 0, 0, 0.42);
 }
 
 html[data-skin="cyber-neon"] {
@@ -334,6 +349,10 @@ html[data-skin="cyber-neon"] {
   --hook-work-border: rgba(31, 240, 255, 0.54);
   --hook-work-text: #e0f7ff;
   --hook-work-dot: #1ff0ff;
+  --coin-badge-bg: rgba(58, 40, 12, 0.97);
+  --coin-badge-border: rgba(251, 191, 36, 0.68);
+  --coin-badge-text: #fef08a;
+  --coin-badge-shadow: 0 5px 14px rgba(0, 0, 0, 0.48);
 }
 
 /* Browser preview helper frame */
