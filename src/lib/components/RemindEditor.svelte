@@ -1,4 +1,9 @@
 <script lang="ts">
+  import DateTimePicker, {
+    buildRemindPresets,
+    formatLocalDateInput,
+    roundUpToMinute
+  } from './DateTimePicker.svelte';
   import { fromDatetimeLocalValue, toDatetimeLocalValue } from '../utils/format';
 
   interface Props {
@@ -9,54 +14,27 @@
 
   let { value, onsave, oncancel }: Props = $props();
 
-  interface Preset {
-    label: string;
-    at: number;
-  }
-
   const MINUTE_MS = 60_000;
 
   let panelEl = $state<HTMLDivElement | null>(null);
-  let inputEl = $state<HTMLInputElement | null>(null);
+  let pickerRef = $state<ReturnType<typeof DateTimePicker> | null>(null);
   let draft = $state('');
   let nowMs = $state(Date.now());
 
-  function roundToMinute(ms: number): number {
-    return Math.ceil(ms / MINUTE_MS) * MINUTE_MS;
-  }
-
-  function atClock(base: Date, dayOffset: number, hour: number, minute = 0): number {
-    const d = new Date(base.getFullYear(), base.getMonth(), base.getDate() + dayOffset, hour, minute, 0, 0);
-    return d.getTime();
-  }
-
-  const presets = $derived.by<Preset[]>(() => {
-    const now = new Date(nowMs);
-    const list: Preset[] = [
-      { label: '30 分钟后', at: roundToMinute(nowMs + 30 * MINUTE_MS) },
-      { label: '1 小时后', at: roundToMinute(nowMs + 60 * MINUTE_MS) }
-    ];
-    const tonight = atClock(now, 0, 20);
-    if (tonight - nowMs >= 30 * MINUTE_MS) {
-      list.push({ label: '今晚 20:00', at: tonight });
-    }
-    list.push({ label: '明早 9:00', at: atClock(now, 1, 9) });
-    return list;
-  });
-
+  const presets = $derived(buildRemindPresets(nowMs));
   const draftMs = $derived(fromDatetimeLocalValue(draft));
   const draftInPast = $derived(draftMs !== null && draftMs <= nowMs);
   const canSave = $derived(draftMs !== null && !draftInPast && draftMs !== value);
-  const minValue = $derived(toDatetimeLocalValue(roundToMinute(nowMs)));
+  const minDate = $derived(formatLocalDateInput(nowMs));
 
   // Seed the draft once on open (default: existing time, else 1 hour from now)
   $effect(() => {
     const start = Date.now();
     nowMs = start;
     draft = toDatetimeLocalValue(
-      value !== null && value > start ? value : roundToMinute(start + 60 * MINUTE_MS)
+      value !== null && value > start ? value : roundUpToMinute(start + 60 * MINUTE_MS)
     );
-    queueMicrotask(() => inputEl?.focus());
+    queueMicrotask(() => pickerRef?.focus());
   });
 
   // Dismiss on outside pointer-down (ignores the trigger button that toggles this panel)
@@ -76,9 +54,11 @@
   });
 
   function saveDraft(): void {
-    nowMs = Date.now();
-    if (!canSave || draftMs === null) return;
-    onsave(draftMs);
+    const freshNow = Date.now();
+    nowMs = freshNow;
+    const ms = fromDatetimeLocalValue(draft);
+    if (ms === null || ms <= freshNow || ms === value) return;
+    onsave(ms);
   }
 
   function handleKeydown(event: KeyboardEvent): void {
@@ -104,11 +84,15 @@
   onkeydown={handleKeydown}
 >
   <div class="remind-presets">
-    {#each presets as preset (preset.label)}
+    {#each presets as preset (preset.id)}
       <button
         type="button"
         class="remind-preset"
-        onclick={() => onsave(preset.at)}
+        onclick={() => {
+          const freshNow = Date.now();
+          nowMs = freshNow;
+          onsave(preset.resolveAt(freshNow));
+        }}
       >
         {preset.label}
       </button>
@@ -116,14 +100,14 @@
   </div>
 
   <div class="remind-custom-row">
-    <input
-      bind:this={inputEl}
-      type="datetime-local"
-      class="remind-input"
-      class:is-invalid={draftInPast}
-      min={minValue}
+    <DateTimePicker
+      bind:this={pickerRef}
       bind:value={draft}
-      oninput={() => {
+      {minDate}
+      invalid={draftInPast}
+      compact={true}
+      autoDefaultTime={true}
+      onchange={() => {
         nowMs = Date.now();
       }}
     />
@@ -139,7 +123,7 @@
 
   <div class="remind-footer">
     {#if draftInPast}
-      <span class="remind-hint">请选择晚于现在的时间</span>
+      <span class="remind-hint is-error">请选择晚于现在的时间</span>
     {:else if value !== null}
       <button type="button" class="remind-link is-danger" onclick={() => onsave(null)}>
         清除提醒
@@ -192,31 +176,9 @@
 
   .remind-custom-row {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 5px;
-  }
-
-  .remind-input {
-    flex: 1;
-    min-width: 0;
-    height: 26px;
-    padding: 0 6px;
-    border: 1px solid var(--border-subtle, rgba(15, 23, 42, 0.12));
-    border-radius: var(--radius-input, 6px);
-    background: var(--bg-input, transparent);
-    color: var(--text-primary);
-    font-size: 11.5px;
-    font-family: inherit;
-    outline: none;
-  }
-
-  .remind-input:focus {
-    border-color: var(--accent);
-    box-shadow: var(--focus-ring, 0 0 0 2px var(--accent-soft));
-  }
-
-  .remind-input.is-invalid {
-    border-color: var(--danger, #ff3b30);
   }
 
   .remind-btn {
@@ -251,6 +213,10 @@
   .remind-hint {
     font-size: 10.5px;
     color: var(--text-muted);
+  }
+
+  .remind-hint.is-error {
+    color: var(--danger, #ff3b30);
   }
 
   .remind-link {

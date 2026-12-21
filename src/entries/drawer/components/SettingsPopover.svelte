@@ -4,6 +4,7 @@
     checkForUpdate,
     exportDiagnostics,
     exportNotes,
+    exportNotesToFile,
     getAppVersion,
     getPetMemorySummary,
     installUpdate,
@@ -53,6 +54,7 @@
     PET_AVATAR_PUPPY_SVG
   } from '../../../lib/skins/mascots';
   import xiaomanAvatar from '../../../lib/pet/xiaoman/assets/avatar.webp';
+  import { copyPlainText } from '../../../lib/utils/clipboard';
   import { shortDeviceId } from '../../../lib/utils/format';
 
   const PET_AVATARS: Record<PetId, string> = {
@@ -474,20 +476,80 @@
     await onupdatesettings({ drawerCollapsedWidth: width });
   }
 
+  let prevHoverDelay: number | undefined;
+  let prevLeaveDelay: number | undefined;
+  let prevArchiveHours: number | undefined;
+  let prevShortcut: string | undefined;
+  let prevStripWidth: number | undefined;
+  let prevDrawerWidth: number | undefined;
+  let prevDrawerHeight: number | undefined;
+  let prevDrawerOpacity: number | undefined;
+  let prevStickyOpacity: number | undefined;
+  let prevFontSize: number | undefined;
+
   $effect(() => {
-    hoverDelay = settings.hoverExpandDelayMs;
-    leaveDelay = settings.leaveCollapseDelayMs;
-    archiveHours = settings.autoArchiveDoneHours;
-    shortcutText = settings.globalShortcut;
-    stripWidthInput =
+    const nextHoverDelay = settings.hoverExpandDelayMs;
+    if (nextHoverDelay !== prevHoverDelay) {
+      prevHoverDelay = nextHoverDelay;
+      hoverDelay = nextHoverDelay;
+    }
+
+    const nextLeaveDelay = settings.leaveCollapseDelayMs;
+    if (nextLeaveDelay !== prevLeaveDelay) {
+      prevLeaveDelay = nextLeaveDelay;
+      leaveDelay = nextLeaveDelay;
+    }
+
+    const nextArchiveHours = settings.autoArchiveDoneHours;
+    if (nextArchiveHours !== prevArchiveHours) {
+      prevArchiveHours = nextArchiveHours;
+      archiveHours = nextArchiveHours;
+    }
+
+    const nextShortcut = settings.globalShortcut;
+    if (nextShortcut !== prevShortcut) {
+      prevShortcut = nextShortcut;
+      shortcutText = nextShortcut;
+    }
+
+    const nextStripWidth =
       typeof settings.petStripWidthPct === 'number' && Number.isFinite(settings.petStripWidthPct)
         ? Math.min(100, Math.max(30, Math.round(settings.petStripWidthPct)))
         : 60;
-    drawerWidthInput = clampInt(settings.drawerWidth ?? 348, 300, 640, 348);
-    drawerHeightInput = clampInt(settings.drawerHeight ?? 580, 400, 920, 580);
-    drawerOpacityInput = clampInt(settings.drawerOpacity ?? 100, 35, 100, 100);
-    stickyOpacityInput = clampInt(settings.defaultStickyOpacity ?? 100, 40, 100, 100);
-    fontSizeInput = clampInt(settings.fontSizePx ?? 13, 11, 20, 13);
+    if (nextStripWidth !== prevStripWidth) {
+      prevStripWidth = nextStripWidth;
+      stripWidthInput = nextStripWidth;
+    }
+
+    const nextDrawerWidth = clampInt(settings.drawerWidth ?? 348, 300, 640, 348);
+    if (nextDrawerWidth !== prevDrawerWidth) {
+      prevDrawerWidth = nextDrawerWidth;
+      drawerWidthInput = nextDrawerWidth;
+    }
+
+    const nextDrawerHeight = clampInt(settings.drawerHeight ?? 580, 400, 920, 580);
+    if (nextDrawerHeight !== prevDrawerHeight) {
+      prevDrawerHeight = nextDrawerHeight;
+      drawerHeightInput = nextDrawerHeight;
+    }
+
+    const nextDrawerOpacity = clampInt(settings.drawerOpacity ?? 100, 35, 100, 100);
+    if (nextDrawerOpacity !== prevDrawerOpacity) {
+      prevDrawerOpacity = nextDrawerOpacity;
+      drawerOpacityInput = nextDrawerOpacity;
+    }
+
+    const nextStickyOpacity = clampInt(settings.defaultStickyOpacity ?? 100, 40, 100, 100);
+    if (nextStickyOpacity !== prevStickyOpacity) {
+      prevStickyOpacity = nextStickyOpacity;
+      stickyOpacityInput = nextStickyOpacity;
+    }
+
+    const nextFontSize = clampInt(settings.fontSizePx ?? 13, 11, 20, 13);
+    if (nextFontSize !== prevFontSize) {
+      prevFontSize = nextFontSize;
+      fontSizeInput = nextFontSize;
+    }
   });
 
   $effect(() => {
@@ -633,7 +695,16 @@
     max: number
   ): Promise<void> {
     const clamped = Math.max(min, Math.min(max, Math.round(Number(value) || min)));
-    await onupdatesettings({ [field]: clamped });
+    if (field === 'hoverExpandDelayMs') {
+      hoverDelay = clamped;
+    } else if (field === 'leaveCollapseDelayMs') {
+      leaveDelay = clamped;
+    } else {
+      archiveHours = clamped;
+    }
+    if (clamped !== settings[field]) {
+      await onupdatesettings({ [field]: clamped });
+    }
   }
 
   async function commitShortcut(): Promise<void> {
@@ -659,13 +730,19 @@
   async function handleExport(format: ExportFormat, action: 'copy' | 'download'): Promise<void> {
     busy = true;
     try {
+      if (action === 'download' && isTauriRuntime()) {
+        const res = await exportNotesToFile(format);
+        onnotify(`已导出到下载目录：${res.fileName}`);
+        return;
+      }
+
       const content = await exportNotes(format);
       if (action === 'copy') {
-        if (navigator.clipboard) {
-          await navigator.clipboard.writeText(content);
+        const copied = await copyPlainText(content);
+        if (copied) {
           onnotify(`已复制 ${format === 'markdown' ? 'Markdown' : 'JSON'} 到剪贴板`);
         } else {
-          onnotify('当前环境不支持自动复制，请使用下载导出');
+          onnotify('复制到剪贴板失败，请改用下载导出');
         }
         return;
       }
@@ -674,14 +751,25 @@
       const mime = format === 'markdown' ? 'text/markdown;charset=utf-8' : 'application/json;charset=utf-8';
       const blob = new Blob([content], { type: mime });
       const url = URL.createObjectURL(blob);
+      const fileName = `zmemo-export-${new Date().toISOString().slice(0, 10)}.${ext}`;
       const a = document.createElement('a');
       a.href = url;
-      a.download = `zmemo-export-${new Date().toISOString().slice(0, 10)}.${ext}`;
+      a.download = fileName;
       document.body.appendChild(a);
       a.click();
       a.remove();
-      URL.revokeObjectURL(url);
-      onnotify(`已导出 zmemo-export.${ext}`);
+      setTimeout(() => {
+        URL.revokeObjectURL(url);
+      }, 1000);
+      onnotify(`已导出 ${fileName}`);
+    } catch (err) {
+      onnotify(
+        err instanceof Error
+          ? err.message
+          : action === 'copy'
+            ? '复制导出内容失败'
+            : '导出文件失败'
+      );
     } finally {
       busy = false;
     }
@@ -831,6 +919,11 @@
             step="20"
             bind:value={hoverDelay}
             onblur={() => void commitNumber('hoverExpandDelayMs', hoverDelay, 0, 1200)}
+            onkeydown={(e) => {
+              if (e.key === 'Enter') {
+                (e.currentTarget as HTMLInputElement).blur();
+              }
+            }}
           />
         </label>
 
@@ -843,6 +936,11 @@
             step="50"
             bind:value={leaveDelay}
             onblur={() => void commitNumber('leaveCollapseDelayMs', leaveDelay, 100, 3000)}
+            onkeydown={(e) => {
+              if (e.key === 'Enter') {
+                (e.currentTarget as HTMLInputElement).blur();
+              }
+            }}
           />
         </label>
       </div>
@@ -1558,6 +1656,11 @@
               step="1"
               bind:value={archiveHours}
               onblur={() => void commitNumber('autoArchiveDoneHours', archiveHours, 1, 720)}
+              onkeydown={(e) => {
+                if (e.key === 'Enter') {
+                  (e.currentTarget as HTMLInputElement).blur();
+                }
+              }}
             />
             <button
               type="button"
@@ -2520,6 +2623,7 @@
 
   .pet-date-row {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
@@ -2535,10 +2639,14 @@
     display: flex;
     align-items: center;
     gap: 5px;
+    min-width: 0;
+    max-width: 100%;
   }
 
   .pet-date-input {
-    width: 126px;
+    width: auto;
+    min-width: 138px;
+    max-width: 100%;
     border: 1px solid var(--border-subtle);
     border-radius: 6px;
     background: var(--bg-input);

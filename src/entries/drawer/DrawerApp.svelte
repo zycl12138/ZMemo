@@ -42,6 +42,7 @@
     onNativeHover,
     onNotesChanged,
     onPetFocusChanged,
+    onPetSignal,
     onSettingsChanged,
     onUpdateProgress,
     openStickyWindow,
@@ -290,6 +291,7 @@
   let celebrating = $state(false);
   let quoteIndex = $state(0);
   let heroDateText = $state(formatHeroDate(new Date()));
+  let nowTick = $state(Date.now());
   let isDroppingText = $state(false);
   let docHidden = $state(typeof document !== 'undefined' ? document.hidden : false);
   let winBlurred = $state(false);
@@ -466,6 +468,7 @@
     if (!drawerState.docked) return ALL_RESIZE_EDGES;
     return drawerState.dockSide === 'right' ? DOCKED_RIGHT_EDGES : DOCKED_LEFT_EDGES;
   });
+  const hasEastResize = $derived(activeResizeEdges.includes('e'));
   const groupMap = $derived(new Map(groups.map((g) => [g.id, g])));
   const quickGroupId = $derived.by(() => {
     if (!quickGroupOverride || quickGroupOverride.forTab !== selectedGroupId) {
@@ -832,11 +835,35 @@
 
   // Synchronize native OS vibrancy with drawer opacity (deduplicated: 0 redundant IPC calls)
   $effect(() => {
-    if (runtimeKind !== 'tauri') return;
-    const wantVibrancy = drawerState.collapsed || effectiveDrawerOpacity >= 100;
+    if (runtimeKind !== 'tauri' || drawerState.collapsed) return;
+    const wantVibrancy = effectiveDrawerOpacity >= 100;
     if (wantVibrancy === lastBackdropVibrancy) return;
     lastBackdropVibrancy = wantVibrancy;
     void drawerSetBackdropVibrancy(wantVibrancy).catch(() => {});
+  });
+
+  // Schedule at most one one-shot timer for the earliest upcoming active reminder so overdue badges
+  // turn red live with 0 timers when no future reminders exist.
+  $effect(() => {
+    const baseNow = nowTick;
+    let earliest: number | null = null;
+    for (const n of notes) {
+      if (n.isArchived || n.isDone || n.remindAt === null) continue;
+      if (n.remindAt >= baseNow && (earliest === null || n.remindAt < earliest)) {
+        earliest = n.remindAt;
+      }
+    }
+    if (earliest === null) return;
+    const delayMs = Math.min(86_400_000, Math.max(50, earliest - Date.now() + 250));
+    const timer = setTimeout(() => {
+      nowTick = Date.now();
+      if (!drawerState.collapsed) {
+        checkAndEmitOverdue();
+      }
+    }, delayMs);
+    return () => {
+      clearTimeout(timer);
+    };
   });
 
   // Abort active resize cleanly if drawer locks or collapses mid-drag
@@ -1035,8 +1062,11 @@
 
     const handleVisibility = (): void => {
       docHidden = document.hidden;
-      if (!document.hidden && !drawerState.collapsed) {
-        heroDateText = formatHeroDate(new Date());
+      if (!document.hidden) {
+        nowTick = Date.now();
+        if (!drawerState.collapsed) {
+          heroDateText = formatHeroDate(new Date());
+        }
       }
     };
     const handleDrawerFocusLost = (): void => {
@@ -1094,6 +1124,7 @@
     };
     const handleDrawerFocusGained = (): void => {
       winBlurred = false;
+      nowTick = Date.now();
       if (blurCollapseTimer) {
         clearTimeout(blurCollapseTimer);
         blurCollapseTimer = null;
@@ -1182,6 +1213,11 @@
         const u8 = await onPetFocusChanged((payload) => {
           settings = { ...settings, petFocusMode: payload.focusMode };
         });
+        const u9 = await onPetSignal((evt) => {
+          if (evt.signal === 'reminder') {
+            nowTick = Date.now();
+          }
+        });
         if (!active) {
           u1();
           u2();
@@ -1191,8 +1227,9 @@
           u6();
           u7();
           u8();
+          u9();
         } else {
-          unlisteners.push(u1, u2, u3, u4, u5, u6, u7, u8);
+          unlisteners.push(u1, u2, u3, u4, u5, u6, u7, u8, u9);
         }
       } catch (err) {
         console.error('[ZMemo] drawer init failed:', err);
@@ -1959,6 +1996,19 @@
     activeResizeTarget = null;
     resizeMoveQueued = false;
 
+    if (runtimeKind === 'tauri') {
+      drawerHovered = nativeHoverInside;
+    } else if (event && shellEl) {
+      const rect = shellEl.getBoundingClientRect();
+      drawerHovered =
+        event.clientX >= rect.left &&
+        event.clientX <= rect.right &&
+        event.clientY >= rect.top &&
+        event.clientY <= rect.bottom;
+    } else {
+      drawerHovered = false;
+    }
+
     if (resizeRaf !== null) {
       cancelAnimationFrame(resizeRaf);
       resizeRaf = null;
@@ -1991,6 +2041,10 @@
       }
     } catch {
       // Ignore transient resize-end errors
+    } finally {
+      if (!isResizing && runtimeKind === 'tauri') {
+        drawerHovered = nativeHoverInside;
+      }
     }
   }
 
@@ -2690,6 +2744,7 @@
       class:is-collapsing={expandPhase === 'collapsing'}
       class:is-dimmed={effectiveDrawerOpacity < 100}
       class:is-resizing={isResizing}
+      class:has-east-resize={hasEastResize}
       class:is-dock-left={drawerState.dockSide === 'left'}
       class:is-dock-right={drawerState.dockSide === 'right'}
       class:is-dock-prox-left={dockProxSide === 'left' && (dockProxStrength > 0 || dockSnapped)}
@@ -2807,8 +2862,16 @@
             bind:this={collapseBtnEl}
             type="button"
             class="tool-btn"
-            title={drawerState.docked ? '贴边收起' : '重新贴边并收起'}
-            aria-label={drawerState.docked ? '贴边收起' : '重新贴边并收起'}
+            title={settings.drawerEdgeDockEnabled === false
+              ? '隐藏到托盘'
+              : drawerState.docked
+                ? '贴边收起'
+                : '重新贴边并收起'}
+            aria-label={settings.drawerEdgeDockEnabled === false
+              ? '隐藏到托盘'
+              : drawerState.docked
+                ? '贴边收起'
+                : '重新贴边并收起'}
             onclick={() => void collapseNow()}
           >
             <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
@@ -3090,6 +3153,7 @@
                   group={note.groupId ? groupMap.get(note.groupId) : undefined}
                   {groups}
                   skinId={resolvedSkin}
+                  {nowTick}
                   expanded={expandedNoteId === note.id}
                   onexpand={(id) => {
                     expandedNoteId = id;
@@ -3161,6 +3225,7 @@
                           group={note.groupId ? groupMap.get(note.groupId) : undefined}
                           {groups}
                           skinId={resolvedSkin}
+                          {nowTick}
                           expanded={expandedNoteId === note.id}
                           onexpand={(id) => {
                             expandedNoteId = id;
@@ -3806,7 +3871,7 @@
     top: 11px;
     bottom: 11px;
     right: 0;
-    width: 5px;
+    width: 3px;
     cursor: ew-resize;
   }
 
@@ -4613,6 +4678,17 @@
     display: flex;
     flex-direction: column;
     gap: var(--row-gap, var(--zm-row-gap, 4px));
+  }
+
+  /* Keep scrollbars cleanly inset from the 3px east resize handle */
+  .drawer-shell.has-east-resize .todo-list {
+    margin-right: 4px;
+    padding-right: 8px;
+  }
+
+  .drawer-shell.has-east-resize :global(.archive-list) {
+    margin-right: 4px;
+    padding-right: 4px;
   }
 
   .todo-card {

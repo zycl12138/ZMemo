@@ -123,7 +123,7 @@ export function resolvePetSpriteWidth(
 
 export function resolvePetWindowSize(spriteWidth: number): number {
   const clamped = Math.max(68, Math.min(220, spriteWidth));
-  return Math.round(clamped + 88);
+  return Math.max(180, Math.round(clamped + 104));
 }
 
 /**
