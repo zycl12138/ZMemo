@@ -176,6 +176,14 @@ interface Gl {
   meshIbo: WebGLBuffer;
   dynTexA: WebGLTexture;
   dynTexB: WebGLTexture;
+  lastDynA: HTMLCanvasElement | null;
+  lastDynAVer: number;
+  lastDynAW: number;
+  lastDynAH: number;
+  lastDynB: HTMLCanvasElement | null;
+  lastDynBVer: number;
+  lastDynBW: number;
+  lastDynBH: number;
   textures: Map<string, WebGLTexture>;
   walkTextureKeys: Set<string>;
 }
@@ -277,6 +285,13 @@ function createGl(): Gl | null {
   const dynTexA = createDynTex(gl);
   const dynTexB = createDynTex(gl);
   if (!poseP || !meshP || !triVbo || !meshVbo || !meshIbo || !dynTexA || !dynTexB) {
+    if (poseP) gl.deleteProgram(poseP.program);
+    if (meshP) gl.deleteProgram(meshP.program);
+    if (triVbo) gl.deleteBuffer(triVbo);
+    if (meshVbo) gl.deleteBuffer(meshVbo);
+    if (meshIbo) gl.deleteBuffer(meshIbo);
+    if (dynTexA) gl.deleteTexture(dynTexA);
+    if (dynTexB) gl.deleteTexture(dynTexB);
     return null;
   }
 
@@ -296,10 +311,10 @@ function createGl(): Gl | null {
 
   canvas.addEventListener('webglcontextlost', (ev) => {
     ev.preventDefault();
-    shared = undefined;
+    if (shared?.canvas === canvas) shared = undefined;
   });
   canvas.addEventListener('webglcontextrestored', () => {
-    shared = undefined;
+    if (shared?.canvas === canvas) shared = undefined;
   });
 
   return {
@@ -316,14 +331,29 @@ function createGl(): Gl | null {
     meshIbo,
     dynTexA,
     dynTexB,
+    lastDynA: null,
+    lastDynAVer: -1,
+    lastDynAW: 0,
+    lastDynAH: 0,
+    lastDynB: null,
+    lastDynBVer: -1,
+    lastDynBW: 0,
+    lastDynBH: 0,
     textures: new Map(),
     walkTextureKeys: new Set()
   };
 }
 
-function getGl(): Gl | null {
+export function ensureSharedWebgl(): Gl | null {
+  if (shared && shared.gl.isContextLost()) {
+    shared = undefined;
+  }
   if (shared === undefined) shared = createGl();
   return shared;
+}
+
+function getGl(): Gl | null {
+  return ensureSharedWebgl();
 }
 
 function bindTexture(
@@ -445,6 +475,44 @@ export function releaseWalkTextures(): number {
   return released;
 }
 
+/**
+ * Release ALL shared WebGL1 GPU resources (walk + static textures, buffers, programs,
+ * and the shared WebGL context itself) when the last XiaomanSprite unmounts.
+ * Calling `ensureSharedWebgl()` later cleanly recreates everything lazily.
+ */
+export function releaseXiaomanGpuResources(): void {
+  releaseWalkTextures();
+  const g = shared;
+  shared = undefined;
+  if (!g) return;
+  const { gl } = g;
+  if (!gl.isContextLost()) {
+    for (const tex of g.textures.values()) {
+      gl.deleteTexture(tex);
+    }
+    g.textures.clear();
+    g.walkTextureKeys.clear();
+    gl.deleteTexture(g.dynTexA);
+    gl.deleteTexture(g.dynTexB);
+    gl.deleteBuffer(g.triVbo);
+    gl.deleteBuffer(g.meshVbo);
+    gl.deleteBuffer(g.meshIbo);
+    gl.deleteProgram(g.poseP.program);
+    gl.deleteProgram(g.meshP.program);
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+  }
+  g.lastDynA = null;
+  g.lastDynAVer = -1;
+  g.lastDynAW = 0;
+  g.lastDynAH = 0;
+  g.lastDynB = null;
+  g.lastDynBVer = -1;
+  g.lastDynBW = 0;
+  g.lastDynBH = 0;
+  g.canvas.width = 0;
+  g.canvas.height = 0;
+}
+
 export interface VramEstimate {
   webglActive: boolean;
   totalTextures: number;
@@ -485,6 +553,7 @@ export function drawClip(
   const ctx = target.getContext('2d');
   if (!ctx) return false;
   const { width, height } = target;
+  if (width <= 0 || height <= 0) return false;
   const isWalk = loaded.id === 'walk' || loaded.id === 'trot';
   const safeWalkIdx = ((walkFrameIdx % WALK_FRAME_COUNT) + WALK_FRAME_COUNT) % WALK_FRAME_COUNT;
   const bodyImg = isWalk ? (getWalkFrameImage(safeWalkIdx) ?? loaded.body) : loaded.body;
@@ -598,11 +667,16 @@ export function drawMeshMorph(
     lambda?: number;
     tightOuter?: boolean;
     noBottomClip?: boolean;
+    snapAVersion?: number;
+    snapBVersion?: number;
   } = {}
 ): boolean {
   const ctx = target.getContext('2d');
   if (!ctx) return false;
   const { width, height } = target;
+  if (width <= 0 || height <= 0 || canvasA.width <= 0 || canvasA.height <= 0 || canvasB.width <= 0 || canvasB.height <= 0) {
+    return false;
+  }
   const g = getGl();
   if (!g || g.gl.isContextLost()) {
     ctx.clearRect(0, 0, width, height);
@@ -652,13 +726,41 @@ export function drawMeshMorph(
   gl.vertexAttribPointer(g.meshUvALoc, 2, gl.FLOAT, false, 24, 8);
   gl.vertexAttribPointer(g.meshUvBLoc, 2, gl.FLOAT, false, 24, 16);
 
-  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+  const verA = opts.snapAVersion;
+  const needUploadA =
+    verA === undefined ||
+    g.lastDynA !== canvasA ||
+    g.lastDynAVer !== verA ||
+    g.lastDynAW !== canvasA.width ||
+    g.lastDynAH !== canvasA.height;
   gl.activeTexture(gl.TEXTURE0);
   gl.bindTexture(gl.TEXTURE_2D, g.dynTexA);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvasA);
+  if (needUploadA) {
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvasA);
+    g.lastDynA = canvasA;
+    g.lastDynAVer = verA ?? -1;
+    g.lastDynAW = canvasA.width;
+    g.lastDynAH = canvasA.height;
+  }
+
+  const verB = opts.snapBVersion;
+  const needUploadB =
+    verB === undefined ||
+    g.lastDynB !== canvasB ||
+    g.lastDynBVer !== verB ||
+    g.lastDynBW !== canvasB.width ||
+    g.lastDynBH !== canvasB.height;
   gl.activeTexture(gl.TEXTURE1);
   gl.bindTexture(gl.TEXTURE_2D, g.dynTexB);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvasB);
+  if (needUploadB) {
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvasB);
+    g.lastDynB = canvasB;
+    g.lastDynBVer = verB ?? -1;
+    g.lastDynBW = canvasB.width;
+    g.lastDynBH = canvasB.height;
+  }
 
   gl.uniform1i(at('texA'), 0);
   gl.uniform1i(at('texB'), 1);

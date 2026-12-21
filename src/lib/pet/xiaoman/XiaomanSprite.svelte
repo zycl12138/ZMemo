@@ -1,3 +1,8 @@
+<script module lang="ts">
+  // Track mounted Xiaoman instances so shared WebGL1 GPU resources are released when the last one unmounts.
+  let activeXiaomanInstances = 0;
+</script>
+
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
   import type { PetAnim, PetPose } from '../species';
@@ -47,6 +52,7 @@
     loadClip,
     loadWalkFrames,
     releaseWalkTextures,
+    releaseXiaomanGpuResources,
     type LoadedClip
   } from './renderer';
 
@@ -68,6 +74,9 @@
   const OVERSCAN = 1.3;
   const SETTLE_FRAME_MS = 1000 / 28;
   const WALK_VRAM_RELEASE_MS = 45_000;
+  const WALK_VRAM_RELEASE_DORMANT_MS = 15_000;
+  const IDLE_SIGN_MIN_MS = 22_000;
+  const IDLE_SIGN_RANGE_MS = 20_000;
 
   let canvas: HTMLCanvasElement | null = $state(null);
   let displayedClip = $state<ClipId>('stand');
@@ -121,11 +130,14 @@
 
   let snapA: HTMLCanvasElement | null = null;
   let snapB: HTMLCanvasElement | null = null;
+  let snapAVersion = 0;
+  let snapBVersion = 0;
 
   let rafId = 0;
   let frameTimer: ReturnType<typeof setTimeout> | undefined;
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   let vramTimer: ReturnType<typeof setTimeout> | undefined;
+  let vramTimerFast = false;
   let lastTickTs = 0;
   let loadSeq = 0;
   let reducedMotion = false;
@@ -143,8 +155,25 @@
       snapA.height = h;
       snapB.width = w;
       snapB.height = h;
+      snapAVersion += 1;
+      snapBVersion += 1;
     }
     return true;
+  }
+
+  function clearOffscreenCanvases(): void {
+    if (snapA) {
+      snapA.width = 0;
+      snapA.height = 0;
+      snapA = null;
+    }
+    if (snapB) {
+      snapB.width = 0;
+      snapB.height = 0;
+      snapB = null;
+    }
+    snapAVersion = 0;
+    snapBVersion = 0;
   }
 
   function clearLoopTimers(): void {
@@ -171,6 +200,7 @@
       clearTimeout(vramTimer);
       vramTimer = undefined;
     }
+    vramTimerFast = false;
   }
 
   function stopAll(): void {
@@ -179,18 +209,25 @@
     clearVramTimer();
   }
 
-  function scheduleWalkVramRelease(): void {
-    // Only resuming locomotion cancels the countdown. Sit/lie changes must not postpone it.
-    if (vramTimer !== undefined || !isWalkFramesReady()) return;
+  function scheduleWalkVramRelease(fast = false): void {
+    // Only resuming locomotion cancels the countdown. Shorten 45s -> 15s when sleeping/paused, never postpone.
+    if (!isWalkFramesReady()) return;
     if (curClip && isLocomotionClip(curClip)) return;
     if (transition && (isLocomotionClip(transition.nameB) || route.some(isLocomotionClip))) return;
+    if (vramTimer !== undefined) {
+      if (!fast || vramTimerFast) return;
+      clearVramTimer();
+    }
+    vramTimerFast = fast;
+    const delay = fast ? WALK_VRAM_RELEASE_DORMANT_MS : WALK_VRAM_RELEASE_MS;
     vramTimer = setTimeout(() => {
       vramTimer = undefined;
+      vramTimerFast = false;
       if (destroyed) return;
       if (curClip && isLocomotionClip(curClip)) return;
       if (transition && (isLocomotionClip(transition.nameB) || route.some(isLocomotionClip))) return;
       releaseWalkTextures();
-    }, WALK_VRAM_RELEASE_MS);
+    }, delay);
   }
 
   function captureLiveToSnapA(): boolean {
@@ -199,6 +236,7 @@
     if (!ctx) return false;
     ctx.clearRect(0, 0, snapA.width, snapA.height);
     ctx.drawImage(canvas, 0, 0, snapA.width, snapA.height);
+    snapAVersion += 1;
     return true;
   }
 
@@ -225,6 +263,7 @@
         const mA = dampMotion(tr.initMotionA, 1 - p);
         mA.tailDroop = curDroopA;
         drawClip(snapA, tr.loadedA, mA, WALK_COMPACT_FRAME);
+        snapAVersion += 1;
         kALive = rotateStandTailKeypoints(tr.kA, curDroopA);
       }
       if (!reducedMotion && tr.nameB === 'stand' && tr.loadedB && Math.abs(tr.droopBDeg) > 0.1) {
@@ -232,12 +271,14 @@
         const mB = defaultMotion();
         mB.tailDroop = curDroopB;
         drawClip(snapB, tr.loadedB, mB, WALK_COMPACT_FRAME);
+        snapBVersion += 1;
         kBLive = rotateStandTailKeypoints(tr.kB, curDroopB);
         tr.snapBReady = true;
       }
       if (!tr.snapBReady && tr.loadedB) {
         const idxB = isLocomotionClip(tr.nameB) ? WALK_COMPACT_FRAME : 0;
         drawClip(snapB, tr.loadedB, defaultMotion(), idxB);
+        snapBVersion += 1;
         tr.snapBReady = true;
       }
 
@@ -246,7 +287,9 @@
         reduced: reducedMotion,
         lambda: tr.lambda,
         tightOuter: tr.tightOuter,
-        noBottomClip: tr.noBottomClip
+        noBottomClip: tr.noBottomClip,
+        snapAVersion,
+        snapBVersion
       });
     }
 
@@ -268,13 +311,24 @@
     idleTimer = setTimeout(
       () => {
         idleTimer = undefined;
-        if (destroyed || isPaused || document.hidden || transition || !curClip || !curLoaded) return;
+        if (
+          destroyed ||
+          isPaused ||
+          document.hidden ||
+          transition ||
+          !curClip ||
+          !curLoaded ||
+          curScene.pose === 'sleep' ||
+          curClip === 'sleep'
+        ) {
+          return;
+        }
         const r = Math.random();
         activeIdle = r < 0.5 ? 'blink' : r < 0.75 ? 'ear' : 'tail';
         idleT = 0;
         ensureLoopRunning();
       },
-      4500 + Math.random() * 6500
+      IDLE_SIGN_MIN_MS + Math.random() * IDLE_SIGN_RANGE_MS
     );
   }
 
@@ -311,7 +365,7 @@
     motionLen = sceneSettleSeconds(curScene);
     activeIdle = null;
     if (!isLocomotionClip(curClip)) {
-      scheduleWalkVramRelease();
+      scheduleWalkVramRelease(isPaused || curScene.pose === 'sleep' || curClip === 'sleep');
     }
   }
 
@@ -325,6 +379,7 @@
         tr.waitCompact -= stepPh;
         if (tr.waitCompact <= 0 && tr.loadedA && ensureOffscreenCanvases() && snapA) {
           drawClip(snapA, tr.loadedA, defaultMotion(), currentWalkFrameIdx());
+          snapAVersion += 1;
         }
         return true;
       }
@@ -392,7 +447,13 @@
         // Render final settled frame cleanly, then stop loop (0 fps!)
         renderCurrentFrame();
         loopActive = false;
-        scheduleIdle();
+        if (isPaused || curScene.pose === 'sleep' || curClip === 'sleep') {
+          clearLoopTimers();
+          clearIdleTimer();
+          scheduleWalkVramRelease(true);
+        } else {
+          scheduleIdle();
+        }
         return;
       }
 
@@ -449,9 +510,11 @@
     const droopBDeg = nameB === 'stand' && !reducedMotion ? standDroopTargetDeg(nameA) : 0;
 
     drawClip(snapA, loadedA, initMotionA, isLocomotionClip(nameA) ? currentWalkFrameIdx() : 0);
+    snapAVersion += 1;
     const initMotionB = defaultMotion();
     initMotionB.tailDroop = droopBDeg;
     drawClip(snapB, loadedB, initMotionB, isLocomotionClip(nameB) ? WALK_COMPACT_FRAME : 0);
+    snapBVersion += 1;
 
     transition = {
       fromLiveSnap: false,
@@ -525,6 +588,7 @@
     const mB = defaultMotion();
     mB.tailDroop = droopBStart;
     drawClip(snapB, loadedDirect, mB, isLocomotionClip(directTarget) ? WALK_COMPACT_FRAME : 0);
+    snapBVersion += 1;
 
     transition = {
       fromLiveSnap: true,
@@ -589,7 +653,7 @@
               void applySceneChange(curScene, false);
             } else {
               // A short walk can end before all 23 images finish decoding.
-              scheduleWalkVramRelease();
+              scheduleWalkVramRelease(isPaused || curScene.pose === 'sleep' || latestTarget === 'sleep');
             }
           })
           .catch((err) => {
@@ -622,15 +686,28 @@
         motionLen = sceneSettleSeconds(nextScene);
         motionT = dormant || reducedMotion ? motionLen : 0;
         renderCurrentFrame();
-        if (!dormant && !isLocomotionClip(targetClip)) scheduleWalkVramRelease();
+        const isSleepClip = nextScene.pose === 'sleep' || targetClip === 'sleep';
         if (dormant) {
           clearLoopTimers();
           clearIdleTimer();
-          if (!isLocomotionClip(targetClip)) releaseWalkTextures();
-        } else if (reducedMotion && !motionContinuous) {
-          clearLoopTimers();
+          if (!isLocomotionClip(targetClip)) {
+            if (typeof document !== 'undefined' && document.hidden) {
+              clearVramTimer();
+              releaseWalkTextures();
+            } else {
+              scheduleWalkVramRelease(true);
+            }
+          }
         } else {
-          ensureLoopRunning();
+          if (!isLocomotionClip(targetClip)) scheduleWalkVramRelease(isSleepClip);
+          if (reducedMotion && !motionContinuous) {
+            clearLoopTimers();
+          } else if (isSleepClip && motionT >= motionLen) {
+            clearLoopTimers();
+            clearIdleTimer();
+          } else {
+            ensureLoopRunning();
+          }
         }
       } catch (err) {
         console.error('[ZMemo] xiaoman photo failed to load:', err);
@@ -650,6 +727,11 @@
         if (nextScene.anim === 'none' && !motionContinuous && motionT >= motionLen - 0.1) {
           // Already settled in this rest photo -> stay at 0 fps without re-waking!
           renderCurrentFrame();
+          if (nextScene.pose === 'sleep' || curClip === 'sleep') {
+            clearLoopTimers();
+            clearIdleTimer();
+            scheduleWalkVramRelease(true);
+          }
           return;
         }
         motionT = reducedMotion && !motionContinuous ? motionLen : 0;
@@ -739,7 +821,7 @@
       if (nextPaused) {
         clearLoopTimers();
         clearIdleTimer();
-        clearVramTimer();
+        scheduleWalkVramRelease(true);
         void applySceneChange(nextScene, true);
         return;
       }
@@ -753,6 +835,7 @@
 
   onMount(() => {
     destroyed = false;
+    activeXiaomanInstances += 1;
     const media = window.matchMedia('(prefers-reduced-motion: reduce)');
     reducedMotion = media.matches;
 
@@ -782,6 +865,7 @@
       w.__zmemoXiaomanDebug = {
         getVramEstimate,
         releaseWalkTextures,
+        releaseXiaomanGpuResources,
         isWalkFramesReady,
         getState: () => ({
           curClip,
@@ -801,8 +885,17 @@
     return () => {
       destroyed = true;
       stopAll();
+      clearOffscreenCanvases();
+      if (canvas) {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
       media.removeEventListener('change', onMedia);
       document.removeEventListener('visibilitychange', onVisibility);
+      activeXiaomanInstances = Math.max(0, activeXiaomanInstances - 1);
+      if (activeXiaomanInstances === 0) {
+        releaseXiaomanGpuResources();
+      }
     };
   });
 </script>

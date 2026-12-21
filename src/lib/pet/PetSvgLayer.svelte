@@ -2585,16 +2585,16 @@
     transition: opacity 160ms ease-out;
   }
 
-  /* High-contrast crisp rim on dark skins so outlines & ears remain clear */
+  /* Single-pass crisp rim on dark skins so outlines & ears remain clear without multi-pass filter burn */
   :global(html[data-skin="cyber-neon"]) .pet-svg,
   :global(html[data-skin="aurora-glass"]) .pet-svg {
-    filter: drop-shadow(0 0 1px rgba(255, 255, 255, 0.78)) drop-shadow(0 2px 6px rgba(0, 0, 0, 0.48));
+    filter: drop-shadow(0 0 1.5px rgba(255, 255, 255, 0.68));
   }
 
   @media (prefers-color-scheme: dark) {
     :global(html[data-skin="macos-native"]) .pet-svg,
     :global(html[data-skin="windows-native"]) .pet-svg {
-      filter: drop-shadow(0 0 1px rgba(255, 255, 255, 0.72)) drop-shadow(0 2px 5px rgba(0, 0, 0, 0.45));
+      filter: drop-shadow(0 0 1.5px rgba(255, 255, 255, 0.62));
     }
   }
 
