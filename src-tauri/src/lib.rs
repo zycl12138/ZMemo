@@ -13,7 +13,7 @@ use crate::db::NoteRepository;
 use crate::state::AppState;
 use crate::window::drawer::{self, DRAWER_LABEL};
 use crate::window::geometry::DockSide;
-use crate::window::{pet, pet_hook, pet_rpg, sticky};
+use crate::window::{pet, pet_hook, pet_memory, pet_rpg, sticky};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -227,6 +227,7 @@ pub fn run() {
             ) {
                 sticky::flush_all_pending_sticky_bounds(app_handle);
                 pet_rpg::flush_pet_rpg_if_dirty(app_handle);
+                pet_memory::flush_pet_memory_if_dirty(app_handle);
                 pet_hook::stop();
             }
         });

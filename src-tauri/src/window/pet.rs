@@ -112,8 +112,9 @@ const CHASING_SLEEP_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const LOCK_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const MOUSE_CHARGE_MIN_DISTANCE: f64 = 24.0;
 const MOUSE_CHARGE_POINTS_PER_TICK: i64 = 4;
-const SYSTEM_METRICS_SAMPLE_INTERVAL: Duration = Duration::from_secs(20);
-const SYSTEM_HIGH_CPU_THRESHOLD_PCT: f32 = 80.0;
+const FULLSCREEN_CHECK_INTERVAL: Duration = Duration::from_secs(15);
+const SYSTEM_METRICS_SAMPLE_INTERVAL: Duration = Duration::from_secs(15);
+const SYSTEM_HIGH_CPU_THRESHOLD_PCT: f32 = 75.0;
 const SYSTEM_HIGH_CPU_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 const SYSTEM_LOW_BATTERY_THRESHOLD_PCT: u8 = 20;
 const SYSTEM_LOW_BATTERY_COOLDOWN: Duration = Duration::from_secs(20 * 60);
@@ -582,7 +583,49 @@ impl PetRuntime {
         if !self.interactive_enabled || self.focus_mode != PetFocusMode::Normal {
             dto.active_micro_event = None;
         }
+        if !self.rpg_enabled
+            && dto
+                .active_micro_event
+                .as_ref()
+                .map(|ev| ev.kind == "coin")
+                .unwrap_or(false)
+        {
+            dto.active_micro_event = None;
+        }
         dto
+    }
+
+    /// Defer expired background wakeups while paused (fullscreen, locked, hidden, sleeping)
+    /// so `controller_loop` NEVER spins with a 0ms `wait_duration`.
+    fn defer_paused_deadlines(&mut self, now: Instant) {
+        if self.next_mouse_sample_at <= now {
+            self.next_mouse_sample_at = now + FULLSCREEN_CHECK_INTERVAL;
+        }
+        if self.next_metrics_sample_at <= now {
+            self.next_metrics_sample_at = now + SYSTEM_METRICS_SAMPLE_INTERVAL;
+        }
+        if let Some(due) = self.next_micro_event_at {
+            if due <= now {
+                self.next_micro_event_at = Some(now + Duration::from_secs(60));
+            }
+        }
+        if self.next_life_check_at <= now {
+            self.next_life_check_at = now + FULLSCREEN_CHECK_INTERVAL;
+        }
+        if self.next_care_at <= now {
+            self.next_care_at = now + Duration::from_secs(60);
+        }
+        if self.next_autonomy_at <= now {
+            self.next_autonomy_at = now + FULLSCREEN_CHECK_INTERVAL;
+        }
+    }
+
+    /// Cleanly re-arm low-frequency samplers when resuming from fullscreen or lock screen.
+    fn reschedule_on_resume(&mut self, now: Instant) {
+        self.last_charge_cursor_pos = None;
+        self.mouse_sample_interval_secs = 2;
+        self.next_mouse_sample_at = now + Duration::from_secs(2);
+        self.next_metrics_sample_at = now + SYSTEM_METRICS_SAMPLE_INTERVAL;
     }
 
     fn has_active_hook(&self) -> bool {
@@ -665,6 +708,7 @@ impl PetRuntime {
         let Some(def) = pet_events::select_micro_event(
             today,
             holiday_shown,
+            self.rpg_enabled,
             self.last_micro_event_def_id.as_deref(),
             roll_kind,
             roll_item,
@@ -757,7 +801,7 @@ impl PetRuntime {
         }
         let high_cpu = snap
             .cpu_load_pct
-            .map(|pct| pct >= SYSTEM_HIGH_CPU_THRESHOLD_PCT)
+            .map(|pct| pct > SYSTEM_HIGH_CPU_THRESHOLD_PCT)
             .unwrap_or(false);
         if high_cpu {
             self.consecutive_high_cpu_samples = self.consecutive_high_cpu_samples.saturating_add(1);
@@ -782,7 +826,7 @@ impl PetRuntime {
 
         let low_battery = snap
             .battery_pct
-            .map(|pct| pct <= SYSTEM_LOW_BATTERY_THRESHOLD_PCT)
+            .map(|pct| pct < SYSTEM_LOW_BATTERY_THRESHOLD_PCT)
             .unwrap_or(false)
             && snap.on_ac_power == Some(false);
         if low_battery {
@@ -2086,7 +2130,8 @@ impl PetRuntime {
 
         let delay = self.next_autonomy_delay();
         self.next_autonomy_at = now + delay;
-        self.apply_affection_delta(delta)
+        self.apply_affection_delta(delta);
+        delta
     }
 
     fn start_ball_play(
@@ -2907,29 +2952,13 @@ fn move_pet_window(
     }
 }
 
-fn persist_affection(app: &AppHandle, score: i64) {
-    if let Some(state) = app.try_state::<AppState>() {
-        let _ = state.repo.set_pet_affection(score);
-    }
-}
-
 pub fn get_pet_affection(app: &AppHandle) -> i64 {
-    app.try_state::<AppState>()
-        .map(|s| s.repo.get_pet_affection())
-        .unwrap_or(20)
+    pet_rpg::get_bond_mirrored_affection(app)
 }
 
 pub fn bump_pet_affection(app: &AppHandle, delta: i64) -> Result<i64, String> {
     let clamped_delta = delta.clamp(-20, 20);
-    let next_score = if let Some(state) = app.try_state::<AppState>() {
-        let current = state.repo.get_pet_affection();
-        state.repo.set_pet_affection(current + clamped_delta)?
-    } else {
-        (20 + clamped_delta).clamp(0, 100)
-    };
-    if clamped_delta > 0 {
-        pet_rpg::sync_bond_from_legacy_delta(app, clamped_delta);
-    }
+    let next_score = pet_rpg::adjust_bond_in_memory(app, clamped_delta);
     if let Ok(mut rt) = engine().inner.lock() {
         rt.body.affection = next_score;
     }
@@ -3721,6 +3750,17 @@ pub fn sync_pet_settings(app: &AppHandle, settings: &AppSettingsDto) {
         rt.activity_level = next_activity_level;
 
         let mut changed = rt.apply_interactive_setting(settings.pet_interactive, now) || focus_changed;
+        if !settings.pet_rpg_enabled
+            && rt
+                .body
+                .active_micro_event
+                .as_ref()
+                .map(|ev| ev.kind == "coin")
+                .unwrap_or(false)
+            && rt.clear_active_micro_event()
+        {
+            changed = true;
+        }
         if event_freq_changed && next_event_freq == PetEventFrequency::Off && rt.clear_active_micro_event() {
             changed = true;
         }
@@ -3900,14 +3940,10 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
     let monitors = collect_desktop_monitors(app);
     let cursor = platform::get_cursor_logical_position();
 
-    let (persisted_affection, settings) = app
+    let settings = app
         .try_state::<AppState>()
-        .map(|s| {
-            let aff = s.repo.get_pet_affection();
-            let cfg = s.repo.get_settings().unwrap_or_default();
-            (aff, cfg)
-        })
-        .unwrap_or_else(|| (20, AppSettingsDto::default()));
+        .map(|s| s.repo.get_settings().unwrap_or_default())
+        .unwrap_or_default();
 
     let sprite_width = resolve_pet_sprite_width(&settings.pet_size, &settings.pet_id);
     let window_size = resolve_pet_window_size(sprite_width);
@@ -3999,7 +4035,7 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
                 } else {
                     "cozy".to_string()
                 },
-                affection: persisted_affection,
+                affection: rpg_snap.bond.clamp(0, 100),
                 bubble_kind: "care".to_string(),
                 bubble_text: Some(greeting_for_hour(local_hour).to_string()),
                 sprite_width,
@@ -4516,7 +4552,7 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
         None
     };
 
-    let (dto, move_to, new_affection) = {
+    let (mut dto, move_to, bond_delta) = {
         let mut rt = engine()
             .inner
             .lock()
@@ -4524,20 +4560,22 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
         let now = Instant::now();
         rt.record_user_activity(now);
         let mut move_to: Option<(f64, f64, f64)> = None;
-        let mut new_affection: Option<i64> = None;
+        let mut bond_delta: i64 = 0;
 
         match normalized.as_str() {
             "petted" => {
-                new_affection = Some(rt.handle_species_petted(now));
+                bond_delta = rt.handle_species_petted(now);
             }
             "click" => {
-                new_affection = Some(rt.handle_species_click(now));
+                let _ = rt.handle_species_click(now);
+                bond_delta = 1;
             }
             "feed" => {
                 let was_waiting = rt.is_meal_waiting() && rt.routine_enabled;
                 rt.interrupt_for_user_interaction(now);
                 rt.last_explicit_interaction_at = Some(now);
-                new_affection = Some(rt.apply_affection_delta(4));
+                rt.apply_affection_delta(2);
+                bond_delta = 2;
                 let sp = rt.concrete_species();
                 let (line, feed_anim) = match pre_feed {
                     Some(res) => (res.line, res.anim),
@@ -4680,22 +4718,17 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
             }
         }
 
-        (rt.dto(), move_to, new_affection)
+        (rt.dto(), move_to, bond_delta)
     };
 
     if normalized != "feed" {
         pet_memory::record_reliable_activity(app);
     }
-    if let Some(score) = new_affection {
-        persist_affection(app, score);
-        let rpg_delta = match normalized.as_str() {
-            "feed" => 2,
-            "petted" => 2,
-            "click" => 1,
-            _ => 0,
-        };
-        if rpg_delta > 0 {
-            pet_rpg::sync_bond_from_legacy_delta(app, rpg_delta);
+    if bond_delta != 0 {
+        let mirrored = pet_rpg::adjust_bond_in_memory(app, bond_delta);
+        if let Ok(mut rt) = engine().inner.lock() {
+            rt.body.affection = mirrored;
+            dto = rt.dto();
         }
     }
     if let (Some(win), Some((x, y, win_size))) =
@@ -4751,13 +4784,29 @@ pub fn emit_pet_signal(app: &AppHandle, signal: &str, count: Option<i64>) -> Res
         None
     };
 
-    let (maybe_dto, new_affection) = {
+    // Route note-completed (+2) and all-done/celebrate (+5) strictly through in-memory `pet_rpg`
+    // bond single source of truth (works identically in both in-window & desktop pet modes, 0 direct DB writes).
+    let signal_bond_delta = match trimmed.as_str() {
+        "note-completed" => 2,
+        "all-done" | "celebrate" => 5,
+        _ => 0,
+    };
+    let mirrored_after_signal = if signal_bond_delta > 0 {
+        Some(pet_rpg::adjust_bond_in_memory(app, signal_bond_delta))
+    } else {
+        None
+    };
+
+    let maybe_dto = {
         let mut rt = engine()
             .inner
             .lock()
             .map_err(|e| format!("pet engine lock poisoned: {e}"))?;
+        if let Some(mirrored) = mirrored_after_signal {
+            rt.body.affection = mirrored;
+        }
         if !rt.active || !rt.interactive_enabled {
-            (None, None)
+            None
         } else if trimmed == "reminder" {
             let now = Instant::now();
             rt.last_reminder_signal_at = Some(now);
@@ -4771,17 +4820,16 @@ pub fn emit_pet_signal(app: &AppHandle, signal: &str, count: Option<i64>) -> Res
                     target_point,
                     expires_at: now + REMINDER_PENDING_TTL,
                 });
-                (None, None)
+                None
             } else {
                 rt.start_reminder_reaction(now, cnt, target_point);
-                (Some(rt.dto()), None)
+                Some(rt.dto())
             }
         } else if rt.dragging {
-            (None, None)
+            None
         } else {
             let now = Instant::now();
             let perched_zmemo = rt.body.anchored_zmemo_type();
-            let mut new_affection = None;
             if matches!(
                 trimmed.as_str(),
                 "note-added" | "typing" | "note-completed" | "all-done" | "celebrate"
@@ -4827,7 +4875,6 @@ pub fn emit_pet_signal(app: &AppHandle, signal: &str, count: Option<i64>) -> Res
                 "note-completed" => {
                     rt.forgive_and_calm(now);
                     rt.last_explicit_interaction_at = Some(now);
-                    new_affection = Some(rt.apply_affection_delta(2));
                     rt.body.mood = "happy".to_string();
                     rt.body.pose = "happy".to_string();
                     rt.body.anim = "hop".to_string();
@@ -4848,7 +4895,6 @@ pub fn emit_pet_signal(app: &AppHandle, signal: &str, count: Option<i64>) -> Res
                 "all-done" | "celebrate" => {
                     rt.forgive_and_calm(now);
                     rt.last_explicit_interaction_at = Some(now);
-                    new_affection = Some(rt.apply_affection_delta(5));
                     rt.body.mood = "excited".to_string();
                     rt.body.pose = "happy".to_string();
                     rt.body.anim = "celebrate".to_string();
@@ -4890,13 +4936,10 @@ pub fn emit_pet_signal(app: &AppHandle, signal: &str, count: Option<i64>) -> Res
                 }
                 _ => {}
             }
-            (Some(rt.dto()), new_affection)
+            Some(rt.dto())
         }
     };
 
-    if let Some(score) = new_affection {
-        persist_affection(app, score);
-    }
     if let Some(dto) = maybe_dto {
         engine().wake.notify_all();
         emit_state(app, &dto);
@@ -4985,6 +5028,10 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
         .checked_sub(LOCK_CHECK_INTERVAL)
         .unwrap_or_else(Instant::now);
     let mut screen_locked = false;
+    let mut last_fullscreen_check_at = Instant::now()
+        .checked_sub(FULLSCREEN_CHECK_INTERVAL)
+        .unwrap_or_else(Instant::now);
+    let mut fullscreen_active = false;
 
     loop {
         let mut pomodoro_due_check = false;
@@ -5001,6 +5048,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             need_cursor_for_idle,
             need_cursor_for_mouse_charge,
             need_metrics_sample,
+            need_fullscreen_for_events,
             force_perch_refresh,
         ) = {
             let mut rt = match engine().inner.lock() {
@@ -5013,7 +5061,9 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
 
             // Hidden focus mode: park indefinitely on Condvar (0% CPU, 0% GPU) until woken!
             if rt.focus_mode == PetFocusMode::Hidden {
-                rt.sedentary_tracker.note_resting(Instant::now());
+                let hidden_now = Instant::now();
+                rt.sedentary_tracker.note_resting(hidden_now);
+                rt.defer_paused_deadlines(hidden_now);
                 drop(engine().wake.wait(rt));
                 last_tick = Instant::now();
                 continue;
@@ -5124,22 +5174,21 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     false,
                     false,
                     false,
+                    false,
                 )
             } else {
                 let mut need_cursor_for_idle = false;
                 let mut need_cursor_for_mouse_charge = false;
                 let mut need_metrics_sample = false;
+                let mut need_fullscreen_for_events = false;
                 let mut force_perch_refresh = false;
-                let mouse_charge_eligible = rt.rpg_enabled
-                    && !rt.deep_sleep_active
-                    && !rt.body.sleeping
-                    && rt.focus_mode != PetFocusMode::Hidden
-                    && !screen_locked;
-                let metrics_eligible = rt.system_metrics_enabled
-                    && !rt.deep_sleep_active
-                    && !rt.body.sleeping
-                    && rt.focus_mode != PetFocusMode::Hidden
-                    && !screen_locked;
+                let paused_for_os = screen_locked
+                    || fullscreen_active
+                    || rt.deep_sleep_active
+                    || rt.body.sleeping
+                    || rt.focus_mode == PetFocusMode::Hidden;
+                let mouse_charge_eligible = rt.rpg_enabled && !paused_for_os;
+                let metrics_eligible = rt.system_metrics_enabled && !paused_for_os;
                 let wait = match rt.activity {
                     PetActivity::Airborne { .. }
                     | PetActivity::PlayingBall { .. }
@@ -5169,6 +5218,11 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         None
                     }
                     PetActivity::Idle => {
+                        // When paused (fullscreen / locked / hidden / sleeping), defer expired
+                        // background deadlines so Condvar::wait_timeout NEVER spins at 0ms.
+                        if paused_for_os {
+                            rt.defer_paused_deadlines(now);
+                        }
                         // Compute earliest future deadline across all idle timers (0% CPU between wakes).
                         // Interaction off: only the monitor safety check remains, so the loop sleeps long.
                         let behaviors_on = rt.interactive_enabled;
@@ -5180,6 +5234,13 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         } else {
                             rt.next_monitor_check_at
                         };
+                        if fullscreen_active && !screen_locked && !rt.deep_sleep_active && !rt.body.sleeping {
+                            let fs_recheck = last_fullscreen_check_at + FULLSCREEN_CHECK_INTERVAL;
+                            if fs_recheck <= now {
+                                need_fullscreen_for_events = true;
+                            }
+                            next_wake = next_wake.min(fs_recheck);
+                        }
                         if rt.body.pomodoro_active && rt.body.pomodoro_ends_at_ms > 0 {
                             let rem_ms =
                                 rt.body.pomodoro_ends_at_ms.saturating_sub(now_wall_ms).max(0)
@@ -5207,32 +5268,30 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             }
                             next_wake = next_wake.min(rt.next_metrics_sample_at);
                         }
-                        if behaviors_on
-                            && rt.focus_mode == PetFocusMode::Normal
-                            && !rt.deep_sleep_active
-                            && !rt.body.sleeping
-                        {
+                        if behaviors_on && rt.focus_mode == PetFocusMode::Normal && !paused_for_os {
                             if let Some(micro_due) = rt.next_micro_event_at {
+                                if now >= micro_due {
+                                    need_fullscreen_for_events = true;
+                                }
                                 next_wake = next_wake.min(micro_due);
                             }
                         }
-                        if rt.sedentary_minutes > 0
-                            && !rt.deep_sleep_active
-                            && !screen_locked
-                            && rt.focus_mode != PetFocusMode::Hidden
-                        {
+                        if rt.sedentary_minutes > 0 && !paused_for_os {
                             if let Some(sed_due) =
                                 rt.sedentary_tracker.next_due_at(now, rt.sedentary_minutes)
                             {
+                                if now >= sed_due {
+                                    need_fullscreen_for_events = true;
+                                }
                                 next_wake = next_wake.min(sed_due);
                             }
                         }
                         if behaviors_on
-                            && !rt.deep_sleep_active
-                            && !rt.body.sleeping
+                            && !paused_for_os
                             && (now >= rt.next_autonomy_at || now >= rt.next_life_check_at)
                         {
                             need_cursor_for_idle = true;
+                            need_fullscreen_for_events = true;
                         }
                         if let Some(t) = rt.micro_event_expires_at {
                             next_wake = next_wake.min(t);
@@ -5263,7 +5322,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             }
                         }
                         if let Some(t) = rt.next_mischief_deadline() {
-                            if now >= t && !rt.deep_sleep_active {
+                            if now >= t && !paused_for_os {
                                 need_cursor_for_idle = true;
                             }
                             next_wake = next_wake.min(t);
@@ -5277,6 +5336,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         if !pomodoro_due_check
                             && !expedition_due_check
                             && !hook_refresh_due
+                            && !need_fullscreen_for_events
                             && next_wake > now
                         {
                             let dur = next_wake.saturating_duration_since(now);
@@ -5299,6 +5359,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     need_cursor_for_idle,
                     need_cursor_for_mouse_charge,
                     need_metrics_sample,
+                    need_fullscreen_for_events,
                     force_perch_refresh,
                 )
             }
@@ -5313,9 +5374,14 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
         }
 
         // Zero-permission OS lock-screen check (at most once per 5s when not actively dragging).
+        let mut resumed_from_lock = false;
         if !dragging && Instant::now().saturating_duration_since(last_lock_check_at) >= LOCK_CHECK_INTERVAL {
             last_lock_check_at = Instant::now();
+            let prev_locked = screen_locked;
             screen_locked = platform::is_screen_locked();
+            if prev_locked && !screen_locked {
+                resumed_from_lock = true;
+            }
         }
         if screen_locked && !dragging {
             let mut guard = match engine().inner.lock() {
@@ -5325,7 +5391,9 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             if !guard.active || guard.generation != my_gen {
                 return;
             }
-            guard.sedentary_tracker.note_resting(Instant::now());
+            let lock_now = Instant::now();
+            guard.sedentary_tracker.note_resting(lock_now);
+            guard.defer_paused_deadlines(lock_now);
             drop(engine().wake.wait_timeout(guard, LOCK_CHECK_INTERVAL));
             last_tick = Instant::now();
             continue;
@@ -5456,11 +5524,35 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             perches_refreshed_at = now;
         }
 
+        // Check foreground fullscreen BEFORE reading cursor, sampling metrics, or firing micro-events.
+        // Reuses fresh perch snapshots when available; otherwise uses lightweight zero-permission
+        // `platform::is_foreground_fullscreen` at low frequency (>= 15s) or before awake events.
+        let perches_fresh =
+            now.saturating_duration_since(perches_refreshed_at) <= Duration::from_secs(5);
+        let prev_fullscreen = fullscreen_active;
+        if perches_fresh {
+            fullscreen_active =
+                pet_memory::is_external_fullscreen_active(&cached_monitors, &cached_all_windows);
+            last_fullscreen_check_at = now;
+        } else if !screen_locked
+            && !is_sleeping
+            && (now.saturating_duration_since(last_fullscreen_check_at)
+                >= FULLSCREEN_CHECK_INTERVAL
+                || need_metrics_sample
+                || need_fullscreen_for_events)
+        {
+            fullscreen_active = platform::is_foreground_fullscreen(&cached_monitors);
+            last_fullscreen_check_at = now;
+        }
+        let is_fullscreen_now = fullscreen_active;
+        let resumed_from_fullscreen = prev_fullscreen && !fullscreen_active;
+
         let cursor = if matches!(
             activity,
             PetActivity::Chasing { .. } | PetActivity::ApproachCursor { .. }
-        ) || need_cursor_for_idle
-            || need_cursor_for_mouse_charge
+        ) || (!is_fullscreen_now
+            && !screen_locked
+            && (need_cursor_for_idle || need_cursor_for_mouse_charge))
         {
             platform::get_cursor_logical_position()
         } else {
@@ -5469,20 +5561,13 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
 
         let mut moved_to: Option<(f64, f64, f64)> = None;
         let mut emit_dto: Option<DesktopPetStateDto> = None;
-        let mut reward_affection_score: Option<i64> = None;
+        let mut reward_bond_delta: i64 = 0;
         let mut extra_chase_sleep = false;
         let mut cursor_moved_for_memory = false;
         let mut mouse_charge_points: i64 = 0;
         let mut life_poll_request: Option<(String, bool, bool)> = None;
         let mut deferred_zmemo_jump = false;
         let mut deferred_climb_autonomy = false;
-        let perches_fresh =
-            now.saturating_duration_since(perches_refreshed_at) <= Duration::from_secs(5);
-        let is_fullscreen_now = if perches_fresh {
-            pet_memory::is_external_fullscreen_active(&cached_monitors, &cached_all_windows)
-        } else {
-            false
-        };
         let has_active_reminder = crate::reminder::has_active_reminders();
         let metrics_snapshot = if need_metrics_sample && !is_fullscreen_now && !screen_locked {
             Some(platform::sample_system_metrics())
@@ -5497,6 +5582,13 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             };
             if !rt.active || rt.generation != my_gen || rt.dragging {
                 continue;
+            }
+
+            if resumed_from_lock || resumed_from_fullscreen {
+                rt.reschedule_on_resume(now);
+            }
+            if is_fullscreen_now || screen_locked {
+                rt.defer_paused_deadlines(now);
             }
 
             if need_metrics_sample {
@@ -5522,34 +5614,38 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             }
 
             // Adaptive zero-permission mouse charge (2s -> 5s -> 10s backoff; 0 when hidden/sleeping/fullscreen/locked)
-            if need_cursor_for_mouse_charge
-                && rt.rpg_enabled
-                && !rt.deep_sleep_active
-                && !rt.body.sleeping
-                && rt.focus_mode != PetFocusMode::Hidden
-                && !is_fullscreen_now
-                && !screen_locked
-                && now >= rt.next_mouse_sample_at
-            {
-                let moved = match (rt.last_charge_cursor_pos, cursor) {
-                    (Some(prev), Some(cur)) => {
-                        (cur.0 - prev.0).hypot(cur.1 - prev.1) >= MOUSE_CHARGE_MIN_DISTANCE
-                    }
-                    _ => false,
-                };
-                if cursor.is_some() {
-                    rt.last_charge_cursor_pos = cursor;
-                }
-                if moved {
-                    mouse_charge_points = MOUSE_CHARGE_POINTS_PER_TICK;
-                    rt.mouse_sample_interval_secs = 2;
-                } else {
-                    rt.mouse_sample_interval_secs = match rt.mouse_sample_interval_secs {
-                        0..=2 => 5,
-                        _ => 10,
+            if need_cursor_for_mouse_charge && now >= rt.next_mouse_sample_at {
+                if rt.rpg_enabled
+                    && !rt.deep_sleep_active
+                    && !rt.body.sleeping
+                    && rt.focus_mode != PetFocusMode::Hidden
+                    && !is_fullscreen_now
+                    && !screen_locked
+                {
+                    let moved = match (rt.last_charge_cursor_pos, cursor) {
+                        (Some(prev), Some(cur)) => {
+                            (cur.0 - prev.0).hypot(cur.1 - prev.1) >= MOUSE_CHARGE_MIN_DISTANCE
+                        }
+                        _ => false,
                     };
+                    if cursor.is_some() {
+                        rt.last_charge_cursor_pos = cursor;
+                    }
+                    if moved {
+                        mouse_charge_points = MOUSE_CHARGE_POINTS_PER_TICK;
+                        rt.mouse_sample_interval_secs = 2;
+                    } else {
+                        rt.mouse_sample_interval_secs = match rt.mouse_sample_interval_secs {
+                            0..=2 => 5,
+                            _ => 10,
+                        };
+                    }
+                    rt.next_mouse_sample_at =
+                        now + Duration::from_secs(rt.mouse_sample_interval_secs);
+                } else {
+                    rt.last_charge_cursor_pos = None;
+                    rt.next_mouse_sample_at = now + FULLSCREEN_CHECK_INTERVAL;
                 }
-                rt.next_mouse_sample_at = now + Duration::from_secs(rt.mouse_sample_interval_secs);
             }
 
             // Monitor unplug / layout change recovery: never leave pet stranded off-screen!
@@ -6154,7 +6250,8 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         rt.activity = PetActivity::Idle;
                         rt.settle_to_rest(now, current_local_hour(), RestSettleKind::AfterMove);
                         if reward_affection {
-                            reward_affection_score = Some(rt.apply_affection_delta(2));
+                            rt.apply_affection_delta(2);
+                            reward_bond_delta = 2;
                         }
                         let delay = rt.next_autonomy_delay();
                         rt.next_autonomy_at = now + delay;
@@ -6478,9 +6575,14 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                 }
             }
         }
-        if let Some(score) = reward_affection_score {
-            persist_affection(&app, score);
-            pet_rpg::sync_bond_from_legacy_delta(&app, 2);
+        if reward_bond_delta > 0 {
+            let mirrored = pet_rpg::adjust_bond_in_memory(&app, reward_bond_delta);
+            if let Ok(mut rt) = engine().inner.lock() {
+                if rt.active && rt.generation == my_gen {
+                    rt.body.affection = mirrored;
+                    emit_dto = Some(rt.dto());
+                }
+            }
         }
         if let (Some(win), Some((x, y, win_size))) =
             (app.get_webview_window(DESKTOP_PET_LABEL), moved_to)
@@ -7604,6 +7706,31 @@ mod tests {
         rt.next_micro_event_at = Some(t0);
         assert!(!rt.evaluate_micro_event(t0, today, false, false, false));
         assert!(rt.next_micro_event_at.is_none());
+
+        // When pet_rpg_enabled == false, coin micro-events are never spawned & active coin is hidden in DTO
+        rt.event_frequency = PetEventFrequency::Active;
+        rt.rpg_enabled = false;
+        for step in 0..20_u64 {
+            rt.body.bubble_text = None;
+            rt.body.active_micro_event = None;
+            rt.next_micro_event_at = Some(t0 + Duration::from_secs(step));
+            assert!(rt.evaluate_micro_event(t0 + Duration::from_secs(step), today, false, false, false));
+            assert!(
+                rt.body.active_micro_event.is_none(),
+                "coin micro-event must never spawn when pet_rpg_enabled == false"
+            );
+        }
+        rt.body.active_micro_event = Some(PetMicroEventDto {
+            id: "coin-hidden".to_string(),
+            kind: "coin".to_string(),
+            title: "t".to_string(),
+            bubble_text: "b".to_string(),
+            coin_reward: 10,
+        });
+        assert!(
+            rt.dto().active_micro_event.is_none(),
+            "active coin event must not leak into DTO when RPG is disabled"
+        );
     }
 
     #[test]
@@ -7666,17 +7793,25 @@ mod tests {
         };
         assert!(!rt.evaluate_system_metrics(t0, high_cpu, false, false, false));
 
-        // Enable metrics
+        // Enable metrics: exact >75% CPU threshold (75.0 does NOT trigger; 75.1 triggers on 2nd 15s sample)
         rt.system_metrics_enabled = true;
-        // 1st high CPU sample does not fire yet (needs 2 consecutive >= 80%)
-        let cpu_only = SystemMetricsSnapshot {
-            cpu_load_pct: Some(85.0),
+        let cpu_boundary = SystemMetricsSnapshot {
+            cpu_load_pct: Some(75.0),
             battery_pct: None,
             on_ac_power: None,
         };
-        assert!(!rt.evaluate_system_metrics(t0, cpu_only, false, false, false));
-        // 2nd consecutive high CPU sample fires exact care bubble
-        assert!(rt.evaluate_system_metrics(t0 + Duration::from_secs(20), cpu_only, false, false, false));
+        assert!(!rt.evaluate_system_metrics(t0, cpu_boundary, false, false, false));
+        assert!(!rt.evaluate_system_metrics(t0 + Duration::from_secs(15), cpu_boundary, false, false, false));
+
+        // 1st >75% CPU sample does not fire yet (needs 2 consecutive > 75%)
+        let cpu_only = SystemMetricsSnapshot {
+            cpu_load_pct: Some(75.5),
+            battery_pct: None,
+            on_ac_power: None,
+        };
+        assert!(!rt.evaluate_system_metrics(t0 + Duration::from_secs(30), cpu_only, false, false, false));
+        // 2nd consecutive >75% CPU sample fires exact care bubble
+        assert!(rt.evaluate_system_metrics(t0 + Duration::from_secs(45), cpu_only, false, false, false));
         assert_eq!(
             rt.body.bubble_text.as_deref(),
             Some("电脑正在努力搬砖中，我也来打气！")
@@ -7685,19 +7820,26 @@ mod tests {
 
         // Within 10-min cooldown -> suppressed even after 2 consecutive high samples
         assert!(!rt.evaluate_system_metrics(t0 + Duration::from_secs(60), cpu_only, false, false, false));
-        assert!(!rt.evaluate_system_metrics(t0 + Duration::from_secs(80), cpu_only, false, false, false));
+        assert!(!rt.evaluate_system_metrics(t0 + Duration::from_secs(75), cpu_only, false, false, false));
 
-        // Low battery on AC power -> ignored; off AC power -> fires with 20m cooldown
+        // Low battery boundary: 20% does NOT trigger (strict < 20%); on AC power -> ignored; <20% off AC -> fires
+        let bat_20_dc = SystemMetricsSnapshot {
+            cpu_load_pct: Some(10.0),
+            battery_pct: Some(20),
+            on_ac_power: Some(false),
+        };
+        assert!(!rt.evaluate_system_metrics(t0 + Duration::from_secs(90), bat_20_dc, false, false, false));
+
         let low_bat_ac = SystemMetricsSnapshot {
             cpu_load_pct: Some(10.0),
             battery_pct: Some(18),
             on_ac_power: Some(true),
         };
-        assert!(!rt.evaluate_system_metrics(t0 + Duration::from_secs(100), low_bat_ac, false, false, false));
+        assert!(!rt.evaluate_system_metrics(t0 + Duration::from_secs(105), low_bat_ac, false, false, false));
 
         let low_bat_dc = SystemMetricsSnapshot {
             cpu_load_pct: Some(10.0),
-            battery_pct: Some(18),
+            battery_pct: Some(19),
             on_ac_power: Some(false),
         };
         // Suppressed in fullscreen or ghost/muted
@@ -7706,7 +7848,7 @@ mod tests {
         assert!(!rt.evaluate_system_metrics(t0 + Duration::from_secs(120), low_bat_dc, false, false, false));
         rt.focus_mode = PetFocusMode::Normal;
 
-        assert!(rt.evaluate_system_metrics(t0 + Duration::from_secs(140), low_bat_dc, false, false, false));
+        assert!(rt.evaluate_system_metrics(t0 + Duration::from_secs(135), low_bat_dc, false, false, false));
         assert_eq!(
             rt.body.bubble_text.as_deref(),
             Some("电量低于 20% 啦，记得插电哦～")
@@ -7714,5 +7856,15 @@ mod tests {
         rt.body.bubble_text = None;
         // Within 20-min cooldown -> suppressed
         assert!(!rt.evaluate_system_metrics(t0 + Duration::from_secs(600), low_bat_dc, false, false, false));
+
+        // Paused deadline deferral prevents 0ms cursor/metrics spin loops
+        let now_paused = t0 + Duration::from_secs(700);
+        rt.next_mouse_sample_at = t0;
+        rt.next_metrics_sample_at = t0;
+        rt.next_micro_event_at = Some(t0);
+        rt.defer_paused_deadlines(now_paused);
+        assert!(rt.next_mouse_sample_at > now_paused);
+        assert!(rt.next_metrics_sample_at > now_paused);
+        assert!(rt.next_micro_event_at.unwrap() > now_paused);
     }
 }

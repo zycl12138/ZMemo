@@ -86,11 +86,12 @@ pub fn find_holiday_event_for_date(date: CivilDate) -> Option<&'static MicroEven
 ///
 /// Priority:
 /// 1. If today matches a holiday and that holiday has not been greeted today, pick the holiday event.
-/// 2. Otherwise pick among `"coin"`, `"book"`, and `"whimsy"` (weighted so shiny coin finds feel
-///    rewarding without crowding out cozy reading & whimsy lines), avoiding repeating `last_def_id`.
+/// 2. Otherwise pick among `"coin"` (only when `allow_coin == true`), `"book"`, and `"whimsy"`,
+///    avoiding repeating `last_def_id`.
 pub fn select_micro_event(
     today: CivilDate,
     holiday_already_shown_today: bool,
+    allow_coin: bool,
     last_def_id: Option<&str>,
     roll_kind: u64,
     roll_item: u64,
@@ -102,16 +103,25 @@ pub fn select_micro_event(
     }
 
     let defs = micro_event_definitions();
-    let target_kind = match roll_kind % 10 {
-        0..=3 => "coin",
-        4..=6 => "book",
-        _ => "whimsy",
+    let target_kind = if allow_coin {
+        match roll_kind % 10 {
+            0..=3 => "coin",
+            4..=6 => "book",
+            _ => "whimsy",
+        }
+    } else if (roll_kind & 1) == 0 {
+        "book"
+    } else {
+        "whimsy"
     };
 
     let mut pool: Vec<&'static MicroEventDefinition> =
         defs.iter().filter(|d| d.kind == target_kind).collect();
     if pool.is_empty() {
-        pool = defs.iter().filter(|d| d.kind != "holiday").collect();
+        pool = defs
+            .iter()
+            .filter(|d| d.kind != "holiday" && (allow_coin || d.kind != "coin"))
+            .collect();
     }
     if pool.is_empty() {
         return None;
@@ -209,23 +219,35 @@ mod tests {
     #[test]
     fn selection_prefers_unshown_holiday_once_then_rotates_non_holiday_events() {
         let programmers_day = CivilDate::new(2026, 10, 24).unwrap();
-        let first = select_micro_event(programmers_day, false, None, 0, 0).expect("holiday");
+        let first = select_micro_event(programmers_day, false, true, None, 0, 0).expect("holiday");
         assert_eq!(first.kind, "holiday");
         assert_eq!(first.month_day.as_deref(), Some("10-24"));
 
         // After holiday already greeted today, select normal coin/book/whimsy
-        let coin = select_micro_event(programmers_day, true, None, 0, 0).expect("coin");
+        let coin = select_micro_event(programmers_day, true, true, None, 0, 0).expect("coin");
         assert_eq!(coin.kind, "coin");
         let next_coin =
-            select_micro_event(programmers_day, true, Some(&coin.id), 1, 0).expect("next coin");
+            select_micro_event(programmers_day, true, true, Some(&coin.id), 1, 0).expect("next coin");
         assert_eq!(next_coin.kind, "coin");
         assert_ne!(next_coin.id, coin.id, "should avoid repeating previous event id");
 
-        let book = select_micro_event(programmers_day, true, None, 5, 0).expect("book");
+        let book = select_micro_event(programmers_day, true, true, None, 5, 0).expect("book");
         assert_eq!(book.kind, "book");
 
-        let whimsy = select_micro_event(programmers_day, true, None, 8, 0).expect("whimsy");
+        let whimsy = select_micro_event(programmers_day, true, true, None, 8, 0).expect("whimsy");
         assert_eq!(whimsy.kind, "whimsy");
+
+        // When pet_rpg_enabled == false (`allow_coin = false`), NEVER pick coin events while keeping book/whimsy/holiday
+        let normal_day = CivilDate::new(2026, 7, 13).unwrap();
+        for roll in 0..30_u64 {
+            let picked =
+                select_micro_event(normal_day, true, false, None, roll, roll).expect("non-coin");
+            assert_ne!(picked.kind, "coin", "coin events must be filtered out when RPG is disabled");
+            assert!(matches!(picked.kind.as_str(), "book" | "whimsy"));
+        }
+        let holiday_no_rpg =
+            select_micro_event(programmers_day, false, false, None, 0, 0).expect("holiday no rpg");
+        assert_eq!(holiday_no_rpg.kind, "holiday");
 
         // Instantiated DTO uses camelCase JSON fields matching frontend contract
         let dto = instantiate_micro_event_dto(coin);

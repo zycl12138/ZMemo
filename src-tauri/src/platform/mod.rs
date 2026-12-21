@@ -9,6 +9,51 @@ use tauri::{AppHandle, Manager, WebviewWindow};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::state::AppState;
 
+/// Check whether a window rectangle covers the full bounds of any monitor (true fullscreen app).
+pub fn rect_covers_any_monitor_fullscreen(
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    monitors: &[crate::window::geometry::MonitorRect],
+) -> bool {
+    for mon in monitors {
+        let scale = mon.scale_factor.clamp(0.5, 4.0);
+        let tol = 4.0 * scale;
+        let covers_full_w = x <= mon.x + tol && (x + width) >= (mon.x + mon.width - tol);
+        let covers_full_h = y <= mon.y + tol && (y + height) >= (mon.y + mon.height - tol);
+        if covers_full_w && covers_full_h && mon.width >= 640.0 && mon.height >= 400.0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Lightweight, zero-permission foreground fullscreen check.
+/// - Windows: single O(1) `GetForegroundWindow` + `GetWindowRect` check (zero `EnumWindows`).
+/// - macOS: short-circuiting front-to-back `CGWindowListCopyWindowInfo` scan (zero Vec allocs).
+pub fn is_foreground_fullscreen(monitors: &[crate::window::geometry::MonitorRect]) -> bool {
+    if monitors.is_empty() {
+        return false;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        macos::is_foreground_fullscreen(monitors)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        windows::is_foreground_fullscreen(monitors)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = monitors;
+        false
+    }
+}
+
 /// Lightweight, zero-subprocess system telemetry snapshot for optional desktop pet reactions.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct SystemMetricsSnapshot {
@@ -744,9 +789,21 @@ mod tests {
 
     #[test]
     fn sample_system_metrics_returns_bounded_zero_spawn_snapshot() {
+        let _first = sample_system_metrics();
+        std::thread::sleep(std::time::Duration::from_millis(25));
         let snap = sample_system_metrics();
+        #[cfg(target_os = "macos")]
+        {
+            let cpu = snap
+                .cpu_load_pct
+                .expect("second macOS host_statistics delta sample must return valid CPU%");
+            assert!(
+                cpu.is_finite() && (0.0..=100.0).contains(&cpu),
+                "unexpected macOS CPU%: {cpu}"
+            );
+        }
         if let Some(cpu) = snap.cpu_load_pct {
-            assert!(cpu.is_finite() && (0.0..=200.0).contains(&cpu));
+            assert!(cpu.is_finite() && (0.0..=100.0).contains(&cpu));
         }
         if let Some(bat) = snap.battery_pct {
             assert!(bat <= 100);

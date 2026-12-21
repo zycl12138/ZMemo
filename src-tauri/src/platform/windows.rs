@@ -16,17 +16,18 @@ use windows_sys::Win32::System::StationsAndDesktops::{
 use windows_sys::Win32::System::Threading::GetSystemTimes;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetCursorPos, GetLayeredWindowAttributes, GetWindowLongPtrW,
-    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetWindowLongPtrW,
-    SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WS_EX_APPWINDOW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetLayeredWindowAttributes,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST, LWA_ALPHA, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
 use crate::platform::{
-    is_ignored_windows_overlay_class, is_windows_translucent_skin, ExternalWindowRect,
-    SystemMetricsSnapshot,
+    is_ignored_windows_overlay_class, is_windows_translucent_skin,
+    rect_covers_any_monitor_fullscreen, ExternalWindowRect, SystemMetricsSnapshot,
 };
+use crate::window::geometry::MonitorRect;
 
 const WIN10_ACRYLIC_TINT: (u8, u8, u8, u8) = (24, 24, 28, 180);
 // Windows 11 DWM attributes (harmlessly ignored on Windows 10).
@@ -402,6 +403,51 @@ pub fn is_screen_locked() -> bool {
             let _ = CloseDesktop(hdesk);
             false
         }
+    }
+}
+
+/// Single O(1) Win32 foreground fullscreen check (`GetForegroundWindow` + `GetWindowRect`),
+/// zero `EnumWindows` overhead. Ignores ZMemo itself and shell/desktop overlay windows.
+pub fn is_foreground_fullscreen(monitors: &[MonitorRect]) -> bool {
+    if monitors.is_empty() {
+        return false;
+    }
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 || pid == std::process::id() {
+            return false;
+        }
+        let mut class_buf = [0u16; 128];
+        let class_len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+        if class_len > 0 {
+            let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+            if is_ignored_windows_overlay_class(&class_name) {
+                return false;
+            }
+        }
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return false;
+        }
+        let width = (rect.right - rect.left) as f64;
+        let height = (rect.bottom - rect.top) as f64;
+        rect_covers_any_monitor_fullscreen(
+            rect.left as f64,
+            rect.top as f64,
+            width,
+            height,
+            monitors,
+        )
     }
 }
 

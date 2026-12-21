@@ -33,8 +33,10 @@ use window_vibrancy::{apply_vibrancy, clear_vibrancy, NSVisualEffectMaterial};
 
 use crate::db::NativeHoverPayload;
 use crate::platform::{
-    is_ignored_macos_window_process, ExternalWindowRect, SystemMetricsSnapshot,
+    is_ignored_macos_window_process, rect_covers_any_monitor_fullscreen, ExternalWindowRect,
+    SystemMetricsSnapshot,
 };
+use crate::window::geometry::MonitorRect;
 
 const EVENT_NATIVE_HOVER: &str = "zmemo://native-hover";
 const HOVER_MOVE_THROTTLE: Duration = Duration::from_millis(16);
@@ -280,28 +282,271 @@ pub fn is_screen_locked() -> bool {
     unsafe { cf_dict_bool(&dict, &key).unwrap_or(false) }
 }
 
-/// Pure-syscall macOS normalized 1-minute CPU load percentage via `getloadavg(3)` divided by
-/// logical core count (`0..=200%`). ZERO subprocess spawning.
-pub fn sample_system_metrics() -> SystemMetricsSnapshot {
-    extern "C" {
-        fn getloadavg(loadavg: *mut f64, nelem: std::ffi::c_int) -> std::ffi::c_int;
+/// Lightweight, zero-permission macOS fullscreen detection.
+/// Scans `CGWindowListCopyWindowInfo` in front-to-back order with zero `Vec` allocations and
+/// short-circuits immediately when a visible third-party layer-0 window covers any full display.
+pub fn is_foreground_fullscreen(monitors: &[MonitorRect]) -> bool {
+    if monitors.is_empty() {
+        return false;
     }
-    let mut load = [0.0_f64; 1];
-    // SAFETY: `load` is a valid stack buffer of length 1 matching `nelem = 1`.
-    let count = unsafe { getloadavg(load.as_mut_ptr(), 1) };
-    let cpu_load_pct = if count >= 1 && load[0].is_finite() && load[0] >= 0.0 {
-        let cores = std::thread::available_parallelism()
-            .map(|c| c.get() as f64)
-            .unwrap_or(1.0)
-            .max(1.0);
-        Some(((load[0] / cores) * 100.0).clamp(0.0, 200.0) as f32)
-    } else {
-        None
+    let options =
+        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+    let Some(array) = CGWindowListCopyWindowInfo(options, kCGNullWindowID) else {
+        return false;
     };
+
+    let self_pid = std::process::id() as i64;
+    let count = array.count();
+    let now = Instant::now();
+
+    for idx in 0..count {
+        // SAFETY: `array` comes from `CGWindowListCopyWindowInfo`, containing `CFDictionary` entries.
+        unsafe {
+            let entry_ptr = array.value_at_index(idx);
+            if entry_ptr.is_null() {
+                continue;
+            }
+            let dict = &*(entry_ptr as *const CFDictionary);
+
+            let Some(layer) = cf_dict_i64(dict, kCGWindowLayer) else {
+                continue;
+            };
+            if layer != 0 {
+                continue;
+            }
+            let Some(owner_pid) = cf_dict_i64(dict, kCGWindowOwnerPID) else {
+                continue;
+            };
+            if owner_pid == self_pid || owner_pid <= 0 {
+                continue;
+            }
+            let alpha = cf_dict_f64(dict, kCGWindowAlpha).unwrap_or(1.0);
+            if alpha < 0.85 {
+                continue;
+            }
+            if matches!(cf_dict_bool(dict, kCGWindowIsOnscreen), Some(false)) {
+                continue;
+            }
+            if let Some(mem) = cf_dict_i64(dict, kCGWindowMemoryUsage) {
+                if mem <= 0 {
+                    continue;
+                }
+            }
+
+            let pid = owner_pid as i32;
+            let compute_ignored = || {
+                let owner_name = cf_dict_string(dict, kCGWindowOwnerName);
+                let running_app =
+                    NSRunningApplication::runningApplicationWithProcessIdentifier(pid);
+                let (bundle_id, is_regular) = match running_app {
+                    Some(app) => {
+                        let bid = app.bundleIdentifier().map(|s| s.to_string());
+                        let regular =
+                            app.activationPolicy() == NSApplicationActivationPolicy::Regular;
+                        (bid, Some(regular))
+                    }
+                    None => (None, None),
+                };
+                is_ignored_macos_window_process(
+                    bundle_id.as_deref(),
+                    is_regular,
+                    owner_name.as_deref(),
+                )
+            };
+            let ignored = match pid_ignored_cache().lock() {
+                Ok(mut global_cache) => {
+                    lookup_or_insert_pid_ignored(&mut global_cache, pid, now, compute_ignored)
+                }
+                Err(_) => compute_ignored(),
+            };
+            if ignored {
+                continue;
+            }
+
+            let bounds_ptr = dict.value((kCGWindowBounds as *const CFString).cast());
+            if bounds_ptr.is_null() {
+                continue;
+            }
+            let bounds_dict = &*(bounds_ptr as *const CFDictionary);
+            let mut rect = CGRect::ZERO;
+            if !CGRectMakeWithDictionaryRepresentation(Some(bounds_dict), &mut rect) {
+                continue;
+            }
+            if rect.origin.x.is_finite()
+                && rect.origin.y.is_finite()
+                && rect.size.width.is_finite()
+                && rect.size.height.is_finite()
+                && rect_covers_any_monitor_fullscreen(
+                    rect.origin.x,
+                    rect.origin.y,
+                    rect.size.width,
+                    rect.size.height,
+                    monitors,
+                )
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+const MACH_HOST_CPU_LOAD_INFO: i32 = 3;
+const MACH_HOST_CPU_LOAD_INFO_COUNT: u32 = 4;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct HostCpuLoadInfoData {
+    cpu_ticks: [u32; 4], // [USER, SYSTEM, IDLE, NICE]
+}
+
+fn cached_mach_host_port() -> u32 {
+    extern "C" {
+        fn mach_host_self() -> u32;
+    }
+    static HOST_PORT: OnceLock<u32> = OnceLock::new();
+    // SAFETY: `mach_host_self()` returns the process's host send right; caching once avoids leaking extra refs.
+    *HOST_PORT.get_or_init(|| unsafe { mach_host_self() })
+}
+
+fn prev_macos_cpu_ticks() -> &'static Mutex<Option<[u32; 4]>> {
+    static PREV: OnceLock<Mutex<Option<[u32; 4]>>> = OnceLock::new();
+    PREV.get_or_init(|| Mutex::new(None))
+}
+
+fn sample_macos_cpu_pct() -> Option<f32> {
+    extern "C" {
+        fn host_statistics(
+            host_priv: u32,
+            flavor: i32,
+            host_info_out: *mut i32,
+            host_info_out_cnt: *mut u32,
+        ) -> i32;
+    }
+    let mut info = HostCpuLoadInfoData::default();
+    let mut count = MACH_HOST_CPU_LOAD_INFO_COUNT;
+    // SAFETY: `info` has exact layout `[u32; 4]` matching `HOST_CPU_LOAD_INFO_COUNT = 4`.
+    let kr = unsafe {
+        host_statistics(
+            cached_mach_host_port(),
+            MACH_HOST_CPU_LOAD_INFO,
+            info.cpu_ticks.as_mut_ptr().cast::<i32>(),
+            &mut count,
+        )
+    };
+    if kr != 0 {
+        return None;
+    }
+    let cur = info.cpu_ticks;
+    let Ok(mut prev_guard) = prev_macos_cpu_ticks().lock() else {
+        return None;
+    };
+    let pct = prev_guard.and_then(|prev| {
+        let user = cur[0].wrapping_sub(prev[0]) as u64;
+        let system = cur[1].wrapping_sub(prev[1]) as u64;
+        let idle = cur[2].wrapping_sub(prev[2]) as u64;
+        let nice = cur[3].wrapping_sub(prev[3]) as u64;
+        let total = user + system + idle + nice;
+        if total == 0 {
+            None
+        } else {
+            let busy = user + system + nice;
+            Some(((busy as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32)
+        }
+    });
+    *prev_guard = Some(cur);
+    pct
+}
+
+struct CfOwned(*const c_void);
+
+impl Drop for CfOwned {
+    fn drop(&mut self) {
+        #[link(name = "CoreFoundation", kind = "framework")]
+        extern "C" {
+            fn CFRelease(cf: *const c_void);
+        }
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was obtained via a CoreFoundation Copy/Create rule API.
+            unsafe { CFRelease(self.0) };
+        }
+    }
+}
+
+fn sample_macos_battery() -> (Option<u8>, Option<bool>) {
+    #[link(name = "IOKit", kind = "framework")]
+    extern "C" {
+        fn IOPSCopyPowerSourcesInfo() -> *const c_void;
+        fn IOPSCopyPowerSourcesList(blob: *const c_void) -> *const c_void;
+        fn IOPSGetPowerSourceDescription(
+            blob: *const c_void,
+            ps: *const c_void,
+        ) -> *const c_void;
+    }
+
+    // SAFETY: `IOPSCopyPowerSourcesInfo` and `IOPSCopyPowerSourcesList` follow the CF Copy Rule
+    // and are released via RAII `CfOwned`; `IOPSGetPowerSourceDescription` returns a borrowed ref.
+    unsafe {
+        let blob_ptr = IOPSCopyPowerSourcesInfo();
+        if blob_ptr.is_null() {
+            return (None, None);
+        }
+        let _blob_guard = CfOwned(blob_ptr);
+
+        let list_ptr = IOPSCopyPowerSourcesList(blob_ptr);
+        if list_ptr.is_null() {
+            return (None, None);
+        }
+        let _list_guard = CfOwned(list_ptr);
+
+        let array = &*(list_ptr as *const objc2_core_foundation::CFArray);
+        let count = array.count();
+        let type_key = CFString::from_static_str("Type");
+        let cur_key = CFString::from_static_str("Current Capacity");
+        let max_key = CFString::from_static_str("Max Capacity");
+        let state_key = CFString::from_static_str("Power Source State");
+
+        for idx in 0..count {
+            let ps_ptr = array.value_at_index(idx);
+            if ps_ptr.is_null() {
+                continue;
+            }
+            let desc_ptr = IOPSGetPowerSourceDescription(blob_ptr, ps_ptr);
+            if desc_ptr.is_null() {
+                continue;
+            }
+            let desc = &*(desc_ptr as *const CFDictionary);
+            let source_type = cf_dict_string(desc, &type_key);
+            if source_type.as_deref() != Some("InternalBattery") {
+                continue;
+            }
+            let battery_pct = match (cf_dict_i64(desc, &cur_key), cf_dict_i64(desc, &max_key)) {
+                (Some(cur), Some(max)) if max > 0 => {
+                    let pct = ((cur.clamp(0, max) * 100) / max).clamp(0, 100) as u8;
+                    Some(pct)
+                }
+                _ => None,
+            };
+            let on_ac_power = match cf_dict_string(desc, &state_key).as_deref() {
+                Some("AC Power") => Some(true),
+                Some("Battery Power") => Some(false),
+                _ => None,
+            };
+            return (battery_pct, on_ac_power);
+        }
+    }
+    (None, None)
+}
+
+/// Pure-syscall macOS CPU utilization % (via Mach `host_statistics(HOST_CPU_LOAD_INFO)`) and
+/// native IOKit battery/AC status. ZERO subprocess spawning, ZERO privacy permissions.
+pub fn sample_system_metrics() -> SystemMetricsSnapshot {
+    let cpu_load_pct = sample_macos_cpu_pct();
+    let (battery_pct, on_ac_power) = sample_macos_battery();
     SystemMetricsSnapshot {
         cpu_load_pct,
-        battery_pct: None,
-        on_ac_power: None,
+        battery_pct,
+        on_ac_power,
     }
 }
 
@@ -441,7 +686,7 @@ pub fn list_visible_external_windows() -> Vec<ExternalWindowRect> {
     windows
 }
 
-unsafe fn cf_dict_i64(dict: &CFDictionary, key: &'static CFString) -> Option<i64> {
+unsafe fn cf_dict_i64(dict: &CFDictionary, key: &CFString) -> Option<i64> {
     let ptr = dict.value((key as *const CFString).cast());
     if ptr.is_null() {
         return None;
@@ -500,7 +745,7 @@ unsafe fn cf_dict_bool(dict: &CFDictionary, key: &CFString) -> Option<bool> {
     }
 }
 
-unsafe fn cf_dict_string(dict: &CFDictionary, key: &'static CFString) -> Option<String> {
+unsafe fn cf_dict_string(dict: &CFDictionary, key: &CFString) -> Option<String> {
     let ptr = dict.value((key as *const CFString).cast());
     if ptr.is_null() {
         return None;

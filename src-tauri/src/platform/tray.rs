@@ -4,7 +4,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Manager};
 
 use crate::state::AppState;
-use crate::window::{drawer, hub, pet, pet_rpg};
+use crate::window::{drawer, hub, pet, pet_hook, pet_memory, pet_rpg};
 
 pub const TRAY_ID: &str = "zmemo-tray";
 const MENU_TOGGLE_ID: &str = "toggle-drawer";
@@ -99,6 +99,8 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
             MENU_QUIT_ID => {
                 crate::window::sticky::flush_all_pending_sticky_bounds(app);
                 pet_rpg::flush_pet_rpg_if_dirty(app);
+                pet_memory::flush_pet_memory_if_dirty(app);
+                pet_hook::stop();
                 app.exit(0);
             }
             _ => {}

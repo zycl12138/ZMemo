@@ -1,15 +1,16 @@
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::db::schema::META_PET_RPG_JSON;
-use crate::db::{now_ms, NoteRepository};
+use crate::db::{now_ms, NoteRepository, PetSignalPayload};
 use crate::state::AppState;
 use crate::window::drawer::DRAWER_LABEL;
 use crate::window::hub::HUB_LABEL;
-use crate::window::pet::DESKTOP_PET_LABEL;
+use crate::window::pet::{DESKTOP_PET_LABEL, EVENT_PET_SIGNAL};
 use crate::window::pet_expedition::{
     find_expedition_route, pick_story_for_route, ActiveExpeditionDto, ExpeditionRouteDto,
     PetPostcardDto, EXPEDITION_MIN_HUNGER, MAX_POSTCARDS,
@@ -379,14 +380,15 @@ impl PetRpgStore {
         if self.level == 0 {
             self.level = 1;
         }
-        self.xp = self.xp.max(0);
+        let max_xp = xp_for_next_level(self.level).saturating_sub(1).max(0);
+        self.xp = self.xp.clamp(0, max_xp);
         self.bond = self.bond.max(0);
         self.coins = self.coins.max(0);
         self.hunger = self.hunger.clamp(0, 100);
         self.mood_score = self.mood_score.clamp(0, 100);
         self.energy = self.energy.clamp(0, 100);
-        self.charge_progress = self.charge_progress.max(0);
-        self.box_cycle_progress = self.box_cycle_progress.max(0);
+        self.charge_progress = self.charge_progress.clamp(0, CHARGE_CYCLE_TARGET - 1);
+        self.box_cycle_progress = self.box_cycle_progress.clamp(0, BOX_CYCLE_TARGET - 1);
         self.pending_boxes = self.pending_boxes.min(MAX_PENDING_BOXES);
         self.inventory.retain(|id, count| {
             if *count == 0 || id == FREE_SNACK_ID {
@@ -788,7 +790,7 @@ impl PetRpgCore {
             self.store.pomodoro.just_completed_note_title = note_title.clone();
 
             self.dirty = true;
-            self.flush_now(repo, now_ts_ms)?;
+            let _ = self.flush_if_dirty_throttled(repo, now_ts_ms);
 
             return Ok(Some(PomodoroCompletedInfo {
                 duration_minutes: duration,
@@ -867,12 +869,19 @@ impl PetRpgCore {
     }
 
     pub fn sync_legacy_affection_delta(&mut self, delta: i64, now_ts_ms: i64) {
-        if delta <= 0 {
-            return;
+        let _ = self.adjust_bond_at(delta, now_ts_ms);
+    }
+
+    /// Single source of truth for all affection / bond adjustments (click, pet, feed, note-done,
+    /// all-done, ball play). Updates in-memory `bond`, marks dirty, and returns mirrored `0..=100`
+    /// legacy affection score with ZERO immediate DB writes.
+    pub fn adjust_bond_at(&mut self, delta: i64, now_ts_ms: i64) -> i64 {
+        if delta != 0 {
+            self.settle_lazy_timers(now_ts_ms);
+            self.store.bond = self.store.bond.saturating_add(delta).max(0);
+            self.dirty = true;
         }
-        self.settle_lazy_timers(now_ts_ms);
-        self.store.bond = self.store.bond.saturating_add(delta);
-        self.dirty = true;
+        self.store.bond.clamp(0, 100)
     }
 
     pub fn feed_item_at(
@@ -1027,6 +1036,23 @@ impl PetRpgCore {
         repo: &NoteRepository,
         now_ts_ms: i64,
     ) -> Result<Option<PetPostcardDto>, String> {
+        self.settle_expedition_with_flush(repo, now_ts_ms, true)
+    }
+
+    pub fn settle_expedition_throttled_at(
+        &mut self,
+        repo: &NoteRepository,
+        now_ts_ms: i64,
+    ) -> Result<Option<PetPostcardDto>, String> {
+        self.settle_expedition_with_flush(repo, now_ts_ms, false)
+    }
+
+    fn settle_expedition_with_flush(
+        &mut self,
+        repo: &NoteRepository,
+        now_ts_ms: i64,
+        flush_immediate: bool,
+    ) -> Result<Option<PetPostcardDto>, String> {
         self.settle_lazy_timers(now_ts_ms);
         let Some(active) = self.store.active_expedition.clone() else {
             return Ok(None);
@@ -1113,7 +1139,11 @@ impl PetRpgCore {
         let xp_gain = self.store.apply_energized_bonus(20);
         self.store.add_xp(xp_gain);
         self.dirty = true;
-        self.flush_now(repo, now_ts_ms)?;
+        if flush_immediate {
+            self.flush_now(repo, now_ts_ms)?;
+        } else {
+            let _ = self.flush_if_dirty_throttled(repo, now_ts_ms);
+        }
         Ok(Some(postcard))
     }
 
@@ -1361,14 +1391,39 @@ pub fn import_pet_backup_into_core(
         .get("petRpg")
         .filter(|v| v.is_object())
         .ok_or_else(|| "备份文件缺少有效的 petRpg 存档数据".to_string())?;
+    let pet_rpg_obj = pet_rpg_val
+        .as_object()
+        .ok_or_else(|| "备份文件中的 petRpg 必须是 JSON 对象".to_string())?;
+    if pet_rpg_obj.is_empty() {
+        return Err("备份文件中的 petRpg 不能为空对象".to_string());
+    }
+    let nested_rpg_ver = pet_rpg_obj
+        .get("schemaVersion")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| "备份文件中的 petRpg 缺少有效的 schemaVersion".to_string())?;
+    if nested_rpg_ver != SCHEMA_VERSION as u64 {
+        return Err(format!(
+            "不支持的 petRpg 版本：v{nested_rpg_ver}（当前仅支持 v{SCHEMA_VERSION}）"
+        ));
+    }
     let mut restored_rpg: PetRpgStore = serde_json::from_value(pet_rpg_val.clone())
         .map_err(|e| format!("解析 petRpg 存档失败：{e}"))?;
     restored_rpg.sanitize_for_backup(now_ts_ms);
 
     let restored_memory_json = match obj.get("petMemory") {
         Some(v) if !v.is_null() => {
-            if !v.is_object() {
-                return Err("备份文件中的 petMemory 必须是 JSON 对象".to_string());
+            let mem_obj = v
+                .as_object()
+                .ok_or_else(|| "备份文件中的 petMemory 必须是 JSON 对象".to_string())?;
+            if let Some(ver_val) = mem_obj.get("version") {
+                if ver_val.as_u64() != Some(1) {
+                    return Err("不支持的 petMemory 版本".to_string());
+                }
+            }
+            if let Some(sv_val) = mem_obj.get("schemaVersion") {
+                if sv_val.as_u64() != Some(1) {
+                    return Err("不支持的 petMemory schemaVersion".to_string());
+                }
             }
             let mut mem: PetMemoryStore = serde_json::from_value(v.clone())
                 .map_err(|e| format!("解析 petMemory 失败：{e}"))?;
@@ -1411,6 +1466,75 @@ fn rpg_runtime() -> &'static Mutex<Option<PetRpgCore>> {
     RUNTIME.get_or_init(|| Mutex::new(None))
 }
 
+struct PomodoroWakeCoordinator {
+    generation: Mutex<u64>,
+    cv: Condvar,
+}
+
+fn pomodoro_wake() -> &'static PomodoroWakeCoordinator {
+    static WAKE: OnceLock<PomodoroWakeCoordinator> = OnceLock::new();
+    WAKE.get_or_init(|| PomodoroWakeCoordinator {
+        generation: Mutex::new(0),
+        cv: Condvar::new(),
+    })
+}
+
+/// Cancel any armed one-shot Pomodoro completion timer immediately (0 threads when idle).
+pub fn cancel_pomodoro_wakeup() {
+    if let Ok(mut gen) = pomodoro_wake().generation.lock() {
+        *gen = gen.wrapping_add(1);
+    }
+    pomodoro_wake().cv.notify_all();
+}
+
+/// Arm a single one-shot completion wakeup for `ends_at_ms` so in-window mode (or hidden desktop
+/// pet with Hub closed) settles & celebrates promptly at Pomodoro completion.
+/// Uses a generation counter + Condvar so cancel/restart exits any prior thread immediately
+/// (0 threads when no Pomodoro is active).
+fn arm_pomodoro_wakeup(app: AppHandle, ends_at_ms: i64) {
+    let my_gen = {
+        let Ok(mut gen) = pomodoro_wake().generation.lock() else {
+            return;
+        };
+        *gen = gen.wrapping_add(1);
+        *gen
+    };
+    pomodoro_wake().cv.notify_all();
+
+    let _ = std::thread::Builder::new()
+        .name("zmemo-pomo-wake".to_string())
+        .spawn(move || {
+            let coord = pomodoro_wake();
+            loop {
+                let rem_ms = ends_at_ms.saturating_sub(now_ms());
+                if rem_ms <= 0 {
+                    break;
+                }
+                let Ok(gen) = coord.generation.lock() else {
+                    return;
+                };
+                if *gen != my_gen {
+                    return;
+                }
+                let wait = Duration::from_millis((rem_ms as u64).max(10));
+                let Ok((gen_after, _)) = coord.cv.wait_timeout(gen, wait) else {
+                    return;
+                };
+                if *gen_after != my_gen {
+                    return;
+                }
+            }
+            let still_current = coord
+                .generation
+                .lock()
+                .map(|g| *g == my_gen)
+                .unwrap_or(false);
+            if still_current {
+                let _ = check_pomodoro_completion(&app);
+            }
+        });
+}
+
 fn with_core<T, F>(app: &AppHandle, f: F) -> Result<T, String>
 where
     F: FnOnce(&mut PetRpgCore, &NoteRepository, i64) -> Result<T, String>,
@@ -1451,7 +1575,7 @@ pub fn current_pet_snapshot(app: &AppHandle) -> PetRpgPetSnapshot {
 pub fn get_pet_rpg_state(app: &AppHandle) -> Result<PetRpgStateDto, String> {
     let (dto, snap, completed, settled_postcard) = with_core(app, |core, repo, ts| {
         let completed = core.tick_and_settle_pomodoro(repo, ts)?;
-        let settled_postcard = core.settle_expedition_at(repo, ts)?;
+        let settled_postcard = core.settle_expedition_throttled_at(repo, ts)?;
         let _ = core.flush_if_dirty_throttled(repo, ts);
         Ok((
             core.store.to_dto(),
@@ -1464,17 +1588,26 @@ pub fn get_pet_rpg_state(app: &AppHandle) -> Result<PetRpgStateDto, String> {
     if let Some(ref postcard) = settled_postcard {
         crate::window::pet::notify_pet_expedition_returned(app, postcard);
     }
+    if let Some(ref info) = completed {
+        let _ = app.emit(
+            EVENT_PET_SIGNAL,
+            PetSignalPayload {
+                signal: "pomodoro-completed".to_string(),
+                count: Some(info.coins_added),
+            },
+        );
+    }
     if completed.is_some() || settled_postcard.is_some() {
         emit_rpg_changed(app, &dto);
     }
     Ok(dto)
 }
 
-/// Called by `pet.rs` `controller_loop` when a Pomodoro or Expedition deadline is reached.
+/// Called by `pet.rs` `controller_loop` or the one-shot Pomodoro wakeup when a deadline is reached.
 pub fn check_pomodoro_completion(app: &AppHandle) -> Option<PomodoroCompletedInfo> {
     let Ok((dto, snap, completed, settled_postcard)) = with_core(app, |core, repo, ts| {
         let completed = core.tick_and_settle_pomodoro(repo, ts)?;
-        let settled_postcard = core.settle_expedition_at(repo, ts)?;
+        let settled_postcard = core.settle_expedition_throttled_at(repo, ts)?;
         let _ = core.flush_if_dirty_throttled(repo, ts);
         Ok((
             core.store.to_dto(),
@@ -1491,14 +1624,23 @@ pub fn check_pomodoro_completion(app: &AppHandle) -> Option<PomodoroCompletedInf
             crate::window::pet::notify_pet_expedition_returned(app, postcard);
         }
         emit_rpg_changed(app, &dto);
+        if let Some(ref info) = completed {
+            let _ = app.emit(
+                EVENT_PET_SIGNAL,
+                PetSignalPayload {
+                    signal: "pomodoro-completed".to_string(),
+                    count: Some(info.coins_added),
+                },
+            );
+        }
     }
     completed
 }
 
+/// Record Hook `success` reward strictly in memory (sets `dirty = true`, GUARANTEED 0 DB writes!).
 pub fn record_hook_success_reward(app: &AppHandle) {
-    let Ok((dto, snap, boxes)) = with_core(app, |core, repo, ts| {
+    let Ok((dto, snap, boxes)) = with_core(app, |core, _repo, ts| {
         let (_, boxes) = core.record_hook_success_at(ts);
-        let _ = core.flush_if_dirty_throttled(repo, ts);
         Ok((core.store.to_dto(), core.store.pet_snapshot(), boxes))
     }) else {
         return;
@@ -1536,6 +1678,7 @@ pub fn pet_export_backup(app: &AppHandle) -> Result<PetBackupExportDto, String> 
 /// Validate and atomically restore a pet-only backup JSON, refreshing in-memory RPG & memory caches
 /// and broadcasting `zmemo://pet-rpg-changed` + `zmemo://pet-memory-changed`.
 pub fn pet_import_backup(app: &AppHandle, json: String) -> Result<PetRpgStateDto, String> {
+    cancel_pomodoro_wakeup();
     let (dto, snap) = with_core(app, |core, repo, ts| {
         let dto = import_pet_backup_into_core(core, repo, &json, ts)?;
         Ok((dto, core.store.pet_snapshot()))
@@ -1631,16 +1774,34 @@ pub fn record_mouse_activity(app: &AppHandle, raw_points: i64) {
     }
 }
 
-/// Mirror legacy affection increments (from click/petted/ball) into RPG `bond` in memory.
+/// Read the live in-memory `bond` mirrored to legacy `0..=100` affection (0 DB writes).
+pub fn get_bond_mirrored_affection(app: &AppHandle) -> i64 {
+    with_core(app, |core, _repo, _ts| Ok(core.store.bond.clamp(0, 100))).unwrap_or(20)
+}
+
+/// Single source of truth for all affection / bond adjustments (click, pet, feed, note-done,
+/// all-done, ball play). Updates in-memory `bond`, flushes only when `>= 5 min` throttle elapses,
+/// and returns the mirrored `0..=100` legacy affection score.
+pub fn adjust_bond_in_memory(app: &AppHandle, delta: i64) -> i64 {
+    let Ok((mirrored, dto)) = with_core(app, |core, repo, ts| {
+        let mirrored = core.adjust_bond_at(delta, ts);
+        let _ = core.flush_if_dirty_throttled(repo, ts);
+        Ok((mirrored, core.store.to_dto()))
+    }) else {
+        return 20;
+    };
+    if delta != 0 && app.get_webview_window(HUB_LABEL).is_some() {
+        emit_rpg_changed(app, &dto);
+    }
+    mirrored
+}
+
+/// Mirror legacy affection increments into RPG `bond` in memory.
 pub fn sync_bond_from_legacy_delta(app: &AppHandle, delta: i64) {
-    if delta <= 0 {
+    if delta == 0 {
         return;
     }
-    let _ = with_core(app, |core, repo, ts| {
-        core.sync_legacy_affection_delta(delta, ts);
-        let _ = core.flush_if_dirty_throttled(repo, ts);
-        Ok(())
-    });
+    let _ = adjust_bond_in_memory(app, delta);
 }
 
 pub fn pet_feed_item(app: &AppHandle, item_id: Option<String>) -> Result<PetRpgStateDto, String> {
@@ -1685,6 +1846,7 @@ pub fn pet_start_pomodoro(
         let dto = core.start_pomodoro_at(repo, duration_minutes, note_id, note_title, ts)?;
         Ok((dto, core.store.pet_snapshot()))
     })?;
+    arm_pomodoro_wakeup(app.clone(), dto.pomodoro.ends_at_ms);
     crate::window::pet::sync_rpg_snapshot_to_pet(app, &snap, None);
     crate::window::pet::notify_pet_pomodoro_started(
         app,
@@ -1696,6 +1858,7 @@ pub fn pet_start_pomodoro(
 }
 
 pub fn pet_cancel_pomodoro(app: &AppHandle) -> Result<PetRpgStateDto, String> {
+    cancel_pomodoro_wakeup();
     let (awarded_partial, partial_coins, _partial_xp, dto, snap) = with_core(app, |core, repo, ts| {
         let (awarded, coins, xp, dto) = core.cancel_pomodoro_at(repo, ts)?;
         Ok((awarded, coins, xp, dto, core.store.pet_snapshot()))
@@ -1756,6 +1919,7 @@ pub fn pet_complete_pomodoro_note(
 
 /// Immediately flush dirty `pet_rpg_json` to SQLite on app quit / exit (no-op when clean -> 0 writes).
 pub fn flush_pet_rpg_if_dirty(app: &AppHandle) {
+    cancel_pomodoro_wakeup();
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
@@ -2468,6 +2632,7 @@ mod tests {
             "schemaVersion": 1,
             "kind": "zmemo-pet-backup",
             "petRpg": {
+                "schemaVersion": 1,
                 "level": 0,
                 "xp": -99,
                 "bond": -10,
@@ -2475,6 +2640,16 @@ mod tests {
                 "hunger": 999,
                 "moodScore": -42,
                 "energy": 250,
+                "chargeProgress": 999_999_999,
+                "boxCycleProgress": 999_999_999,
+                "pomodoro": {
+                    "active": true,
+                    "durationMinutes": 25,
+                    "noteId": "foreign-note-id",
+                    "noteTitle": "FOREIGN_SECRET_TITLE",
+                    "justCompletedNoteId": "foreign-done-id",
+                    "justCompletedNoteTitle": "FOREIGN_DONE_TITLE"
+                },
                 "inventory": {
                     "fake-hacked-item": 999,
                     "prop-mini-plant": 5,
@@ -2506,6 +2681,12 @@ mod tests {
         assert_eq!(sanitized.hunger, 100);
         assert_eq!(sanitized.mood_score, 0);
         assert_eq!(sanitized.energy, 100);
+        assert_eq!(sanitized.charge_progress, CHARGE_CYCLE_TARGET - 1);
+        assert_eq!(sanitized.box_cycle_progress, BOX_CYCLE_TARGET - 1);
+        assert!(sanitized.pomodoro.note_id.is_none());
+        assert!(sanitized.pomodoro.note_title.is_none());
+        assert!(sanitized.pomodoro.just_completed_note_id.is_none());
+        assert!(sanitized.pomodoro.just_completed_note_title.is_none());
         assert_eq!(sanitized.postcards.len(), MAX_POSTCARDS);
         assert_eq!(sanitized.active_props.len(), MAX_ACTIVE_PROPS);
         assert!(!sanitized.inventory.contains_key("fake-hacked-item"));
@@ -2558,5 +2739,100 @@ mod tests {
         let dst_settings = dst_repo.get_settings().expect("dst settings");
         assert_eq!(dst_settings.skin_id, "cyber-neon");
         assert_eq!(dst_settings.pet_hook_token, "KEEP_DST_HOOK_TOKEN_XYZ");
+    }
+
+    #[test]
+    fn review_fixes_clamping_empty_backup_rejection_bond_unity_and_hook_zero_write() {
+        let repo = NoteRepository::open_in_memory().expect("in-memory repo");
+        let t0 = 1_760_000_000_000_i64;
+
+        // 1. Crafted huge chargeProgress / boxCycleProgress / xp clamped on SQLite load
+        let crafted_db_json = serde_json::json!({
+            "schemaVersion": 1,
+            "level": 3,
+            "xp": 999_999_999,
+            "chargeProgress": 999_999_999,
+            "boxCycleProgress": 999_999_999
+        });
+        repo.set_meta(META_PET_RPG_JSON, &crafted_db_json.to_string())
+            .expect("seed crafted rpg json");
+        let mut loaded = PetRpgCore::load_from_repo_at(&repo, t0);
+        assert_eq!(loaded.store.level, 3);
+        assert_eq!(loaded.store.xp, xp_for_next_level(3) - 1);
+        assert_eq!(loaded.store.charge_progress, CHARGE_CYCLE_TARGET - 1);
+        assert_eq!(loaded.store.box_cycle_progress, BOX_CYCLE_TARGET - 1);
+
+        // 2. Reject empty petRpg: {}, missing/unknown nested schemaVersion, and unknown petMemory version
+        assert!(import_pet_backup_into_core(
+            &mut loaded,
+            &repo,
+            r#"{"schemaVersion":1,"kind":"zmemo-pet-backup","petRpg":{}}"#,
+            t0 + 1000
+        )
+        .is_err());
+        assert!(import_pet_backup_into_core(
+            &mut loaded,
+            &repo,
+            r#"{"schemaVersion":1,"kind":"zmemo-pet-backup","petRpg":{"level":2}}"#,
+            t0 + 1000
+        )
+        .is_err());
+        assert!(import_pet_backup_into_core(
+            &mut loaded,
+            &repo,
+            r#"{"schemaVersion":1,"kind":"zmemo-pet-backup","petRpg":{"schemaVersion":99,"level":2}}"#,
+            t0 + 1000
+        )
+        .is_err());
+        assert!(import_pet_backup_into_core(
+            &mut loaded,
+            &repo,
+            r#"{"schemaVersion":1,"kind":"zmemo-pet-backup","petRpg":{"schemaVersion":1,"level":2},"petMemory":{"version":99}}"#,
+            t0 + 1000
+        )
+        .is_err());
+
+        // Also verify export scrubs all 4 Pomodoro note fields
+        loaded.store.pomodoro.note_id = Some("n-1".to_string());
+        loaded.store.pomodoro.note_title = Some("SECRET_POMO_NOTE".to_string());
+        loaded.store.pomodoro.just_completed_note_id = Some("n-2".to_string());
+        loaded.store.pomodoro.just_completed_note_title = Some("SECRET_DONE_NOTE".to_string());
+        let exported =
+            export_pet_backup_from_store(&loaded.store, &PetMemoryStore::default(), t0 + 2000)
+                .expect("export");
+        assert!(!exported.json.contains("SECRET_POMO_NOTE"));
+        assert!(!exported.json.contains("SECRET_DONE_NOTE"));
+        assert!(!exported.json.contains("n-1"));
+        assert!(!exported.json.contains("n-2"));
+
+        // 3. Unified bond single-delta accuracy (feed +2, note-done +2, all-done +5) with zero overwrite
+        let repo2 = NoteRepository::open_in_memory().expect("repo2");
+        let mut core = PetRpgCore::load_from_repo_at(&repo2, t0);
+        assert_eq!(core.store.bond, 20);
+        assert_eq!(repo2.get_pet_affection(), 20);
+        let (_, _) = core.feed_item_at(&repo2, None, t0 + 1000).expect("free biscuit (+2 bond)");
+        assert_eq!(core.store.bond, 22);
+        let m1 = core.adjust_bond_at(2, t0 + 2000); // note-completed (+2)
+        assert_eq!(m1, 24);
+        let m2 = core.adjust_bond_at(5, t0 + 3000); // all-done (+5)
+        assert_eq!(m2, 29);
+        assert_eq!(core.store.bond, 29);
+        // Before 5-min throttle, DB is NOT touched yet (0 SSD wear)
+        assert_eq!(repo2.get_pet_affection(), 20);
+        // On flush, bond and mirrored pet_affection_score stay strictly consistent (29 == 29)
+        core.flush_now(&repo2, t0 + 4000).expect("flush");
+        assert_eq!(repo2.get_pet_affection(), 29);
+        let reloaded = PetRpgCore::load_from_repo_at(&repo2, t0 + 5000);
+        assert_eq!(reloaded.store.bond, 29);
+
+        // 4. Hook success writes 0 bytes to DB immediately (dirty flag only, even past 5-min throttle)
+        let db_before = repo2.get_meta(META_PET_RPG_JSON).expect("read before");
+        let coins_before = core.store.coins;
+        core.dirty = false;
+        let _ = core.record_hook_success_at(t0 + 15 * 60_000);
+        assert!(core.dirty, "hook success must mark dirty in memory");
+        assert_eq!(core.store.coins, coins_before + 10);
+        let db_after = repo2.get_meta(META_PET_RPG_JSON).expect("read after");
+        assert_eq!(db_before, db_after, "hook success must write 0 bytes to SQLite immediately");
     }
 }
