@@ -698,8 +698,20 @@ fn v2_event_payloads_serialize_in_exact_contract_camel_case() {
         typing_pace: "normal".to_string(),
         bowl_state: "waiting".to_string(),
         companion_days: 7,
+        focus_mode: "normal".to_string(),
+        pending_boxes: 2,
+        pomodoro_active: true,
+        pomodoro_ends_at_ms: 1_700_000_000_000,
+        pomodoro_note_id: Some("n1".to_string()),
+        pomodoro_note_title: Some("写周报".to_string()),
     })
     .unwrap();
+    assert_eq!(pet["focusMode"], "normal");
+    assert_eq!(pet["pendingBoxes"], 2);
+    assert_eq!(pet["pomodoroActive"], true);
+    assert_eq!(pet["pomodoroEndsAtMs"], 1_700_000_000_000_i64);
+    assert_eq!(pet["pomodoroNoteId"], "n1");
+    assert_eq!(pet["pomodoroNoteTitle"], "写周报");
     assert_eq!(pet["chasingCursor"], false);
     assert_eq!(pet["moveSpeed"], 0.0);
     assert!(pet["bubbleText"].is_null());
@@ -1282,4 +1294,95 @@ fn pet_activity_level_defaults_balanced_validates_and_deserializes_legacy_json()
     repo.set_meta(META_APP_SETTINGS_JSON, r#"{"petActivityLevel":"unknown"}"#)
         .expect("seed invalid level");
     assert_eq!(repo.get_settings().expect("fallback").pet_activity_level, "balanced");
+}
+
+#[test]
+fn p0b_pet_settings_backward_compatible_deserialization_and_validation() {
+    let repo = NoteRepository::open_in_memory().expect("open mem db");
+
+    // 1. Legacy JSON without any P0-B fields deserializes cleanly with exact defaults
+    repo.set_meta(
+        META_APP_SETTINGS_JSON,
+        r#"{"skinId":"creamy-puppy","petMode":"desktop","petSize":"large","petActivityLevel":"quiet"}"#,
+    )
+    .expect("seed legacy v0.1.2 json");
+    let loaded = repo.get_settings().expect("read legacy settings");
+    assert_eq!(loaded.skin_id, "creamy-puppy");
+    assert_eq!(loaded.pet_mode, "desktop");
+    assert_eq!(loaded.pet_size, "large");
+    assert_eq!(loaded.pet_activity_level, "quiet");
+    assert_eq!(loaded.pet_desktop_zone_mode, "free");
+    assert_eq!(loaded.pet_strip_width_pct, 60);
+    assert_eq!(loaded.pet_strip_align, "center");
+    assert_eq!(loaded.pet_focus_mode, "normal");
+    assert_eq!(loaded.pet_double_click_action, "ball");
+    assert!(loaded.pet_rpg_enabled);
+
+    // 2. CamelCase updates persist and clamp petStripWidthPct into 30..=100
+    let patch: UpdateSettingsInput = serde_json::from_str(
+        r#"{
+            "petDesktopZoneMode": "bottom-strip",
+            "petStripWidthPct": 15,
+            "petStripAlign": "right",
+            "petFocusMode": "ghost",
+            "petDoubleClickAction": "hub",
+            "petRpgEnabled": false
+        }"#,
+    )
+    .expect("deserialize camelCase P0-B settings patch");
+    let updated = repo.update_settings(patch).expect("apply P0-B patch");
+    assert_eq!(updated.pet_desktop_zone_mode, "bottom-strip");
+    assert_eq!(updated.pet_strip_width_pct, 30);
+    assert_eq!(updated.pet_strip_align, "right");
+    assert_eq!(updated.pet_focus_mode, "ghost");
+    assert_eq!(updated.pet_double_click_action, "hub");
+    assert!(!updated.pet_rpg_enabled);
+
+    // Upper clamp (> 100 -> 100)
+    let clamped_hi = repo
+        .update_settings(UpdateSettingsInput {
+            pet_strip_width_pct: Some(250),
+            ..Default::default()
+        })
+        .expect("clamp high");
+    assert_eq!(clamped_hi.pet_strip_width_pct, 100);
+
+    // 3. Invalid enum values rejected on update
+    assert!(repo
+        .update_settings(UpdateSettingsInput {
+            pet_desktop_zone_mode: Some("floating".to_string()),
+            ..Default::default()
+        })
+        .is_err());
+    assert!(repo
+        .update_settings(UpdateSettingsInput {
+            pet_strip_align: Some("top".to_string()),
+            ..Default::default()
+        })
+        .is_err());
+    assert!(repo
+        .update_settings(UpdateSettingsInput {
+            pet_focus_mode: Some("invisible".to_string()),
+            ..Default::default()
+        })
+        .is_err());
+    assert!(repo
+        .update_settings(UpdateSettingsInput {
+            pet_double_click_action: Some("explode".to_string()),
+            ..Default::default()
+        })
+        .is_err());
+
+    // 4. Corrupted persisted values fall back cleanly on read
+    repo.set_meta(
+        META_APP_SETTINGS_JSON,
+        r#"{"petDesktopZoneMode":"bad","petStripWidthPct":5,"petStripAlign":"bad","petFocusMode":"bad","petDoubleClickAction":"bad"}"#,
+    )
+    .expect("seed corrupted values");
+    let fallback = repo.get_settings().expect("read fallback");
+    assert_eq!(fallback.pet_desktop_zone_mode, "free");
+    assert_eq!(fallback.pet_strip_width_pct, 30);
+    assert_eq!(fallback.pet_strip_align, "center");
+    assert_eq!(fallback.pet_focus_mode, "normal");
+    assert_eq!(fallback.pet_double_click_action, "ball");
 }

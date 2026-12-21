@@ -149,12 +149,27 @@ fn update_settings_inner(
     if updated.pet_mischief_enabled != previous.pet_mischief_enabled
         || updated.pet_routine_enabled != previous.pet_routine_enabled
         || updated.pet_activity_level != previous.pet_activity_level
+        || updated.pet_desktop_zone_mode != previous.pet_desktop_zone_mode
+        || updated.pet_strip_width_pct != previous.pet_strip_width_pct
+        || updated.pet_strip_align != previous.pet_strip_align
+        || updated.pet_focus_mode != previous.pet_focus_mode
+        || updated.pet_double_click_action != previous.pet_double_click_action
+        || updated.pet_rpg_enabled != previous.pet_rpg_enabled
         || updated.pet_interactive != previous.pet_interactive
         || updated.pet_size != previous.pet_size
         || updated.pet_id != previous.pet_id
         || updated.skin_id != previous.skin_id
     {
         pet::sync_pet_settings(app, &updated);
+    }
+
+    if updated.pet_focus_mode != previous.pet_focus_mode {
+        let _ = app.emit(
+            pet::EVENT_PET_FOCUS_CHANGED,
+            pet::PetFocusChangedPayload {
+                focus_mode: updated.pet_focus_mode.clone(),
+            },
+        );
     }
 
     let _ = app.emit(EVENT_SETTINGS_CHANGED, &updated);

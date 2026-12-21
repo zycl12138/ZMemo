@@ -1,7 +1,9 @@
 pub mod drawer;
 pub mod geometry;
+pub mod hub;
 pub mod pet;
 pub mod pet_memory;
 pub mod pet_physics;
+pub mod pet_rpg;
 pub mod sticky;
 pub mod sticky_input;

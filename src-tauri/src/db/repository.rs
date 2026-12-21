@@ -8,21 +8,23 @@ use serde_json::json;
 use ulid::Ulid;
 
 use crate::db::models::{
-    current_platform, is_valid_pet_activity_level, is_valid_pet_id, is_valid_pet_mode,
-    is_valid_pet_size, is_valid_skin_id, normalize_update_check_interval_minutes, now_ms,
-    AppSettingsDto, CreateGroupInput, CreateNoteInput, GroupDto, ListNotesQuery, NoteDto,
-    StickyWindowDto, TrayBadgeInfo, UpdateNoteInput, UpdateSettingsInput,
+    current_platform, is_valid_pet_activity_level, is_valid_pet_desktop_zone_mode,
+    is_valid_pet_double_click_action, is_valid_pet_focus_mode, is_valid_pet_id, is_valid_pet_mode,
+    is_valid_pet_size, is_valid_pet_strip_align, is_valid_skin_id, normalize_pet_strip_width_pct,
+    normalize_update_check_interval_minutes, now_ms, AppSettingsDto, CreateGroupInput,
+    CreateNoteInput, GroupDto, ListNotesQuery, NoteDto, StickyWindowDto, TrayBadgeInfo,
+    UpdateNoteInput, UpdateSettingsInput,
 };
 use crate::db::schema::{
     init_schema, META_APP_SETTINGS_JSON, META_DEVICE_ID, META_LAST_SYNC_CURSOR,
-    META_ONBOARDING_PENDING, META_PET_AFFECTION_SCORE, META_PET_MEMORY_JSON,
+    META_ONBOARDING_PENDING, META_PET_AFFECTION_SCORE, META_PET_MEMORY_JSON, META_PET_RPG_JSON,
     META_REMINDER_WATERMARK_MS, META_STICKY_COORDS_V2_MIGRATED, META_SYNC_PROVIDER,
 };
 
 fn meta_write_category(key: &str) -> &'static str {
     match key {
         META_APP_SETTINGS_JSON | META_ONBOARDING_PENDING => "settings",
-        META_PET_AFFECTION_SCORE | META_PET_MEMORY_JSON => "pet",
+        META_PET_AFFECTION_SCORE | META_PET_MEMORY_JSON | META_PET_RPG_JSON => "pet",
         _ => "other",
     }
 }
@@ -141,6 +143,36 @@ impl NoteRepository {
         let clamped = score.clamp(0, 100);
         self.set_meta(META_PET_AFFECTION_SCORE, &clamped.to_string())?;
         Ok(clamped)
+    }
+
+    /// Atomically persist `pet_rpg_json` and reverse-mirror `min(100, bond)` into
+    /// `pet_affection_score` inside a single SQLite transaction (counting as 1 `"pet"` DB write).
+    pub fn save_pet_rpg_and_affection(
+        &self,
+        rpg_json: &str,
+        mirrored_affection: i64,
+    ) -> Result<(), String> {
+        let clamped = mirrored_affection.clamp(0, 100);
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("failed to start pet_rpg transaction: {e}"))?;
+        tx.execute(
+            "INSERT INTO sync_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![META_PET_RPG_JSON, rpg_json],
+        )
+        .map_err(|e| format!("failed to write sync_meta '{META_PET_RPG_JSON}': {e}"))?;
+        tx.execute(
+            "INSERT INTO sync_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![META_PET_AFFECTION_SCORE, clamped.to_string()],
+        )
+        .map_err(|e| format!("failed to mirror sync_meta '{META_PET_AFFECTION_SCORE}': {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("failed to commit pet_rpg transaction: {e}"))?;
+        crate::diagnostics::record_db_write("pet");
+        Ok(())
     }
 
     // ==================== Groups ====================
@@ -1103,6 +1135,31 @@ impl NoteRepository {
         } else {
             settings.pet_activity_level = "balanced".to_string();
         }
+        let normalized_zone_mode = settings.pet_desktop_zone_mode.trim().to_lowercase();
+        if is_valid_pet_desktop_zone_mode(&normalized_zone_mode) {
+            settings.pet_desktop_zone_mode = normalized_zone_mode;
+        } else {
+            settings.pet_desktop_zone_mode = "free".to_string();
+        }
+        settings.pet_strip_width_pct = normalize_pet_strip_width_pct(settings.pet_strip_width_pct);
+        let normalized_strip_align = settings.pet_strip_align.trim().to_lowercase();
+        if is_valid_pet_strip_align(&normalized_strip_align) {
+            settings.pet_strip_align = normalized_strip_align;
+        } else {
+            settings.pet_strip_align = "center".to_string();
+        }
+        let normalized_focus_mode = settings.pet_focus_mode.trim().to_lowercase();
+        if is_valid_pet_focus_mode(&normalized_focus_mode) {
+            settings.pet_focus_mode = normalized_focus_mode;
+        } else {
+            settings.pet_focus_mode = "normal".to_string();
+        }
+        let normalized_dbl_click = settings.pet_double_click_action.trim().to_lowercase();
+        if is_valid_pet_double_click_action(&normalized_dbl_click) {
+            settings.pet_double_click_action = normalized_dbl_click;
+        } else {
+            settings.pet_double_click_action = "ball".to_string();
+        }
         settings.update_check_interval_minutes =
             normalize_update_check_interval_minutes(settings.update_check_interval_minutes);
         settings.resolved_platform = current_platform().to_string();
@@ -1194,6 +1251,40 @@ impl NoteRepository {
                 return Err(format!("invalid petActivityLevel: {level}"));
             }
             settings.pet_activity_level = trimmed;
+        }
+        if let Some(zone_mode) = input.pet_desktop_zone_mode {
+            let trimmed = zone_mode.trim().to_lowercase();
+            if !is_valid_pet_desktop_zone_mode(&trimmed) {
+                return Err(format!("invalid petDesktopZoneMode: {zone_mode}"));
+            }
+            settings.pet_desktop_zone_mode = trimmed;
+        }
+        if let Some(width_pct) = input.pet_strip_width_pct {
+            settings.pet_strip_width_pct = normalize_pet_strip_width_pct(width_pct);
+        }
+        if let Some(align) = input.pet_strip_align {
+            let trimmed = align.trim().to_lowercase();
+            if !is_valid_pet_strip_align(&trimmed) {
+                return Err(format!("invalid petStripAlign: {align}"));
+            }
+            settings.pet_strip_align = trimmed;
+        }
+        if let Some(focus_mode) = input.pet_focus_mode {
+            let trimmed = focus_mode.trim().to_lowercase();
+            if !is_valid_pet_focus_mode(&trimmed) {
+                return Err(format!("invalid petFocusMode: {focus_mode}"));
+            }
+            settings.pet_focus_mode = trimmed;
+        }
+        if let Some(dbl_action) = input.pet_double_click_action {
+            let trimmed = dbl_action.trim().to_lowercase();
+            if !is_valid_pet_double_click_action(&trimmed) {
+                return Err(format!("invalid petDoubleClickAction: {dbl_action}"));
+            }
+            settings.pet_double_click_action = trimmed;
+        }
+        if let Some(v) = input.pet_rpg_enabled {
+            settings.pet_rpg_enabled = v;
         }
         if let Some(v) = input.auto_check_updates {
             settings.auto_check_updates = v;

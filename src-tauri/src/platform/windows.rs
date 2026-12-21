@@ -8,6 +8,9 @@ use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
+use windows_sys::Win32::System::StationsAndDesktops::{
+    CloseDesktop, OpenInputDesktop, DESKTOP_READOBJECTS,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetCursorPos, GetLayeredWindowAttributes, GetWindowLongPtrW,
@@ -382,6 +385,20 @@ pub fn get_cursor_logical_position() -> Option<(f64, f64)> {
 pub fn is_primary_mouse_button_down() -> Option<bool> {
     let state = unsafe { GetAsyncKeyState(VK_LBUTTON as i32) };
     Some((state as u16 & 0x8000) != 0)
+}
+
+/// Zero-permission Windows lock-screen check via `OpenInputDesktop`.
+/// When the workstation is locked (Winlogon secure desktop active), `OpenInputDesktop` returns null.
+pub fn is_screen_locked() -> bool {
+    unsafe {
+        let hdesk = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+        if hdesk.is_null() {
+            true
+        } else {
+            let _ = CloseDesktop(hdesk);
+            false
+        }
+    }
 }
 
 struct EnumWindowsContext {
