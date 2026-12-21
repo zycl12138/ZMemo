@@ -5,7 +5,7 @@ use crate::db::{resolve_pet_window_size, DesktopPetStateDto, PetMicroEventDto};
 use crate::platform::ExternalWindowRect;
 use crate::window::geometry::{find_preferred_monitor, is_outer_edge, vertical_overlap, DockSide, MonitorRect};
 
-pub const PET_WINDOW_SIZE: f64 = 156.0;
+pub const PET_WINDOW_SIZE: f64 = 180.0;
 pub const PET_DEFAULT_SPRITE_WIDTH: f64 = 68.0;
 pub const PET_GRAVITY: f64 = 1650.0;
 pub const PET_WALK_SPEED: f64 = 88.0;
@@ -4258,7 +4258,7 @@ mod tests {
         let monitors = vec![MonitorRect::simple(0.0, 0.0, 1920.0, 1080.0, true)];
         let mut body = PetBody {
             x: 600.0,
-            y: 1080.0 - 156.0,
+            y: 1080.0 - PET_WINDOW_SIZE,
             surface: PetSurface::Floor,
             ..Default::default()
         };

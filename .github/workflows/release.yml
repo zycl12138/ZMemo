@@ -10,8 +10,171 @@ permissions:
   contents: write
 
 jobs:
+  prepare-release:
+    name: Prepare Draft Release
+    runs-on: ubuntu-latest
+    outputs:
+      release_id: ${{ steps.draft-release.outputs.release_id }}
+      version: ${{ steps.version.outputs.version }}
+      body: ${{ steps.release-notes.outputs.body }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Verify version consistency across manifests & tag
+        id: version
+        env:
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          node --input-type=commonjs - <<'EOF'
+          const fs = require('node:fs');
+
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          const tauriConf = JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json', 'utf8'));
+          const cargoToml = fs.readFileSync('src-tauri/Cargo.toml', 'utf8').replace(/\r\n?/g, '\n');
+
+          const pkgIdx = cargoToml.search(/^\[package\][ \t]*$/m);
+          const afterPkg = pkgIdx >= 0 ? cargoToml.slice(pkgIdx) : cargoToml;
+          const nextHeaderIdx = afterPkg.slice(1).search(/^\[/m);
+          const pkgSection = nextHeaderIdx >= 0 ? afterPkg.slice(0, nextHeaderIdx + 1) : afterPkg;
+          const cargoVerMatch = /^version[ \t]*=[ \t]*"([^"]+)"/m.exec(pkgSection);
+
+          const pkgVersion = String(pkg.version || '').trim();
+          const tauriVersion = String(tauriConf.version || '').trim();
+          const cargoVersion = cargoVerMatch ? cargoVerMatch[1].trim() : '';
+
+          if (!pkgVersion || !tauriVersion || !cargoVersion) {
+            console.error('Missing version in one or more manifests:', { pkgVersion, tauriVersion, cargoVersion });
+            process.exit(1);
+          }
+
+          if (pkgVersion !== tauriVersion || pkgVersion !== cargoVersion) {
+            console.error('Version mismatch across manifests:', {
+              'package.json': pkgVersion,
+              'src-tauri/tauri.conf.json': tauriVersion,
+              'src-tauri/Cargo.toml': cargoVersion,
+            });
+            process.exit(1);
+          }
+
+          const refType = process.env.GITHUB_REF_TYPE || '';
+          const refName = process.env.GITHUB_REF_NAME || '';
+          if (refType === 'tag' && /^v/i.test(refName)) {
+            const tagVersion = refName.replace(/^v/i, '').trim();
+            if (tagVersion !== pkgVersion) {
+              console.error(`Tag version (${tagVersion}) does not match manifest version (${pkgVersion})`);
+              process.exit(1);
+            }
+          }
+
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `version=${pkgVersion}\n`, 'utf8');
+          console.log(`Verified release version: v${pkgVersion}`);
+          EOF
+
+      - name: Extract version-specific release notes
+        id: release-notes
+        run: node scripts/extract-release-notes.mjs --version "${{ steps.version.outputs.version }}" --github-output
+
+      - name: Create or reuse draft release on ZMemo-releases
+        id: draft-release
+        env:
+          GITHUB_TOKEN: ${{ secrets.RELEASE_REPO_TOKEN }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_BODY: ${{ steps.release-notes.outputs.body }}
+        run: |
+          node --input-type=commonjs - <<'EOF'
+          const fs = require('node:fs');
+
+          const token = process.env.GITHUB_TOKEN;
+          const version = process.env.RELEASE_VERSION;
+          const body = process.env.RELEASE_BODY || '';
+          const owner = 'zycl12138';
+          const repo = 'ZMemo-releases';
+          const tagName = `v${version}`;
+          const releaseName = `ZMemo v${version}`;
+
+          if (!token) {
+            console.error('RELEASE_REPO_TOKEN is missing');
+            process.exit(1);
+          }
+
+          const headers = {
+            Authorization: `Bearer ${token}`,
+            Accept: 'application/vnd.github+json',
+            'X-GitHub-Api-Version': '2022-11-28',
+            'Content-Type': 'application/json',
+            'User-Agent': 'ZMemo-Release-Workflow',
+          };
+
+          async function gh(path, options = {}) {
+            const res = await fetch(`https://api.github.com${path}`, {
+              ...options,
+              headers: { ...headers, ...(options.headers || {}) },
+            });
+            const text = await res.text();
+            if (!res.ok) {
+              throw new Error(`GitHub API ${options.method || 'GET'} ${path} failed (${res.status}): ${text}`);
+            }
+            return text ? JSON.parse(text) : null;
+          }
+
+          (async () => {
+            const releases = await gh(`/repos/${owner}/${repo}/releases?per_page=50`);
+            const existingDraft = releases.find((r) => r.tag_name === tagName && r.draft);
+            const existingPublished = releases.find((r) => r.tag_name === tagName && !r.draft);
+
+            if (existingPublished) {
+              throw new Error(`Release ${tagName} is already published (id=${existingPublished.id}); delete it or bump version before re-running.`);
+            }
+
+            let release;
+            if (existingDraft) {
+              release = await gh(`/repos/${owner}/${repo}/releases/${existingDraft.id}`, {
+                method: 'PATCH',
+                body: JSON.stringify({
+                  tag_name: tagName,
+                  target_commitish: 'main',
+                  name: releaseName,
+                  body,
+                  draft: true,
+                  prerelease: false,
+                }),
+              });
+              console.log(`Reusing draft release ${tagName} (id=${release.id})`);
+            } else {
+              release = await gh(`/repos/${owner}/${repo}/releases`, {
+                method: 'POST',
+                body: JSON.stringify({
+                  tag_name: tagName,
+                  target_commitish: 'main',
+                  name: releaseName,
+                  body,
+                  draft: true,
+                  prerelease: false,
+                }),
+              });
+              console.log(`Created draft release ${tagName} (id=${release.id})`);
+            }
+
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `release_id=${release.id}\n`, 'utf8');
+          })().catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+          EOF
+
   publish-tauri:
-    name: Build & Release (${{ matrix.label }})
+    name: Build & Upload (${{ matrix.label }})
+    needs: prepare-release
     strategy:
       fail-fast: false
       matrix:
@@ -65,11 +228,7 @@ jobs:
           pnpm build
           cargo test --manifest-path src-tauri/Cargo.toml
 
-      - name: Extract version-specific release notes
-        id: release-notes
-        run: node scripts/extract-release-notes.mjs --github-output
-
-      - name: Build signed bundles & publish GitHub Release with latest.json
+      - name: Build signed bundles & upload to shared draft release with latest.json
         uses: tauri-apps/tauri-action@v0
         env:
           # The source repo is private; releases go to the public ZMemo-releases repo so the
@@ -80,11 +239,60 @@ jobs:
         with:
           owner: zycl12138
           repo: ZMemo-releases
-          releaseCommitish: main
+          releaseId: ${{ needs.prepare-release.outputs.release_id }}
           updaterJsonPreferNsis: true
-          tagName: v__VERSION__
-          releaseName: 'ZMemo v__VERSION__'
-          releaseBody: ${{ steps.release-notes.outputs.body }}
-          releaseDraft: false
+          tagName: v${{ needs.prepare-release.outputs.version }}
+          releaseName: "ZMemo v${{ needs.prepare-release.outputs.version }}"
+          releaseBody: ${{ needs.prepare-release.outputs.body }}
+          releaseDraft: true
           prerelease: false
+          retryAttempts: 2
           args: ${{ matrix.args }}
+
+  publish-release:
+    name: Publish Final Release
+    needs: [prepare-release, publish-tauri]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Flip draft release to published
+        env:
+          GITHUB_TOKEN: ${{ secrets.RELEASE_REPO_TOKEN }}
+          RELEASE_ID: ${{ needs.prepare-release.outputs.release_id }}
+          RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
+        run: |
+          node --input-type=commonjs - <<'EOF'
+          const token = process.env.GITHUB_TOKEN;
+          const releaseId = process.env.RELEASE_ID;
+          const version = process.env.RELEASE_VERSION;
+          const owner = 'zycl12138';
+          const repo = 'ZMemo-releases';
+
+          if (!token || !releaseId) {
+            console.error('Missing GITHUB_TOKEN or RELEASE_ID');
+            process.exit(1);
+          }
+
+          (async () => {
+            const res = await fetch(`https://api.github.com/repos/${owner}/${repo}/releases/${releaseId}`, {
+              method: 'PATCH',
+              headers: {
+                Authorization: `Bearer ${token}`,
+                Accept: 'application/vnd.github+json',
+                'X-GitHub-Api-Version': '2022-11-28',
+                'Content-Type': 'application/json',
+                'User-Agent': 'ZMemo-Release-Workflow',
+              },
+              body: JSON.stringify({ draft: false }),
+            });
+            const text = await res.text();
+            if (!res.ok) {
+              throw new Error(`Failed to publish release v${version} (id=${releaseId}, status=${res.status}): ${text}`);
+            }
+            const published = JSON.parse(text);
+            console.log(`Published ZMemo v${version}: ${published.html_url}`);
+          })().catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+          EOF

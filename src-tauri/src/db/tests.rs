@@ -981,10 +981,10 @@ fn pet_size_setting_defaults_persists_validates_and_resolves_auto_by_pet_id() {
     assert_eq!(resolve_pet_sprite_width("large", "cat"), 140.0);
     assert_eq!(resolve_pet_sprite_width("xlarge", "cat"), 180.0);
 
-    assert_eq!(resolve_pet_window_size(68.0), 156.0);
-    assert_eq!(resolve_pet_window_size(100.0), 188.0);
-    assert_eq!(resolve_pet_window_size(140.0), 228.0);
-    assert_eq!(resolve_pet_window_size(180.0), 268.0);
+    assert_eq!(resolve_pet_window_size(68.0), 180.0);
+    assert_eq!(resolve_pet_window_size(100.0), 204.0);
+    assert_eq!(resolve_pet_window_size(140.0), 244.0);
+    assert_eq!(resolve_pet_window_size(180.0), 284.0);
 }
 
 #[test]
@@ -1232,7 +1232,7 @@ fn legacy_settings_and_pet_state_json_deserialize_losslessly_with_lie_and_run() 
     assert_eq!(parsed_legacy_pet.pose, "sit");
     assert_eq!(parsed_legacy_pet.move_speed, 0.0);
     assert_eq!(parsed_legacy_pet.sprite_width, 68.0);
-    assert_eq!(parsed_legacy_pet.window_size, 156.0);
+    assert_eq!(parsed_legacy_pet.window_size, 180.0);
     assert_eq!(parsed_legacy_pet.typing_pace, "normal");
     assert_eq!(parsed_legacy_pet.bowl_state, "none");
     assert_eq!(parsed_legacy_pet.companion_days, 1);

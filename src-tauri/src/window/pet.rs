@@ -2961,23 +2961,30 @@ fn move_pet_window(
     x: f64,
     y: f64,
     logical_window_size: f64,
+    cur_scale: f64,
 ) {
     crate::diagnostics::record_pet_move();
     let base_size = logical_window_size.max(PET_WINDOW_SIZE);
     #[cfg(target_os = "macos")]
     {
+        let _ = cur_scale;
         let _ = platform::set_window_frame_logical(win, x, y, base_size, base_size, None);
     }
     #[cfg(not(target_os = "macos"))]
     {
+        let safe_cur_scale = if cur_scale.is_finite() && cur_scale > 0.1 {
+            cur_scale
+        } else {
+            win.scale_factor().unwrap_or(1.0).max(0.5)
+        };
         let scale = if !_monitors.is_empty() {
             monitor_scale_at(
                 _monitors,
-                x + base_size * 0.5,
-                y + base_size * 0.5,
+                x + base_size * safe_cur_scale * 0.5,
+                y + base_size * safe_cur_scale * 0.5,
             )
         } else {
-            win.scale_factor().unwrap_or(1.0).max(0.5)
+            safe_cur_scale
         };
         let size = base_size * scale;
         let _ = platform::set_window_frame_desktop(win, x, y, size, size, None);
@@ -3067,6 +3074,7 @@ pub fn pet_set_focus_mode(app: &AppHandle, mode: &str) -> Result<AppSettingsDto,
     };
 
     apply_focus_mode_window(app, parsed);
+    crate::platform::tray::refresh_tray_focus_mode(&normalized);
     engine().wake.notify_all();
     if let Some(dto) = maybe_dto {
         emit_state(app, &dto);
@@ -3129,29 +3137,76 @@ pub fn sync_rpg_snapshot_to_pet(
     }
 }
 
+/// Consume any active waiting 3-meal routine bowl on the desktop pet when fed through the unified
+/// RPG feed flow (`pet_feed_item`), keeping lock ordering safe by running `pet_memory` outside the
+/// pet engine mutex.
+fn consume_waiting_meal_for_unified_feed(
+    app: &AppHandle,
+) -> Option<pet_memory::PetMealFeedResultDto> {
+    let waiting_info = {
+        let rt = engine().inner.lock().ok()?;
+        if rt.active && rt.is_meal_waiting() && rt.routine_enabled {
+            Some((
+                rt.concrete_species().to_string(),
+                rt.active_meal_slot.map(|s| s.as_str().to_string()),
+            ))
+        } else {
+            None
+        }
+    };
+    let (sp, slot_str) = waiting_info?;
+    pet_memory::consume_meal_feed(app, &sp, slot_str.as_deref()).ok()
+}
+
 pub fn notify_pet_fed_item(app: &AppHandle, item_name: &str) {
+    let consumed_meal = consume_waiting_meal_for_unified_feed(app);
     let maybe_dto = {
         let mut rt = match engine().inner.lock() {
             Ok(g) => g,
             Err(_) => return,
         };
+        let was_waiting = rt.is_meal_waiting() && rt.routine_enabled;
         if !rt.active || rt.focus_mode == PetFocusMode::Hidden {
+            if was_waiting {
+                rt.clear_meal_bowl();
+            }
             None
         } else {
             let now = Instant::now();
             rt.record_user_activity(now);
-            let feed_anim = if rt.concrete_species() == "pixel" {
-                "pixel-charge"
-            } else {
-                "eat"
-            };
+            if was_waiting {
+                rt.interrupt_for_user_interaction(now);
+                rt.last_explicit_interaction_at = Some(now);
+            }
+            let feed_anim = consumed_meal
+                .as_ref()
+                .map(|m| m.anim.clone())
+                .unwrap_or_else(|| {
+                    if rt.concrete_species() == "pixel" {
+                        "pixel-charge".to_string()
+                    } else {
+                        "eat".to_string()
+                    }
+                });
+            let dur_ms = anim_visual_duration_ms(&feed_anim, rt.is_xiaoman()).max(2400);
+            let until = now + Duration::from_millis(dur_ms);
             rt.body.mood = "happy".to_string();
             rt.body.pose = "happy".to_string();
-            rt.body.anim = feed_anim.to_string();
+            rt.body.anim = feed_anim;
             rt.body.bubble_kind = "chat".to_string();
-            rt.body.bubble_text = Some(format!("咔嚓咔嚓！谢谢投喂{}～ 💖", item_name));
+            rt.body.bubble_text = Some(if was_waiting {
+                format!("咔嚓咔嚓！谢谢投喂{}，这顿吃得好满足～ 💖", item_name)
+            } else {
+                format!("咔嚓咔嚓！谢谢投喂{}～ 💖", item_name)
+            });
             rt.bubble_clear_at = Some(now + Duration::from_millis(3600));
-            rt.pose_reset_at = Some(now + Duration::from_millis(2400));
+            if was_waiting {
+                rt.body.bowl_state = "eating".to_string();
+                rt.meal_wait_expires_at_ms = None;
+                rt.meal_eating_until = Some(until);
+                rt.big_action_until = Some(until);
+            }
+            rt.pose_reset_at = Some(until);
             rt.pending_reset_kind = RestSettleKind::Natural;
             Some(rt.dto())
         }
@@ -3849,7 +3904,12 @@ pub fn sync_pet_settings(app: &AppHandle, settings: &AppSettingsDto) {
             rt.body.resize_keeping_feet(target_width, &monitors);
             rt.drag_anchor = (rt.body.window_size * 0.5, rt.body.window_size * 0.5);
             if rt.active {
-                move_args = Some((rt.body.x, rt.body.y, rt.body.window_size));
+                move_args = Some((
+                    rt.body.x,
+                    rt.body.y,
+                    rt.body.window_size,
+                    rt.body.current_scale,
+                ));
             }
             changed = true;
         }
@@ -3865,10 +3925,10 @@ pub fn sync_pet_settings(app: &AppHandle, settings: &AppSettingsDto) {
     if focus_changed {
         apply_focus_mode_window(app, next_focus_mode);
     }
-    if let (Some(win), Some((x, y, win_size))) =
+    if let (Some(win), Some((x, y, win_size, cur_scale))) =
         (app.get_webview_window(DESKTOP_PET_LABEL), maybe_move)
     {
-        move_pet_window(&win, &monitors, x, y, win_size);
+        move_pet_window(&win, &monitors, x, y, win_size, cur_scale);
     }
     engine().wake.notify_all();
     if let Some(dto) = maybe_dto {
@@ -4001,7 +4061,7 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
         (init_x, init_y)
     };
 
-    let (generation, dto, need_spawn_thread, resized_move) = {
+    let (generation, dto, initial_cur_scale, need_spawn_thread, resized_move) = {
         let mut rt = match engine().inner.lock() {
             Ok(g) => g,
             Err(_) => return,
@@ -4102,12 +4162,23 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
             }
         } else if (rt.body.sprite_width - sprite_width).abs() > 0.5 {
             rt.body.resize_keeping_feet(sprite_width, &monitors);
-            resized_move = Some((rt.body.x, rt.body.y, rt.body.window_size));
+            resized_move = Some((
+                rt.body.x,
+                rt.body.y,
+                rt.body.window_size,
+                rt.body.current_scale,
+            ));
         }
         if was_active {
             rt.apply_interactive_setting(settings.pet_interactive, Instant::now());
         }
-        (rt.generation, rt.dto(), !was_active, resized_move)
+        (
+            rt.generation,
+            rt.dto(),
+            rt.body.current_scale,
+            !was_active,
+            resized_move,
+        )
     };
 
     if app.get_webview_window(DESKTOP_PET_LABEL).is_none() {
@@ -4130,7 +4201,14 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
             Ok(win) => {
                 PET_CLICK_THROUGH_CACHE.store(false, Ordering::Relaxed);
                 platform::configure_desktop_pet_window(&win);
-                move_pet_window(&win, &monitors, dto.x, dto.y, dto.window_size);
+                move_pet_window(
+                    &win,
+                    &monitors,
+                    dto.x,
+                    dto.y,
+                    dto.window_size,
+                    initial_cur_scale,
+                );
                 apply_focus_mode_window(app, initial_focus_mode);
                 let destroyed_gen = generation;
                 win.on_window_event(move |event| {
@@ -4158,8 +4236,8 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
             }
         }
     } else if let Some(win) = app.get_webview_window(DESKTOP_PET_LABEL) {
-        if let Some((rx, ry, rsize)) = resized_move {
-            move_pet_window(&win, &monitors, rx, ry, rsize);
+        if let Some((rx, ry, rsize, rscale)) = resized_move {
+            move_pet_window(&win, &monitors, rx, ry, rsize, rscale);
         }
         apply_focus_mode_window(app, initial_focus_mode);
     }
@@ -4378,7 +4456,7 @@ pub fn pet_drag_move(app: &AppHandle) -> Result<(), String> {
     };
 
     if let Some((new_x, new_y, win_size, maybe_emit)) = result {
-        move_pet_window(&win, &monitors, new_x, new_y, win_size);
+        move_pet_window(&win, &monitors, new_x, new_y, win_size, anchor_scale);
         if let Some(dto) = maybe_emit {
             emit_state(app, &dto);
         }
@@ -4391,7 +4469,7 @@ fn finish_drag_inner(
     monitors: &[MonitorRect],
     all_windows: &[ExternalWindowRect],
     now: Instant,
-) -> (DesktopPetStateDto, Option<(f64, f64, f64)>) {
+) -> (DesktopPetStateDto, Option<(f64, f64, f64, f64)>) {
     rt.dragging = false;
     rt.drag_started_at = None;
     rt.drag_prev_cursor = None;
@@ -4419,7 +4497,12 @@ fn finish_drag_inner(
         rt.body.drag_tilt_deg = 0.0;
         rt.body.drag_tilt_vel = 0.0;
         rt.activity = PetActivity::Climbing;
-        let pos = (rt.body.x, rt.body.y, rt.body.window_size);
+        let pos = (
+            rt.body.x,
+            rt.body.y,
+            rt.body.window_size,
+            rt.body.current_scale,
+        );
         (rt.dto(), Some(pos))
     } else {
         rt.body.vx = vx;
@@ -4452,10 +4535,10 @@ pub fn pet_drag_end(app: &AppHandle) -> Result<DesktopPetStateDto, String> {
         finish_drag_inner(&mut rt, &monitors, &all_windows, Instant::now())
     };
 
-    if let (Some(win), Some((x, y, win_size))) =
+    if let (Some(win), Some((x, y, win_size, cur_scale))) =
         (app.get_webview_window(DESKTOP_PET_LABEL), snap_pos)
     {
-        move_pet_window(&win, &monitors, x, y, win_size);
+        move_pet_window(&win, &monitors, x, y, win_size, cur_scale);
     }
     engine().wake.notify_all();
     emit_state(app, &dto);
@@ -4582,7 +4665,7 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
             .map_err(|e| format!("pet engine lock poisoned: {e}"))?;
         let now = Instant::now();
         rt.record_user_activity(now);
-        let mut move_to: Option<(f64, f64, f64)> = None;
+        let mut move_to: Option<(f64, f64, f64, f64)> = None;
         let mut bond_delta: i64 = 0;
 
         match normalized.as_str() {
@@ -4704,7 +4787,7 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
                 } else if let Some((x, y)) =
                     rt.start_climb_request(now, &monitors, &all_windows, false)
                 {
-                    move_to = Some((x, y, rt.body.window_size));
+                    move_to = Some((x, y, rt.body.window_size, rt.body.current_scale));
                 }
             }
             "climb-edge" => {
@@ -4715,7 +4798,7 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
                         Some("当前处于底部微活动带，切换回自由栖息就能爬边边啦～".to_string());
                     rt.bubble_clear_at = Some(now + Duration::from_millis(2800));
                 } else if let Some((x, y)) = rt.start_climb_request(now, &monitors, &[], true) {
-                    move_to = Some((x, y, rt.body.window_size));
+                    move_to = Some((x, y, rt.body.window_size, rt.body.current_scale));
                 }
             }
             "jump-to-zmemo" => {
@@ -4754,10 +4837,10 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
             dto = rt.dto();
         }
     }
-    if let (Some(win), Some((x, y, win_size))) =
+    if let (Some(win), Some((x, y, win_size, cur_scale))) =
         (app.get_webview_window(DESKTOP_PET_LABEL), move_to)
     {
-        move_pet_window(&win, &monitors, x, y, win_size);
+        move_pet_window(&win, &monitors, x, y, win_size, cur_scale);
     }
     engine().wake.notify_all();
     emit_state(app, &dto);
@@ -5486,10 +5569,10 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     }
                 };
                 if let Some((dto, snap_pos)) = finished {
-                    if let (Some(win), Some((x, y, win_size))) =
+                    if let (Some(win), Some((x, y, win_size, cur_scale))) =
                         (app.get_webview_window(DESKTOP_PET_LABEL), snap_pos)
                     {
-                        move_pet_window(&win, &cached_monitors, x, y, win_size);
+                        move_pet_window(&win, &cached_monitors, x, y, win_size, cur_scale);
                     }
                     emit_state(&app, &dto);
                     last_emit = Instant::now();
@@ -5520,7 +5603,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                 };
                 if let Some((nx, ny, win_size, maybe_emit)) = drag_step {
                     if let Some(win) = app.get_webview_window(DESKTOP_PET_LABEL) {
-                        move_pet_window(&win, &cached_monitors, nx, ny, win_size);
+                        move_pet_window(&win, &cached_monitors, nx, ny, win_size, anchor_scale);
                     }
                     if let Some(dto) = maybe_emit {
                         emit_state(&app, &dto);
@@ -5591,7 +5674,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             None
         };
 
-        let mut moved_to: Option<(f64, f64, f64)> = None;
+        let mut moved_to: Option<(f64, f64, f64, f64)> = None;
         let mut emit_dto: Option<DesktopPetStateDto> = None;
         let mut reward_bond_delta: i64 = 0;
         let mut extra_chase_sleep = false;
@@ -5685,7 +5768,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             // Monitor unplug / layout change recovery: never leave pet stranded off-screen!
             if now >= rt.next_monitor_check_at || matches!(activity, PetActivity::Idle) {
                 if ensure_pet_on_visible_monitors(&mut rt.body, &cached_monitors) {
-                    moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size));
+                    moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size, rt.body.current_scale));
                     emit_dto = Some(rt.dto());
                 }
                 if now >= rt.next_monitor_check_at {
@@ -5723,7 +5806,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             &cached_all_windows
                         };
                     let landed = step_air(&mut rt.body, dt, &cached_monitors, air_windows);
-                    moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size));
+                    moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size, rt.body.current_scale));
                     if landed {
                         rt.body.drag_tilt_deg = 0.0;
                         rt.activity = PetActivity::Idle;
@@ -5756,7 +5839,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         // Shimeji-inspired mid-air wall catch!
                         rt.body.drag_tilt_deg = 0.0;
                         rt.activity = PetActivity::Climbing;
-                        moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size));
+                        moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size, rt.body.current_scale));
                         emit_dto = Some(rt.dto());
                     }
                 }
@@ -5791,7 +5874,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             ),
                         }
                     };
-                    moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size));
+                    moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size, rt.body.current_scale));
 
                     if rt.body.surface == PetSurface::Air {
                         rt.activity = PetActivity::Airborne {
@@ -5830,7 +5913,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             )
                         {
                             rt.activity = PetActivity::Climbing;
-                            moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size));
+                            moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size, rt.body.current_scale));
                             emit_dto = Some(rt.dto());
                         }
                     }
@@ -5881,11 +5964,11 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                                         RestSettleKind::AfterMove,
                                     );
                                 }
-                                moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size));
+                                moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size, rt.body.current_scale));
                                 emit_dto = Some(rt.dto());
                             }
                             WalkTowardStatus::Walking => {
-                                moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size));
+                                moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size, rt.body.current_scale));
                                 if rt.body.surface == PetSurface::Air {
                                     rt.activity = PetActivity::Airborne {
                                         allow_wall_catch: true,
@@ -5908,7 +5991,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                 }
                 PetActivity::Climbing => {
                     let done = step_climb(&mut rt.body, dt, &cached_monitors, &cached_all_windows);
-                    moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size));
+                    moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size, rt.body.current_scale));
                     if done {
                         if rt.body.mantle.is_some() {
                             rt.activity = PetActivity::Mantling;
@@ -5937,7 +6020,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                 }
                 PetActivity::Mantling => {
                     let done = step_mantle(&mut rt.body, dt, &cached_monitors, &cached_all_windows);
-                    moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size));
+                    moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size, rt.body.current_scale));
                     if done {
                         if rt.body.surface == PetSurface::Air {
                             rt.activity = PetActivity::Airborne {
@@ -6060,11 +6143,11 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                                 );
                                 let delay = rt.next_autonomy_delay() + Duration::from_secs(15);
                                 rt.next_autonomy_at = now + delay;
-                                moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size));
+                                moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size, rt.body.current_scale));
                                 emit_dto = Some(rt.dto());
                             }
                             WalkTowardStatus::Walking => {
-                                moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size));
+                                moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size, rt.body.current_scale));
                             }
                         }
                     }
@@ -6109,7 +6192,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         if moved {
                             rt.activity = PetActivity::Chasing { still_since: None };
                             rt.body.sleeping = false;
-                            moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size));
+                            moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size, rt.body.current_scale));
                         } else {
                             // Oneko-style progressive settle when cursor rests: sit -> scratch -> yawn -> sleep
                             let since = still_since.unwrap_or(now);
@@ -6157,7 +6240,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             stop_dist,
                         );
                         if moved {
-                            moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size));
+                            moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size, rt.body.current_scale));
                         }
                         !moved
                     } else {
@@ -6214,7 +6297,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             42.0,
                         );
                         if moved {
-                            moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size));
+                            moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size, rt.body.current_scale));
                         }
                         !moved
                     };
@@ -6327,7 +6410,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         } else if (rt.body.x - prev_x).abs() > 0.5
                             || (rt.body.y - prev_y).abs() > 0.5
                         {
-                            moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size));
+                            moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size, rt.body.current_scale));
                             emit_dto = Some(rt.dto());
                         }
                     }
@@ -6602,7 +6685,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             &cached_all_windows,
                             false,
                         ) {
-                            moved_to = Some((cx, cy, rt.body.window_size));
+                            moved_to = Some((cx, cy, rt.body.window_size, rt.body.current_scale));
                         }
                         emit_dto = Some(rt.dto());
                     }
@@ -6636,10 +6719,10 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                 }
             }
         }
-        if let (Some(win), Some((x, y, win_size))) =
+        if let (Some(win), Some((x, y, win_size, cur_scale))) =
             (app.get_webview_window(DESKTOP_PET_LABEL), moved_to)
         {
-            move_pet_window(&win, &cached_monitors, x, y, win_size);
+            move_pet_window(&win, &cached_monitors, x, y, win_size, cur_scale);
         }
         if let Some(dto) = emit_dto {
             last_gait_speed = dto.move_speed;

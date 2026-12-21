@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -650,7 +651,7 @@ pub fn export_diagnostics_report(app: &AppHandle) -> Result<DiagnosticsExportDto
     })
 }
 
-fn resolve_export_directory(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn resolve_export_directory(app: &AppHandle) -> Result<PathBuf, String> {
     if let Ok(dir) = app.path().download_dir() {
         return Ok(dir);
     }
@@ -659,7 +660,60 @@ fn resolve_export_directory(app: &AppHandle) -> Result<PathBuf, String> {
     }
     app.path()
         .app_data_dir()
-        .map_err(|e| format!("failed to resolve diagnostics export directory: {e}"))
+        .map_err(|e| format!("failed to resolve export directory: {e}"))
+}
+
+pub(crate) fn write_unique_file_in_dir(
+    target_dir: &Path,
+    base_stem: &str,
+    timestamp: &str,
+    ext: &str,
+    content: &str,
+) -> Result<(PathBuf, String), String> {
+    fs::create_dir_all(target_dir)
+        .map_err(|e| format!("failed to prepare export directory: {e}"))?;
+    let clean_ext = ext.trim().trim_start_matches('.');
+    for suffix in 0u32..1000 {
+        let file_name = if suffix == 0 {
+            format!("{base_stem}-{timestamp}.{clean_ext}")
+        } else {
+            format!("{base_stem}-{timestamp}-{suffix}.{clean_ext}")
+        };
+        let file_path = target_dir.join(&file_name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&file_path)
+        {
+            Ok(mut file) => {
+                file.write_all(content.as_bytes())
+                    .map_err(|e| format!("failed to write export file '{file_name}': {e}"))?;
+                return Ok((file_path, file_name));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!("failed to create export file '{file_name}': {err}"));
+            }
+        }
+    }
+    Err(format!(
+        "failed to allocate unique filename for {base_stem}-{timestamp}.{clean_ext}"
+    ))
+}
+
+/// Write `content` cleanly into the resolved export directory (`Downloads`, falling back to
+/// app log/data dir) with a timestamped, collision-safe filename and reveal it in Finder/Explorer.
+pub(crate) fn write_unique_export_file(
+    app: &AppHandle,
+    base_stem: &str,
+    ext: &str,
+    content: &str,
+) -> Result<(String, String), String> {
+    let target_dir = resolve_export_directory(app)?;
+    let ts = format_utc_now_filename();
+    let (file_path, file_name) = write_unique_file_in_dir(&target_dir, base_stem, &ts, ext, content)?;
+    reveal_in_file_manager(&file_path);
+    Ok((file_path.to_string_lossy().to_string(), file_name))
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -669,7 +723,7 @@ fn format_windows_explorer_select_arg(path: &Path) -> String {
     format!("/select,\"{clean}\"")
 }
 
-fn reveal_in_file_manager(path: &Path) {
+pub(crate) fn reveal_in_file_manager(path: &Path) {
     #[cfg(target_os = "macos")]
     {
         let _ = std::process::Command::new("open")
@@ -930,5 +984,21 @@ mod tests {
             "windowEnumCalls=42 petWindowMoves=2 petStateEmits=1 petDeepSleepEntries=1 stickyHoverRpcs=1"
         ));
         assert!(report.contains("petActivityLevel=balanced"));
+    }
+
+    #[test]
+    fn write_unique_file_in_dir_avoids_collisions_and_writes_exact_content() {
+        let base = std::env::temp_dir().join(format!("zmemo-export-test-{}", ulid::Ulid::new()));
+        let (p1, n1) = write_unique_file_in_dir(&base, "zmemo-export", "20261221-150000", "md", "first")
+            .expect("first export write");
+        let (p2, n2) = write_unique_file_in_dir(&base, "zmemo-export", "20261221-150000", ".md", "second")
+            .expect("second export write");
+
+        assert_eq!(n1, "zmemo-export-20261221-150000.md");
+        assert_eq!(n2, "zmemo-export-20261221-150000-1.md");
+        assert_eq!(fs::read_to_string(&p1).unwrap(), "first");
+        assert_eq!(fs::read_to_string(&p2).unwrap(), "second");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

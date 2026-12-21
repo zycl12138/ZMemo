@@ -95,6 +95,51 @@ pub fn is_drawer_vibrancy_suppressed() -> bool {
     DRAWER_OPACITY_VIBRANCY_SUPPRESSED.load(Ordering::Relaxed)
 }
 
+pub fn seed_initial_vibrancy_suppression(suppressed: bool) {
+    DRAWER_OPACITY_VIBRANCY_SUPPRESSED.store(suppressed, Ordering::SeqCst);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CollapseMode {
+    HideInPlace,
+    EdgeDock,
+}
+
+fn apply_collapse_state_transition(
+    state: &mut DrawerStateDto,
+    edge_dock_enabled: bool,
+    resolved_side: DockSide,
+) -> CollapseMode {
+    if !edge_dock_enabled {
+        state.collapsed = true;
+        state.docked = false;
+        state.sleeping = true;
+        CollapseMode::HideInPlace
+    } else {
+        state.collapsed = true;
+        state.docked = true;
+        state.dock_side = resolved_side.as_str().to_string();
+        state.sleeping = true;
+        CollapseMode::EdgeDock
+    }
+}
+
+fn apply_expand_state_transition(
+    state: &mut DrawerStateDto,
+    edge_dock_enabled: bool,
+) -> (bool, bool) {
+    let was_collapsed = state.collapsed;
+    let stay_floating = !edge_dock_enabled || (!was_collapsed && !state.docked);
+    state.collapsed = false;
+    state.sleeping = false;
+    if !edge_dock_enabled {
+        state.docked = false;
+    } else if was_collapsed {
+        state.docked = true;
+    }
+    (was_collapsed, stay_floating)
+}
+
 fn cached_drawer_prefs() -> DrawerRuntimePrefs {
     DRAWER_PREFS.lock().map(|g| *g).unwrap_or_default()
 }
@@ -349,13 +394,8 @@ pub fn drawer_expand(app: &AppHandle) -> Result<DrawerStateDto, String> {
             .drawer_state
             .lock()
             .map_err(|e| format!("drawer_state lock poisoned: {e}"))?;
-        let was_collapsed = guard.collapsed;
-        let stay_floating = !was_collapsed && !guard.docked;
-        guard.collapsed = false;
-        guard.sleeping = false;
-        if was_collapsed {
-            guard.docked = prefs.edge_dock_enabled;
-        }
+        let (was_collapsed, stay_floating) =
+            apply_expand_state_transition(&mut guard, prefs.edge_dock_enabled);
         (guard.clone(), was_collapsed, stay_floating)
     };
 
@@ -368,6 +408,24 @@ pub fn drawer_expand(app: &AppHandle) -> Result<DrawerStateDto, String> {
     if let Some(window) = app.get_webview_window(DRAWER_LABEL) {
         if !stay_floating {
             let _ = snap_drawer_window_mode(&window, side, DrawerSizeMode::Expanded);
+        } else if !prefs.edge_dock_enabled {
+            let monitors = collect_monitors(&window);
+            if let Some(current_rect) = read_current_window_rect(&window) {
+                let (clamped_x, clamped_y) =
+                    clamp_floating_drawer_to_monitor(&monitors, current_rect);
+                if (clamped_x - current_rect.x).abs() > 0.5
+                    || (clamped_y - current_rect.y).abs() > 0.5
+                {
+                    let _ = platform::set_window_frame_desktop(
+                        &window,
+                        clamped_x,
+                        clamped_y,
+                        current_rect.width,
+                        current_rect.height,
+                        None,
+                    );
+                }
+            }
         }
         if DRAWER_OPACITY_VIBRANCY_SUPPRESSED.load(Ordering::Relaxed) {
             set_drawer_vibrancy_enabled(&window, false, "");
@@ -405,7 +463,7 @@ pub fn drawer_expand_at_cursor(app: &AppHandle) -> Result<DrawerStateDto, String
         )
     };
 
-    if !was_collapsed && !was_docked {
+    if !prefs.edge_dock_enabled || (!was_collapsed && !was_docked) {
         return drawer_expand(app);
     }
 
@@ -517,6 +575,24 @@ pub fn drawer_collapse(app: &AppHandle) -> Result<DrawerStateDto, String> {
         DockSide::parse(&guard.dock_side).unwrap_or(DockSide::Right)
     };
 
+    if !prefs.edge_dock_enabled {
+        let snapshot = {
+            let mut guard = state
+                .drawer_state
+                .lock()
+                .map_err(|e| format!("drawer_state lock poisoned: {e}"))?;
+            let _ = apply_collapse_state_transition(&mut guard, false, previous_side);
+            guard.clone()
+        };
+        if let Some(window) = app.get_webview_window(DRAWER_LABEL) {
+            let _ = window.hide();
+        }
+        let _ = app.emit(EVENT_DRAWER_STATE, &snapshot);
+        crate::window::pet::notify_zmemo_window_changed();
+        crate::window::pet::sync_inwindow_pet_host(app, "evacuate");
+        return Ok(snapshot);
+    }
+
     let mut resolved_side = previous_side;
     let mut resolved_placement: Option<ResolvedDrawerPlacement> = None;
 
@@ -553,10 +629,7 @@ pub fn drawer_collapse(app: &AppHandle) -> Result<DrawerStateDto, String> {
             .drawer_state
             .lock()
             .map_err(|e| format!("drawer_state lock poisoned: {e}"))?;
-        guard.collapsed = true;
-        guard.docked = true;
-        guard.dock_side = resolved_side.as_str().to_string();
-        guard.sleeping = true;
+        let _ = apply_collapse_state_transition(&mut guard, true, resolved_side);
         guard.clone()
     };
 
@@ -578,7 +651,7 @@ pub fn drawer_collapse(app: &AppHandle) -> Result<DrawerStateDto, String> {
 /// Expand/shrink the collapsed edge-docked window between 6×136 and 36×180 transparent peek region.
 pub fn drawer_set_peek(app: &AppHandle, peeking: bool) -> Result<(), String> {
     let snapshot = get_drawer_state(app)?;
-    if !snapshot.collapsed {
+    if !snapshot.collapsed || !snapshot.docked {
         DRAWER_PEEKING.store(false, Ordering::SeqCst);
         return Ok(());
     }
@@ -1270,6 +1343,9 @@ pub fn sync_drawer_from_settings(app: &AppHandle, settings: &AppSettingsDto) {
     };
 
     let was_initialized = DRAWER_PREFS_INITIALIZED.swap(true, Ordering::SeqCst);
+    if !was_initialized {
+        DRAWER_OPACITY_VIBRANCY_SUPPRESSED.store(settings.drawer_opacity < 100, Ordering::SeqCst);
+    }
     let prev_prefs = if let Ok(mut guard) = DRAWER_PREFS.lock() {
         let prev = *guard;
         *guard = new_prefs;
@@ -1294,7 +1370,7 @@ pub fn sync_drawer_from_settings(app: &AppHandle, settings: &AppSettingsDto) {
             return;
         };
         if !settings.drawer_edge_dock_enabled {
-            if guard.collapsed {
+            if guard.collapsed && guard.docked {
                 guard.collapsed = false;
                 guard.docked = false;
                 guard.sleeping = false;
@@ -1573,5 +1649,68 @@ mod tests {
             .expect("apply horizontal-only resize patch");
         assert_eq!(updated.drawer_width, 520.0);
         assert_eq!(updated.drawer_height, 920.0);
+    }
+
+    #[test]
+    fn disabled_edge_dock_collapses_in_place_and_expands_floating_without_snapping() {
+        let mut state = DrawerStateDto {
+            collapsed: false,
+            pinned: false,
+            docked: false,
+            dock_side: "left".to_string(),
+            sleeping: false,
+        };
+
+        // Collapsing while edge_dock_enabled == false hides in place:
+        // docked remains false, dock_side is NOT overwritten to Right, sleeping becomes true.
+        let mode = apply_collapse_state_transition(&mut state, false, DockSide::Right);
+        assert_eq!(mode, CollapseMode::HideInPlace);
+        assert!(state.collapsed);
+        assert!(!state.docked);
+        assert!(state.sleeping);
+        assert_eq!(state.dock_side, "left");
+
+        // Expanding while edge_dock_enabled == false stays floating (no edge snap) and keeps docked=false.
+        let (was_collapsed, stay_floating) = apply_expand_state_transition(&mut state, false);
+        assert!(was_collapsed);
+        assert!(stay_floating);
+        assert!(!state.collapsed);
+        assert!(!state.docked);
+        assert!(!state.sleeping);
+        assert_eq!(state.dock_side, "left");
+
+        // Offscreen floating rect (e.g. unplugged monitor) clamps back inside visible monitor on expand.
+        let monitors = vec![MonitorRect::simple(0.0, 0.0, 1920.0, 1080.0, true)];
+        let offscreen = WindowRect {
+            x: 2400.0,
+            y: 1200.0,
+            width: 348.0,
+            height: 580.0,
+        };
+        let (cx, cy) = clamp_floating_drawer_to_monitor(&monitors, offscreen);
+        assert_eq!(cx, 1920.0 - 348.0);
+        assert_eq!(cy, 1080.0 - 580.0);
+
+        // Contrast: when edge_dock_enabled == true, collapse docks to resolved side and expand re-snaps.
+        let docked_mode = apply_collapse_state_transition(&mut state, true, DockSide::Right);
+        assert_eq!(docked_mode, CollapseMode::EdgeDock);
+        assert!(state.collapsed);
+        assert!(state.docked);
+        assert_eq!(state.dock_side, "right");
+
+        let (was_collapsed_docked, stay_floating_docked) =
+            apply_expand_state_transition(&mut state, true);
+        assert!(was_collapsed_docked);
+        assert!(!stay_floating_docked);
+        assert!(!state.collapsed);
+        assert!(state.docked);
+    }
+
+    #[test]
+    fn seed_initial_vibrancy_suppression_tracks_dimmed_opacity_at_boot() {
+        seed_initial_vibrancy_suppression(true);
+        assert!(is_drawer_vibrancy_suppressed());
+        seed_initial_vibrancy_suppression(false);
+        assert!(!is_drawer_vibrancy_suppressed());
     }
 }

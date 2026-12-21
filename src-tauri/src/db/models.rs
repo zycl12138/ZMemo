@@ -212,9 +212,9 @@ pub fn resolve_pet_sprite_width(pet_size: &str, pet_id: &str) -> f64 {
 }
 
 /// Resolve the square desktop-pet window dimension in logical px for a given sprite width.
-/// At 68px this equals the historical 156px so existing users see identical proportions.
+/// Reserves generous headroom (`+104px`, floor `180px`) so hover badges and radial menus never clip.
 pub fn resolve_pet_window_size(sprite_width: f64) -> f64 {
-    (sprite_width.clamp(68.0, 220.0) + 88.0).round()
+    (sprite_width.clamp(68.0, 220.0) + 104.0).max(180.0).round()
 }
 
 pub fn is_valid_sticky_target_type(target_type: &str) -> bool {
@@ -859,7 +859,7 @@ fn default_pet_sprite_width() -> f64 {
 }
 
 fn default_pet_window_size() -> f64 {
-    156.0
+    180.0
 }
 
 fn default_typing_pace() -> String {
@@ -914,6 +914,13 @@ pub struct DiagnosticsExportDto {
     pub file_path: String,
     pub entry_count: usize,
     pub has_crash_log: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FileExportDto {
+    pub file_path: String,
+    pub file_name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
