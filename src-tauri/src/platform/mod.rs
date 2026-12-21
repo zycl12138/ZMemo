@@ -9,6 +9,104 @@ use tauri::{AppHandle, Manager, WebviewWindow};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::state::AppState;
 
+/// Check whether a window rectangle covers the full bounds of any monitor (true fullscreen app).
+pub fn rect_covers_any_monitor_fullscreen(
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    monitors: &[crate::window::geometry::MonitorRect],
+) -> bool {
+    for mon in monitors {
+        let scale = mon.scale_factor.clamp(0.5, 4.0);
+        let tol = 4.0 * scale;
+        let covers_full_w = x <= mon.x + tol && (x + width) >= (mon.x + mon.width - tol);
+        let covers_full_h = y <= mon.y + tol && (y + height) >= (mon.y + mon.height - tol);
+        if covers_full_w && covers_full_h && mon.width >= 640.0 && mon.height >= 400.0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Lightweight, zero-permission foreground fullscreen check.
+/// - Windows: single O(1) `GetForegroundWindow` + `GetWindowRect` check (zero `EnumWindows`).
+/// - macOS: event-driven `NSWorkspace` cache (`max_age: None` uses pure event-driven cache;
+///   `Some(Duration::ZERO)` forces a fresh geometry scan; `Some(d)` refreshes when `>= d` elapsed).
+pub fn is_foreground_fullscreen_with_max_age(
+    monitors: &[crate::window::geometry::MonitorRect],
+    max_age: Option<std::time::Duration>,
+) -> bool {
+    if monitors.is_empty() {
+        return false;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        macos::is_foreground_fullscreen_with_max_age(monitors, max_age)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = max_age;
+        windows::is_foreground_fullscreen(monitors)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (monitors, max_age);
+        false
+    }
+}
+
+/// Convenience wrapper using default event-driven caching.
+pub fn is_foreground_fullscreen(monitors: &[crate::window::geometry::MonitorRect]) -> bool {
+    is_foreground_fullscreen_with_max_age(monitors, None)
+}
+
+/// Lightweight, zero-subprocess system telemetry snapshot for optional desktop pet reactions.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SystemMetricsSnapshot {
+    pub cpu_load_pct: Option<f32>,
+    pub battery_pct: Option<u8>,
+    pub on_ac_power: Option<bool>,
+}
+
+/// Pure helper computing CPU busy percentage (`0.0..=100.0`) from two consecutive
+/// `[user, system, idle, nice]` tick counters with wrapping 32-bit subtraction
+/// (matching Mach `HOST_CPU_LOAD_INFO`).
+pub fn compute_cpu_ticks_delta_pct(prev: [u32; 4], cur: [u32; 4]) -> Option<f32> {
+    let user = cur[0].wrapping_sub(prev[0]) as u64;
+    let system = cur[1].wrapping_sub(prev[1]) as u64;
+    let idle = cur[2].wrapping_sub(prev[2]) as u64;
+    let nice = cur[3].wrapping_sub(prev[3]) as u64;
+    let total = user + system + idle + nice;
+    if total == 0 {
+        None
+    } else {
+        let busy = user + system + nice;
+        Some(((busy as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32)
+    }
+}
+
+/// Sample lightweight OS CPU load & battery metrics using pure OS syscalls (ZERO subprocess spawning).
+pub fn sample_system_metrics() -> SystemMetricsSnapshot {
+    #[cfg(target_os = "macos")]
+    {
+        macos::sample_system_metrics()
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        windows::sample_system_metrics()
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        SystemMetricsSnapshot::default()
+    }
+}
+
 /// Visible window rectangle (either ZMemo's own windows or third-party app windows)
 /// in unified virtual desktop coordinates (top-left logical points on macOS; virtual desktop
 /// physical coordinates on Windows).
@@ -713,6 +811,41 @@ mod tests {
                 !is_windows_translucent_skin(opaque),
                 "expected '{opaque}' to stay opaque on Windows"
             );
+        }
+    }
+
+    #[test]
+    fn cpu_ticks_delta_math_is_deterministic_and_handles_wraparound() {
+        // Zero delta -> None
+        assert_eq!(compute_cpu_ticks_delta_pct([10, 20, 30, 40], [10, 20, 30, 40]), None);
+
+        // 50% busy: user+system+nice = 50, idle = 50
+        let half = compute_cpu_ticks_delta_pct([100, 50, 200, 0], [130, 65, 250, 5]).unwrap();
+        assert!((half - 50.0).abs() < 0.01, "expected 50%, got {half}");
+
+        // 100% idle -> 0%
+        let zero = compute_cpu_ticks_delta_pct([10, 10, 100, 0], [10, 10, 200, 0]).unwrap();
+        assert!((zero - 0.0).abs() < 0.01, "expected 0%, got {zero}");
+
+        // 100% busy -> 100%
+        let full = compute_cpu_ticks_delta_pct([10, 10, 100, 0], [60, 60, 100, 0]).unwrap();
+        assert!((full - 100.0).abs() < 0.01, "expected 100%, got {full}");
+
+        // 32-bit unsigned counter wraparound: user +75, idle +25 -> 75%
+        let wrapped =
+            compute_cpu_ticks_delta_pct([u32::MAX - 24, 0, u32::MAX - 9, 0], [50, 0, 15, 0])
+                .unwrap();
+        assert!((wrapped - 75.0).abs() < 0.01, "expected 75% across wrap, got {wrapped}");
+    }
+
+    #[test]
+    fn sample_system_metrics_smoke_returns_bounded_zero_spawn_snapshot() {
+        let snap = sample_system_metrics();
+        if let Some(cpu) = snap.cpu_load_pct {
+            assert!(cpu.is_finite() && (0.0..=100.0).contains(&cpu));
+        }
+        if let Some(bat) = snap.battery_pct {
+            assert!(bat <= 100);
         }
     }
 }

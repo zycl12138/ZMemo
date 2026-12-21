@@ -18,6 +18,9 @@ pub const MEMORY_MIN_INTERVAL_MS: i64 = 3 * 3600 * 1000;
 pub const WELCOME_BACK_MIN_GAP_DAYS: i64 = 3;
 pub const MEAL_WAIT_DURATION_MS: i64 = 20 * 60 * 1000;
 pub const DAY_BOUNDARY_HOUR: u8 = 4;
+/// Minimum interval between non-transactional `pet_memory_json` SQLite flushes (10 minutes).
+/// Keeps idle 1-hour SSD writes at 0 bytes and active 1-hour writes strictly minimal.
+pub const MEMORY_FLUSH_THROTTLE_MS: i64 = 10 * 60 * 1000;
 
 fn default_memory_version() -> u32 {
     1
@@ -434,21 +437,74 @@ pub fn save_pet_memory(repo: &NoteRepository, store: &PetMemoryStore) -> Result<
 // ============================================================================
 
 struct MemoryCoordinatorState {
-    last_activity_persisted_ms: i64,
+    cached: Option<PetMemoryStore>,
+    dirty: bool,
+    last_flushed_ms: i64,
+    last_activity_recorded_ms: i64,
     last_activity_logical_day: Option<String>,
+}
+
+impl MemoryCoordinatorState {
+    fn store_mut(&mut self, repo: &NoteRepository, now_ms: i64) -> &mut PetMemoryStore {
+        if self.cached.is_none() {
+            self.cached = Some(load_pet_memory(repo));
+            self.dirty = false;
+            if self.last_flushed_ms == 0 {
+                self.last_flushed_ms = now_ms;
+            }
+        }
+        self.cached.as_mut().expect("cached pet memory initialized")
+    }
+
+    fn flush_if_due(&mut self, repo: &NoteRepository, now_ms: i64) {
+        if !self.dirty {
+            return;
+        }
+        if now_ms.saturating_sub(self.last_flushed_ms) < MEMORY_FLUSH_THROTTLE_MS {
+            return;
+        }
+        self.flush_now_if_dirty(repo, now_ms);
+    }
+
+    fn flush_now_if_dirty(&mut self, repo: &NoteRepository, now_ms: i64) {
+        if !self.dirty {
+            return;
+        }
+        if let Some(ref store) = self.cached {
+            if save_pet_memory(repo, store).is_ok() {
+                self.dirty = false;
+                self.last_flushed_ms = now_ms;
+            }
+        }
+    }
 }
 
 fn memory_mutex() -> &'static Mutex<MemoryCoordinatorState> {
     static LOCK: OnceLock<Mutex<MemoryCoordinatorState>> = OnceLock::new();
     LOCK.get_or_init(|| {
         Mutex::new(MemoryCoordinatorState {
-            last_activity_persisted_ms: 0,
+            cached: None,
+            dirty: false,
+            last_flushed_ms: 0,
+            last_activity_recorded_ms: 0,
             last_activity_logical_day: None,
         })
     })
 }
 
-/// Record a note completion (+1) or un-completion (-1) in `pet_memory_json`.
+/// Immediately flush dirty `pet_memory_json` to SQLite on app quit / exit (no-op when clean -> 0 writes).
+pub fn flush_pet_memory_if_dirty(app: &AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let Ok(mut coord) = memory_mutex().lock() else {
+        return;
+    };
+    let now_ms = current_local_datetime().epoch_ms;
+    coord.flush_now_if_dirty(&state.repo, now_ms);
+}
+
+/// Record a note completion (+1) or un-completion (-1) in `pet_memory_json` (cached + throttled flush).
 /// Only counts and timestamps are persisted — never note titles or contents.
 pub fn record_note_done_toggle(app: &AppHandle, now_done: bool, prev_done_at: Option<i64>) {
     let Some(state) = app.try_state::<AppState>() else {
@@ -465,16 +521,18 @@ pub fn record_note_done_toggle(app: &AppHandle, now_done: bool, prev_done_at: Op
             .map(local_datetime_from_epoch_ms)
             .unwrap_or(now_dt)
     };
-    let mut store = load_pet_memory(&state.repo);
-    store.record_note_completion(now_done, target_dt, now_dt);
-    if save_pet_memory(&state.repo, &store).is_ok() {
-        coord.last_activity_persisted_ms = now_dt.epoch_ms;
-        coord.last_activity_logical_day = Some(logical_day_key(now_dt));
-    }
+    coord
+        .store_mut(&state.repo, now_dt.epoch_ms)
+        .record_note_completion(now_done, target_dt, now_dt);
+    coord.dirty = true;
+    coord.last_activity_recorded_ms = now_dt.epoch_ms;
+    coord.last_activity_logical_day = Some(logical_day_key(now_dt));
+    coord.flush_if_due(&state.repo, now_dt.epoch_ms);
 }
 
 /// Throttled persistence of reliable user activity (from note CRUD, typing signals, or
-/// cursor movement observed during existing pet wakeups). Zero extra polling, minimal SSD wear.
+/// cursor movement observed during existing pet wakeups). Updates in-memory cache and flushes
+/// to SQLite at most once per `MEMORY_FLUSH_THROTTLE_MS` (10 min) or on app exit.
 pub fn record_reliable_activity(app: &AppHandle) {
     let Some(state) = app.try_state::<AppState>() else {
         return;
@@ -490,17 +548,55 @@ pub fn record_reliable_activity(app: &AppHandle) {
         180_000
     };
     let day_changed = coord.last_activity_logical_day.as_deref() != Some(today_key.as_str());
-    if !day_changed && now_dt.epoch_ms.saturating_sub(coord.last_activity_persisted_ms) < min_gap_ms
+    if !day_changed && now_dt.epoch_ms.saturating_sub(coord.last_activity_recorded_ms) < min_gap_ms
     {
         return;
     }
 
-    let mut store = load_pet_memory(&state.repo);
-    store.record_activity(now_dt);
-    if save_pet_memory(&state.repo, &store).is_ok() {
-        coord.last_activity_persisted_ms = now_dt.epoch_ms;
-        coord.last_activity_logical_day = Some(today_key);
+    coord
+        .store_mut(&state.repo, now_dt.epoch_ms)
+        .record_activity(now_dt);
+    coord.dirty = true;
+    coord.last_activity_recorded_ms = now_dt.epoch_ms;
+    coord.last_activity_logical_day = Some(today_key);
+    coord.flush_if_due(&state.repo, now_dt.epoch_ms);
+}
+
+/// Read a sanitized snapshot of `pet_memory_json` under the memory mutex (prefers live in-memory
+/// cache when loaded; 0 disk writes).
+pub fn snapshot_pet_memory_for_backup(repo: &NoteRepository) -> PetMemoryStore {
+    if let Ok(coord) = memory_mutex().lock() {
+        if let Some(ref store) = coord.cached {
+            return store.clone();
+        }
     }
+    load_pet_memory(repo)
+}
+
+/// Reset in-memory memory coordinator cache after a pet-only backup restore and broadcast
+/// `zmemo://pet-memory-changed` + refresh the running desktop pet's companion days.
+pub fn reload_after_backup_restore(app: &AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let settings = state.repo.get_settings().unwrap_or_default();
+    let sp = resolve_concrete_species(&settings.pet_id, &settings.skin_id).unwrap_or("puppy");
+    let summary = {
+        let Ok(mut coord) = memory_mutex().lock() else {
+            return;
+        };
+        let now_dt = current_local_datetime();
+        let store = load_pet_memory(&state.repo);
+        let summary = store.summary_for(sp, now_dt, settings.pet_routine_enabled);
+        coord.cached = Some(store);
+        coord.dirty = false;
+        coord.last_flushed_ms = now_dt.epoch_ms;
+        coord.last_activity_recorded_ms = 0;
+        coord.last_activity_logical_day = None;
+        summary
+    };
+    let _ = app.emit(EVENT_PET_MEMORY_CHANGED, &summary);
+    crate::window::pet::sync_pet_memory_summary(app, &summary);
 }
 
 /// Read (and initialize `first_seen_date` if needed) memory summary for the requested or active pet.
@@ -517,15 +613,21 @@ pub fn get_pet_memory_summary(
         .or_else(|| resolve_concrete_species(&settings.pet_id, &settings.skin_id))
         .unwrap_or("puppy");
 
-    let _coord = memory_mutex()
+    let mut coord = memory_mutex()
         .lock()
         .map_err(|e| format!("pet memory lock poisoned: {e}"))?;
     let now_dt = current_local_datetime();
-    let mut store = load_pet_memory(&state.repo);
-    if store.ensure_first_seen(sp, now_dt.date) {
-        let _ = save_pet_memory(&state.repo, &store);
+    let (changed, summary) = {
+        let store = coord.store_mut(&state.repo, now_dt.epoch_ms);
+        let changed = store.ensure_first_seen(sp, now_dt.date);
+        let summary = store.summary_for(sp, now_dt, settings.pet_routine_enabled);
+        (changed, summary)
+    };
+    if changed {
+        coord.dirty = true;
+        coord.flush_if_due(&state.repo, now_dt.epoch_ms);
     }
-    Ok(store.summary_for(sp, now_dt, settings.pet_routine_enabled))
+    Ok(summary)
 }
 
 /// Update optional birthday and adoption date for a concrete pet species and broadcast updates.
@@ -539,19 +641,22 @@ pub fn update_pet_dates(
     let settings = state.repo.get_settings()?;
 
     let summary = {
-        let _coord = memory_mutex()
+        let mut coord = memory_mutex()
             .lock()
             .map_err(|e| format!("pet memory lock poisoned: {e}"))?;
         let now_dt = current_local_datetime();
-        let mut store = load_pet_memory(&state.repo);
+        let store = coord.store_mut(&state.repo, now_dt.epoch_ms);
         store.set_pet_dates(
             &input.species,
             input.birthday.as_deref(),
             input.adopted_date.as_deref(),
             now_dt.date,
         )?;
-        save_pet_memory(&state.repo, &store)?;
-        store.summary_for(&input.species, now_dt, settings.pet_routine_enabled)
+        let summary = store.summary_for(&input.species, now_dt, settings.pet_routine_enabled);
+        save_pet_memory(&state.repo, store)?;
+        coord.dirty = false;
+        coord.last_flushed_ms = now_dt.epoch_ms;
+        summary
     };
 
     let _ = app.emit(EVENT_PET_MEMORY_CHANGED, &summary);
@@ -575,39 +680,38 @@ pub fn poll_inwindow_life_event(
         .or_else(|| resolve_concrete_species(&settings.pet_id, &settings.skin_id))
         .unwrap_or("puppy");
 
-    let _coord = memory_mutex()
+    let mut coord = memory_mutex()
         .lock()
         .map_err(|e| format!("pet memory lock poisoned: {e}"))?;
     let now_dt = current_local_datetime();
-    let mut store = load_pet_memory(&state.repo);
-    let mut dirty = store.ensure_first_seen(sp, now_dt.date);
-    let companion_days = store.companion_days(sp, now_dt.date);
     let next_check_ms = ms_until_next_routine_check(now_dt, settings.pet_routine_enabled);
 
-    // Desktop pet owns life events when active; reminder always outranks proactive life events.
-    if settings.pet_mode == "desktop" || crate::reminder::has_active_reminders() {
-        if dirty {
-            let _ = save_pet_memory(&state.repo, &store);
-        }
-        return Ok(PetLifePollResultDto {
-            event: None,
-            companion_days,
-            next_check_ms,
-        });
-    }
+    let (event, companion_days, mutated) = {
+        let store = coord.store_mut(&state.repo, now_dt.epoch_ms);
+        let mut mutated = store.ensure_first_seen(sp, now_dt.date);
+        let companion_days = store.companion_days(sp, now_dt.date);
 
-    let event = store.trigger_next_life_event(
-        sp,
-        now_dt,
-        settings.pet_routine_enabled,
-        allow_meal,
-        is_typing,
-    );
-    if event.is_some() {
-        dirty = true;
-    }
-    if dirty {
-        let _ = save_pet_memory(&state.repo, &store);
+        // Desktop pet owns life events when active; reminder always outranks proactive life events.
+        let event = if settings.pet_mode == "desktop" || crate::reminder::has_active_reminders() {
+            None
+        } else {
+            let ev = store.trigger_next_life_event(
+                sp,
+                now_dt,
+                settings.pet_routine_enabled,
+                allow_meal,
+                is_typing,
+            );
+            if ev.is_some() {
+                mutated = true;
+            }
+            ev
+        };
+        (event, companion_days, mutated)
+    };
+    if mutated {
+        coord.dirty = true;
+        coord.flush_if_due(&state.repo, now_dt.epoch_ms);
     }
 
     Ok(PetLifePollResultDto {
@@ -628,26 +732,31 @@ pub fn desktop_poll_life_event(
     let Some(state) = app.try_state::<AppState>() else {
         return (None, 1, 60_000);
     };
-    let Ok(_coord) = memory_mutex().lock() else {
+    let Ok(mut coord) = memory_mutex().lock() else {
         return (None, 1, 60_000);
     };
     let sp = normalize_concrete_species(species).unwrap_or("puppy");
     let now_dt = current_local_datetime();
-    let mut store = load_pet_memory(&state.repo);
-    let mut dirty = store.ensure_first_seen(sp, now_dt.date);
-    let companion_days = store.companion_days(sp, now_dt.date);
     let next_check_ms = ms_until_next_routine_check(now_dt, routine_enabled);
 
-    let event = if crate::reminder::has_active_reminders() {
-        None
-    } else {
-        store.trigger_next_life_event(sp, now_dt, routine_enabled, allow_meal, is_typing)
+    let (event, companion_days, mutated) = {
+        let store = coord.store_mut(&state.repo, now_dt.epoch_ms);
+        let mut mutated = store.ensure_first_seen(sp, now_dt.date);
+        let companion_days = store.companion_days(sp, now_dt.date);
+        let event = if crate::reminder::has_active_reminders() {
+            None
+        } else {
+            let ev = store.trigger_next_life_event(sp, now_dt, routine_enabled, allow_meal, is_typing);
+            if ev.is_some() {
+                mutated = true;
+            }
+            ev
+        };
+        (event, companion_days, mutated)
     };
-    if event.is_some() {
-        dirty = true;
-    }
-    if dirty {
-        let _ = save_pet_memory(&state.repo, &store);
+    if mutated {
+        coord.dirty = true;
+        coord.flush_if_due(&state.repo, now_dt.epoch_ms);
     }
     (event, companion_days, next_check_ms)
 }
@@ -668,17 +777,19 @@ pub fn consume_meal_feed(
         .lock()
         .map_err(|e| format!("pet memory lock poisoned: {e}"))?;
     let now_dt = current_local_datetime();
-    let mut store = load_pet_memory(&state.repo);
-    store.ensure_first_seen(sp, now_dt.date);
-    store.record_activity(now_dt);
-    if let Some(slot) = parsed_slot {
-        store.mark_meal_fed(slot, now_dt);
-    }
-    let line = store.next_meal_eat_line(sp);
-    if save_pet_memory(&state.repo, &store).is_ok() {
-        coord.last_activity_persisted_ms = now_dt.epoch_ms;
-        coord.last_activity_logical_day = Some(logical_day_key(now_dt));
-    }
+    let line = {
+        let store = coord.store_mut(&state.repo, now_dt.epoch_ms);
+        store.ensure_first_seen(sp, now_dt.date);
+        store.record_activity(now_dt);
+        if let Some(slot) = parsed_slot {
+            store.mark_meal_fed(slot, now_dt);
+        }
+        store.next_meal_eat_line(sp)
+    };
+    coord.dirty = true;
+    coord.last_activity_recorded_ms = now_dt.epoch_ms;
+    coord.last_activity_logical_day = Some(logical_day_key(now_dt));
+    coord.flush_if_due(&state.repo, now_dt.epoch_ms);
 
     let anim = if sp == "pixel" { "pixel-charge" } else { "eat" };
     Ok(PetMealFeedResultDto {
@@ -689,20 +800,27 @@ pub fn consume_meal_feed(
 }
 
 /// Read companion days for a concrete species (used when desktop pet starts or switches species).
+/// Read companion days for desktop pet initialization (cached + throttled flush).
 pub fn read_companion_days(app: &AppHandle, species: &str) -> u32 {
     let Some(state) = app.try_state::<AppState>() else {
         return 1;
     };
-    let Ok(_coord) = memory_mutex().lock() else {
+    let Ok(mut coord) = memory_mutex().lock() else {
         return 1;
     };
     let sp = normalize_concrete_species(species).unwrap_or("puppy");
     let now_dt = current_local_datetime();
-    let mut store = load_pet_memory(&state.repo);
-    if store.ensure_first_seen(sp, now_dt.date) {
-        let _ = save_pet_memory(&state.repo, &store);
+    let (changed, days) = {
+        let store = coord.store_mut(&state.repo, now_dt.epoch_ms);
+        let changed = store.ensure_first_seen(sp, now_dt.date);
+        let days = store.companion_days(sp, now_dt.date);
+        (changed, days)
+    };
+    if changed {
+        coord.dirty = true;
+        coord.flush_if_due(&state.repo, now_dt.epoch_ms);
     }
-    store.companion_days(sp, now_dt.date)
+    days
 }
 
 // ============================================================================
@@ -951,6 +1069,32 @@ impl PetMemoryStore {
         self.daily.retain(|d| CivilDate::parse(&d.day).is_some());
         self.daily.sort_by(|a, b| a.day.cmp(&b.day));
         self.daily.dedup_by(|a, b| a.day == b.day);
+    }
+
+    /// Strict sanitization applied when importing an external pet-only backup JSON.
+    pub fn sanitize_for_backup(&mut self) {
+        self.sanitize();
+        let mut clean_pets = HashMap::new();
+        for (raw_key, profile) in std::mem::take(&mut self.pets) {
+            if let Some(sp) = normalize_concrete_species(&raw_key) {
+                clean_pets.insert(sp.to_string(), profile);
+            }
+        }
+        self.pets = clean_pets;
+        if self.daily.len() > DAILY_RETENTION_DAYS as usize {
+            let keep_from = self.daily.len() - DAILY_RETENTION_DAYS as usize;
+            self.daily.drain(0..keep_from);
+        }
+        self.celebrated_dates.truncate(200);
+        self.memory_spoken_kinds.truncate(16);
+        self.meals_triggered.truncate(16);
+        self.meals_fed.truncate(16);
+        if self.last_line_indices.len() > 64 {
+            let keys: Vec<String> = self.last_line_indices.keys().skip(64).cloned().collect();
+            for k in keys {
+                self.last_line_indices.remove(&k);
+            }
+        }
     }
 
     /// Ensure `first_seen_date` exists for `species`. Returns `true` if modified.

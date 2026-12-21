@@ -44,6 +44,8 @@ pub const VALID_PET_DESKTOP_ZONE_MODES: &[&str] = &["free", "bottom-strip"];
 pub const VALID_PET_STRIP_ALIGNS: &[&str] = &["left", "center", "right"];
 pub const VALID_PET_FOCUS_MODES: &[&str] = &["normal", "ghost", "hidden", "muted"];
 pub const VALID_PET_DOUBLE_CLICK_ACTIONS: &[&str] = &["ball", "hub", "pomodoro", "ghost"];
+pub const VALID_PET_EVENT_FREQUENCIES: &[&str] = &["off", "low", "active"];
+pub const VALID_PET_SEDENTARY_MINUTES: &[i32] = &[0, 60, 90];
 pub const VALID_STICKY_TARGET_TYPES: &[&str] = &["note", "group", "list", "compose"];
 
 pub fn is_valid_skin_id(skin_id: &str) -> bool {
@@ -80,6 +82,22 @@ pub fn is_valid_pet_focus_mode(mode: &str) -> bool {
 
 pub fn is_valid_pet_double_click_action(action: &str) -> bool {
     VALID_PET_DOUBLE_CLICK_ACTIONS.contains(&action)
+}
+
+pub fn is_valid_pet_event_frequency(freq: &str) -> bool {
+    VALID_PET_EVENT_FREQUENCIES.contains(&freq)
+}
+
+pub fn is_valid_pet_sedentary_minutes(minutes: i32) -> bool {
+    VALID_PET_SEDENTARY_MINUTES.contains(&minutes)
+}
+
+pub fn normalize_pet_sedentary_minutes(minutes: i32) -> i32 {
+    if is_valid_pet_sedentary_minutes(minutes) {
+        minutes
+    } else {
+        0
+    }
 }
 
 pub const DEFAULT_PET_HOOK_PORT: u16 = 47891;
@@ -266,6 +284,12 @@ pub struct AppSettingsDto {
     pub pet_hook_port: u16,
     #[serde(default)]
     pub pet_hook_token: String,
+    #[serde(default)]
+    pub pet_system_metrics_enabled: bool,
+    #[serde(default = "default_pet_event_frequency")]
+    pub pet_event_frequency: String,
+    #[serde(default)]
+    pub pet_sedentary_minutes: i32,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
     #[serde(default = "default_update_check_interval_minutes")]
@@ -352,6 +376,10 @@ fn default_pet_hook_port() -> u16 {
     DEFAULT_PET_HOOK_PORT
 }
 
+fn default_pet_event_frequency() -> String {
+    "low".to_string()
+}
+
 pub fn normalize_update_check_interval_minutes(minutes: u64) -> u64 {
     if minutes == 0 {
         return default_update_check_interval_minutes();
@@ -391,6 +419,9 @@ impl Default for AppSettingsDto {
             pet_hook_enabled: false,
             pet_hook_port: default_pet_hook_port(),
             pet_hook_token: String::new(),
+            pet_system_metrics_enabled: false,
+            pet_event_frequency: default_pet_event_frequency(),
+            pet_sedentary_minutes: 0,
             auto_check_updates: true,
             update_check_interval_minutes: default_update_check_interval_minutes(),
             auto_install_updates: false,
@@ -542,6 +573,12 @@ pub struct UpdateSettingsInput {
     #[serde(default)]
     pub pet_hook_token: Option<String>,
     #[serde(default)]
+    pub pet_system_metrics_enabled: Option<bool>,
+    #[serde(default)]
+    pub pet_event_frequency: Option<String>,
+    #[serde(default)]
+    pub pet_sedentary_minutes: Option<i32>,
+    #[serde(default)]
     pub auto_check_updates: Option<bool>,
     #[serde(default)]
     pub update_check_interval_minutes: Option<u64>,
@@ -591,6 +628,16 @@ pub struct DockProximityPayload {
     pub side: String,
     pub strength: f64,
     pub snapped: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PetMicroEventDto {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub bubble_text: String,
+    pub coin_reward: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -649,6 +696,8 @@ pub struct DesktopPetStateDto {
     pub hook_state: Option<String>,
     #[serde(default)]
     pub hook_summary: Option<String>,
+    #[serde(default)]
+    pub active_micro_event: Option<PetMicroEventDto>,
 }
 
 fn default_pet_sprite_width() -> f64 {

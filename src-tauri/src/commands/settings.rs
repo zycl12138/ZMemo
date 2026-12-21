@@ -155,6 +155,9 @@ fn update_settings_inner(
         || updated.pet_focus_mode != previous.pet_focus_mode
         || updated.pet_double_click_action != previous.pet_double_click_action
         || updated.pet_rpg_enabled != previous.pet_rpg_enabled
+        || updated.pet_system_metrics_enabled != previous.pet_system_metrics_enabled
+        || updated.pet_event_frequency != previous.pet_event_frequency
+        || updated.pet_sedentary_minutes != previous.pet_sedentary_minutes
         || updated.pet_interactive != previous.pet_interactive
         || updated.pet_size != previous.pet_size
         || updated.pet_id != previous.pet_id

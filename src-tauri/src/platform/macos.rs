@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,8 @@ use objc2_app_kit::{
     NSHapticFeedbackManager, NSHapticFeedbackPattern, NSHapticFeedbackPerformanceTime,
     NSHapticFeedbackPerformer, NSNormalWindowLevel, NSRunningApplication, NSScreen,
     NSStatusWindowLevel, NSTrackingArea, NSTrackingAreaOptions, NSWindow,
-    NSWindowCollectionBehavior,
+    NSWindowCollectionBehavior, NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification,
+    NSWorkspaceDidActivateApplicationNotification,
 };
 use objc2_core_foundation::{
     CFBoolean, CFDictionary, CFGetTypeID, CFNumber, CFNumberType, CFString, CFType, CGRect,
@@ -32,13 +34,72 @@ use tauri::{AppHandle, Emitter, WebviewWindow};
 use window_vibrancy::{apply_vibrancy, clear_vibrancy, NSVisualEffectMaterial};
 
 use crate::db::NativeHoverPayload;
-use crate::platform::{is_ignored_macos_window_process, ExternalWindowRect};
+use crate::platform::{
+    compute_cpu_ticks_delta_pct, is_ignored_macos_window_process,
+    rect_covers_any_monitor_fullscreen, ExternalWindowRect, SystemMetricsSnapshot,
+};
+use crate::window::geometry::MonitorRect;
 
 const EVENT_NATIVE_HOVER: &str = "zmemo://native-hover";
 const HOVER_MOVE_THROTTLE: Duration = Duration::from_millis(16);
 const HOVER_MOVE_MIN_DELTA: f64 = 1.5;
 const PID_IGNORED_CACHE_TTL: Duration = Duration::from_secs(60);
 const PID_IGNORED_CACHE_MAX_ENTRIES: usize = 256;
+
+/// Event-driven fullscreen cache invalidated by `NSWorkspaceDidActivateApplicationNotification`,
+/// `NSWorkspaceActiveSpaceDidChangeNotification`, `NSApplicationDidChangeScreenParametersNotification`,
+/// or a frontmost application PID change. Guarantees O(1) zero-scan reads while staying in one app/Space.
+static FULLSCREEN_CHECK_DIRTY: AtomicBool = AtomicBool::new(true);
+static LAST_FULLSCREEN_RESULT: AtomicBool = AtomicBool::new(false);
+static LAST_FRONTMOST_PID: AtomicI32 = AtomicI32::new(-1);
+static LAST_FULLSCREEN_SCAN_MS: AtomicU64 = AtomicU64::new(0);
+
+fn monotonic_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let origin = *START.get_or_init(Instant::now);
+    (origin.elapsed().as_millis().min(u64::MAX as u128) as u64).max(1)
+}
+
+pub fn invalidate_fullscreen_cache() {
+    FULLSCREEN_CHECK_DIRTY.store(true, Ordering::Release);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_fullscreen_cached_with<F>(
+    dirty: &AtomicBool,
+    cached_result: &AtomicBool,
+    cached_pid: &AtomicI32,
+    last_scan_ms: &AtomicU64,
+    now_ms: u64,
+    max_age: Option<Duration>,
+    current_frontmost_pid: i32,
+    compute: F,
+) -> bool
+where
+    F: FnOnce() -> bool,
+{
+    let prev_pid = cached_pid.swap(current_frontmost_pid, Ordering::AcqRel);
+    let pid_changed = prev_pid != current_frontmost_pid;
+    let was_dirty = dirty.swap(false, Ordering::AcqRel);
+    let prev_scan = last_scan_ms.load(Ordering::Acquire);
+    let expired = match max_age {
+        Some(limit) if limit.is_zero() => true,
+        Some(limit) => {
+            prev_scan == 0
+                || now_ms.saturating_sub(prev_scan)
+                    >= (limit.as_millis().min(u64::MAX as u128) as u64)
+        }
+        None => prev_scan == 0,
+    };
+    if was_dirty || pid_changed || expired {
+        let fresh = compute();
+        cached_result.store(fresh, Ordering::Release);
+        last_scan_ms.store(now_ms.max(1), Ordering::Release);
+        fresh
+    } else {
+        cached_result.load(Ordering::Acquire)
+    }
+}
 
 fn pid_ignored_cache() -> &'static Mutex<HashMap<i32, (bool, Instant)>> {
     static CACHE: OnceLock<Mutex<HashMap<i32, (bool, Instant)>>> = OnceLock::new();
@@ -278,6 +339,285 @@ pub fn is_screen_locked() -> bool {
     unsafe { cf_dict_bool(&dict, &key).unwrap_or(false) }
 }
 
+/// Event-driven, zero-permission macOS fullscreen detection with optional max-age refresh.
+/// - `max_age == None`: O(1) atomic cache hit while app/Space stay unchanged (0 window scans).
+/// - `max_age == Some(Duration::ZERO)`: forces a fresh geometry scan (catches same-PID/same-Space
+///   borderless fullscreen toggles).
+/// - `max_age == Some(d)`: refreshes if dirty, frontmost PID changed, or `>= d` elapsed.
+pub fn is_foreground_fullscreen_with_max_age(
+    monitors: &[MonitorRect],
+    max_age: Option<Duration>,
+) -> bool {
+    if monitors.is_empty() {
+        return false;
+    }
+    let current_pid = NSWorkspace::sharedWorkspace()
+        .frontmostApplication()
+        .map(|app| app.processIdentifier())
+        .unwrap_or(-1);
+    resolve_fullscreen_cached_with(
+        &FULLSCREEN_CHECK_DIRTY,
+        &LAST_FULLSCREEN_RESULT,
+        &LAST_FRONTMOST_PID,
+        &LAST_FULLSCREEN_SCAN_MS,
+        monotonic_ms(),
+        max_age,
+        current_pid,
+        || scan_macos_foreground_fullscreen(monitors),
+    )
+}
+
+fn scan_macos_foreground_fullscreen(monitors: &[MonitorRect]) -> bool {
+    crate::diagnostics::record_window_enum();
+    let options =
+        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+    let Some(array) = CGWindowListCopyWindowInfo(options, kCGNullWindowID) else {
+        return false;
+    };
+
+    let self_pid = std::process::id() as i64;
+    let count = array.count();
+    let now = Instant::now();
+
+    for idx in 0..count {
+        // SAFETY: `array` comes from `CGWindowListCopyWindowInfo`, containing `CFDictionary` entries.
+        unsafe {
+            let entry_ptr = array.value_at_index(idx);
+            if entry_ptr.is_null() {
+                continue;
+            }
+            let dict = &*(entry_ptr as *const CFDictionary);
+
+            let Some(layer) = cf_dict_i64(dict, kCGWindowLayer) else {
+                continue;
+            };
+            if layer != 0 {
+                continue;
+            }
+            let Some(owner_pid) = cf_dict_i64(dict, kCGWindowOwnerPID) else {
+                continue;
+            };
+            if owner_pid == self_pid || owner_pid <= 0 {
+                continue;
+            }
+            let alpha = cf_dict_f64(dict, kCGWindowAlpha).unwrap_or(1.0);
+            if alpha < 0.85 {
+                continue;
+            }
+            if matches!(cf_dict_bool(dict, kCGWindowIsOnscreen), Some(false)) {
+                continue;
+            }
+            if let Some(mem) = cf_dict_i64(dict, kCGWindowMemoryUsage) {
+                if mem <= 0 {
+                    continue;
+                }
+            }
+
+            let pid = owner_pid as i32;
+            let compute_ignored = || {
+                let owner_name = cf_dict_string(dict, kCGWindowOwnerName);
+                let running_app =
+                    NSRunningApplication::runningApplicationWithProcessIdentifier(pid);
+                let (bundle_id, is_regular) = match running_app {
+                    Some(app) => {
+                        let bid = app.bundleIdentifier().map(|s| s.to_string());
+                        let regular =
+                            app.activationPolicy() == NSApplicationActivationPolicy::Regular;
+                        (bid, Some(regular))
+                    }
+                    None => (None, None),
+                };
+                is_ignored_macos_window_process(
+                    bundle_id.as_deref(),
+                    is_regular,
+                    owner_name.as_deref(),
+                )
+            };
+            let ignored = match pid_ignored_cache().lock() {
+                Ok(mut global_cache) => {
+                    lookup_or_insert_pid_ignored(&mut global_cache, pid, now, compute_ignored)
+                }
+                Err(_) => compute_ignored(),
+            };
+            if ignored {
+                continue;
+            }
+
+            let bounds_ptr = dict.value((kCGWindowBounds as *const CFString).cast());
+            if bounds_ptr.is_null() {
+                continue;
+            }
+            let bounds_dict = &*(bounds_ptr as *const CFDictionary);
+            let mut rect = CGRect::ZERO;
+            if !CGRectMakeWithDictionaryRepresentation(Some(bounds_dict), &mut rect) {
+                continue;
+            }
+            if rect.origin.x.is_finite()
+                && rect.origin.y.is_finite()
+                && rect.size.width.is_finite()
+                && rect.size.height.is_finite()
+                && rect_covers_any_monitor_fullscreen(
+                    rect.origin.x,
+                    rect.origin.y,
+                    rect.size.width,
+                    rect.size.height,
+                    monitors,
+                )
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+const MACH_HOST_CPU_LOAD_INFO: i32 = 3;
+const MACH_HOST_CPU_LOAD_INFO_COUNT: u32 = 4;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct HostCpuLoadInfoData {
+    cpu_ticks: [u32; 4], // [USER, SYSTEM, IDLE, NICE]
+}
+
+fn cached_mach_host_port() -> u32 {
+    extern "C" {
+        fn mach_host_self() -> u32;
+    }
+    static HOST_PORT: OnceLock<u32> = OnceLock::new();
+    // SAFETY: `mach_host_self()` returns the process's host send right; caching once avoids leaking extra refs.
+    *HOST_PORT.get_or_init(|| unsafe { mach_host_self() })
+}
+
+fn prev_macos_cpu_ticks() -> &'static Mutex<Option<[u32; 4]>> {
+    static PREV: OnceLock<Mutex<Option<[u32; 4]>>> = OnceLock::new();
+    PREV.get_or_init(|| Mutex::new(None))
+}
+
+fn sample_macos_cpu_pct() -> Option<f32> {
+    extern "C" {
+        fn host_statistics(
+            host_priv: u32,
+            flavor: i32,
+            host_info_out: *mut i32,
+            host_info_out_cnt: *mut u32,
+        ) -> i32;
+    }
+    let mut info = HostCpuLoadInfoData::default();
+    let mut count = MACH_HOST_CPU_LOAD_INFO_COUNT;
+    // SAFETY: `info` has exact layout `[u32; 4]` matching `HOST_CPU_LOAD_INFO_COUNT = 4`.
+    let kr = unsafe {
+        host_statistics(
+            cached_mach_host_port(),
+            MACH_HOST_CPU_LOAD_INFO,
+            info.cpu_ticks.as_mut_ptr().cast::<i32>(),
+            &mut count,
+        )
+    };
+    if kr != 0 {
+        return None;
+    }
+    let cur = info.cpu_ticks;
+    let Ok(mut prev_guard) = prev_macos_cpu_ticks().lock() else {
+        return None;
+    };
+    let pct = prev_guard.and_then(|prev| compute_cpu_ticks_delta_pct(prev, cur));
+    *prev_guard = Some(cur);
+    pct
+}
+
+struct CfOwned(*const c_void);
+
+impl Drop for CfOwned {
+    fn drop(&mut self) {
+        #[link(name = "CoreFoundation", kind = "framework")]
+        extern "C" {
+            fn CFRelease(cf: *const c_void);
+        }
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was obtained via a CoreFoundation Copy/Create rule API.
+            unsafe { CFRelease(self.0) };
+        }
+    }
+}
+
+fn sample_macos_battery() -> (Option<u8>, Option<bool>) {
+    #[link(name = "IOKit", kind = "framework")]
+    extern "C" {
+        fn IOPSCopyPowerSourcesInfo() -> *const c_void;
+        fn IOPSCopyPowerSourcesList(blob: *const c_void) -> *const c_void;
+        fn IOPSGetPowerSourceDescription(
+            blob: *const c_void,
+            ps: *const c_void,
+        ) -> *const c_void;
+    }
+
+    // SAFETY: `IOPSCopyPowerSourcesInfo` and `IOPSCopyPowerSourcesList` follow the CF Copy Rule
+    // and are released via RAII `CfOwned`; `IOPSGetPowerSourceDescription` returns a borrowed ref.
+    unsafe {
+        let blob_ptr = IOPSCopyPowerSourcesInfo();
+        if blob_ptr.is_null() {
+            return (None, None);
+        }
+        let _blob_guard = CfOwned(blob_ptr);
+
+        let list_ptr = IOPSCopyPowerSourcesList(blob_ptr);
+        if list_ptr.is_null() {
+            return (None, None);
+        }
+        let _list_guard = CfOwned(list_ptr);
+
+        let array = &*(list_ptr as *const objc2_core_foundation::CFArray);
+        let count = array.count();
+        let type_key = CFString::from_static_str("Type");
+        let cur_key = CFString::from_static_str("Current Capacity");
+        let max_key = CFString::from_static_str("Max Capacity");
+        let state_key = CFString::from_static_str("Power Source State");
+
+        for idx in 0..count {
+            let ps_ptr = array.value_at_index(idx);
+            if ps_ptr.is_null() {
+                continue;
+            }
+            let desc_ptr = IOPSGetPowerSourceDescription(blob_ptr, ps_ptr);
+            if desc_ptr.is_null() {
+                continue;
+            }
+            let desc = &*(desc_ptr as *const CFDictionary);
+            let source_type = cf_dict_string(desc, &type_key);
+            if source_type.as_deref() != Some("InternalBattery") {
+                continue;
+            }
+            let battery_pct = match (cf_dict_i64(desc, &cur_key), cf_dict_i64(desc, &max_key)) {
+                (Some(cur), Some(max)) if max > 0 => {
+                    let pct = ((cur.clamp(0, max) * 100) / max).clamp(0, 100) as u8;
+                    Some(pct)
+                }
+                _ => None,
+            };
+            let on_ac_power = match cf_dict_string(desc, &state_key).as_deref() {
+                Some("AC Power") => Some(true),
+                Some("Battery Power") => Some(false),
+                _ => None,
+            };
+            return (battery_pct, on_ac_power);
+        }
+    }
+    (None, None)
+}
+
+/// Pure-syscall macOS CPU utilization % (via Mach `host_statistics(HOST_CPU_LOAD_INFO)`) and
+/// native IOKit battery/AC status. ZERO subprocess spawning, ZERO privacy permissions.
+pub fn sample_system_metrics() -> SystemMetricsSnapshot {
+    let cpu_load_pct = sample_macos_cpu_pct();
+    let (battery_pct, on_ac_power) = sample_macos_battery();
+    SystemMetricsSnapshot {
+        cpu_load_pct,
+        battery_pct,
+        on_ac_power,
+    }
+}
+
 /// Perform a subtle native trackpad alignment haptic pulse on the main thread.
 pub fn trigger_alignment_haptic() {
     if MainThreadMarker::new().is_some() {
@@ -414,7 +754,7 @@ pub fn list_visible_external_windows() -> Vec<ExternalWindowRect> {
     windows
 }
 
-unsafe fn cf_dict_i64(dict: &CFDictionary, key: &'static CFString) -> Option<i64> {
+unsafe fn cf_dict_i64(dict: &CFDictionary, key: &CFString) -> Option<i64> {
     let ptr = dict.value((key as *const CFString).cast());
     if ptr.is_null() {
         return None;
@@ -473,7 +813,7 @@ unsafe fn cf_dict_bool(dict: &CFDictionary, key: &CFString) -> Option<bool> {
     }
 }
 
-unsafe fn cf_dict_string(dict: &CFDictionary, key: &'static CFString) -> Option<String> {
+unsafe fn cf_dict_string(dict: &CFDictionary, key: &CFString) -> Option<String> {
     let ptr = dict.value((key as *const CFString).cast());
     if ptr.is_null() {
         return None;
@@ -511,7 +851,13 @@ define_class!(
     impl ZMemoDrawerHoverTracker {
         #[unsafe(method(screenParametersChanged:))]
         fn screen_parameters_changed(&self, _notification: &NSNotification) {
+            invalidate_fullscreen_cache();
             crate::window::sticky::schedule_display_recovery(&self.ivars().app);
+        }
+
+        #[unsafe(method(workspaceContextChanged:))]
+        fn workspace_context_changed(&self, _notification: &NSNotification) {
+            invalidate_fullscreen_cache();
         }
 
         #[unsafe(method(mouseEntered:))]
@@ -657,9 +1003,11 @@ pub fn install_drawer_hover_tracking(app: &AppHandle, window: &WebviewWindow) {
             };
 
             // Remove any previously installed tracking area before attaching a fresh one
+            let workspace_nc = NSWorkspace::sharedWorkspace().notificationCenter();
             DRAWER_HOVER_TRACKING.with(|slot| {
                 if let Some((old_owner, old_area)) = slot.borrow_mut().take() {
                     NSNotificationCenter::defaultCenter().removeObserver(&old_owner);
+                    workspace_nc.removeObserver(&old_owner);
                     content_view.removeTrackingArea(&old_area);
                 }
             });
@@ -677,6 +1025,19 @@ pub fn install_drawer_hover_tracking(app: &AppHandle, window: &WebviewWindow) {
                 Some(objc2_app_kit::NSApplicationDidChangeScreenParametersNotification),
                 None,
             );
+            workspace_nc.addObserver_selector_name_object(
+                owner_ref,
+                objc2::sel!(workspaceContextChanged:),
+                Some(NSWorkspaceDidActivateApplicationNotification),
+                None,
+            );
+            workspace_nc.addObserver_selector_name_object(
+                owner_ref,
+                objc2::sel!(workspaceContextChanged:),
+                Some(NSWorkspaceActiveSpaceDidChangeNotification),
+                None,
+            );
+            invalidate_fullscreen_cache();
             let area = NSTrackingArea::initWithRect_options_owner_userInfo(
                 NSTrackingArea::alloc(),
                 content_view.bounds(),
@@ -1030,5 +1391,138 @@ mod tests {
             });
         }
         assert!(cache.len() <= PID_IGNORED_CACHE_MAX_ENTRIES);
+    }
+
+    #[test]
+    fn fullscreen_cache_skips_scans_while_clean_and_handles_same_pid_borderless_transitions() {
+        let dirty = AtomicBool::new(true);
+        let cached = AtomicBool::new(false);
+        let pid_cache = AtomicI32::new(-1);
+        let last_scan = AtomicU64::new(0);
+        let mut scans = 0usize;
+
+        // 1. Initial call (dirty = true) scans once and caches result
+        let r1 = resolve_fullscreen_cached_with(
+            &dirty,
+            &cached,
+            &pid_cache,
+            &last_scan,
+            1_000,
+            Some(Duration::from_secs(15)),
+            1001,
+            || {
+                scans += 1;
+                false
+            },
+        );
+        assert!(!r1);
+        assert_eq!(scans, 1);
+        assert!(!dirty.load(Ordering::Acquire));
+
+        // 2. Repeated calls within < 15s with same PID & clean flag skip CGWindow scan (O(1))
+        for offset in [2_000_u64, 5_000, 10_000, 15_999] {
+            let r = resolve_fullscreen_cached_with(
+                &dirty,
+                &cached,
+                &pid_cache,
+                &last_scan,
+                offset,
+                Some(Duration::from_secs(15)),
+                1001,
+                || {
+                    scans += 1;
+                    true
+                },
+            );
+            assert!(!r);
+        }
+        assert_eq!(scans, 1, "fresh cache within max_age must skip redundant CGWindow scans");
+
+        // 3. Same-PID same-Space borderless fullscreen entry caught on max_age expiry (15s)
+        //    without needing a PID change or NSWorkspace dirty flag!
+        let r_enter = resolve_fullscreen_cached_with(
+            &dirty,
+            &cached,
+            &pid_cache,
+            &last_scan,
+            16_000,
+            Some(Duration::from_secs(15)),
+            1001,
+            || {
+                scans += 1;
+                true
+            },
+        );
+        assert!(r_enter);
+        assert_eq!(scans, 2);
+
+        // Fresh non-stale cache still returns O(1) `true` without scanning
+        let r_still_fs = resolve_fullscreen_cached_with(
+            &dirty,
+            &cached,
+            &pid_cache,
+            &last_scan,
+            20_000,
+            Some(Duration::from_secs(15)),
+            1001,
+            || {
+                scans += 1;
+                false
+            },
+        );
+        assert!(r_still_fs);
+        assert_eq!(scans, 2);
+
+        // 4. Same-PID same-Space borderless fullscreen -> windowed exit caught immediately via force_refresh (Duration::ZERO)
+        let r_exit = resolve_fullscreen_cached_with(
+            &dirty,
+            &cached,
+            &pid_cache,
+            &last_scan,
+            21_000,
+            Some(Duration::ZERO),
+            1001,
+            || {
+                scans += 1;
+                false
+            },
+        );
+        assert!(!r_exit);
+        assert_eq!(scans, 3);
+        assert!(!cached.load(Ordering::Acquire));
+
+        // 5. Space/app notification (dirty = true) and frontmost PID change also refresh immediately
+        dirty.store(true, Ordering::Release);
+        let r_dirty = resolve_fullscreen_cached_with(
+            &dirty,
+            &cached,
+            &pid_cache,
+            &last_scan,
+            22_000,
+            None,
+            1001,
+            || {
+                scans += 1;
+                true
+            },
+        );
+        assert!(r_dirty);
+        assert_eq!(scans, 4);
+
+        let r_pid = resolve_fullscreen_cached_with(
+            &dirty,
+            &cached,
+            &pid_cache,
+            &last_scan,
+            23_000,
+            None,
+            2002,
+            || {
+                scans += 1;
+                false
+            },
+        );
+        assert!(!r_pid);
+        assert_eq!(scans, 5);
     }
 }

@@ -3,8 +3,8 @@ use ulid::Ulid;
 
 use crate::db::schema::{META_APP_SETTINGS_JSON, META_ONBOARDING_PENDING};
 use crate::db::{
-    CreateGroupInput, CreateNoteInput, ListNotesQuery, NoteRepository, StickyWindowDto,
-    UpdateNoteInput, UpdateSettingsInput,
+    CreateGroupInput, CreateNoteInput, ListNotesQuery, NoteRepository, PetMicroEventDto,
+    StickyWindowDto, UpdateNoteInput, UpdateSettingsInput,
 };
 use crate::sync::{NoopSyncProvider, SyncProvider};
 
@@ -708,6 +708,13 @@ fn v2_event_payloads_serialize_in_exact_contract_camel_case() {
         expedition_active: true,
         hook_state: Some("coding".to_string()),
         hook_summary: Some("[N27后端] 编写代码中".to_string()),
+        active_micro_event: Some(PetMicroEventDto {
+            id: "coin-1".to_string(),
+            kind: "coin".to_string(),
+            title: "闪光小鱼干".to_string(),
+            bubble_text: "发现小鱼干".to_string(),
+            coin_reward: 12,
+        }),
     })
     .unwrap();
     assert_eq!(pet["focusMode"], "normal");
@@ -720,6 +727,10 @@ fn v2_event_payloads_serialize_in_exact_contract_camel_case() {
     assert_eq!(pet["expeditionActive"], true);
     assert_eq!(pet["hookState"], "coding");
     assert_eq!(pet["hookSummary"], "[N27后端] 编写代码中");
+    assert_eq!(pet["activeMicroEvent"]["id"], "coin-1");
+    assert_eq!(pet["activeMicroEvent"]["kind"], "coin");
+    assert_eq!(pet["activeMicroEvent"]["bubbleText"], "发现小鱼干");
+    assert_eq!(pet["activeMicroEvent"]["coinReward"], 12);
     assert_eq!(pet["chasingCursor"], false);
     assert_eq!(pet["moveSpeed"], 0.0);
     assert!(pet["bubbleText"].is_null());
@@ -1450,4 +1461,67 @@ fn p1_pet_hook_settings_defaults_clamp_and_auto_token_generation() {
         .expect("disable hook");
     assert!(!disabled.pet_hook_enabled);
     assert_eq!(disabled.pet_hook_token, enabled.pet_hook_token);
+}
+
+#[test]
+fn p2_settings_backward_compat_validation_and_corrupted_fallback() {
+    let repo = NoteRepository::open_in_memory().expect("open mem db");
+
+    // 1. Legacy JSON missing P2 fields deserializes cleanly with defaults
+    repo.set_meta(META_APP_SETTINGS_JSON, r#"{"skinId":"creamy-puppy"}"#)
+        .expect("seed legacy json");
+    let loaded = repo.get_settings().expect("read legacy settings");
+    assert!(!loaded.pet_system_metrics_enabled);
+    assert_eq!(loaded.pet_event_frequency, "low");
+    assert_eq!(loaded.pet_sedentary_minutes, 0);
+
+    // 2. Valid camelCase JSON patch updates all three P2 settings
+    let patch: UpdateSettingsInput = serde_json::from_str(
+        r#"{"petSystemMetricsEnabled":true,"petEventFrequency":"active","petSedentaryMinutes":60}"#,
+    )
+    .expect("deserialize p2 settings patch");
+    let updated = repo.update_settings(patch).expect("update p2 settings");
+    assert!(updated.pet_system_metrics_enabled);
+    assert_eq!(updated.pet_event_frequency, "active");
+    assert_eq!(updated.pet_sedentary_minutes, 60);
+
+    let updated90 = repo
+        .update_settings(UpdateSettingsInput {
+            pet_event_frequency: Some("off".to_string()),
+            pet_sedentary_minutes: Some(90),
+            ..Default::default()
+        })
+        .expect("update sedentary to 90 and events to off");
+    assert_eq!(updated90.pet_event_frequency, "off");
+    assert_eq!(updated90.pet_sedentary_minutes, 90);
+
+    // 3. Invalid enum values are rejected cleanly
+    assert!(repo
+        .update_settings(UpdateSettingsInput {
+            pet_event_frequency: Some("hyper".to_string()),
+            ..Default::default()
+        })
+        .is_err());
+    assert!(repo
+        .update_settings(UpdateSettingsInput {
+            pet_sedentary_minutes: Some(45),
+            ..Default::default()
+        })
+        .is_err());
+    assert!(repo
+        .update_settings(UpdateSettingsInput {
+            pet_sedentary_minutes: Some(-10),
+            ..Default::default()
+        })
+        .is_err());
+
+    // 4. Corrupted persisted values fall back cleanly on read
+    repo.set_meta(
+        META_APP_SETTINGS_JSON,
+        r#"{"petEventFrequency":"corrupted","petSedentaryMinutes":123}"#,
+    )
+    .expect("seed corrupted p2 values");
+    let fallback = repo.get_settings().expect("read fallback");
+    assert_eq!(fallback.pet_event_frequency, "low");
+    assert_eq!(fallback.pet_sedentary_minutes, 0);
 }

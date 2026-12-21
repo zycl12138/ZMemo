@@ -9,9 +9,10 @@ use ulid::Ulid;
 
 use crate::db::models::{
     current_platform, generate_pet_hook_token, is_valid_pet_activity_level,
-    is_valid_pet_desktop_zone_mode, is_valid_pet_double_click_action, is_valid_pet_focus_mode,
-    is_valid_pet_id, is_valid_pet_mode, is_valid_pet_size, is_valid_pet_strip_align,
-    is_valid_skin_id, normalize_pet_hook_port, normalize_pet_strip_width_pct,
+    is_valid_pet_desktop_zone_mode, is_valid_pet_double_click_action, is_valid_pet_event_frequency,
+    is_valid_pet_focus_mode, is_valid_pet_id, is_valid_pet_mode, is_valid_pet_sedentary_minutes,
+    is_valid_pet_size, is_valid_pet_strip_align, is_valid_skin_id, normalize_pet_hook_port,
+    normalize_pet_sedentary_minutes, normalize_pet_strip_width_pct,
     normalize_update_check_interval_minutes, now_ms, AppSettingsDto, CreateGroupInput,
     CreateNoteInput, GroupDto, ListNotesQuery, NoteDto, StickyWindowDto, TrayBadgeInfo,
     UpdateNoteInput, UpdateSettingsInput,
@@ -172,6 +173,46 @@ impl NoteRepository {
         .map_err(|e| format!("failed to mirror sync_meta '{META_PET_AFFECTION_SCORE}': {e}"))?;
         tx.commit()
             .map_err(|e| format!("failed to commit pet_rpg transaction: {e}"))?;
+        crate::diagnostics::record_db_write("pet");
+        Ok(())
+    }
+
+    /// Atomically persist pet-only backup restore data (`pet_rpg_json`, optional `pet_memory_json`,
+    /// and mirrored `pet_affection_score`) inside a single SQLite transaction.
+    /// STRICT PRIVACY ISOLATION: NEVER touches `notes`, `groups`, `sticky_windows`, or `app_settings_json`.
+    pub fn save_pet_backup_atomic(
+        &self,
+        rpg_json: &str,
+        memory_json: Option<&str>,
+        mirrored_affection: i64,
+    ) -> Result<(), String> {
+        let clamped = mirrored_affection.clamp(0, 100);
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("failed to start pet_backup transaction: {e}"))?;
+        tx.execute(
+            "INSERT INTO sync_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![META_PET_RPG_JSON, rpg_json],
+        )
+        .map_err(|e| format!("failed to write sync_meta '{META_PET_RPG_JSON}': {e}"))?;
+        if let Some(mem_json) = memory_json {
+            tx.execute(
+                "INSERT INTO sync_meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![META_PET_MEMORY_JSON, mem_json],
+            )
+            .map_err(|e| format!("failed to write sync_meta '{META_PET_MEMORY_JSON}': {e}"))?;
+        }
+        tx.execute(
+            "INSERT INTO sync_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![META_PET_AFFECTION_SCORE, clamped.to_string()],
+        )
+        .map_err(|e| format!("failed to mirror sync_meta '{META_PET_AFFECTION_SCORE}': {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("failed to commit pet_backup transaction: {e}"))?;
         crate::diagnostics::record_db_write("pet");
         Ok(())
     }
@@ -1163,6 +1204,14 @@ impl NoteRepository {
         }
         settings.pet_hook_port = normalize_pet_hook_port(settings.pet_hook_port);
         settings.pet_hook_token = settings.pet_hook_token.trim().to_string();
+        let normalized_event_freq = settings.pet_event_frequency.trim().to_lowercase();
+        if is_valid_pet_event_frequency(&normalized_event_freq) {
+            settings.pet_event_frequency = normalized_event_freq;
+        } else {
+            settings.pet_event_frequency = "low".to_string();
+        }
+        settings.pet_sedentary_minutes =
+            normalize_pet_sedentary_minutes(settings.pet_sedentary_minutes);
         settings.update_check_interval_minutes =
             normalize_update_check_interval_minutes(settings.update_check_interval_minutes);
         settings.resolved_platform = current_platform().to_string();
@@ -1300,6 +1349,22 @@ impl NoteRepository {
         }
         if settings.pet_hook_enabled && settings.pet_hook_token.trim().is_empty() {
             settings.pet_hook_token = generate_pet_hook_token();
+        }
+        if let Some(v) = input.pet_system_metrics_enabled {
+            settings.pet_system_metrics_enabled = v;
+        }
+        if let Some(freq) = input.pet_event_frequency {
+            let trimmed = freq.trim().to_lowercase();
+            if !is_valid_pet_event_frequency(&trimmed) {
+                return Err(format!("invalid petEventFrequency: {freq}"));
+            }
+            settings.pet_event_frequency = trimmed;
+        }
+        if let Some(minutes) = input.pet_sedentary_minutes {
+            if !is_valid_pet_sedentary_minutes(minutes) {
+                return Err(format!("invalid petSedentaryMinutes: {minutes}"));
+            }
+            settings.pet_sedentary_minutes = minutes;
         }
         if let Some(v) = input.auto_check_updates {
             settings.auto_check_updates = v;

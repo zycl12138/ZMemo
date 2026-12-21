@@ -2,6 +2,7 @@ pub mod drawer;
 pub mod geometry;
 pub mod hub;
 pub mod pet;
+pub mod pet_events;
 pub mod pet_expedition;
 pub mod pet_hook;
 pub mod pet_memory;

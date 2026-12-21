@@ -13,7 +13,7 @@ use crate::db::NoteRepository;
 use crate::state::AppState;
 use crate::window::drawer::{self, DRAWER_LABEL};
 use crate::window::geometry::DockSide;
-use crate::window::{pet, pet_hook, pet_rpg, sticky};
+use crate::window::{pet, pet_hook, pet_memory, pet_rpg, sticky};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -123,6 +123,7 @@ pub fn run() {
 
             sticky::restore_open_stickies(&handle);
             pet::sync_desktop_pet_window(&handle);
+            pet_rpg::init_on_startup(&handle);
             pet_hook::sync_from_settings(&handle, &settings);
             reminder::start(&handle);
 
@@ -198,6 +199,9 @@ pub fn run() {
             commands::pet::get_pet_hook_status,
             commands::pet::pet_clear_hook_agent,
             commands::pet::pet_test_hook_event,
+            commands::pet::pet_claim_micro_event,
+            commands::pet::pet_export_backup,
+            commands::pet::pet_import_backup,
             // Note reminder card & background scheduler
             commands::reminder::get_reminder_state,
             commands::reminder::complete_reminder_note,
@@ -224,6 +228,7 @@ pub fn run() {
             ) {
                 sticky::flush_all_pending_sticky_bounds(app_handle);
                 pet_rpg::flush_pet_rpg_if_dirty(app_handle);
+                pet_memory::flush_pet_memory_if_dirty(app_handle);
                 pet_hook::stop();
             }
         });
