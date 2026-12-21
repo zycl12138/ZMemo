@@ -59,6 +59,7 @@
     PET_AVATAR_CAT_SVG,
     PET_AVATAR_PIXEL_SVG,
     PET_AVATAR_PUPPY_SVG,
+    applyAppearanceAttributes,
     applySkinAttributes,
     resolveSkinId
   } from '../../lib/skins';
@@ -286,7 +287,9 @@
     autoCheckUpdates: true,
     updateCheckIntervalMinutes: 10,
     autoInstallUpdates: false,
-    launchAtLogin: false
+    launchAtLogin: false,
+    fontSizePx: 13,
+    listDensity: 'comfortable'
   });
 
   let rpg = $state<PetRpgStateDto>(createFallbackRpgState());
@@ -627,6 +630,14 @@
       skinId: resolvedSkin,
       sleeping: docHidden,
       runtime: runtimeKind
+    });
+  });
+
+  // Sync global font scale & list density onto <html>
+  $effect(() => {
+    applyAppearanceAttributes({
+      fontSizePx: settings.fontSizePx,
+      listDensity: settings.listDensity
     });
   });
 

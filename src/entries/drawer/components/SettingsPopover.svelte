@@ -17,7 +17,9 @@
   } from '../../../lib/ipc';
   import type {
     AppSettingsDto,
+    DockSide,
     ExportFormat,
+    ListDensity,
     PetActivityLevel,
     PetDesktopZoneMode,
     PetDoubleClickAction,
@@ -62,13 +64,20 @@
     none: PET_AVATAR_NONE_SVG
   };
 
-  type SettingsTab = 'general' | 'pet' | 'data' | 'about';
+  type SettingsTab = 'general' | 'appearance' | 'pet' | 'data' | 'about';
+
+  interface AppearancePreviewPatch {
+    drawerOpacity?: number;
+    fontSizePx?: number;
+    listDensity?: ListDensity;
+  }
 
   interface Props {
     settings: AppSettingsDto;
     syncStatus: SyncStatusDto;
     updateResult: UpdateCheckResultDto | null;
     initialTab?: SettingsTab;
+    onpreviewappearance?: (preview: AppearancePreviewPatch) => void;
     onupdatechecked: (result: UpdateCheckResultDto) => void;
     onupdatesettings: (patch: Partial<AppSettingsDto>) => Promise<void>;
     onarchived: () => Promise<void>;
@@ -81,6 +90,7 @@
     syncStatus,
     updateResult,
     initialTab = 'general',
+    onpreviewappearance,
     onupdatechecked,
     onupdatesettings,
     onarchived,
@@ -90,9 +100,45 @@
 
   const SETTINGS_TABS: readonly { id: SettingsTab; label: string }[] = [
     { id: 'general', label: '常规' },
+    { id: 'appearance', label: '外观' },
     { id: 'pet', label: '宠物' },
     { id: 'data', label: '数据' },
     { id: 'about', label: '关于' }
+  ];
+
+  const DRAWER_SIZE_PRESETS = [
+    { id: 'compact', label: '紧凑', width: 320, height: 520 },
+    { id: 'standard', label: '标准', width: 348, height: 580 },
+    { id: 'wide', label: '宽大', width: 420, height: 680 }
+  ] as const;
+
+  const FONT_SIZE_PRESETS = [
+    { value: 12, label: '小', sub: '12px' },
+    { value: 13, label: '标准', sub: '13px' },
+    { value: 15, label: '偏大', sub: '15px' },
+    { value: 17, label: '大号', sub: '17px' }
+  ] as const;
+
+  const LIST_DENSITY_OPTIONS: readonly { id: ListDensity; label: string }[] = [
+    { id: 'compact', label: '紧凑' },
+    { id: 'comfortable', label: '标准' },
+    { id: 'spacious', label: '舒展' }
+  ];
+
+  const COLLAPSED_WIDTH_OPTIONS: readonly { value: number; label: string }[] = [
+    { value: 6, label: '极细 6px' },
+    { value: 10, label: '易点 10px' }
+  ];
+
+  const REMINDER_DISMISS_OPTIONS: readonly { value: number; label: string }[] = [
+    { value: 0, label: '手动关闭' },
+    { value: 15, label: '15 秒' },
+    { value: 30, label: '30 秒' }
+  ];
+
+  const DOCK_SIDE_OPTIONS: readonly { id: DockSide; label: string }[] = [
+    { id: 'left', label: '左侧' },
+    { id: 'right', label: '右侧' }
   ];
 
   const UPDATE_INTERVAL_OPTIONS = [
@@ -169,6 +215,35 @@
   ];
 
   let stripWidthInput = $state(60);
+  let drawerWidthInput = $state(348);
+  let drawerHeightInput = $state(580);
+  let drawerOpacityInput = $state(100);
+  let stickyOpacityInput = $state(100);
+  let fontSizeInput = $state(13);
+
+  function clampInt(val: number, min: number, max: number, fallback: number): number {
+    if (!Number.isFinite(val)) return fallback;
+    return Math.min(max, Math.max(min, Math.round(val)));
+  }
+
+  const currentDrawerWidth = $derived(clampInt(settings.drawerWidth ?? 348, 300, 640, 348));
+  const currentDrawerHeight = $derived(clampInt(settings.drawerHeight ?? 580, 400, 920, 580));
+  const drawerSizeLocked = $derived(Boolean(settings.drawerSizeLocked));
+  const drawerAlwaysOnTop = $derived(settings.drawerAlwaysOnTop !== false);
+  const drawerEdgeDockEnabled = $derived(settings.drawerEdgeDockEnabled !== false);
+  const drawerCollapseOnBlur = $derived(settings.drawerCollapseOnBlur !== false);
+  const drawerRestoreOpacityOnHover = $derived(settings.drawerRestoreOpacityOnHover !== false);
+  const currentCollapsedWidth = $derived(settings.drawerCollapsedWidth === 10 ? 10 : 6);
+  const currentListDensity = $derived<ListDensity>(
+    settings.listDensity === 'compact' || settings.listDensity === 'spacious'
+      ? settings.listDensity
+      : 'comfortable'
+  );
+  const currentReminderDismissSeconds = $derived<number>(
+    settings.reminderAutoDismissSeconds === 15 || settings.reminderAutoDismissSeconds === 30
+      ? settings.reminderAutoDismissSeconds
+      : 0
+  );
 
   const currentPetId = $derived<PetId>(normalizePetId(settings.petId));
   const currentPetMode = $derived<PetMode>(settings.petMode === 'desktop' ? 'desktop' : 'in-window');
@@ -313,6 +388,92 @@
     onclose();
   }
 
+  async function handleSelectDockSide(side: DockSide): Promise<void> {
+    if (!drawerEdgeDockEnabled || side === settings.dockSide) return;
+    await onupdatesettings({ dockSide: side });
+  }
+
+  async function handleSelectReminderDismiss(seconds: number): Promise<void> {
+    if (seconds === currentReminderDismissSeconds) return;
+    await onupdatesettings({ reminderAutoDismissSeconds: seconds });
+  }
+
+  async function handleApplySizePreset(width: number, height: number): Promise<void> {
+    drawerWidthInput = width;
+    drawerHeightInput = height;
+    if (width === currentDrawerWidth && height === currentDrawerHeight) return;
+    await onupdatesettings({ drawerWidth: width, drawerHeight: height });
+  }
+
+  async function handleResetDrawerSize(): Promise<void> {
+    drawerWidthInput = 348;
+    drawerHeightInput = 580;
+    await onupdatesettings({ drawerWidth: 348, drawerHeight: 580 });
+  }
+
+  async function commitDrawerDimension(field: 'drawerWidth' | 'drawerHeight'): Promise<void> {
+    if (field === 'drawerWidth') {
+      const clamped = clampInt(Number(drawerWidthInput), 300, 640, currentDrawerWidth);
+      drawerWidthInput = clamped;
+      if (clamped !== currentDrawerWidth) {
+        await onupdatesettings({ drawerWidth: clamped });
+      }
+      return;
+    }
+    const clamped = clampInt(Number(drawerHeightInput), 400, 920, currentDrawerHeight);
+    drawerHeightInput = clamped;
+    if (clamped !== currentDrawerHeight) {
+      await onupdatesettings({ drawerHeight: clamped });
+    }
+  }
+
+  function handleDrawerOpacityInput(raw: number): void {
+    const val = clampInt(raw, 35, 100, 100);
+    drawerOpacityInput = val;
+    onpreviewappearance?.({ drawerOpacity: val });
+  }
+
+  async function handleDrawerOpacityCommit(raw: number): Promise<void> {
+    const val = clampInt(raw, 35, 100, 100);
+    drawerOpacityInput = val;
+    onpreviewappearance?.({ drawerOpacity: val });
+    await onupdatesettings({ drawerOpacity: val });
+  }
+
+  function handleStickyOpacityInput(raw: number): void {
+    stickyOpacityInput = clampInt(raw, 40, 100, 100);
+  }
+
+  async function handleStickyOpacityCommit(raw: number): Promise<void> {
+    const val = clampInt(raw, 40, 100, 100);
+    stickyOpacityInput = val;
+    await onupdatesettings({ defaultStickyOpacity: val });
+  }
+
+  function handleFontSizeInput(raw: number): void {
+    const val = clampInt(raw, 11, 20, 13);
+    fontSizeInput = val;
+    onpreviewappearance?.({ fontSizePx: val });
+  }
+
+  async function handleFontSizeCommit(raw: number): Promise<void> {
+    const val = clampInt(raw, 11, 20, 13);
+    fontSizeInput = val;
+    onpreviewappearance?.({ fontSizePx: val });
+    await onupdatesettings({ fontSizePx: val });
+  }
+
+  async function handleSelectListDensity(density: ListDensity): Promise<void> {
+    if (density === currentListDensity) return;
+    onpreviewappearance?.({ listDensity: density });
+    await onupdatesettings({ listDensity: density });
+  }
+
+  async function handleSelectCollapsedWidth(width: number): Promise<void> {
+    if (width === currentCollapsedWidth) return;
+    await onupdatesettings({ drawerCollapsedWidth: width });
+  }
+
   $effect(() => {
     hoverDelay = settings.hoverExpandDelayMs;
     leaveDelay = settings.leaveCollapseDelayMs;
@@ -322,6 +483,11 @@
       typeof settings.petStripWidthPct === 'number' && Number.isFinite(settings.petStripWidthPct)
         ? Math.min(100, Math.max(30, Math.round(settings.petStripWidthPct)))
         : 60;
+    drawerWidthInput = clampInt(settings.drawerWidth ?? 348, 300, 640, 348);
+    drawerHeightInput = clampInt(settings.drawerHeight ?? 580, 400, 920, 580);
+    drawerOpacityInput = clampInt(settings.drawerOpacity ?? 100, 35, 100, 100);
+    stickyOpacityInput = clampInt(settings.defaultStickyOpacity ?? 100, 40, 100, 100);
+    fontSizeInput = clampInt(settings.fontSizePx ?? 13, 11, 20, 13);
   });
 
   $effect(() => {
@@ -532,7 +698,7 @@
     </button>
   </div>
 
-  <!-- 4-Tab Segmented Switcher -->
+  <!-- 5-Tab Segmented Switcher -->
   <div class="settings-tabs" role="tablist" aria-label="设置分类">
     {#each SETTINGS_TABS as tab (tab.id)}
       <button
@@ -555,9 +721,9 @@
 
   <div class="settings-tab-body zm-scroll">
     {#if activeTab === 'general'}
-      <!-- Launch & System Presence -->
+      <!-- Launch & Shortcuts -->
       <div class="setting-group">
-        <div class="group-heading">启动与外观</div>
+        <div class="group-heading">启动与快捷键</div>
 
         <div class="privacy-box">
           <label class="toggle-row">
@@ -604,9 +770,57 @@
         </label>
       </div>
 
-      <!-- Edge Docking Timers -->
+      <!-- Window & Edge Docking Behavior -->
       <div class="setting-group">
-        <div class="group-heading">贴边磁吸</div>
+        <div class="group-heading">窗口与贴边行为</div>
+
+        <label class="toggle-row">
+          <span>开启边缘磁吸</span>
+          <input
+            type="checkbox"
+            checked={drawerEdgeDockEnabled}
+            onchange={(e) =>
+              void onupdatesettings({
+                drawerEdgeDockEnabled: (e.currentTarget as HTMLInputElement).checked
+              })}
+          />
+        </label>
+
+        <div class="pet-mode-box" class:is-dimmed={!drawerEdgeDockEnabled}>
+          <div class="pet-mode-head">默认贴边方向</div>
+          <div class="pet-grid-2" role="radiogroup" aria-label="默认贴边方向">
+            {#each DOCK_SIDE_OPTIONS as opt (opt.id)}
+              <button
+                type="button"
+                role="radio"
+                aria-checked={settings.dockSide === opt.id}
+                class="pet-mode-btn"
+                class:is-selected={settings.dockSide === opt.id}
+                disabled={!drawerEdgeDockEnabled}
+                onclick={() => void handleSelectDockSide(opt.id)}
+              >
+                {opt.label}
+              </button>
+            {/each}
+          </div>
+          {#if !drawerEdgeDockEnabled}
+            <p class="pet-mode-note">
+              边缘磁吸已关闭，当前主窗口以自由浮窗显示；重新开启磁吸后按所选方向贴边。
+            </p>
+          {/if}
+        </div>
+
+        <label class="toggle-row">
+          <span>贴边失焦自动收起</span>
+          <input
+            type="checkbox"
+            checked={drawerCollapseOnBlur}
+            onchange={(e) =>
+              void onupdatesettings({
+                drawerCollapseOnBlur: (e.currentTarget as HTMLInputElement).checked
+              })}
+          />
+        </label>
 
         <label class="setting-row">
           <span>悬停滑出延迟 (ms)</span>
@@ -633,9 +847,27 @@
         </label>
       </div>
 
-      <!-- Interaction & Privacy -->
+      <!-- Interaction, Reminder & Privacy -->
       <div class="setting-group">
-        <div class="group-heading">交互与隐私</div>
+        <div class="group-heading">交互、提醒与隐私</div>
+
+        <div class="pet-mode-box">
+          <div class="pet-mode-head">提醒卡片自动收起</div>
+          <div class="pet-grid-3" role="radiogroup" aria-label="提醒卡片自动收起">
+            {#each REMINDER_DISMISS_OPTIONS as opt (opt.value)}
+              <button
+                type="button"
+                role="radio"
+                aria-checked={currentReminderDismissSeconds === opt.value}
+                class="pet-mode-btn pet-compact-btn"
+                class:is-selected={currentReminderDismissSeconds === opt.value}
+                onclick={() => void handleSelectReminderDismiss(opt.value)}
+              >
+                {opt.label}
+              </button>
+            {/each}
+          </div>
+        </div>
 
         <label class="toggle-row">
           <span>打勾轻音效（Web Audio）</span>
@@ -662,6 +894,253 @@
           <p class="privacy-note">
             诚实说明：macOS 15+ 下部分基于 ScreenCaptureKit 的录屏或会议软件可能忽略系统的窗口防共享保护标记，敏感内容仍建议收起抽屉。
           </p>
+        </div>
+      </div>
+    {:else if activeTab === 'appearance'}
+      <!-- Main Drawer Size & Always On Top -->
+      <div class="setting-group">
+        <div class="group-heading">主页面尺寸与置顶</div>
+
+        <div class="privacy-box">
+          <label class="toggle-row">
+            <span>固定主页面大小</span>
+            <input
+              type="checkbox"
+              checked={drawerSizeLocked}
+              onchange={(e) =>
+                void onupdatesettings({
+                  drawerSizeLocked: (e.currentTarget as HTMLInputElement).checked
+                })}
+            />
+          </label>
+          <p class="privacy-note">
+            开启后锁定当前尺寸并隐藏缩放热区；关闭时在浮窗与贴边状态均可拖动边缘调大小。
+          </p>
+        </div>
+
+        <div class="privacy-box">
+          <label class="toggle-row">
+            <span>主页面始终置顶</span>
+            <input
+              type="checkbox"
+              checked={drawerAlwaysOnTop}
+              onchange={(e) =>
+                void onupdatesettings({
+                  drawerAlwaysOnTop: (e.currentTarget as HTMLInputElement).checked
+                })}
+            />
+          </label>
+          <p class="privacy-note">
+            关闭后在自由浮窗时可被其他软件覆盖，贴边细条仍保持可触达。
+          </p>
+        </div>
+
+        <div class="pet-mode-box">
+          <div class="appearance-box-head">
+            <span class="pet-mode-head">快捷尺寸</span>
+            <button
+              type="button"
+              class="reset-link-btn"
+              onclick={() => void handleResetDrawerSize()}
+            >
+              恢复默认
+            </button>
+          </div>
+
+          <div class="size-preset-grid" role="group" aria-label="快捷尺寸预设">
+            {#each DRAWER_SIZE_PRESETS as preset (preset.id)}
+              <button
+                type="button"
+                class="preset-pill-btn"
+                class:is-selected={currentDrawerWidth === preset.width &&
+                  currentDrawerHeight === preset.height}
+                onclick={() => void handleApplySizePreset(preset.width, preset.height)}
+              >
+                <span class="preset-pill-title">{preset.label}</span>
+                <span class="preset-pill-sub">{preset.width}×{preset.height}</span>
+              </button>
+            {/each}
+          </div>
+
+          <div class="dim-editor-head">
+            <span class="dim-editor-label">精确宽高 (px)</span>
+            {#if drawerSizeLocked}
+              <span class="lock-badge">已锁定拖拽</span>
+            {/if}
+          </div>
+          <div class="dim-inputs-row">
+            <label class="dim-field">
+              <span class="dim-field-tag">宽</span>
+              <input
+                type="number"
+                class="dim-input"
+                min="300"
+                max="640"
+                step="4"
+                aria-label="主页面宽度 (300 到 640)"
+                bind:value={drawerWidthInput}
+                onblur={() => void commitDrawerDimension('drawerWidth')}
+                onkeydown={(e) => {
+                  if (e.key === 'Enter') {
+                    (e.currentTarget as HTMLInputElement).blur();
+                  }
+                }}
+              />
+            </label>
+            <span class="dim-sep" aria-hidden="true">×</span>
+            <label class="dim-field">
+              <span class="dim-field-tag">高</span>
+              <input
+                type="number"
+                class="dim-input"
+                min="400"
+                max="920"
+                step="4"
+                aria-label="主页面高度 (400 到 920)"
+                bind:value={drawerHeightInput}
+                onblur={() => void commitDrawerDimension('drawerHeight')}
+                onkeydown={(e) => {
+                  if (e.key === 'Enter') {
+                    (e.currentTarget as HTMLInputElement).blur();
+                  }
+                }}
+              />
+            </label>
+          </div>
+          <p class="pet-mode-note">宽 300–640 · 高 400–920，失焦或回车生效。</p>
+        </div>
+      </div>
+
+      <!-- Opacity Controls -->
+      <div class="setting-group">
+        <div class="group-heading">主页面与便签透明度</div>
+
+        <div class="pet-mode-box">
+          <div class="slider-control">
+            <div class="pet-strip-head">
+              <label for="zm-drawer-opacity">主页面不透明度</label>
+              <output for="zm-drawer-opacity" class="slider-output">{drawerOpacityInput}%</output>
+            </div>
+            <input
+              id="zm-drawer-opacity"
+              type="range"
+              class="pet-strip-range"
+              min="35"
+              max="100"
+              step="1"
+              value={drawerOpacityInput}
+              oninput={(e) =>
+                handleDrawerOpacityInput(Number((e.currentTarget as HTMLInputElement).value))}
+              onchange={(e) =>
+                void handleDrawerOpacityCommit(Number((e.currentTarget as HTMLInputElement).value))}
+            />
+          </div>
+
+          <label class="toggle-row">
+            <span>鼠标移入自动恢复不透明</span>
+            <input
+              type="checkbox"
+              checked={drawerRestoreOpacityOnHover}
+              onchange={(e) =>
+                void onupdatesettings({
+                  drawerRestoreOpacityOnHover: (e.currentTarget as HTMLInputElement).checked
+                })}
+            />
+          </label>
+
+          <div class="slider-control">
+            <div class="pet-strip-head">
+              <label for="zm-sticky-opacity">新便签默认不透明度</label>
+              <output for="zm-sticky-opacity" class="slider-output">{stickyOpacityInput}%</output>
+            </div>
+            <input
+              id="zm-sticky-opacity"
+              type="range"
+              class="pet-strip-range"
+              min="40"
+              max="100"
+              step="1"
+              value={stickyOpacityInput}
+              oninput={(e) =>
+                handleStickyOpacityInput(Number((e.currentTarget as HTMLInputElement).value))}
+              onchange={(e) =>
+                void handleStickyOpacityCommit(Number((e.currentTarget as HTMLInputElement).value))}
+            />
+          </div>
+        </div>
+      </div>
+
+      <!-- Typography & Layout -->
+      <div class="setting-group">
+        <div class="group-heading">字体与排版</div>
+
+        <div class="pet-mode-box">
+          <div class="pet-strip-head">
+            <label for="zm-font-size" class="pet-mode-head">全局字体大小</label>
+            <output for="zm-font-size" class="slider-output">{fontSizeInput}px</output>
+          </div>
+          <div class="font-preset-grid" role="group" aria-label="字体大小快捷档位">
+            {#each FONT_SIZE_PRESETS as opt (opt.value)}
+              <button
+                type="button"
+                class="preset-pill-btn"
+                class:is-selected={fontSizeInput === opt.value}
+                onclick={() => void handleFontSizeCommit(opt.value)}
+              >
+                <span class="preset-pill-title">{opt.label}</span>
+                <span class="preset-pill-sub">{opt.sub}</span>
+              </button>
+            {/each}
+          </div>
+          <input
+            id="zm-font-size"
+            type="range"
+            class="pet-strip-range"
+            min="11"
+            max="20"
+            step="1"
+            value={fontSizeInput}
+            oninput={(e) =>
+              handleFontSizeInput(Number((e.currentTarget as HTMLInputElement).value))}
+            onchange={(e) =>
+              void handleFontSizeCommit(Number((e.currentTarget as HTMLInputElement).value))}
+          />
+        </div>
+
+        <div class="pet-mode-box">
+          <div class="pet-mode-head">列表紧凑度</div>
+          <div class="pet-grid-3" role="radiogroup" aria-label="列表紧凑度">
+            {#each LIST_DENSITY_OPTIONS as opt (opt.id)}
+              <button
+                type="button"
+                role="radio"
+                aria-checked={currentListDensity === opt.id}
+                class="pet-mode-btn pet-compact-btn"
+                class:is-selected={currentListDensity === opt.id}
+                onclick={() => void handleSelectListDensity(opt.id)}
+              >
+                {opt.label}
+              </button>
+            {/each}
+          </div>
+        </div>
+
+        <div class="pet-mode-box">
+          <div class="pet-mode-head">贴边细条宽度</div>
+          <div class="pet-grid-2" role="radiogroup" aria-label="贴边细条宽度">
+            {#each COLLAPSED_WIDTH_OPTIONS as opt (opt.value)}
+              <button
+                type="button"
+                role="radio"
+                aria-checked={currentCollapsedWidth === opt.value}
+                class="pet-mode-btn"
+                class:is-selected={currentCollapsedWidth === opt.value}
+                onclick={() => void handleSelectCollapsedWidth(opt.value)}
+              >
+                {opt.label}
+              </button>
+            {/each}
+          </div>
         </div>
       </div>
     {:else if activeTab === 'pet'}
@@ -1316,8 +1795,8 @@
 
   .settings-tabs {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 3px;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 2px;
     padding: 3px;
     border-radius: 9px;
     background: var(--bg-chip);
@@ -1330,15 +1809,17 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 4px;
+    gap: 3px;
+    min-width: 0;
     padding: 5px 4px;
     border: 0;
     border-radius: 6px;
     background: transparent;
     color: var(--text-secondary);
     font-family: inherit;
-    font-size: 11.5px;
+    font-size: 11px;
     font-weight: 500;
+    white-space: nowrap;
     cursor: pointer;
     transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
   }
@@ -1825,6 +2306,184 @@
     font-weight: 600;
   }
 
+  .pet-mode-box.is-dimmed {
+    opacity: 0.72;
+  }
+
+  .pet-mode-btn:disabled {
+    cursor: not-allowed;
+    opacity: 0.55;
+  }
+
+  .appearance-box-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .reset-link-btn {
+    border: 0;
+    padding: 1px 4px;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--accent);
+    font-family: inherit;
+    font-size: 10.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 140ms ease, opacity 140ms ease;
+  }
+
+  .reset-link-btn:hover {
+    background: var(--accent-soft);
+  }
+
+  .size-preset-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 4px;
+    padding: 3px;
+    border-radius: 8px;
+    background: var(--bg-chip);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .font-preset-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 3px;
+    padding: 3px;
+    border-radius: 8px;
+    background: var(--bg-chip);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .preset-pill-btn {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 1px;
+    min-width: 0;
+    padding: 4px 3px;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-family: inherit;
+    cursor: pointer;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+  }
+
+  .preset-pill-btn:hover {
+    color: var(--text-primary);
+  }
+
+  .preset-pill-btn.is-selected {
+    background: var(--bg-popover);
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .preset-pill-title {
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.25;
+    white-space: nowrap;
+  }
+
+  .preset-pill-sub {
+    font-size: 9.5px;
+    line-height: 1.2;
+    opacity: 0.78;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .dim-editor-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding-top: 2px;
+  }
+
+  .dim-editor-label {
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .lock-badge {
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 10px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .dim-inputs-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .dim-field {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 7px;
+    border-radius: 6px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-input);
+  }
+
+  .dim-field:focus-within {
+    border-color: var(--accent);
+  }
+
+  .dim-field-tag {
+    font-size: 10.5px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .dim-input {
+    width: 100%;
+    min-width: 0;
+    border: 0;
+    background: transparent;
+    color: var(--text-primary);
+    font-family: inherit;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+    outline: none;
+    padding: 0;
+  }
+
+  .dim-sep {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .slider-control {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .slider-output {
+    font-weight: 600;
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+  }
+
   .pet-mode-note {
     margin: 0;
     font-size: 10.5px;
@@ -2084,6 +2743,9 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
+    .settings-tab-btn,
+    .preset-pill-btn,
+    .reset-link-btn,
     .pet-option-card,
     .pet-mode-btn,
     .guide-replay-btn,

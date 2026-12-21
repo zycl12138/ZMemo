@@ -19,6 +19,10 @@
     drawerDragStart,
     drawerExpand,
     drawerPrepareCollapse,
+    drawerResizeEnd,
+    drawerResizeMove,
+    drawerResizeStart,
+    drawerSetBackdropVibrancy,
     drawerSetDockSide,
     drawerSetPeek,
     drawerSetPinned,
@@ -56,9 +60,12 @@
     AppSettingsDto,
     DockProximityEvent,
     DockSide,
+    DrawerResizeEdge,
+    DrawerSizeDto,
     DrawerStateDto,
     GroupDto,
     InWindowPetHostDto,
+    ListDensity,
     NativeHoverEvent,
     NoteDto,
     SyncStatusDto,
@@ -71,6 +78,7 @@
   import PetCompanion from '../../lib/pet/PetCompanion.svelte';
   import {
     CREAMY_PUPPY_QUOTES,
+    applyAppearanceAttributes,
     applySkinAttributes,
     playSkinSound,
     resolveSkinId
@@ -223,13 +231,29 @@
     autoCheckUpdates: true,
     updateCheckIntervalMinutes: 10,
     autoInstallUpdates: false,
-    launchAtLogin: false
+    launchAtLogin: false,
+    drawerWidth: 348,
+    drawerHeight: 580,
+    drawerSizeLocked: false,
+    drawerOpacity: 100,
+    drawerRestoreOpacityOnHover: true,
+    drawerAlwaysOnTop: true,
+    drawerEdgeDockEnabled: true,
+    drawerCollapseOnBlur: true,
+    drawerCollapsedWidth: 6,
+    fontSizePx: 13,
+    listDensity: 'comfortable',
+    defaultStickyOpacity: 100,
+    reminderAutoDismissSeconds: 0
   });
 
   let updateCheck = $state<UpdateCheckResultDto | null>(null);
   let settingsLoaded = $state(false);
   let checkingMenuUpdate = $state(false);
-  let settingsInitialTab = $state<'general' | 'pet' | 'data' | 'about'>('general');
+  let settingsInitialTab = $state<'general' | 'appearance' | 'pet' | 'data' | 'about'>('general');
+  let previewOpacity = $state<number | null>(null);
+  let previewFontSizePx = $state<number | null>(null);
+  let previewListDensity = $state<ListDensity | null>(null);
   let updateModalOpen = $state(false);
   let modalInstallingUpdate = $state(false);
   let modalUpdateProgress = $state<UpdateProgressEvent | null>(null);
@@ -308,6 +332,7 @@
   let dropletY = $state(PEEK_CENTER_Y);
   let expandPhase = $state<'idle' | 'expanding' | 'collapsing'>('idle');
   let expandOriginY = $state(290);
+  let expandRevealRadius = $state(720);
   let stripPopping = $state(false);
 
   // Magnetic edge-snap proximity & fusion state
@@ -315,6 +340,23 @@
   let dockProxStrength = $state(0);
   let dockSnapped = $state(false);
   let isDraggingDrawer = $state(false);
+
+  // Drawer edge/corner resize state
+  const ALL_RESIZE_EDGES: readonly DrawerResizeEdge[] = [
+    'n',
+    's',
+    'e',
+    'w',
+    'ne',
+    'nw',
+    'se',
+    'sw'
+  ];
+  const DOCKED_RIGHT_EDGES: readonly DrawerResizeEdge[] = ['w', 'n', 's', 'nw', 'sw'];
+  const DOCKED_LEFT_EDGES: readonly DrawerResizeEdge[] = ['e', 'n', 's', 'ne', 'se'];
+
+  let isResizing = $state(false);
+  let liveResizeSize = $state<DrawerSizeDto | null>(null);
 
   let shellEl = $state<HTMLDivElement | null>(null);
   let headerEl = $state<HTMLElement | null>(null);
@@ -351,6 +393,13 @@
   let onboardingMeasureRaf: number | null = null;
   let dropletRaf: number | null = null;
   let dragRaf: number | null = null;
+  let resizeRaf: number | null = null;
+  let activeResizePointerId = -1;
+  let activeResizeTarget: HTMLElement | null = null;
+  let resizeStartPromise: Promise<void> | null = null;
+  let resizeMoveInFlight = false;
+  let resizeMoveQueued = false;
+  let lastBackdropVibrancy = true;
   let dragPointerDown = false;
   let activeDragPointerId = -1;
   let dragDownClientX = 0;
@@ -395,8 +444,28 @@
         !drawerHovered &&
         !dockSnapped &&
         dockProxStrength <= 0 &&
-        !isDraggingDrawer)
+        !isDraggingDrawer &&
+        !isResizing)
   );
+  const skinOpen = $derived(activePopover === 'skins');
+  const baseDrawerOpacity = $derived(
+    Math.min(100, Math.max(35, Math.round(previewOpacity ?? settings.drawerOpacity ?? 100)))
+  );
+  const restoreOnHover = $derived(settings.drawerRestoreOpacityOnHover !== false);
+  const effectiveDrawerOpacity = $derived.by(() => {
+    if (drawerState.collapsed || skinOpen || isResizing) return 100;
+    if (previewOpacity !== null) return baseDrawerOpacity;
+    if (restoreOnHover && drawerHovered) return 100;
+    return baseDrawerOpacity;
+  });
+  const collapsedStripWidth = $derived(settings.drawerCollapsedWidth === 10 ? 10 : 6);
+  const activeResizeEdges = $derived.by((): readonly DrawerResizeEdge[] => {
+    if (drawerState.collapsed || settings.drawerSizeLocked || runtimeKind !== 'tauri') {
+      return [];
+    }
+    if (!drawerState.docked) return ALL_RESIZE_EDGES;
+    return drawerState.dockSide === 'right' ? DOCKED_RIGHT_EDGES : DOCKED_LEFT_EDGES;
+  });
   const groupMap = $derived(new Map(groups.map((g) => [g.id, g])));
   const quickGroupId = $derived.by(() => {
     if (!quickGroupOverride || quickGroupOverride.forTab !== selectedGroupId) {
@@ -699,6 +768,31 @@
     }, delayMs);
   }
 
+  function clearAppearancePreview(): void {
+    previewOpacity = null;
+    previewFontSizePx = null;
+    previewListDensity = null;
+  }
+
+  function getEffectiveDrawerDimensions(): { width: number; height: number } {
+    const fallbackW = Math.max(300, settings.drawerWidth ?? 348);
+    const fallbackH = Math.max(400, settings.drawerHeight ?? 580);
+    if (typeof window === 'undefined') {
+      return { width: fallbackW, height: fallbackH };
+    }
+    const winW = window.innerWidth > 100 ? window.innerWidth : fallbackW;
+    const winH = window.innerHeight > 200 ? window.innerHeight : fallbackH;
+    return {
+      width: Math.max(300, winW),
+      height: Math.max(400, winH)
+    };
+  }
+
+  function computeRevealRadius(originY: number, width: number, height: number): number {
+    const maxDy = Math.max(originY, Math.abs(height - originY), height * 0.5);
+    return Math.ceil(Math.hypot(width, maxDy)) + 24;
+  }
+
   // Sync skin, dock-side, and zero-CPU sleep attributes onto <html>
   $effect(() => {
     if (typeof document === 'undefined') return;
@@ -718,6 +812,37 @@
         cancelAnimationFrame(dropletRaf);
         dropletRaf = null;
       }
+    }
+  });
+
+  // Sync global font scale & list density onto <html> (supports live slider preview)
+  $effect(() => {
+    applyAppearanceAttributes({
+      fontSizePx: previewFontSizePx ?? settings.fontSizePx,
+      listDensity: previewListDensity ?? settings.listDensity
+    });
+  });
+
+  // Clear live appearance preview whenever Settings popover closes
+  $effect(() => {
+    if (activePopover !== 'settings') {
+      clearAppearancePreview();
+    }
+  });
+
+  // Synchronize native OS vibrancy with drawer opacity (deduplicated: 0 redundant IPC calls)
+  $effect(() => {
+    if (runtimeKind !== 'tauri') return;
+    const wantVibrancy = drawerState.collapsed || effectiveDrawerOpacity >= 100;
+    if (wantVibrancy === lastBackdropVibrancy) return;
+    lastBackdropVibrancy = wantVibrancy;
+    void drawerSetBackdropVibrancy(wantVibrancy).catch(() => {});
+  });
+
+  // Abort active resize cleanly if drawer locks or collapses mid-drag
+  $effect(() => {
+    if ((drawerState.collapsed || settings.drawerSizeLocked) && isResizing) {
+      void finishResize();
     }
   });
 
@@ -813,9 +938,13 @@
   $effect(() => {
     const collapsedNow = drawerState.collapsed;
     if (wasCollapsed && !collapsedNow) {
+      const dims = getEffectiveDrawerDimensions();
+      const targetW = Math.max(dims.width, settings.drawerWidth ?? 348);
+      const targetH = Math.max(dims.height, settings.drawerHeight ?? 580);
       if (!expandingFromFrontend) {
-        expandOriginY = 290;
+        expandOriginY = Math.round(targetH * 0.5);
       }
+      expandRevealRadius = computeRevealRadius(expandOriginY, targetW, targetH);
       expandingFromFrontend = false;
       isPeeking = false;
       stripPopping = false;
@@ -923,10 +1052,13 @@
         blurCollapseTimer = null;
       }
       if (
+        settings.drawerEdgeDockEnabled !== false &&
+        settings.drawerCollapseOnBlur !== false &&
         drawerState.docked &&
         !drawerState.collapsed &&
         !drawerState.pinned &&
         !isDraggingDrawer &&
+        !isResizing &&
         !onboardingActive &&
         !updateModalOpen &&
         activePopover !== 'skins' &&
@@ -937,11 +1069,14 @@
         blurCollapseTimer = setTimeout(() => {
           blurCollapseTimer = null;
           if (
+            settings.drawerEdgeDockEnabled === false ||
+            settings.drawerCollapseOnBlur === false ||
             !winBlurred ||
             !drawerState.docked ||
             drawerState.collapsed ||
             drawerState.pinned ||
             isDraggingDrawer ||
+            isResizing ||
             onboardingActive ||
             updateModalOpen ||
             activePopover === 'skins' ||
@@ -1091,6 +1226,7 @@
     if (spotlightRaf !== null) cancelAnimationFrame(spotlightRaf);
     if (dropletRaf !== null) cancelAnimationFrame(dropletRaf);
     if (dragRaf !== null) cancelAnimationFrame(dragRaf);
+    if (resizeRaf !== null) cancelAnimationFrame(resizeRaf);
     clearOnboardingTimers();
     hoverTimer = null;
     leaveTimer = null;
@@ -1108,6 +1244,7 @@
     spotlightRaf = null;
     dropletRaf = null;
     dragRaf = null;
+    resizeRaf = null;
   }
 
   function isSafeForAutoUpdateRestart(): boolean {
@@ -1177,7 +1314,9 @@
     }, 3000);
   }
 
-  function openSettingsPopover(tab: 'general' | 'pet' | 'data' | 'about' = 'general'): void {
+  function openSettingsPopover(
+    tab: 'general' | 'appearance' | 'pet' | 'data' | 'about' = 'general'
+  ): void {
     settingsInitialTab = tab;
     activePopover = 'settings';
     // Refresh live OS state (e.g. launchAtLogin) whenever Settings opens
@@ -1350,8 +1489,11 @@
       stripPopTimer = null;
     }
     const clampedY = Math.max(PEEK_MIN_Y, Math.min(PEEK_MAX_Y, dropletY));
-    // 580px expanded drawer centered with 180px peek box -> 200px vertical offset
-    expandOriginY = Math.round(200 + clampedY);
+    const dims = getEffectiveDrawerDimensions();
+    const targetW = Math.max(dims.width, settings.drawerWidth ?? 348);
+    const targetH = Math.max(dims.height, settings.drawerHeight ?? 580);
+    expandOriginY = Math.round(Math.max(0, (targetH - 180) * 0.5) + clampedY);
+    expandRevealRadius = computeRevealRadius(expandOriginY, targetW, targetH);
     expandingFromFrontend = true;
     isPeeking = false;
     stripPopping = false;
@@ -1450,7 +1592,7 @@
 
   function handleNativeHover(evt: NativeHoverEvent): void {
     nativeHoverInside = evt.inside;
-    if (isDraggingDrawer) {
+    if (isDraggingDrawer || isResizing) {
       return;
     }
     if (drawerState.collapsed) {
@@ -1545,11 +1687,12 @@
 
   function handleDrawerLeave(): void {
     drawerHovered = false;
-    if (!drawerState.docked) {
+    if (!drawerState.docked || settings.drawerEdgeDockEnabled === false) {
       return;
     }
     if (
       isDraggingDrawer ||
+      isResizing ||
       onboardingActive ||
       updateModalOpen ||
       drawerState.pinned ||
@@ -1568,10 +1711,12 @@
     leaveTimer = setTimeout(() => {
       leaveTimer = null;
       if (
+        settings.drawerEdgeDockEnabled === false ||
         !drawerState.docked ||
         drawerState.collapsed ||
         drawerState.pinned ||
         isDraggingDrawer ||
+        isResizing ||
         onboardingActive ||
         updateModalOpen ||
         activePopover !== 'none' ||
@@ -1710,7 +1855,147 @@
     }
   }
 
+  async function handleResizePointerDown(
+    edge: DrawerResizeEdge,
+    event: PointerEvent
+  ): Promise<void> {
+    if (event.button !== 0 || isResizing || settings.drawerSizeLocked || drawerState.collapsed) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+
+    if (leaveTimer) {
+      clearTimeout(leaveTimer);
+      leaveTimer = null;
+    }
+    if (blurCollapseTimer) {
+      clearTimeout(blurCollapseTimer);
+      blurCollapseTimer = null;
+    }
+
+    const target = event.currentTarget as HTMLElement;
+    activeResizePointerId = event.pointerId;
+    activeResizeTarget = target;
+    try {
+      target.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore synthetic pointer capture failures
+    }
+
+    isResizing = true;
+    if (shellEl) {
+      const rect = shellEl.getBoundingClientRect();
+      liveResizeSize = {
+        width: Math.round(rect.width),
+        height: Math.round(rect.height)
+      };
+    }
+
+    const startPromise = drawerResizeStart(edge)
+      .catch(() => {
+        if (isResizing && activeResizePointerId === event.pointerId) {
+          isResizing = false;
+          liveResizeSize = null;
+          activeResizePointerId = -1;
+          activeResizeTarget = null;
+        }
+      })
+      .finally(() => {
+        if (resizeStartPromise === startPromise) {
+          resizeStartPromise = null;
+        }
+      });
+    resizeStartPromise = startPromise;
+  }
+
+  function pumpResizeMove(): void {
+    if (!isResizing) return;
+    if (resizeMoveInFlight) {
+      resizeMoveQueued = true;
+      return;
+    }
+    resizeMoveInFlight = true;
+    resizeMoveQueued = false;
+    void drawerResizeMove()
+      .then((size) => {
+        if (isResizing && size && Number.isFinite(size.width) && Number.isFinite(size.height)) {
+          liveResizeSize = size;
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        resizeMoveInFlight = false;
+        if (isResizing && resizeMoveQueued && resizeRaf === null) {
+          resizeMoveQueued = false;
+          resizeRaf = requestAnimationFrame(() => {
+            resizeRaf = null;
+            pumpResizeMove();
+          });
+        }
+      });
+  }
+
+  function handleResizePointerMove(event: PointerEvent): void {
+    if (!isResizing || event.pointerId !== activeResizePointerId) return;
+    if (resizeRaf !== null) return;
+    resizeRaf = requestAnimationFrame(() => {
+      resizeRaf = null;
+      pumpResizeMove();
+    });
+  }
+
+  async function finishResize(event?: PointerEvent): Promise<void> {
+    if (event && activeResizePointerId >= 0 && event.pointerId !== activeResizePointerId) {
+      return;
+    }
+    if (!isResizing) return;
+
+    const pointerId = activeResizePointerId;
+    const target = activeResizeTarget;
+    isResizing = false;
+    liveResizeSize = null;
+    activeResizePointerId = -1;
+    activeResizeTarget = null;
+    resizeMoveQueued = false;
+
+    if (resizeRaf !== null) {
+      cancelAnimationFrame(resizeRaf);
+      resizeRaf = null;
+    }
+
+    if (pointerId >= 0 && target) {
+      try {
+        if (target.hasPointerCapture(pointerId)) {
+          target.releasePointerCapture(pointerId);
+        }
+      } catch {
+        // Ignore release failures
+      }
+    }
+
+    dragGraceUntil = Date.now() + 600;
+    if (leaveTimer) {
+      clearTimeout(leaveTimer);
+      leaveTimer = null;
+    }
+
+    if (resizeStartPromise) {
+      await resizeStartPromise;
+    }
+
+    try {
+      const updated = await drawerResizeEnd();
+      if (updated) {
+        settings = updated;
+      }
+    } catch {
+      // Ignore transient resize-end errors
+    }
+  }
+
   async function toggleDockSide(): Promise<void> {
+    if (settings.drawerEdgeDockEnabled === false) return;
     const next = drawerState.dockSide === 'right' ? 'left' : 'right';
     drawerState = await drawerSetDockSide(next);
   }
@@ -1720,7 +2005,7 @@
   }
 
   async function collapseWithAnimation(): Promise<void> {
-    if (drawerState.collapsed || expandPhase === 'collapsing' || isDraggingDrawer) return;
+    if (drawerState.collapsed || expandPhase === 'collapsing' || isDraggingDrawer || isResizing) return;
     if (leaveTimer) {
       clearTimeout(leaveTimer);
       leaveTimer = null;
@@ -1734,6 +2019,8 @@
       expandAnimTimer = null;
     }
     activePopover = 'none';
+    const dims = getEffectiveDrawerDimensions();
+    expandRevealRadius = computeRevealRadius(Math.round(dims.height * 0.5), dims.width, dims.height);
     collapsingFromFrontend = true;
     expandPhase = 'collapsing';
     void drawerPrepareCollapse();
@@ -1768,6 +2055,8 @@
       lastSettingsErrorAt = Date.now();
       settings = { ...settings };
       showToast(formatErrorMessage(err, '保存设置失败'));
+    } finally {
+      clearAppearancePreview();
     }
   }
 
@@ -2342,6 +2631,7 @@
       class:is-peeking={isPeeking}
       class:is-popping={stripPopping}
       class:is-hidden={stripHidden}
+      style={!isPeeking ? `--collapsed-strip-width:${collapsedStripWidth}px;` : undefined}
       aria-label="展开 ZMemo 抽屉"
       onmouseenter={handleStripEnter}
       onmousemove={handleStripMove}
@@ -2398,12 +2688,15 @@
       class:is-dropping={isDroppingText}
       class:is-expanding={expandPhase === 'expanding'}
       class:is-collapsing={expandPhase === 'collapsing'}
+      class:is-dimmed={effectiveDrawerOpacity < 100}
+      class:is-resizing={isResizing}
       class:is-dock-left={drawerState.dockSide === 'left'}
       class:is-dock-right={drawerState.dockSide === 'right'}
       class:is-dock-prox-left={dockProxSide === 'left' && (dockProxStrength > 0 || dockSnapped)}
       class:is-dock-prox-right={dockProxSide === 'right' && (dockProxStrength > 0 || dockSnapped)}
       class:is-dock-snapped={dockSnapped}
-      style={`--droplet-origin-y:${expandOriginY}px;--dock-prox-strength:${dockProxStrength.toFixed(3)};`}
+      style={`--droplet-origin-y:${expandOriginY}px;--droplet-reveal-radius:${expandRevealRadius}px;--dock-prox-strength:${dockProxStrength.toFixed(3)};--preview-drawer-w:${settings.drawerWidth ?? 348}px;--preview-drawer-h:${settings.drawerHeight ?? 580}px;`}
+      style:opacity={effectiveDrawerOpacity / 100}
       onmouseenter={handleDrawerEnter}
       onmouseleave={handleDrawerLeave}
       onmousemove={handleShellMouseMove}
@@ -2934,7 +3227,12 @@
             type="button"
             role="menuitem"
             class="more-menu-item"
+            disabled={settings.drawerEdgeDockEnabled === false}
+            title={settings.drawerEdgeDockEnabled === false
+              ? '已关闭边缘磁吸，可在偏好设置中重新开启'
+              : undefined}
             onclick={() => {
+              if (settings.drawerEdgeDockEnabled === false) return;
               activePopover = 'none';
               void toggleDockSide();
             }}
@@ -3093,6 +3391,11 @@
           {syncStatus}
           updateResult={updateCheck}
           initialTab={settingsInitialTab}
+          onpreviewappearance={(preview) => {
+            if (preview.drawerOpacity !== undefined) previewOpacity = preview.drawerOpacity;
+            if (preview.fontSizePx !== undefined) previewFontSizePx = preview.fontSizePx;
+            if (preview.listDensity !== undefined) previewListDensity = preview.listDensity;
+          }}
           onupdatechecked={(res) => {
             updateCheck = res;
           }}
@@ -3103,6 +3406,7 @@
             showToast(msg);
           }}
           onclose={() => {
+            clearAppearancePreview();
             activePopover = 'none';
           }}
         />
@@ -3252,6 +3556,47 @@
         </div>
       {/if}
 
+      <!-- Resizable Edge & Corner Hit Strips (completely unmounted when locked or collapsed) -->
+      {#if activeResizeEdges.length > 0}
+        {#each activeResizeEdges as edge (edge)}
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div
+            class={`resize-handle is-${edge}`}
+            class:is-corner={edge.length === 2}
+            class:has-grip={edge === 'se' && !drawerState.docked}
+            data-resize-edge={edge}
+            onpointerdown={(e) => void handleResizePointerDown(edge, e)}
+            onpointermove={handleResizePointerMove}
+            onpointerup={(e) => void finishResize(e)}
+            onpointercancel={(e) => void finishResize(e)}
+            onlostpointercapture={(e) => void finishResize(e)}
+          >
+            {#if edge === 'se' && !drawerState.docked}
+              <svg
+                class="resize-grip-icon"
+                width="9"
+                height="9"
+                viewBox="0 0 10 10"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.35"
+                stroke-linecap="round"
+                aria-hidden="true"
+              >
+                <path d="M2.5 8.5L8.5 2.5M6 8.5L8.5 6" />
+              </svg>
+            {/if}
+          </div>
+        {/each}
+      {/if}
+
+      <!-- Live Resize Dimension Pill -->
+      {#if isResizing && liveResizeSize}
+        <div class="resize-size-pill" role="status" aria-live="polite">
+          {Math.round(liveResizeSize.width)} × {Math.round(liveResizeSize.height)}
+        </div>
+      {/if}
+
       <!-- Desktop Pet Companion (single shared in-window pet; shuttles across open ZMemo windows) -->
       {#if isDrawerPetHost}
         <div
@@ -3300,8 +3645,9 @@
   }
 
   :global(html[data-runtime="browser"]) .drawer-shell {
-    width: 348px;
-    height: 580px;
+    width: var(--preview-drawer-w, 348px);
+    height: var(--preview-drawer-h, 580px);
+    max-width: 96vw;
     max-height: 92vh;
   }
 
@@ -3314,10 +3660,10 @@
     height: 180px;
   }
 
-  /* Collapsed 6px vertical edge handle strip */
+  /* Collapsed 6px/10px vertical edge handle strip */
   .edge-handle-strip {
     position: relative;
-    width: 6px;
+    width: var(--collapsed-strip-width, 6px);
     height: 100%;
     padding: 0;
     border: 0;
@@ -3416,6 +3762,127 @@
     display: flex;
     flex-direction: column;
     position: relative;
+    transition: opacity 120ms ease;
+  }
+
+  .drawer-shell.is-dimmed {
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
+
+  /* Resize Edge/Corner Hit Strips & Floating Size Pill (Safari 15 flat selectors) */
+  .resize-handle {
+    position: absolute;
+    z-index: 42;
+    background: transparent;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  .resize-handle.is-corner {
+    z-index: 43;
+    width: 11px;
+    height: 11px;
+  }
+
+  .resize-handle.is-n {
+    top: 0;
+    left: 11px;
+    right: 11px;
+    height: 5px;
+    cursor: ns-resize;
+  }
+
+  .resize-handle.is-s {
+    bottom: 0;
+    left: 11px;
+    right: 11px;
+    height: 5px;
+    cursor: ns-resize;
+  }
+
+  .resize-handle.is-e {
+    top: 11px;
+    bottom: 11px;
+    right: 0;
+    width: 5px;
+    cursor: ew-resize;
+  }
+
+  .resize-handle.is-w {
+    top: 11px;
+    bottom: 11px;
+    left: 0;
+    width: 5px;
+    cursor: ew-resize;
+  }
+
+  .resize-handle.is-ne {
+    top: 0;
+    right: 0;
+    cursor: nesw-resize;
+  }
+
+  .resize-handle.is-nw {
+    top: 0;
+    left: 0;
+    cursor: nwse-resize;
+  }
+
+  .resize-handle.is-se {
+    bottom: 0;
+    right: 0;
+    cursor: nwse-resize;
+  }
+
+  .resize-handle.is-sw {
+    bottom: 0;
+    left: 0;
+    cursor: nesw-resize;
+  }
+
+  .resize-handle.has-grip {
+    display: flex;
+    align-items: flex-end;
+    justify-content: flex-end;
+    padding: 0 2px 2px 0;
+    color: var(--text-muted);
+  }
+
+  .resize-grip-icon {
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 150ms ease;
+  }
+
+  .drawer-shell:hover .resize-grip-icon,
+  .drawer-shell.is-resizing .resize-grip-icon {
+    opacity: 0.52;
+  }
+
+  .resize-handle.has-grip:hover .resize-grip-icon {
+    opacity: 0.9;
+  }
+
+  .resize-size-pill {
+    position: absolute;
+    left: 50%;
+    bottom: 14px;
+    transform: translateX(-50%);
+    z-index: 46;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: var(--bg-popover);
+    border: 1px solid var(--border-subtle);
+    box-shadow: var(--shadow-popover);
+    color: var(--text-primary);
+    font-size: 11.5px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.02em;
+    white-space: nowrap;
+    pointer-events: none;
   }
 
   .drawer-shell.is-expanding.is-dock-right {
@@ -3443,8 +3910,8 @@
       opacity: 0.72;
     }
     to {
-      -webkit-clip-path: circle(720px at 100% var(--droplet-origin-y, 50%));
-      clip-path: circle(720px at 100% var(--droplet-origin-y, 50%));
+      -webkit-clip-path: circle(var(--droplet-reveal-radius, 720px) at 100% var(--droplet-origin-y, 50%));
+      clip-path: circle(var(--droplet-reveal-radius, 720px) at 100% var(--droplet-origin-y, 50%));
       opacity: 1;
     }
   }
@@ -3456,16 +3923,16 @@
       opacity: 0.72;
     }
     to {
-      -webkit-clip-path: circle(720px at 0% var(--droplet-origin-y, 50%));
-      clip-path: circle(720px at 0% var(--droplet-origin-y, 50%));
+      -webkit-clip-path: circle(var(--droplet-reveal-radius, 720px) at 0% var(--droplet-origin-y, 50%));
+      clip-path: circle(var(--droplet-reveal-radius, 720px) at 0% var(--droplet-origin-y, 50%));
       opacity: 1;
     }
   }
 
   @keyframes zm-droplet-collapse-right {
     from {
-      -webkit-clip-path: circle(720px at 100% 50%);
-      clip-path: circle(720px at 100% 50%);
+      -webkit-clip-path: circle(var(--droplet-reveal-radius, 720px) at 100% 50%);
+      clip-path: circle(var(--droplet-reveal-radius, 720px) at 100% 50%);
       opacity: 1;
     }
     to {
@@ -3477,8 +3944,8 @@
 
   @keyframes zm-droplet-collapse-left {
     from {
-      -webkit-clip-path: circle(720px at 0% 50%);
-      clip-path: circle(720px at 0% 50%);
+      -webkit-clip-path: circle(var(--droplet-reveal-radius, 720px) at 0% 50%);
+      clip-path: circle(var(--droplet-reveal-radius, 720px) at 0% 50%);
       opacity: 1;
     }
     to {
@@ -3620,7 +4087,7 @@
   }
 
   .hero-label {
-    font-size: 12px;
+    font-size: var(--zm-font-body, 12px);
     font-weight: 400;
     color: var(--text-secondary);
     line-height: 1.2;
@@ -3635,7 +4102,7 @@
   }
 
   .hero-date {
-    font-size: 11px;
+    font-size: var(--zm-font-meta, 11px);
     color: var(--text-muted);
     line-height: 1.35;
     letter-spacing: 0.01em;
@@ -3733,7 +4200,7 @@
     border-radius: 8px;
     background: transparent;
     color: var(--text-primary);
-    font-size: 12px;
+    font-size: var(--zm-font-body, 12px);
     padding: 7px 9px;
     display: flex;
     align-items: center;
@@ -3750,12 +4217,17 @@
     transition: color 150ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
-  .more-menu-item:hover {
+  .more-menu-item:hover:not(:disabled) {
     background: var(--bg-chip);
   }
 
-  .more-menu-item:hover svg {
+  .more-menu-item:hover:not(:disabled) svg {
     color: var(--text-primary);
+  }
+
+  .more-menu-item:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
   }
 
   .more-menu-item.is-active {
@@ -3808,7 +4280,7 @@
     border: 1px solid transparent;
     background: var(--bg-chip);
     color: var(--text-secondary);
-    font-size: 11.5px;
+    font-size: var(--zm-font-meta, 11px);
     flex-shrink: 0;
     transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
       border-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
@@ -3841,7 +4313,7 @@
     align-items: center;
     gap: 5px;
     cursor: pointer;
-    font-size: 11.5px;
+    font-size: var(--zm-font-meta, 11px);
   }
 
   .group-dot {
@@ -3956,7 +4428,7 @@
     border-radius: 6px;
     background: var(--bg-input);
     color: var(--text-primary);
-    font-size: 12px;
+    font-size: var(--zm-font-input, 13px);
     padding: 4px 7px;
     outline: none;
     transition: box-shadow 150ms cubic-bezier(0.22, 1, 0.36, 1);
@@ -4068,11 +4540,13 @@
   .quick-input {
     flex: 1;
     min-width: 0;
-    height: 32px;
+    min-height: 32px;
+    padding: 5px 0;
     border: 0;
     background: transparent;
     color: var(--text-primary);
-    font-size: 12.5px;
+    font-size: var(--zm-font-input, 13px);
+    line-height: 1.35;
     outline: none;
   }
 
@@ -4138,7 +4612,7 @@
     padding: 4px 12px 52px;
     display: flex;
     flex-direction: column;
-    gap: var(--row-gap, 0px);
+    gap: var(--row-gap, var(--zm-row-gap, 4px));
   }
 
   .todo-card {
@@ -4146,7 +4620,7 @@
     background: var(--row-bg, transparent);
     border: 1px var(--row-border-style, solid) var(--row-border, transparent);
     border-radius: var(--row-radius, 8px);
-    padding: var(--row-padding, 7px 8px);
+    padding: var(--row-padding, var(--zm-row-pad-y, 7px) 8px);
     box-shadow: var(--row-shadow, none);
     transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
       border-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
@@ -4218,13 +4692,13 @@
   }
 
   .empty-title {
-    font-size: 13px;
+    font-size: var(--zm-font-title, 13px);
     font-weight: 600;
     color: var(--text-secondary);
   }
 
   .empty-sub {
-    font-size: 11.5px;
+    font-size: var(--zm-font-body, 12px);
     color: var(--text-muted);
     line-height: 1.5;
   }
@@ -4241,7 +4715,7 @@
     border: 0;
     background: transparent;
     color: var(--text-muted);
-    font-size: 11.5px;
+    font-size: var(--zm-font-meta, 11px);
     padding: 2px 4px;
     display: inline-flex;
     align-items: center;
@@ -4257,7 +4731,7 @@
   .done-items {
     display: flex;
     flex-direction: column;
-    gap: var(--row-gap, 0px);
+    gap: var(--row-gap, var(--zm-row-gap, 4px));
   }
 
   /* Footer */
@@ -4289,7 +4763,7 @@
   }
 
   .footer-quote {
-    font-size: 11px;
+    font-size: var(--zm-font-meta, 11px);
     color: var(--text-muted);
     overflow: hidden;
     text-overflow: ellipsis;
@@ -4555,6 +5029,8 @@
     }
 
     .edge-handle-strip,
+    .drawer-shell,
+    .resize-grip-icon,
     .tool-btn,
     .more-menu-item,
     .more-menu-item svg,

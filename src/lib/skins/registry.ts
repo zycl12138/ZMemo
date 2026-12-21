@@ -1,4 +1,4 @@
-import type { DockSide, PlatformKind } from '../ipc/types';
+import type { DockSide, ListDensity, PlatformKind } from '../ipc/types';
 import type { ConcreteSkinId, SkinCategory, SkinManifest } from './types';
 
 export interface SkinCategoryMeta {
@@ -164,4 +164,24 @@ export function applySkinAttributes(
   if (opts.platform) {
     root.setAttribute('data-platform', opts.platform);
   }
+}
+
+export function applyAppearanceAttributes(opts: {
+  fontSizePx?: number;
+  listDensity?: ListDensity;
+}): void {
+  if (typeof document === 'undefined') return;
+  const root = document.documentElement;
+  const rawPx = opts.fontSizePx;
+  const px =
+    typeof rawPx === 'number' && Number.isFinite(rawPx)
+      ? Math.min(20, Math.max(11, Math.round(rawPx)))
+      : 13;
+  root.style.setProperty('--zm-font-scale', (px / 13).toFixed(4));
+  root.style.setProperty('--zm-font-base', `${px}px`);
+  const density: ListDensity =
+    opts.listDensity === 'compact' || opts.listDensity === 'spacious'
+      ? opts.listDensity
+      : 'comfortable';
+  root.dataset.density = density;
 }

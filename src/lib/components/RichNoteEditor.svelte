@@ -1465,7 +1465,7 @@
     padding: 2px 1px;
     background: transparent;
     color: var(--text-secondary);
-    font-size: 12.5px;
+    font-size: var(--zm-font-body, 12px);
     line-height: 1.55;
     outline: none;
     word-break: break-word;
@@ -1481,7 +1481,7 @@
     max-height: 168px;
     padding: 6px 8px;
     color: var(--text-primary);
-    font-size: 12px;
+    font-size: var(--zm-font-body, 12px);
     line-height: 1.48;
   }
 
@@ -1545,7 +1545,7 @@
   }
 
   .rich-editor-body :global(li) {
-    margin: 1px 0;
+    margin: calc(var(--zm-row-gap, 4px) * 0.5) 0;
   }
 
   .rich-editor-body :global(mark) {
@@ -1555,7 +1555,7 @@
   }
 
   .rich-editor-body :global(p) {
-    margin: 0 0 3px;
+    margin: 0 0 var(--zm-row-gap, 4px);
   }
 
   .rich-editor-body :global(p:last-child) {
