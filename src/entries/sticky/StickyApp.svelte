@@ -854,9 +854,11 @@
         bind:value={appearance.opacity}
         oninput={() => {
           hasCustomOpacity = true;
+          appearance.customOpacity = true;
         }}
         onchange={() => {
           hasCustomOpacity = true;
+          appearance.customOpacity = true;
           saveAppearance(stickyId, appearance);
         }}
       />
@@ -868,6 +870,7 @@
         checked={appearance.restoreOnHover}
         onchange={(event) => {
           appearance.restoreOnHover = event.currentTarget.checked;
+          appearance.customOpacity = hasCustomOpacity;
           saveAppearance(stickyId, appearance);
         }}
       />

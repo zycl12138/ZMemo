@@ -1,6 +1,10 @@
 import { setStickyRegions } from '../../lib/ipc';
 
-type Appearance = { opacity: number; restoreOnHover: boolean };
+export type StickyAppearance = {
+  opacity: number;
+  restoreOnHover: boolean;
+  customOpacity?: boolean;
+};
 
 function storageKey(id: string): string {
   return 'zmemo.sticky.appearance.' + id;
@@ -9,35 +13,59 @@ function storageKey(id: string): string {
 export function hasSavedAppearance(stickyId: string): boolean {
   if (!stickyId || typeof window === 'undefined') return false;
   try {
-    return localStorage.getItem(storageKey(stickyId)) !== null;
+    const raw = localStorage.getItem(storageKey(stickyId));
+    if (raw === null) return false;
+    const saved = JSON.parse(raw) as Partial<StickyAppearance> | null;
+    if (!saved || typeof saved !== 'object') return false;
+    if (typeof saved.customOpacity === 'boolean') {
+      return saved.customOpacity;
+    }
+    return typeof saved.opacity === 'number' && Number.isFinite(saved.opacity);
   } catch {
     return false;
   }
 }
 
-export function readAppearance(id: string, defaultOpacity = 100): Appearance {
+export function readAppearance(id: string, defaultOpacity = 100): StickyAppearance {
   const fallbackOpacity = Number.isFinite(defaultOpacity)
     ? Math.min(100, Math.max(10, Math.round(defaultOpacity)))
     : 100;
-  const defaults = { opacity: fallbackOpacity, restoreOnHover: true };
+  const defaults: StickyAppearance = {
+    opacity: fallbackOpacity,
+    restoreOnHover: true,
+    customOpacity: false
+  };
   if (!id) return defaults;
   try {
-    const saved = JSON.parse(localStorage.getItem(storageKey(id)) ?? 'null');
-    if (!saved) return defaults;
+    const saved = JSON.parse(localStorage.getItem(storageKey(id)) ?? 'null') as
+      | Partial<StickyAppearance>
+      | null;
+    if (!saved || typeof saved !== 'object') return defaults;
+    const hasCustom =
+      typeof saved.customOpacity === 'boolean'
+        ? saved.customOpacity
+        : typeof saved.opacity === 'number' && Number.isFinite(saved.opacity);
     return {
-      opacity: Number.isFinite(saved.opacity)
-        ? Math.min(100, Math.max(10, saved.opacity))
-        : fallbackOpacity,
-      restoreOnHover: saved.restoreOnHover !== false
+      opacity:
+        hasCustom && typeof saved.opacity === 'number' && Number.isFinite(saved.opacity)
+          ? Math.min(100, Math.max(10, saved.opacity))
+          : fallbackOpacity,
+      restoreOnHover: saved.restoreOnHover !== false,
+      customOpacity: hasCustom
     };
   } catch {
     return defaults;
   }
 }
 
-export function saveAppearance(id: string, settings: Appearance): void {
+export function saveAppearance(id: string, settings: StickyAppearance): void {
   try {
-    localStorage.setItem(storageKey(id), JSON.stringify(settings));
+    const payload: StickyAppearance = {
+      opacity: settings.opacity,
+      restoreOnHover: settings.restoreOnHover,
+      customOpacity: Boolean(settings.customOpacity)
+    };
+    localStorage.setItem(storageKey(id), JSON.stringify(payload));
   } catch {
     // Restricted storage still permits changing this window for the current session.
   }

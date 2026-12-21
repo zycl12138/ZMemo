@@ -728,7 +728,7 @@ html[data-skin="cyber-neon"] .hub-energized-badge {
 }
 
 .hub-item-card {
-  padding: 10px 11px;
+  padding: var(--zm-row-pad-y, 7px) 11px;
   border-radius: var(--radius-card);
   background: var(--bg-card);
   border: 1px solid var(--border-subtle);
@@ -1008,11 +1008,11 @@ html[data-skin="cyber-neon"] .hub-energized-badge {
 .hub-postcard-list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--zm-row-gap, 4px);
 }
 
 .hub-postcard-item {
-  padding: 10px 11px;
+  padding: var(--zm-row-pad-y, 7px) 11px;
   border-radius: 10px;
   background: var(--bg-input);
   border: 1px solid var(--border-subtle);
@@ -1225,11 +1225,11 @@ html[data-skin="cyber-neon"] .hub-energized-badge {
 .hub-agent-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: var(--zm-row-gap, 4px);
 }
 
 .hub-agent-card {
-  padding: 8px 9px;
+  padding: var(--zm-row-pad-y, 7px) 9px;
   border-radius: 9px;
   background: var(--bg-input);
   border: 1px solid var(--border-subtle);

@@ -430,6 +430,15 @@ function normalizePetStripWidthPct(raw: unknown): number {
   return 60;
 }
 
+const VALID_REMINDER_DISMISS_SECONDS = new Set<number>([0, 15, 30]);
+
+function normalizeClampedFloat(raw: unknown, min: number, max: number, fallback: number): number {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return Math.min(max, Math.max(min, raw));
+  }
+  return fallback;
+}
+
 function normalizeClampedInt(raw: unknown, min: number, max: number, fallback: number): number {
   if (typeof raw === 'number' && Number.isFinite(raw)) {
     return Math.min(max, Math.max(min, Math.round(raw)));
@@ -447,15 +456,15 @@ function normalizeListDensity(raw: unknown): ListDensity {
 function normalizeDrawerCollapsedWidth(raw: unknown): number {
   const n = Number(raw);
   if (Number.isFinite(n)) {
-    return Math.min(16, Math.max(4, Math.round(n)));
+    return n >= 8 ? 10 : 6;
   }
   return 6;
 }
 
 function normalizeReminderAutoDismissSeconds(raw: unknown): number {
   const n = Number(raw);
-  if (Number.isFinite(n) && n >= 0) {
-    return Math.min(300, Math.round(n));
+  if (Number.isFinite(n) && VALID_REMINDER_DISMISS_SECONDS.has(n)) {
+    return n;
   }
   return 0;
 }
@@ -770,13 +779,13 @@ function readStore(): MockStore {
               typeof (parsed.settings as Partial<AppSettingsDto>).launchAtLogin === 'boolean'
                 ? Boolean((parsed.settings as Partial<AppSettingsDto>).launchAtLogin)
                 : false,
-            drawerWidth: normalizeClampedInt(
+            drawerWidth: normalizeClampedFloat(
               (parsed.settings as Partial<AppSettingsDto>).drawerWidth,
               300,
               640,
               348
             ),
-            drawerHeight: normalizeClampedInt(
+            drawerHeight: normalizeClampedFloat(
               (parsed.settings as Partial<AppSettingsDto>).drawerHeight,
               400,
               920,
@@ -1401,10 +1410,10 @@ export async function mockUpdateSettings(input: Partial<AppSettingsDto>): Promis
     next.petSedentaryMinutes = normalizePetSedentaryMinutes(input.petSedentaryMinutes);
   }
   if (input.drawerWidth !== undefined) {
-    next.drawerWidth = normalizeClampedInt(input.drawerWidth, 300, 640, store.settings.drawerWidth ?? 348);
+    next.drawerWidth = normalizeClampedFloat(input.drawerWidth, 300, 640, store.settings.drawerWidth ?? 348);
   }
   if (input.drawerHeight !== undefined) {
-    next.drawerHeight = normalizeClampedInt(input.drawerHeight, 400, 920, store.settings.drawerHeight ?? 580);
+    next.drawerHeight = normalizeClampedFloat(input.drawerHeight, 400, 920, store.settings.drawerHeight ?? 580);
   }
   if (input.drawerSizeLocked !== undefined) {
     next.drawerSizeLocked = Boolean(input.drawerSizeLocked);
@@ -1431,7 +1440,12 @@ export async function mockUpdateSettings(input: Partial<AppSettingsDto>): Promis
     next.fontSizePx = normalizeClampedInt(input.fontSizePx, 11, 20, store.settings.fontSizePx ?? 13);
   }
   if (input.listDensity !== undefined) {
-    next.listDensity = normalizeListDensity(input.listDensity);
+    const trimmedDensity =
+      typeof input.listDensity === 'string' ? input.listDensity.trim() : String(input.listDensity);
+    if (!VALID_LIST_DENSITIES.has(trimmedDensity as ListDensity)) {
+      throw new Error(`invalid listDensity: ${trimmedDensity}`);
+    }
+    next.listDensity = trimmedDensity as ListDensity;
   }
   if (input.defaultStickyOpacity !== undefined) {
     next.defaultStickyOpacity = normalizeClampedInt(
@@ -1442,9 +1456,11 @@ export async function mockUpdateSettings(input: Partial<AppSettingsDto>): Promis
     );
   }
   if (input.reminderAutoDismissSeconds !== undefined) {
-    next.reminderAutoDismissSeconds = normalizeReminderAutoDismissSeconds(
-      input.reminderAutoDismissSeconds
-    );
+    const sec = input.reminderAutoDismissSeconds;
+    if (typeof sec !== 'number' || !Number.isFinite(sec) || !VALID_REMINDER_DISMISS_SECONDS.has(sec)) {
+      throw new Error(`invalid reminderAutoDismissSeconds: ${String(sec)} (expected 0, 15, or 30)`);
+    }
+    next.reminderAutoDismissSeconds = sec;
   }
   if (input.petSize !== undefined || input.petId !== undefined) {
     const prevSize = mockDesktopPet.windowSize ?? 156;

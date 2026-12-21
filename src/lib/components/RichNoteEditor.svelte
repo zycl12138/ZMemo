@@ -1545,7 +1545,7 @@
   }
 
   .rich-editor-body :global(li) {
-    margin: 1px 0;
+    margin: calc(var(--zm-row-gap, 4px) * 0.5) 0;
   }
 
   .rich-editor-body :global(mark) {
@@ -1555,7 +1555,7 @@
   }
 
   .rich-editor-body :global(p) {
-    margin: 0 0 3px;
+    margin: 0 0 var(--zm-row-gap, 4px);
   }
 
   .rich-editor-body :global(p:last-child) {

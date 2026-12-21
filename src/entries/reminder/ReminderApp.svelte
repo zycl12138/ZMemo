@@ -64,7 +64,6 @@
 
   let items = $state<ReminderCardItemDto[]>([]);
   let lastRevision = -1;
-  let stateRevision = $state(-1);
   let loaded = $state(false);
   let busyNoteIds = $state<Record<string, boolean>>({});
   let snoozing = $state(false);
@@ -79,8 +78,12 @@
   let settleSleeping = $state(false);
   let sleepTimer: ReturnType<typeof setTimeout> | null = null;
   let autoDismissTimer: ReturnType<typeof setTimeout> | null = null;
+  let autoDismissKey = '';
+  let autoDismissRemainingMs = 0;
+  let autoDismissStartedAt = 0;
 
   const isSleeping = $derived(docHidden || (settleSleeping && winBlurred && !cardHovered));
+  const itemIdsKey = $derived(items.map((item) => item.id).join(','));
   const autoDismissSeconds = $derived.by(() => {
     const raw = settings.reminderAutoDismissSeconds;
     return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 0;
@@ -105,7 +108,6 @@
   function applyIncomingState(next: ReminderCardStateDto): void {
     if (next.revision < lastRevision) return;
     lastRevision = next.revision;
-    stateRevision = next.revision;
     items = next.items;
     loaded = true;
     wakeCard();
@@ -150,36 +152,54 @@
     });
   });
 
-  // Single finite auto-dismiss timer; pauses immediately on pointerenter and restarts on pointerleave
-  $effect(() => {
-    const seconds = autoDismissSeconds;
-    const hovered = cardHovered;
-    const hasItems = items.length > 0;
-    const hidden = docHidden;
-    const _rev = stateRevision;
-    void _rev;
-
+  function stopAutoDismissTimer(recordElapsed: boolean): void {
     if (autoDismissTimer) {
       clearTimeout(autoDismissTimer);
       autoDismissTimer = null;
     }
+    if (recordElapsed && autoDismissStartedAt > 0) {
+      const elapsed = Math.max(0, Date.now() - autoDismissStartedAt);
+      autoDismissRemainingMs = Math.max(0, autoDismissRemainingMs - elapsed);
+      autoDismissStartedAt = 0;
+    }
+  }
 
-    if (seconds <= 0 || hovered || !hasItems || hidden || dismissing) {
+  // Single finite auto-dismiss timer: pauses remaining ms on hover, resumes remainder on leave,
+  // and only resets when the reminder item ID set or autoDismissSeconds setting changes.
+  $effect(() => {
+    const seconds = autoDismissSeconds;
+    const key = itemIdsKey;
+    const hovered = cardHovered;
+    const hidden = docHidden;
+    const isDismissing = dismissing;
+
+    const cycleKey = seconds > 0 && key ? `${seconds}:${key}` : '';
+    if (cycleKey !== autoDismissKey) {
+      stopAutoDismissTimer(false);
+      autoDismissKey = cycleKey;
+      autoDismissRemainingMs = seconds > 0 && key ? seconds * 1000 : 0;
+      autoDismissStartedAt = 0;
+    } else if (autoDismissTimer) {
+      stopAutoDismissTimer(true);
+    }
+
+    if (!cycleKey || hovered || hidden || isDismissing) {
       return;
     }
 
+    const waitMs = Math.max(50, autoDismissRemainingMs);
+    autoDismissStartedAt = Date.now();
     autoDismissTimer = setTimeout(() => {
       autoDismissTimer = null;
+      autoDismissStartedAt = 0;
+      autoDismissRemainingMs = 0;
       if (!cardHovered && !dismissing && items.length > 0) {
         void handleDismiss();
       }
-    }, seconds * 1000);
+    }, waitMs);
 
     return () => {
-      if (autoDismissTimer) {
-        clearTimeout(autoDismissTimer);
-        autoDismissTimer = null;
-      }
+      stopAutoDismissTimer(true);
     };
   });
 
@@ -256,26 +276,58 @@
     };
   });
 
+  function measureCardNaturalHeight(card: HTMLElement): number {
+    const cs = getComputedStyle(card);
+    let total =
+      (parseFloat(cs.borderTopWidth) || 0) +
+      (parseFloat(cs.borderBottomWidth) || 0) +
+      (parseFloat(cs.paddingTop) || 0) +
+      (parseFloat(cs.paddingBottom) || 0);
+    for (const child of Array.from(card.children) as HTMLElement[]) {
+      const childStyle = getComputedStyle(child);
+      if (childStyle.position === 'absolute' || childStyle.position === 'fixed') {
+        continue;
+      }
+      const mt = parseFloat(childStyle.marginTop) || 0;
+      const mb = parseFloat(childStyle.marginBottom) || 0;
+      const inner = child.firstElementChild as HTMLElement | null;
+      if (inner && inner.classList.contains('reminder-measure-inner')) {
+        const pt = parseFloat(childStyle.paddingTop) || 0;
+        const pb = parseFloat(childStyle.paddingBottom) || 0;
+        total += mt + mb + pt + pb + inner.offsetHeight;
+      } else {
+        total += mt + mb + child.offsetHeight;
+      }
+    }
+    return Math.ceil(total);
+  }
+
   $effect(() => {
     const el = cardEl;
     const itemCount = items.length;
+    const idsKey = itemIdsKey;
     const dismissHintSec = autoDismissSeconds;
-    void itemCount;
-    void dismissHintSec;
+    const fontPx = settings.fontSizePx;
+    const density = settings.listDensity;
+    void [itemCount, idsKey, dismissHintSec, fontPx, density];
     if (!el || !isTauriRuntime() || typeof ResizeObserver === 'undefined') return;
 
     const syncHeight = (): void => {
-      const measured = Math.ceil(el.scrollHeight);
+      const measured = measureCardNaturalHeight(el);
       if (measured > 80 && Math.abs(measured - lastReportedHeight) >= 2) {
         lastReportedHeight = measured;
         void resizeReminderWindow(measured).catch(() => {});
       }
     };
 
-    syncHeight();
+    const rafId = requestAnimationFrame(syncHeight);
     const observer = new ResizeObserver(syncHeight);
     observer.observe(el);
+    for (const inner of Array.from(el.querySelectorAll<HTMLElement>('.reminder-measure-inner'))) {
+      observer.observe(inner);
+    }
     return () => {
+      cancelAnimationFrame(rafId);
       observer.disconnect();
     };
   });
@@ -321,6 +373,9 @@
   async function handleDismiss(): Promise<void> {
     if (dismissing) return;
     dismissing = true;
+    stopAutoDismissTimer(false);
+    autoDismissKey = '';
+    autoDismissRemainingMs = 0;
     try {
       await dismissReminder();
     } catch (err) {
@@ -418,18 +473,20 @@
     </div>
 
     {#if singleItem}
-      <div class="single-body">
-        {#if singleItem.groupName}
-          <div class="group-tag">
-            <span
-              class="group-dot"
-              style={`background:${singleItem.groupColor ?? 'var(--accent)'}`}
-              aria-hidden="true"
-            ></span>
-            <span class="group-name">{singleItem.groupName}</span>
-          </div>
-        {/if}
-        <p class="single-title" title={singleItem.title}>{singleItem.title}</p>
+      <div class="single-body zm-scroll">
+        <div class="single-body-inner reminder-measure-inner">
+          {#if singleItem.groupName}
+            <div class="group-tag">
+              <span
+                class="group-dot"
+                style={`background:${singleItem.groupColor ?? 'var(--accent)'}`}
+                aria-hidden="true"
+              ></span>
+              <span class="group-name">{singleItem.groupName}</span>
+            </div>
+          {/if}
+          <p class="single-title" title={singleItem.title}>{singleItem.title}</p>
+        </div>
       </div>
 
       <footer class="card-actions is-single-actions">
@@ -462,33 +519,35 @@
         </button>
       </footer>
     {:else if items.length > 1}
-      <div class="multi-list" role="list" aria-label="到点便签列表">
-        {#each visibleItems as item (item.id)}
-          <div class="reminder-row" role="listitem">
-            <div class="row-check">
-              <TodoCheckbox
-                checked={false}
-                skinId={resolvedSkin}
-                disabled={Boolean(busyNoteIds[item.id]) || snoozing || dismissing}
-                ariaLabel={`完成便签：${item.title}`}
-                ontoggle={() => void handleComplete(item)}
-              />
+      <div class="multi-list zm-scroll" role="list" aria-label="到点便签列表">
+        <div class="multi-list-inner reminder-measure-inner">
+          {#each visibleItems as item (item.id)}
+            <div class="reminder-row" role="listitem">
+              <div class="row-check">
+                <TodoCheckbox
+                  checked={false}
+                  skinId={resolvedSkin}
+                  disabled={Boolean(busyNoteIds[item.id]) || snoozing || dismissing}
+                  ariaLabel={`完成便签：${item.title}`}
+                  ontoggle={() => void handleComplete(item)}
+                />
+              </div>
+              <div class="row-main">
+                {#if item.groupColor}
+                  <span
+                    class="row-group-dot"
+                    style={`background:${item.groupColor}`}
+                    aria-hidden="true"
+                  ></span>
+                {/if}
+                <span class="row-title" title={item.title}>{item.title}</span>
+              </div>
+              <span class="row-time" title={formatShortDateTime(item.remindAt)}>
+                {formatCompactTime(item.remindAt)}
+              </span>
             </div>
-            <div class="row-main">
-              {#if item.groupColor}
-                <span
-                  class="row-group-dot"
-                  style={`background:${item.groupColor}`}
-                  aria-hidden="true"
-                ></span>
-              {/if}
-              <span class="row-title" title={item.title}>{item.title}</span>
-            </div>
-            <span class="row-time" title={formatShortDateTime(item.remindAt)}>
-              {formatCompactTime(item.remindAt)}
-            </span>
-          </div>
-        {/each}
+          {/each}
+        </div>
       </div>
 
       {#if overflowCount > 0}
@@ -549,7 +608,8 @@
   .reminder-card {
     position: relative;
     width: 100%;
-    min-height: 100%;
+    height: 100%;
+    max-height: 100%;
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -572,6 +632,8 @@
 
   :global(html[data-runtime="browser"]) .reminder-card {
     width: 344px;
+    height: auto;
+    max-height: 388px;
     min-height: 0;
   }
 
@@ -672,10 +734,15 @@
     position: relative;
     z-index: 3;
     padding: 4px 14px 12px;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+  }
+
+  .single-body-inner {
     display: flex;
     flex-direction: column;
     gap: 6px;
-    flex: 1 1 auto;
   }
 
   .group-tag {
@@ -726,10 +793,15 @@
     position: relative;
     z-index: 3;
     padding: 4px 10px 6px;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+  }
+
+  .multi-list-inner {
     display: flex;
     flex-direction: column;
     gap: var(--zm-row-gap, 2px);
-    flex: 1 1 auto;
   }
 
   .reminder-row {
@@ -815,6 +887,7 @@
     border-radius: 999px;
     background: var(--bg-chip);
     align-self: flex-start;
+    flex-shrink: 0;
   }
 
   .card-actions {
@@ -915,6 +988,7 @@
     text-align: center;
     user-select: none;
     -webkit-user-select: none;
+    flex-shrink: 0;
   }
 
   /* Skin-specific fine tuning (Safari 15 safe, zero CSS nesting) */

@@ -332,6 +332,7 @@
   let dropletY = $state(PEEK_CENTER_Y);
   let expandPhase = $state<'idle' | 'expanding' | 'collapsing'>('idle');
   let expandOriginY = $state(290);
+  let expandRevealRadius = $state(720);
   let stripPopping = $state(false);
 
   // Magnetic edge-snap proximity & fusion state
@@ -395,6 +396,7 @@
   let resizeRaf: number | null = null;
   let activeResizePointerId = -1;
   let activeResizeTarget: HTMLElement | null = null;
+  let resizeStartPromise: Promise<void> | null = null;
   let resizeMoveInFlight = false;
   let resizeMoveQueued = false;
   let lastBackdropVibrancy = true;
@@ -772,6 +774,25 @@
     previewListDensity = null;
   }
 
+  function getEffectiveDrawerDimensions(): { width: number; height: number } {
+    const fallbackW = Math.max(300, settings.drawerWidth ?? 348);
+    const fallbackH = Math.max(400, settings.drawerHeight ?? 580);
+    if (typeof window === 'undefined') {
+      return { width: fallbackW, height: fallbackH };
+    }
+    const winW = window.innerWidth > 100 ? window.innerWidth : fallbackW;
+    const winH = window.innerHeight > 200 ? window.innerHeight : fallbackH;
+    return {
+      width: Math.max(300, winW),
+      height: Math.max(400, winH)
+    };
+  }
+
+  function computeRevealRadius(originY: number, width: number, height: number): number {
+    const maxDy = Math.max(originY, Math.abs(height - originY), height * 0.5);
+    return Math.ceil(Math.hypot(width, maxDy)) + 24;
+  }
+
   // Sync skin, dock-side, and zero-CPU sleep attributes onto <html>
   $effect(() => {
     if (typeof document === 'undefined') return;
@@ -917,9 +938,13 @@
   $effect(() => {
     const collapsedNow = drawerState.collapsed;
     if (wasCollapsed && !collapsedNow) {
+      const dims = getEffectiveDrawerDimensions();
+      const targetW = Math.max(dims.width, settings.drawerWidth ?? 348);
+      const targetH = Math.max(dims.height, settings.drawerHeight ?? 580);
       if (!expandingFromFrontend) {
-        expandOriginY = 290;
+        expandOriginY = Math.round(targetH * 0.5);
       }
+      expandRevealRadius = computeRevealRadius(expandOriginY, targetW, targetH);
       expandingFromFrontend = false;
       isPeeking = false;
       stripPopping = false;
@@ -1027,6 +1052,7 @@
         blurCollapseTimer = null;
       }
       if (
+        settings.drawerEdgeDockEnabled !== false &&
         settings.drawerCollapseOnBlur !== false &&
         drawerState.docked &&
         !drawerState.collapsed &&
@@ -1043,6 +1069,7 @@
         blurCollapseTimer = setTimeout(() => {
           blurCollapseTimer = null;
           if (
+            settings.drawerEdgeDockEnabled === false ||
             settings.drawerCollapseOnBlur === false ||
             !winBlurred ||
             !drawerState.docked ||
@@ -1462,8 +1489,11 @@
       stripPopTimer = null;
     }
     const clampedY = Math.max(PEEK_MIN_Y, Math.min(PEEK_MAX_Y, dropletY));
-    const expandedHeight = Math.max(400, settings.drawerHeight ?? 580);
-    expandOriginY = Math.round(Math.max(0, (expandedHeight - 180) * 0.5) + clampedY);
+    const dims = getEffectiveDrawerDimensions();
+    const targetW = Math.max(dims.width, settings.drawerWidth ?? 348);
+    const targetH = Math.max(dims.height, settings.drawerHeight ?? 580);
+    expandOriginY = Math.round(Math.max(0, (targetH - 180) * 0.5) + clampedY);
+    expandRevealRadius = computeRevealRadius(expandOriginY, targetW, targetH);
     expandingFromFrontend = true;
     isPeeking = false;
     stripPopping = false;
@@ -1657,7 +1687,7 @@
 
   function handleDrawerLeave(): void {
     drawerHovered = false;
-    if (!drawerState.docked) {
+    if (!drawerState.docked || settings.drawerEdgeDockEnabled === false) {
       return;
     }
     if (
@@ -1681,6 +1711,7 @@
     leaveTimer = setTimeout(() => {
       leaveTimer = null;
       if (
+        settings.drawerEdgeDockEnabled === false ||
         !drawerState.docked ||
         drawerState.collapsed ||
         drawerState.pinned ||
@@ -1861,14 +1892,21 @@
       };
     }
 
-    try {
-      await drawerResizeStart(edge);
-    } catch {
-      isResizing = false;
-      liveResizeSize = null;
-      activeResizePointerId = -1;
-      activeResizeTarget = null;
-    }
+    const startPromise = drawerResizeStart(edge)
+      .catch(() => {
+        if (isResizing && activeResizePointerId === event.pointerId) {
+          isResizing = false;
+          liveResizeSize = null;
+          activeResizePointerId = -1;
+          activeResizeTarget = null;
+        }
+      })
+      .finally(() => {
+        if (resizeStartPromise === startPromise) {
+          resizeStartPromise = null;
+        }
+      });
+    resizeStartPromise = startPromise;
   }
 
   function pumpResizeMove(): void {
@@ -1942,6 +1980,10 @@
       leaveTimer = null;
     }
 
+    if (resizeStartPromise) {
+      await resizeStartPromise;
+    }
+
     try {
       const updated = await drawerResizeEnd();
       if (updated) {
@@ -1953,6 +1995,7 @@
   }
 
   async function toggleDockSide(): Promise<void> {
+    if (settings.drawerEdgeDockEnabled === false) return;
     const next = drawerState.dockSide === 'right' ? 'left' : 'right';
     drawerState = await drawerSetDockSide(next);
   }
@@ -1976,6 +2019,8 @@
       expandAnimTimer = null;
     }
     activePopover = 'none';
+    const dims = getEffectiveDrawerDimensions();
+    expandRevealRadius = computeRevealRadius(Math.round(dims.height * 0.5), dims.width, dims.height);
     collapsingFromFrontend = true;
     expandPhase = 'collapsing';
     void drawerPrepareCollapse();
@@ -2650,7 +2695,7 @@
       class:is-dock-prox-left={dockProxSide === 'left' && (dockProxStrength > 0 || dockSnapped)}
       class:is-dock-prox-right={dockProxSide === 'right' && (dockProxStrength > 0 || dockSnapped)}
       class:is-dock-snapped={dockSnapped}
-      style={`--droplet-origin-y:${expandOriginY}px;--dock-prox-strength:${dockProxStrength.toFixed(3)};--preview-drawer-w:${settings.drawerWidth ?? 348}px;--preview-drawer-h:${settings.drawerHeight ?? 580}px;`}
+      style={`--droplet-origin-y:${expandOriginY}px;--droplet-reveal-radius:${expandRevealRadius}px;--dock-prox-strength:${dockProxStrength.toFixed(3)};--preview-drawer-w:${settings.drawerWidth ?? 348}px;--preview-drawer-h:${settings.drawerHeight ?? 580}px;`}
       style:opacity={effectiveDrawerOpacity / 100}
       onmouseenter={handleDrawerEnter}
       onmouseleave={handleDrawerLeave}
@@ -3182,7 +3227,12 @@
             type="button"
             role="menuitem"
             class="more-menu-item"
+            disabled={settings.drawerEdgeDockEnabled === false}
+            title={settings.drawerEdgeDockEnabled === false
+              ? '已关闭边缘磁吸，可在偏好设置中重新开启'
+              : undefined}
             onclick={() => {
+              if (settings.drawerEdgeDockEnabled === false) return;
               activePopover = 'none';
               void toggleDockSide();
             }}
@@ -3860,8 +3910,8 @@
       opacity: 0.72;
     }
     to {
-      -webkit-clip-path: circle(720px at 100% var(--droplet-origin-y, 50%));
-      clip-path: circle(720px at 100% var(--droplet-origin-y, 50%));
+      -webkit-clip-path: circle(var(--droplet-reveal-radius, 720px) at 100% var(--droplet-origin-y, 50%));
+      clip-path: circle(var(--droplet-reveal-radius, 720px) at 100% var(--droplet-origin-y, 50%));
       opacity: 1;
     }
   }
@@ -3873,16 +3923,16 @@
       opacity: 0.72;
     }
     to {
-      -webkit-clip-path: circle(720px at 0% var(--droplet-origin-y, 50%));
-      clip-path: circle(720px at 0% var(--droplet-origin-y, 50%));
+      -webkit-clip-path: circle(var(--droplet-reveal-radius, 720px) at 0% var(--droplet-origin-y, 50%));
+      clip-path: circle(var(--droplet-reveal-radius, 720px) at 0% var(--droplet-origin-y, 50%));
       opacity: 1;
     }
   }
 
   @keyframes zm-droplet-collapse-right {
     from {
-      -webkit-clip-path: circle(720px at 100% 50%);
-      clip-path: circle(720px at 100% 50%);
+      -webkit-clip-path: circle(var(--droplet-reveal-radius, 720px) at 100% 50%);
+      clip-path: circle(var(--droplet-reveal-radius, 720px) at 100% 50%);
       opacity: 1;
     }
     to {
@@ -3894,8 +3944,8 @@
 
   @keyframes zm-droplet-collapse-left {
     from {
-      -webkit-clip-path: circle(720px at 0% 50%);
-      clip-path: circle(720px at 0% 50%);
+      -webkit-clip-path: circle(var(--droplet-reveal-radius, 720px) at 0% 50%);
+      clip-path: circle(var(--droplet-reveal-radius, 720px) at 0% 50%);
       opacity: 1;
     }
     to {
@@ -4167,12 +4217,17 @@
     transition: color 150ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
-  .more-menu-item:hover {
+  .more-menu-item:hover:not(:disabled) {
     background: var(--bg-chip);
   }
 
-  .more-menu-item:hover svg {
+  .more-menu-item:hover:not(:disabled) svg {
     color: var(--text-primary);
+  }
+
+  .more-menu-item:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
   }
 
   .more-menu-item.is-active {
