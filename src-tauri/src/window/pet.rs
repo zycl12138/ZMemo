@@ -1104,6 +1104,37 @@ impl PetRuntime {
             && !self.is_night_asleep(local_hour)
     }
 
+    /// Whether the 15s fullscreen exit recheck should be armed while `fullscreen_active` is true in `Idle`.
+    /// Allows fullscreen-interrupted ordinary naps (`body.sleeping && !deep_sleep_active`) to detect
+    /// fullscreen exit and resume cleanly, while keeping deep sleep and late-night sleep at zero scans.
+    fn should_recheck_fullscreen_when_idle(
+        &self,
+        fullscreen_active: bool,
+        screen_locked: bool,
+        local_hour: u32,
+    ) -> bool {
+        fullscreen_active
+            && !screen_locked
+            && !self.deep_sleep_active
+            && !self.is_night_asleep(local_hour)
+    }
+
+    /// Whether an expired ordinary daytime nap (`body.sleeping && !deep_sleep_active`) should
+    /// refresh cursor presence & fullscreen state before `evaluate_deep_idle_sleep` runs.
+    fn should_refresh_on_nap_wake(
+        &self,
+        now: Instant,
+        system_paused: bool,
+        local_hour: u32,
+    ) -> bool {
+        self.interactive_enabled
+            && !system_paused
+            && self.body.sleeping
+            && !self.deep_sleep_active
+            && !self.is_night_asleep(local_hour)
+            && now >= self.next_autonomy_at
+    }
+
     /// Wake smoothly from daytime Balanced deep sleep when the user returns to the desk and moves the cursor.
     /// Returns `true` if the pet woke up and its DTO should be emitted.
     fn wake_from_deep_sleep_on_cursor_return(&mut self, now: Instant, local_hour: u32) -> bool {
@@ -5198,6 +5229,18 @@ fn should_enumerate_perch_windows(
     false
 }
 
+/// Decide whether the controller tick should query foreground fullscreen geometry.
+/// Always returns `false` when locked or when neither metrics nor event/nap/recheck requested it,
+/// so deep sleep and late-night sleep perform zero fullscreen scans while fullscreen-interrupted
+/// ordinary naps still recheck and resume cleanly.
+fn should_run_fullscreen_check(
+    screen_locked: bool,
+    need_metrics_sample: bool,
+    need_fullscreen_for_events: bool,
+) -> bool {
+    !screen_locked && (need_metrics_sample || need_fullscreen_for_events)
+}
+
 fn controller_loop(app: AppHandle, my_gen: u64) {
     let mut last_tick = Instant::now();
     let mut last_emit = Instant::now();
@@ -5413,6 +5456,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         }
                         // Compute earliest future deadline across all idle timers (0% CPU between wakes).
                         // Interaction off: only the monitor safety check remains, so the loop sleeps long.
+                        let local_hour = current_local_hour();
                         let behaviors_on = rt.interactive_enabled;
                         let mut next_wake = if behaviors_on {
                             rt.next_autonomy_at
@@ -5422,10 +5466,17 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         } else {
                             rt.next_monitor_check_at
                         };
-                        if fullscreen_active && !screen_locked && !sleep_paused {
+                        if rt.should_recheck_fullscreen_when_idle(
+                            fullscreen_active,
+                            screen_locked,
+                            local_hour,
+                        ) {
                             let fs_recheck = last_fullscreen_check_at + FULLSCREEN_CHECK_INTERVAL;
                             if fs_recheck <= now {
                                 need_fullscreen_for_events = true;
+                                if rt.body.sleeping {
+                                    need_cursor_for_idle = true;
+                                }
                             }
                             next_wake = next_wake.min(fs_recheck);
                         }
@@ -5481,20 +5532,14 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             need_cursor_for_idle = true;
                             need_fullscreen_for_events = true;
                         }
-                        // Waking from an ordinary nap: refresh cursor presence & fullscreen BEFORE
+                        // Waking from an ordinary daytime nap: refresh cursor presence & fullscreen BEFORE
                         // `evaluate_deep_idle_sleep` runs so active desktop mouse motion prevents sleep-death.
-                        if behaviors_on
-                            && !system_paused
-                            && rt.body.sleeping
-                            && !rt.deep_sleep_active
-                            && now >= rt.next_autonomy_at
-                        {
+                        if rt.should_refresh_on_nap_wake(now, system_paused, local_hour) {
                             need_cursor_for_idle = true;
                             need_fullscreen_for_events = true;
                         }
                         // Balanced daytime deep sleep: lightweight 30s O(1) cursor probe (ZERO window
                         // enumeration, ZERO fullscreen scan, ZERO disk writes) to wake smoothly on desk return.
-                        let local_hour = current_local_hour();
                         if rt.should_probe_cursor_in_deep_sleep(system_paused, local_hour) {
                             if now >= rt.next_deep_sleep_cursor_probe_at {
                                 need_cursor_for_idle = true;
@@ -5747,9 +5792,11 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                 pet_memory::is_external_fullscreen_active(&cached_monitors, &cached_all_windows);
             last_fullscreen_check_at = now;
             checked_fullscreen_this_tick = true;
-        } else if !screen_locked
-            && (need_metrics_sample || need_fullscreen_for_events)
-        {
+        } else if should_run_fullscreen_check(
+            screen_locked,
+            need_metrics_sample,
+            need_fullscreen_for_events,
+        ) {
             // Force a fresh geometry scan for 15s paused-in-fullscreen rechecks, 15s metrics
             // samples, and 35-90m micro-events so same-PID same-Space borderless fullscreen
             // toggles are always caught!
@@ -7911,6 +7958,73 @@ mod tests {
         assert!(!rt.should_probe_cursor_in_deep_sleep(false, 14));
         assert!(!rt.wake_from_deep_sleep_on_cursor_return(t_sleep + Duration::from_secs(45), 14));
         assert!(rt.deep_sleep_active && rt.body.sleeping);
+    }
+
+    #[test]
+    fn fullscreen_interrupted_ordinary_nap_rechecks_fullscreen_while_deep_and_night_sleep_skip_scans()
+    {
+        let t0 = Instant::now();
+        for level in [PetActivityLevel::Balanced, PetActivityLevel::Lively] {
+            let mut rt = PetRuntime::new_at(t0);
+            rt.active = true;
+            rt.routine_enabled = true;
+            rt.activity = PetActivity::Idle;
+            rt.body.surface = PetSurface::Floor;
+            rt.activity_level = level;
+            // Ordinary daytime NapSleep (`body.sleeping == true && !deep_sleep_active`)
+            rt.body.sleeping = true;
+            rt.deep_sleep_active = false;
+            rt.next_autonomy_at = t0 + Duration::from_secs(90);
+
+            // 1. Nap expires while fullscreen was not yet detected -> refreshes & runs fullscreen check
+            let t_nap_end = t0 + Duration::from_secs(90);
+            assert!(rt.should_refresh_on_nap_wake(t_nap_end, false, 14));
+            assert!(should_run_fullscreen_check(false, false, true));
+
+            // 2. Fullscreen detected -> deadlines deferred while `body.sleeping` stays true
+            rt.defer_system_paused_deadlines(t_nap_end);
+            assert!(rt.body.sleeping && !rt.deep_sleep_active);
+            assert_eq!(rt.next_autonomy_at, t_nap_end + FULLSCREEN_CHECK_INTERVAL);
+
+            // 3. While fullscreen_active == true, 15s fullscreen exit recheck MUST stay armed & execute!
+            assert!(rt.should_recheck_fullscreen_when_idle(true, false, 14));
+            assert!(should_run_fullscreen_check(false, false, true));
+            // Screen lock still blocks fullscreen checks cleanly
+            assert!(!rt.should_recheck_fullscreen_when_idle(true, true, 14));
+            assert!(!should_run_fullscreen_check(true, false, true));
+
+            // 4. Once fullscreen exits 15s later, nap wake is immediately due & resumes cleanly
+            let t_exit = t_nap_end + FULLSCREEN_CHECK_INTERVAL;
+            assert!(rt.should_refresh_on_nap_wake(t_exit, false, 14));
+            assert_eq!(rt.evaluate_deep_idle_sleep(t_exit, false), (false, false));
+        }
+
+        // Deep sleep performs ZERO fullscreen rechecks even if fullscreen_active is true
+        let mut rt_deep = PetRuntime::new_at(t0);
+        rt_deep.active = true;
+        rt_deep.body.surface = PetSurface::Floor;
+        rt_deep.activity = PetActivity::Idle;
+        rt_deep.activity_level = PetActivityLevel::Balanced;
+        rt_deep.body.sleeping = true;
+        rt_deep.deep_sleep_active = true;
+        rt_deep.next_autonomy_at = t0;
+        assert!(!rt_deep.should_recheck_fullscreen_when_idle(true, false, 14));
+        assert!(!rt_deep.should_refresh_on_nap_wake(t0, false, 14));
+        assert!(!should_run_fullscreen_check(false, false, false));
+
+        // Late-night sleep performs ZERO fullscreen rechecks or nap-wake refreshes
+        let mut rt_night = PetRuntime::new_at(t0);
+        rt_night.active = true;
+        rt_night.routine_enabled = true;
+        rt_night.body.surface = PetSurface::Floor;
+        rt_night.activity = PetActivity::Idle;
+        rt_night.body.sleeping = true;
+        rt_night.deep_sleep_active = false;
+        rt_night.next_autonomy_at = t0;
+        assert!(rt_night.is_night_asleep(2));
+        assert!(!rt_night.should_recheck_fullscreen_when_idle(true, false, 2));
+        assert!(!rt_night.should_refresh_on_nap_wake(t0, false, 2));
+        assert!(!should_run_fullscreen_check(false, false, false));
     }
 
     #[test]
