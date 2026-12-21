@@ -9,6 +9,7 @@ import {
   type MysteryBoxRewardDto,
   type NoteDto,
   type PetBackupExportDto,
+  type PetBackupFileExportDto,
   type PetBackupSummaryDto,
   type PetCatalogDto,
   type PetCatalogItemDto,
@@ -989,6 +990,15 @@ export async function mockPetExportBackup(): Promise<PetBackupExportDto> {
     json: JSON.stringify(payload, null, 2),
     fileName: buildMockBackupFileName(),
     summary
+  };
+}
+
+export async function mockPetSaveBackupFile(): Promise<PetBackupFileExportDto> {
+  const exported = await mockPetExportBackup();
+  return {
+    filePath: `~/Downloads/${exported.fileName}`,
+    fileName: exported.fileName,
+    summary: exported.summary
   };
 }
 

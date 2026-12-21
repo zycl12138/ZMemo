@@ -20,6 +20,7 @@ import {
   type DrawerSizeDto,
   type DrawerStateDto,
   type ExportFormat,
+  type FileExportDto,
   type GroupDto,
   type InWindowPetHostDto,
   type InWindowPetTargetDto,
@@ -1953,6 +1954,17 @@ export async function mockPetTriggerAction(
 
 export async function mockPetSetClickThrough(_enabled: boolean): Promise<void> {
   // No-op in browser preview
+}
+
+export async function mockExportNotesToFile(format: ExportFormat): Promise<FileExportDto> {
+  await mockExportNotes(format);
+  const ext = format === 'markdown' ? 'md' : 'json';
+  const stamp = new Date().toISOString().slice(0, 10);
+  const fileName = `zmemo-export-${stamp}.${ext}`;
+  return {
+    filePath: `~/Downloads/${fileName}`,
+    fileName
+  };
 }
 
 export async function mockExportDiagnostics(): Promise<DiagnosticsExportDto> {

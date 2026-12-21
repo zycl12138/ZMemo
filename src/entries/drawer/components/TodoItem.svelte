@@ -26,6 +26,10 @@
 </script>
 
 <script lang="ts">
+  import DateTimePicker, {
+    buildRemindPresets,
+    formatLocalDateInput
+  } from '../../../lib/components/DateTimePicker.svelte';
   import RichNoteEditor from '../../../lib/components/RichNoteEditor.svelte';
   import TodoCheckbox from '../../../lib/components/TodoCheckbox.svelte';
   import { ICONS } from '../../../lib/components/icons';
@@ -44,6 +48,7 @@
     groups: GroupDto[];
     skinId: ConcreteSkinId;
     expanded: boolean;
+    nowTick?: number;
     onexpand: (id: string | null) => void;
     ontoggle: (note: NoteDto) => void;
     onupdate: (input: UpdateNoteInput) => Promise<void>;
@@ -64,6 +69,7 @@
     groups,
     skinId,
     expanded,
+    nowTick,
     onexpand,
     ontoggle,
     onupdate,
@@ -82,6 +88,7 @@
   let draftContent = $state('');
   let draftGroupId = $state('');
   let draftRemind = $state('');
+  let remindCheckNow = $state(Date.now());
   let saving = $state(false);
   let rowEl = $state<HTMLDivElement | null>(null);
   let showTearoffTip = $state(false);
@@ -131,6 +138,7 @@
       draftContent = note.content;
       draftGroupId = note.groupId ?? '';
       draftRemind = toDatetimeLocalValue(note.remindAt);
+      remindCheckNow = Date.now();
       draftSyncedNoteId = currentId;
     } else if (!isOpen) {
       draftSyncedNoteId = '';
@@ -161,7 +169,15 @@
   });
 
   const isOverdue = $derived(
-    note.remindAt !== null && !note.isDone && note.remindAt < Date.now()
+    note.remindAt !== null && !note.isDone && note.remindAt < (nowTick ?? Date.now())
+  );
+  const remindPresets = $derived(buildRemindPresets(remindCheckNow));
+  const minRemindDate = $derived(formatLocalDateInput(remindCheckNow));
+  const draftRemindMs = $derived(fromDatetimeLocalValue(draftRemind));
+  const isDraftRemindPast = $derived(
+    draftRemindMs !== null &&
+      draftRemindMs !== note.remindAt &&
+      draftRemindMs <= Math.max(remindCheckNow, nowTick ?? 0)
   );
   const contentPreview = $derived(
     richHtmlToPlainText(note.content).replace(/\s+/g, ' ').trim()
@@ -176,6 +192,12 @@
     const cleanTitle = draftTitle.trim() || note.title;
     const nextGroupId = draftGroupId || null;
     const nextRemindAt = fromDatetimeLocalValue(draftRemind);
+    const freshNow = Date.now();
+    remindCheckNow = freshNow;
+
+    if (nextRemindAt !== null && nextRemindAt !== note.remindAt && nextRemindAt <= freshNow) {
+      return;
+    }
 
     const changed =
       cleanTitle !== note.title ||
@@ -409,10 +431,37 @@
         </select>
       </label>
 
-      <label class="editor-field">
+      <div class="editor-field">
         <span>提醒</span>
-        <input type="datetime-local" bind:value={draftRemind} />
-      </label>
+        <div class="editor-remind-presets">
+          {#each remindPresets as preset (preset.id)}
+            <button
+              type="button"
+              class="editor-remind-chip"
+              onclick={() => {
+                const freshNow = Date.now();
+                remindCheckNow = freshNow;
+                draftRemind = toDatetimeLocalValue(preset.resolveAt(freshNow));
+              }}
+            >
+              {preset.label}
+            </button>
+          {/each}
+        </div>
+        <DateTimePicker
+          bind:value={draftRemind}
+          minDate={minRemindDate}
+          invalid={isDraftRemindPast}
+          compact={true}
+          autoDefaultTime={true}
+          onchange={() => {
+            remindCheckNow = Date.now();
+          }}
+        />
+        {#if isDraftRemindPast}
+          <span class="editor-remind-warning" role="alert">请选择晚于现在的时间</span>
+        {/if}
+      </div>
     </div>
 
     <div class="editor-footer">
@@ -422,6 +471,7 @@
           class="editor-link-btn"
           onclick={() => {
             draftRemind = '';
+            remindCheckNow = Date.now();
           }}
         >
           清除提醒
@@ -434,7 +484,7 @@
         <button
           type="button"
           class="editor-btn is-primary"
-          disabled={saving}
+          disabled={saving || isDraftRemindPast}
           onclick={() => void saveEdits()}
         >
           {saving ? '保存中…' : '保存'}
@@ -697,9 +747,9 @@
       box-shadow 150ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
-  .editor-field select,
-  .editor-field input {
+  .editor-field select {
     width: 100%;
+    min-width: 0;
     border: 1px solid var(--border-subtle);
     border-radius: 7px;
     background: var(--bg-input);
@@ -712,24 +762,54 @@
   }
 
   .editor-title-input:focus,
-  .editor-field select:focus,
-  .editor-field input:focus {
+  .editor-field select:focus {
     border-color: var(--border-subtle);
     box-shadow: var(--focus-ring, 0 0 0 3px var(--accent-soft));
   }
 
   .editor-controls {
-    display: grid;
-    grid-template-columns: 1fr 1.25fr;
+    display: flex;
+    flex-direction: column;
     gap: 6px;
   }
 
   .editor-field {
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    gap: 4px;
+    min-width: 0;
     font-size: var(--zm-font-meta, 11px);
     color: var(--text-muted);
+  }
+
+  .editor-remind-presets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .editor-remind-chip {
+    padding: 2px 7px;
+    border: 1px solid transparent;
+    border-radius: 999px;
+    background: var(--bg-chip, rgba(15, 23, 42, 0.05));
+    color: var(--text-secondary);
+    font-size: 10.5px;
+    line-height: 1.45;
+    cursor: pointer;
+    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+  }
+
+  .editor-remind-chip:hover {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .editor-remind-warning {
+    font-size: 10.5px;
+    color: var(--danger, #e5484d);
+    line-height: 1.35;
   }
 
   .editor-footer {
@@ -789,12 +869,17 @@
     opacity: 0.92;
   }
 
+  .editor-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .todo-actions,
     .action-btn,
     .editor-title-input,
     .editor-field select,
-    .editor-field input,
+    .editor-remind-chip,
     .editor-link-btn,
     .editor-btn {
       transition-duration: 0ms;

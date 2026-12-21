@@ -321,6 +321,11 @@ export interface DiagnosticsExportDto {
   hasCrashLog: boolean;
 }
 
+export interface FileExportDto {
+  filePath: string;
+  fileName: string;
+}
+
 export interface UpdateCheckResultDto {
   currentVersion: string;
   available: boolean;
@@ -514,6 +519,12 @@ export interface PetBackupSummaryDto {
 
 export interface PetBackupExportDto {
   json: string;
+  fileName: string;
+  summary: PetBackupSummaryDto;
+}
+
+export interface PetBackupFileExportDto {
+  filePath: string;
   fileName: string;
   summary: PetBackupSummaryDto;
 }

@@ -40,6 +40,11 @@ button {
   color: inherit;
 }
 
+select option {
+  background: var(--bg-popover);
+  color: var(--text-primary);
+}
+
 /* Browser preview backdrop only (never active inside Tauri native WebView) */
 html[data-runtime="browser"] body {
   background: radial-gradient(circle at 20% 20%, #dbeafe 0%, #f1f5f9 50%, #e2e8f0 100%);
@@ -77,6 +82,7 @@ html[data-sleeping="true"] .todo-title-text.is-done {
    ========================================================================== */
 
 :root {
+  color-scheme: light;
   --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Segoe UI',
     'Microsoft YaHei UI', 'Microsoft YaHei', 'Helvetica Neue', sans-serif;
   --bg-shell: rgba(249, 250, 252, 0.76);
@@ -201,6 +207,7 @@ html[data-density="spacious"] {
 
 html[data-skin="macos-native"],
 [data-skin-preview="macos-native"] {
+  color-scheme: light;
   --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Segoe UI',
     'Microsoft YaHei UI', 'Microsoft YaHei', 'Helvetica Neue', sans-serif;
   --font-display: -apple-system, 'SF Pro Display', 'SF Pro Text', 'PingFang SC', 'Segoe UI',
@@ -261,6 +268,7 @@ html[data-skin="macos-native"],
 @media (prefers-color-scheme: dark) {
   html[data-skin="macos-native"],
   [data-skin-preview="macos-native"] {
+    color-scheme: dark;
     --bg-shell: rgba(28, 30, 36, 0.78);
     --bg-shell-image: linear-gradient(
       180deg,
@@ -338,6 +346,7 @@ html[data-skin="macos-native"] .todo-card + .todo-card::after,
 
 html[data-skin="windows-native"],
 [data-skin-preview="windows-native"] {
+  color-scheme: light;
   --font-sans: 'Segoe UI Variable', 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
   --font-display: 'Segoe UI Variable Display', 'Segoe UI Variable', 'Segoe UI', 'Microsoft YaHei UI',
     sans-serif;
@@ -398,6 +407,7 @@ html[data-skin="windows-native"],
 @media (prefers-color-scheme: dark) {
   html[data-skin="windows-native"],
   [data-skin-preview="windows-native"] {
+    color-scheme: dark;
     --bg-shell: rgba(32, 33, 39, 0.84);
     --bg-shell-image: linear-gradient(
       155deg,
@@ -514,6 +524,7 @@ html[data-skin="windows-native"] .quick-compose:focus-within,
 
 html[data-skin="creamy-puppy"],
 [data-skin-preview="creamy-puppy"] {
+  color-scheme: light;
   --font-sans: 'PingFang SC', 'Hiragino Sans GB', 'SF Pro Rounded', 'Microsoft YaHei', sans-serif;
   --font-display: 'SF Pro Rounded', 'PingFang SC', 'Hiragino Maru Gothic ProN', 'Microsoft YaHei',
     sans-serif;
@@ -685,6 +696,7 @@ html[data-skin="creamy-puppy"] .drawer-footer,
 
 html[data-skin="strawberry-journal"],
 [data-skin-preview="strawberry-journal"] {
+  color-scheme: light;
   --font-sans: 'PingFang SC', 'Hiragino Maru Gothic ProN', 'SF Pro Rounded', 'Microsoft YaHei',
     sans-serif;
   --font-display: 'SF Pro Rounded', 'Hiragino Maru Gothic ProN', 'PingFang SC', 'Microsoft YaHei',
@@ -881,6 +893,7 @@ html[data-skin] [data-skin-preview="strawberry-journal"] .todo-card::before,
 
 html[data-skin="pixel-pet"],
 [data-skin-preview="pixel-pet"] {
+  color-scheme: light;
   --font-sans: 'SF Mono', 'PingFang SC', 'Microsoft YaHei', ui-monospace, monospace;
   --font-display: 'SF Mono', 'Menlo', 'Monaco', 'Consolas', ui-monospace, monospace;
   --hero-weight: 800;
@@ -1045,6 +1058,7 @@ html[data-skin="pixel-pet"] .drawer-footer,
 
 html[data-skin="cloud-cat"],
 [data-skin-preview="cloud-cat"] {
+  color-scheme: light;
   --font-sans: 'PingFang SC', 'Hiragino Maru Gothic ProN', 'SF Pro Rounded', 'Microsoft YaHei',
     sans-serif;
   --font-display: 'SF Pro Rounded', 'Hiragino Maru Gothic ProN', 'PingFang SC', 'Microsoft YaHei',
@@ -1185,6 +1199,7 @@ html[data-skin="cloud-cat"] .drawer-footer,
 
 html[data-skin="aurora-glass"],
 [data-skin-preview="aurora-glass"] {
+  color-scheme: dark;
   --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Segoe UI',
     'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
   --font-display: -apple-system, 'SF Pro Display', 'SF Pro Text', 'PingFang SC', 'Segoe UI',
@@ -1282,6 +1297,7 @@ html[data-skin="aurora-glass"] .quick-compose:focus-within,
 
 html[data-skin="craft-paper"],
 [data-skin-preview="craft-paper"] {
+  color-scheme: light;
   --font-sans: 'PingFang SC', 'Songti SC', 'Georgia', 'Microsoft YaHei', serif;
   --font-display: 'Songti SC', 'STSong', 'Noto Serif SC', 'SimSun', Georgia, serif;
   --bg-shell: #e9d8be;
@@ -1400,6 +1416,7 @@ html[data-skin="craft-paper"] .quick-compose:focus-within,
 
 html[data-skin="cyber-neon"],
 [data-skin-preview="cyber-neon"] {
+  color-scheme: dark;
   --font-sans: 'SF Mono', 'JetBrains Mono', 'Cascadia Code', ui-monospace, Menlo, Consolas,
     'PingFang SC', 'Microsoft YaHei UI', 'Microsoft YaHei', monospace;
   --font-display: 'SF Mono', 'JetBrains Mono', 'Cascadia Code', ui-monospace, Menlo, Consolas,

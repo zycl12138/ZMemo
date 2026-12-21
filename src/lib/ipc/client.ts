@@ -26,6 +26,7 @@ import {
   mockEmitPetSignal,
   mockExportDiagnostics,
   mockExportNotes,
+  mockExportNotesToFile,
   mockGetAppVersion,
   mockGetDesktopPetState,
   mockGetDrawerState,
@@ -96,6 +97,7 @@ import {
   type DrawerStateDto,
   type ExpeditionRoutesDto,
   type ExportFormat,
+  type FileExportDto,
   type GroupDto,
   type InWindowPetHostDto,
   type ListNotesQuery,
@@ -105,6 +107,7 @@ import {
   type NotesChangedEvent,
   type OpenStickyInput,
   type PetBackupExportDto,
+  type PetBackupFileExportDto,
   type PetCatalogDto,
   type PetFocusChangedPayload,
   type PetFocusMode,
@@ -224,6 +227,11 @@ export async function runAutoArchive(): Promise<number> {
 export async function exportNotes(format: ExportFormat): Promise<string> {
   if (!isTauriRuntime()) return mockExportNotes(format);
   return invoke<string>('export_notes', { format });
+}
+
+export async function exportNotesToFile(format: ExportFormat): Promise<FileExportDto> {
+  if (!isTauriRuntime()) return mockExportNotesToFile(format);
+  return invoke<FileExportDto>('export_notes_to_file', { format });
 }
 
 // ============================================================
@@ -645,6 +653,11 @@ export async function petClaimMicroEvent(eventId: string): Promise<PetRpgStateDt
 export async function petExportBackup(): Promise<PetBackupExportDto> {
   if (!isTauriRuntime()) return (await import('./mockRpg')).mockPetExportBackup();
   return invoke<PetBackupExportDto>('pet_export_backup');
+}
+
+export async function petSaveBackupFile(): Promise<PetBackupFileExportDto> {
+  if (!isTauriRuntime()) return (await import('./mockRpg')).mockPetSaveBackupFile();
+  return invoke<PetBackupFileExportDto>('pet_save_backup_file');
 }
 
 export async function petImportBackup(json: string): Promise<PetRpgStateDto> {
