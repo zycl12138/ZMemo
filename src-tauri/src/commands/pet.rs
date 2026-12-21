@@ -4,6 +4,9 @@ use crate::db::{AppSettingsDto, CreateNoteInput, DesktopPetStateDto, InWindowPet
 use crate::state::AppState;
 use crate::window::hub;
 use crate::window::pet;
+use crate::window::pet_agent_hooks::{
+    self, DetectedAgentHookDto, ToggleLocalAgentHookResultDto,
+};
 use crate::window::pet_expedition::{self, ExpeditionRoutesDto};
 use crate::window::pet_hook::{self, PetHookStatusDto};
 use crate::window::pet_memory::{
@@ -214,6 +217,20 @@ pub fn pet_test_hook_event(
     note: Option<String>,
 ) -> Result<PetHookStatusDto, String> {
     pet_hook::inject_test_hook_event(&app, agent_id, label, state, note)
+}
+
+#[tauri::command]
+pub fn pet_scan_local_agents(app: AppHandle) -> Result<Vec<DetectedAgentHookDto>, String> {
+    pet_agent_hooks::scan_local_agents(&app)
+}
+
+#[tauri::command]
+pub fn pet_toggle_local_agent_hook(
+    app: AppHandle,
+    agent_id: String,
+    enabled: bool,
+) -> Result<ToggleLocalAgentHookResultDto, String> {
+    pet_agent_hooks::toggle_local_agent_hook(&app, &agent_id, enabled)
 }
 
 #[tauri::command]

@@ -999,6 +999,12 @@ pub fn sync_from_settings(app: &AppHandle, settings: &AppSettingsDto) {
         }
         drop(server_guard);
         let status = get_pet_hook_status();
+        crate::window::pet_agent_hooks::sync_runtime_client_config(
+            app,
+            false,
+            status.port,
+            &status.token,
+        );
         crate::window::pet::sync_hook_status_to_pet(
             app,
             status.primary_state.clone(),
@@ -1046,6 +1052,12 @@ pub fn sync_from_settings(app: &AppHandle, settings: &AppSettingsDto) {
 
     drop(server_guard);
     let status = get_pet_hook_status();
+    crate::window::pet_agent_hooks::sync_runtime_client_config(
+        app,
+        status.enabled && status.running,
+        status.port,
+        &status.token,
+    );
     emit_hook_changed(app, &status);
 }
 
