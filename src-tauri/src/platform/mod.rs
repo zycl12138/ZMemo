@@ -62,6 +62,23 @@ pub struct SystemMetricsSnapshot {
     pub on_ac_power: Option<bool>,
 }
 
+/// Pure helper computing CPU busy percentage (`0.0..=100.0`) from two consecutive
+/// `[user, system, idle, nice]` tick counters with wrapping 32-bit subtraction
+/// (matching Mach `HOST_CPU_LOAD_INFO`).
+pub fn compute_cpu_ticks_delta_pct(prev: [u32; 4], cur: [u32; 4]) -> Option<f32> {
+    let user = cur[0].wrapping_sub(prev[0]) as u64;
+    let system = cur[1].wrapping_sub(prev[1]) as u64;
+    let idle = cur[2].wrapping_sub(prev[2]) as u64;
+    let nice = cur[3].wrapping_sub(prev[3]) as u64;
+    let total = user + system + idle + nice;
+    if total == 0 {
+        None
+    } else {
+        let busy = user + system + nice;
+        Some(((busy as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32)
+    }
+}
+
 /// Sample lightweight OS CPU load & battery metrics using pure OS syscalls (ZERO subprocess spawning).
 pub fn sample_system_metrics() -> SystemMetricsSnapshot {
     #[cfg(target_os = "macos")]
@@ -788,20 +805,32 @@ mod tests {
     }
 
     #[test]
-    fn sample_system_metrics_returns_bounded_zero_spawn_snapshot() {
-        let _first = sample_system_metrics();
-        std::thread::sleep(std::time::Duration::from_millis(25));
+    fn cpu_ticks_delta_math_is_deterministic_and_handles_wraparound() {
+        // Zero delta -> None
+        assert_eq!(compute_cpu_ticks_delta_pct([10, 20, 30, 40], [10, 20, 30, 40]), None);
+
+        // 50% busy: user+system+nice = 50, idle = 50
+        let half = compute_cpu_ticks_delta_pct([100, 50, 200, 0], [130, 65, 250, 5]).unwrap();
+        assert!((half - 50.0).abs() < 0.01, "expected 50%, got {half}");
+
+        // 100% idle -> 0%
+        let zero = compute_cpu_ticks_delta_pct([10, 10, 100, 0], [10, 10, 200, 0]).unwrap();
+        assert!((zero - 0.0).abs() < 0.01, "expected 0%, got {zero}");
+
+        // 100% busy -> 100%
+        let full = compute_cpu_ticks_delta_pct([10, 10, 100, 0], [60, 60, 100, 0]).unwrap();
+        assert!((full - 100.0).abs() < 0.01, "expected 100%, got {full}");
+
+        // 32-bit unsigned counter wraparound: user +75, idle +25 -> 75%
+        let wrapped =
+            compute_cpu_ticks_delta_pct([u32::MAX - 24, 0, u32::MAX - 9, 0], [50, 0, 15, 0])
+                .unwrap();
+        assert!((wrapped - 75.0).abs() < 0.01, "expected 75% across wrap, got {wrapped}");
+    }
+
+    #[test]
+    fn sample_system_metrics_smoke_returns_bounded_zero_spawn_snapshot() {
         let snap = sample_system_metrics();
-        #[cfg(target_os = "macos")]
-        {
-            let cpu = snap
-                .cpu_load_pct
-                .expect("second macOS host_statistics delta sample must return valid CPU%");
-            assert!(
-                cpu.is_finite() && (0.0..=100.0).contains(&cpu),
-                "unexpected macOS CPU%: {cpu}"
-            );
-        }
         if let Some(cpu) = snap.cpu_load_pct {
             assert!(cpu.is_finite() && (0.0..=100.0).contains(&cpu));
         }

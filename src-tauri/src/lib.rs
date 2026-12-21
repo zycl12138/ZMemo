@@ -123,6 +123,7 @@ pub fn run() {
 
             sticky::restore_open_stickies(&handle);
             pet::sync_desktop_pet_window(&handle);
+            pet_rpg::init_on_startup(&handle);
             pet_hook::sync_from_settings(&handle, &settings);
             reminder::start(&handle);
 

@@ -1353,12 +1353,13 @@ pub fn export_pet_backup_from_store(
 /// Validate, sanitize, and atomically import a pet-only backup JSON into SQLite + `core`.
 /// STRICT PRIVACY ISOLATION: ONLY writes `pet_rpg_json`, optional `pet_memory_json`, and
 /// mirrored `pet_affection_score` (`min(100, bond)`) in `sync_meta`.
+/// Returns `(restored_dto, memory_written)` so callers only reload `pet_memory` when present.
 pub fn import_pet_backup_into_core(
     core: &mut PetRpgCore,
     repo: &NoteRepository,
     json: &str,
     now_ts_ms: i64,
-) -> Result<PetRpgStateDto, String> {
+) -> Result<(PetRpgStateDto, bool), String> {
     if json.len() > PET_BACKUP_MAX_BYTES {
         return Err("备份文件超过 512KB 上限，已拒绝导入".to_string());
     }
@@ -1445,6 +1446,7 @@ pub fn import_pet_backup_into_core(
         .map_err(|e| format!("序列化 petRpg 失败：{e}"))?;
     let mirrored_affection = restored_rpg.bond.clamp(0, 100);
 
+    let memory_written = restored_memory_json.is_some();
     repo.save_pet_backup_atomic(
         &serialized_rpg,
         restored_memory_json.as_deref(),
@@ -1454,7 +1456,7 @@ pub fn import_pet_backup_into_core(
     core.store = restored_rpg;
     core.dirty = false;
     core.last_flush_ms = now_ts_ms;
-    Ok(core.store.to_dto())
+    Ok((core.store.to_dto(), memory_written))
 }
 
 // ============================================================================
@@ -1543,11 +1545,41 @@ where
         .try_state::<AppState>()
         .ok_or_else(|| "application state not initialized".to_string())?;
     let ts = now_ms();
-    let mut guard = rpg_runtime()
-        .lock()
-        .map_err(|e| format!("pet rpg mutex poisoned: {e}"))?;
-    let core = guard.get_or_insert_with(|| PetRpgCore::load_from_repo_at(&state.repo, ts));
-    f(core, &state.repo, ts)
+    let (result, arm_ends_at_ms) = {
+        let mut guard = rpg_runtime()
+            .lock()
+            .map_err(|e| format!("pet rpg mutex poisoned: {e}"))?;
+        let just_loaded = guard.is_none();
+        let core = guard.get_or_insert_with(|| PetRpgCore::load_from_repo_at(&state.repo, ts));
+        let pending_pomo_ends = if just_loaded
+            && core.store.pomodoro.active
+            && core.store.pomodoro.ends_at_ms > ts
+        {
+            Some(core.store.pomodoro.ends_at_ms)
+        } else {
+            None
+        };
+        (f(core, &state.repo, ts), pending_pomo_ends)
+    };
+    if let Some(ends_at_ms) = arm_ends_at_ms {
+        arm_pomodoro_wakeup(app.clone(), ends_at_ms);
+    }
+    result
+}
+
+/// Initialize RPG store on app startup and re-arm any persisted in-progress Pomodoro one-shot
+/// wakeup (or settle one that finished while closed). Spawns 0 threads when no Pomodoro is active.
+pub fn init_on_startup(app: &AppHandle) {
+    let Ok(expired_on_boot) = with_core(app, |core, _repo, ts| {
+        Ok(core.store.pomodoro.active
+            && core.store.pomodoro.ends_at_ms > 0
+            && ts >= core.store.pomodoro.ends_at_ms)
+    }) else {
+        return;
+    };
+    if expired_on_boot {
+        let _ = check_pomodoro_completion(app);
+    }
 }
 
 pub fn emit_rpg_changed(app: &AppHandle, dto: &PetRpgStateDto) {
@@ -1675,15 +1707,20 @@ pub fn pet_export_backup(app: &AppHandle) -> Result<PetBackupExportDto, String> 
     })
 }
 
-/// Validate and atomically restore a pet-only backup JSON, refreshing in-memory RPG & memory caches
-/// and broadcasting `zmemo://pet-rpg-changed` + `zmemo://pet-memory-changed`.
+/// Validate and atomically restore a pet-only backup JSON, refreshing in-memory RPG & (if present)
+/// memory caches and broadcasting `zmemo://pet-rpg-changed` + `zmemo://pet-memory-changed`.
+/// Never cancels an active Pomodoro timer if validation/import fails, and preserves unflushed
+/// `pet_memory` when the imported backup omits `petMemory`.
 pub fn pet_import_backup(app: &AppHandle, json: String) -> Result<PetRpgStateDto, String> {
-    cancel_pomodoro_wakeup();
-    let (dto, snap) = with_core(app, |core, repo, ts| {
-        let dto = import_pet_backup_into_core(core, repo, &json, ts)?;
-        Ok((dto, core.store.pet_snapshot()))
+    let (dto, snap, memory_written) = with_core(app, |core, repo, ts| {
+        let (dto, memory_written) = import_pet_backup_into_core(core, repo, &json, ts)?;
+        Ok((dto, core.store.pet_snapshot(), memory_written))
     })?;
-    pet_memory::reload_after_backup_restore(app);
+    // Only cancel prior Pomodoro timer AFTER validation & SQLite commit succeeded!
+    cancel_pomodoro_wakeup();
+    if memory_written {
+        pet_memory::reload_after_backup_restore(app);
+    }
     crate::window::pet::sync_rpg_snapshot_to_pet(app, &snap, None);
     emit_rpg_changed(app, &dto);
     Ok(dto)
@@ -1781,6 +1818,7 @@ pub fn get_bond_mirrored_affection(app: &AppHandle) -> i64 {
 
 /// Single source of truth for all affection / bond adjustments (click, pet, feed, note-done,
 /// all-done, ball play). Updates in-memory `bond`, flushes only when `>= 5 min` throttle elapses,
+/// broadcasts to open windows (including active in-window host even when `pet-hub` is closed),
 /// and returns the mirrored `0..=100` legacy affection score.
 pub fn adjust_bond_in_memory(app: &AppHandle, delta: i64) -> i64 {
     let Ok((mirrored, dto)) = with_core(app, |core, repo, ts| {
@@ -1790,7 +1828,7 @@ pub fn adjust_bond_in_memory(app: &AppHandle, delta: i64) -> i64 {
     }) else {
         return 20;
     };
-    if delta != 0 && app.get_webview_window(HUB_LABEL).is_some() {
+    if delta != 0 {
         emit_rpg_changed(app, &dto);
     }
     mirrored
@@ -2667,13 +2705,14 @@ mod tests {
                 "postcards": many_postcards
             }
         });
-        let sanitized = import_pet_backup_into_core(
+        let (sanitized, mem_written_dirty) = import_pet_backup_into_core(
             &mut dst_core,
             &dst_repo,
             &dirty_backup.to_string(),
             t0 + 30_000,
         )
         .expect("import dirty backup");
+        assert!(!mem_written_dirty, "backup without petMemory must report memory_written == false");
         assert_eq!(sanitized.level, 1);
         assert_eq!(sanitized.xp, 0);
         assert_eq!(sanitized.bond, 0);
@@ -2694,13 +2733,14 @@ mod tests {
         assert_eq!(sanitized.inventory.get("dried-fish").copied(), Some(99));
 
         // Now import the clean exported backup -> full roundtrip succeeds!
-        let restored = import_pet_backup_into_core(
+        let (restored, mem_written_clean) = import_pet_backup_into_core(
             &mut dst_core,
             &dst_repo,
             &exported.json,
             t0 + 40_000,
         )
         .expect("import valid backup");
+        assert!(mem_written_clean, "backup with petMemory must report memory_written == true");
         assert_eq!(restored.level, 7);
         assert_eq!(restored.xp, 45);
         assert_eq!(restored.bond, 135);

@@ -33,8 +33,8 @@ use window_vibrancy::{apply_vibrancy, clear_vibrancy, NSVisualEffectMaterial};
 
 use crate::db::NativeHoverPayload;
 use crate::platform::{
-    is_ignored_macos_window_process, rect_covers_any_monitor_fullscreen, ExternalWindowRect,
-    SystemMetricsSnapshot,
+    compute_cpu_ticks_delta_pct, is_ignored_macos_window_process,
+    rect_covers_any_monitor_fullscreen, ExternalWindowRect, SystemMetricsSnapshot,
 };
 use crate::window::geometry::MonitorRect;
 
@@ -289,6 +289,7 @@ pub fn is_foreground_fullscreen(monitors: &[MonitorRect]) -> bool {
     if monitors.is_empty() {
         return false;
     }
+    crate::diagnostics::record_window_enum();
     let options =
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
     let Some(array) = CGWindowListCopyWindowInfo(options, kCGNullWindowID) else {
@@ -441,19 +442,7 @@ fn sample_macos_cpu_pct() -> Option<f32> {
     let Ok(mut prev_guard) = prev_macos_cpu_ticks().lock() else {
         return None;
     };
-    let pct = prev_guard.and_then(|prev| {
-        let user = cur[0].wrapping_sub(prev[0]) as u64;
-        let system = cur[1].wrapping_sub(prev[1]) as u64;
-        let idle = cur[2].wrapping_sub(prev[2]) as u64;
-        let nice = cur[3].wrapping_sub(prev[3]) as u64;
-        let total = user + system + idle + nice;
-        if total == 0 {
-            None
-        } else {
-            let busy = user + system + nice;
-            Some(((busy as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32)
-        }
-    });
+    let pct = prev_guard.and_then(|prev| compute_cpu_ticks_delta_pct(prev, cur));
     *prev_guard = Some(cur);
     pct
 }

@@ -595,15 +595,22 @@ impl PetRuntime {
         dto
     }
 
-    /// Defer expired background wakeups while paused (fullscreen, locked, hidden, sleeping)
-    /// so `controller_loop` NEVER spins with a 0ms `wait_duration`.
-    fn defer_paused_deadlines(&mut self, now: Instant) {
+    /// Defer only expired background sampling timers (mouse charge + system metrics) during
+    /// ordinary sleep (`NapSleep` / `deep_sleep_active`) without pushing `next_autonomy_at` forward,
+    /// so Lively naps still wake cleanly on schedule.
+    fn defer_sampling_deadlines(&mut self, now: Instant) {
         if self.next_mouse_sample_at <= now {
             self.next_mouse_sample_at = now + FULLSCREEN_CHECK_INTERVAL;
         }
         if self.next_metrics_sample_at <= now {
             self.next_metrics_sample_at = now + SYSTEM_METRICS_SAMPLE_INTERVAL;
         }
+    }
+
+    /// Defer expired background & autonomy wakeups while truly system-paused
+    /// (`hidden || locked || fullscreen`) so `controller_loop` NEVER spins at `0ms`.
+    fn defer_system_paused_deadlines(&mut self, now: Instant) {
+        self.defer_sampling_deadlines(now);
         if let Some(due) = self.next_micro_event_at {
             if due <= now {
                 self.next_micro_event_at = Some(now + Duration::from_secs(60));
@@ -618,6 +625,31 @@ impl PetRuntime {
         if self.next_autonomy_at <= now {
             self.next_autonomy_at = now + FULLSCREEN_CHECK_INTERVAL;
         }
+    }
+
+    /// Apply `pet_rpg_enabled` toggle cleanly: when turned off, immediately clear any active
+    /// `"coin"` micro-event AND clear its matching speech bubble before emitting the DTO.
+    fn apply_rpg_enabled_setting(&mut self, enabled: bool) -> bool {
+        self.rpg_enabled = enabled;
+        if enabled {
+            return false;
+        }
+        if let Some(ev) = self
+            .body
+            .active_micro_event
+            .as_ref()
+            .filter(|e| e.kind == "coin")
+            .cloned()
+        {
+            self.clear_active_micro_event();
+            if self.body.bubble_text.as_deref() == Some(ev.bubble_text.as_str()) {
+                self.body.bubble_text = None;
+                self.body.bubble_kind = "chat".to_string();
+                self.bubble_clear_at = None;
+            }
+            return true;
+        }
+        false
     }
 
     /// Cleanly re-arm low-frequency samplers when resuming from fullscreen or lock screen.
@@ -3699,7 +3731,7 @@ pub fn sync_pet_settings(app: &AppHandle, settings: &AppSettingsDto) {
         rt.habit_profile = resolve_habit_profile(&settings.pet_id, &settings.skin_id);
         rt.mischief_enabled = settings.pet_mischief_enabled;
         rt.routine_enabled = settings.pet_routine_enabled;
-        rt.rpg_enabled = settings.pet_rpg_enabled;
+        let cleared_coin_from_rpg_off = rt.apply_rpg_enabled_setting(settings.pet_rpg_enabled);
 
         let next_metrics_enabled = settings.pet_system_metrics_enabled;
         if rt.system_metrics_enabled != next_metrics_enabled {
@@ -3749,18 +3781,9 @@ pub fn sync_pet_settings(app: &AppHandle, settings: &AppSettingsDto) {
         let activity_level_changed = rt.activity_level != next_activity_level;
         rt.activity_level = next_activity_level;
 
-        let mut changed = rt.apply_interactive_setting(settings.pet_interactive, now) || focus_changed;
-        if !settings.pet_rpg_enabled
-            && rt
-                .body
-                .active_micro_event
-                .as_ref()
-                .map(|ev| ev.kind == "coin")
-                .unwrap_or(false)
-            && rt.clear_active_micro_event()
-        {
-            changed = true;
-        }
+        let mut changed = rt.apply_interactive_setting(settings.pet_interactive, now)
+            || focus_changed
+            || cleared_coin_from_rpg_off;
         if event_freq_changed && next_event_freq == PetEventFrequency::Off && rt.clear_active_micro_event() {
             changed = true;
         }
@@ -5063,7 +5086,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             if rt.focus_mode == PetFocusMode::Hidden {
                 let hidden_now = Instant::now();
                 rt.sedentary_tracker.note_resting(hidden_now);
-                rt.defer_paused_deadlines(hidden_now);
+                rt.defer_system_paused_deadlines(hidden_now);
                 drop(engine().wake.wait(rt));
                 last_tick = Instant::now();
                 continue;
@@ -5182,13 +5205,13 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                 let mut need_metrics_sample = false;
                 let mut need_fullscreen_for_events = false;
                 let mut force_perch_refresh = false;
-                let paused_for_os = screen_locked
+                let system_paused = screen_locked
                     || fullscreen_active
-                    || rt.deep_sleep_active
-                    || rt.body.sleeping
                     || rt.focus_mode == PetFocusMode::Hidden;
-                let mouse_charge_eligible = rt.rpg_enabled && !paused_for_os;
-                let metrics_eligible = rt.system_metrics_enabled && !paused_for_os;
+                let sleep_paused = rt.deep_sleep_active || rt.body.sleeping;
+                let sampling_paused = system_paused || sleep_paused;
+                let mouse_charge_eligible = rt.rpg_enabled && !sampling_paused;
+                let metrics_eligible = rt.system_metrics_enabled && !sampling_paused;
                 let wait = match rt.activity {
                     PetActivity::Airborne { .. }
                     | PetActivity::PlayingBall { .. }
@@ -5218,10 +5241,13 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         None
                     }
                     PetActivity::Idle => {
-                        // When paused (fullscreen / locked / hidden / sleeping), defer expired
-                        // background deadlines so Condvar::wait_timeout NEVER spins at 0ms.
-                        if paused_for_os {
-                            rt.defer_paused_deadlines(now);
+                        // Distinguish system-pause (hidden/locked/fullscreen) from ordinary nap/deep-sleep:
+                        // - During system-pause, defer sampling + autonomy deadlines so loop never spins.
+                        // - During nap/deep-sleep, ONLY defer sampling timers so NapSleep wakes on schedule!
+                        if system_paused {
+                            rt.defer_system_paused_deadlines(now);
+                        } else if sleep_paused {
+                            rt.defer_sampling_deadlines(now);
                         }
                         // Compute earliest future deadline across all idle timers (0% CPU between wakes).
                         // Interaction off: only the monitor safety check remains, so the loop sleeps long.
@@ -5234,7 +5260,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         } else {
                             rt.next_monitor_check_at
                         };
-                        if fullscreen_active && !screen_locked && !rt.deep_sleep_active && !rt.body.sleeping {
+                        if fullscreen_active && !screen_locked && !sleep_paused {
                             let fs_recheck = last_fullscreen_check_at + FULLSCREEN_CHECK_INTERVAL;
                             if fs_recheck <= now {
                                 need_fullscreen_for_events = true;
@@ -5268,7 +5294,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             }
                             next_wake = next_wake.min(rt.next_metrics_sample_at);
                         }
-                        if behaviors_on && rt.focus_mode == PetFocusMode::Normal && !paused_for_os {
+                        if behaviors_on && rt.focus_mode == PetFocusMode::Normal && !sampling_paused {
                             if let Some(micro_due) = rt.next_micro_event_at {
                                 if now >= micro_due {
                                     need_fullscreen_for_events = true;
@@ -5276,7 +5302,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                                 next_wake = next_wake.min(micro_due);
                             }
                         }
-                        if rt.sedentary_minutes > 0 && !paused_for_os {
+                        if rt.sedentary_minutes > 0 && !sampling_paused {
                             if let Some(sed_due) =
                                 rt.sedentary_tracker.next_due_at(now, rt.sedentary_minutes)
                             {
@@ -5287,7 +5313,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             }
                         }
                         if behaviors_on
-                            && !paused_for_os
+                            && !sampling_paused
                             && (now >= rt.next_autonomy_at || now >= rt.next_life_check_at)
                         {
                             need_cursor_for_idle = true;
@@ -5322,7 +5348,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             }
                         }
                         if let Some(t) = rt.next_mischief_deadline() {
-                            if now >= t && !paused_for_os {
+                            if now >= t && !sampling_paused {
                                 need_cursor_for_idle = true;
                             }
                             next_wake = next_wake.min(t);
@@ -5393,7 +5419,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             }
             let lock_now = Instant::now();
             guard.sedentary_tracker.note_resting(lock_now);
-            guard.defer_paused_deadlines(lock_now);
+            guard.defer_system_paused_deadlines(lock_now);
             drop(engine().wake.wait_timeout(guard, LOCK_CHECK_INTERVAL));
             last_tick = Instant::now();
             continue;
@@ -5514,6 +5540,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             force_perch_refresh,
             zone_mode,
         );
+        let mut perches_refreshed_this_tick = false;
         if need_perch_windows
             && (force_perch_refresh
                 || now.duration_since(perches_refreshed_at) >= Duration::from_millis(220))
@@ -5522,24 +5549,22 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             cached_zmemo = zm;
             cached_all_windows = all;
             perches_refreshed_at = now;
+            perches_refreshed_this_tick = true;
         }
 
-        // Check foreground fullscreen BEFORE reading cursor, sampling metrics, or firing micro-events.
-        // Reuses fresh perch snapshots when available; otherwise uses lightweight zero-permission
-        // `platform::is_foreground_fullscreen` at low frequency (>= 15s) or before awake events.
-        let perches_fresh =
-            now.saturating_duration_since(perches_refreshed_at) <= Duration::from_secs(5);
+        // Check foreground fullscreen on-demand BEFORE reading cursor, sampling metrics, or firing
+        // micro-events. Never let a stale <5s perch cache override a real-time check, and never
+        // invoke CGWindowListCopyWindowInfo periodically on floor idle when nothing is due!
         let prev_fullscreen = fullscreen_active;
-        if perches_fresh {
+        if perches_refreshed_this_tick {
             fullscreen_active =
                 pet_memory::is_external_fullscreen_active(&cached_monitors, &cached_all_windows);
             last_fullscreen_check_at = now;
         } else if !screen_locked
             && !is_sleeping
-            && (now.saturating_duration_since(last_fullscreen_check_at)
-                >= FULLSCREEN_CHECK_INTERVAL
-                || need_metrics_sample
-                || need_fullscreen_for_events)
+            && (need_metrics_sample
+                || need_fullscreen_for_events
+                || need_cursor_for_mouse_charge)
         {
             fullscreen_active = platform::is_foreground_fullscreen(&cached_monitors);
             last_fullscreen_check_at = now;
@@ -5588,7 +5613,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                 rt.reschedule_on_resume(now);
             }
             if is_fullscreen_now || screen_locked {
-                rt.defer_paused_deadlines(now);
+                rt.defer_system_paused_deadlines(now);
             }
 
             if need_metrics_sample {
@@ -7724,13 +7749,21 @@ mod tests {
             id: "coin-hidden".to_string(),
             kind: "coin".to_string(),
             title: "t".to_string(),
-            bubble_text: "b".to_string(),
+            bubble_text: "捡到闪光小鱼干啦".to_string(),
             coin_reward: 10,
         });
+        rt.body.bubble_text = Some("捡到闪光小鱼干啦".to_string());
+        rt.bubble_clear_at = Some(t0 + Duration::from_secs(8));
         assert!(
             rt.dto().active_micro_event.is_none(),
             "active coin event must not leak into DTO when RPG is disabled"
         );
+        // Turning RPG off also clears the matching coin bubble text & timer
+        rt.rpg_enabled = true;
+        assert!(rt.apply_rpg_enabled_setting(false));
+        assert!(rt.body.active_micro_event.is_none());
+        assert!(rt.body.bubble_text.is_none());
+        assert!(rt.bubble_clear_at.is_none());
     }
 
     #[test]
@@ -7857,14 +7890,25 @@ mod tests {
         // Within 20-min cooldown -> suppressed
         assert!(!rt.evaluate_system_metrics(t0 + Duration::from_secs(600), low_bat_dc, false, false, false));
 
-        // Paused deadline deferral prevents 0ms cursor/metrics spin loops
+        // Sleep-pause ONLY defers sampling timers and preserves next_autonomy_at (NapSleep wakes on schedule!)
         let now_paused = t0 + Duration::from_secs(700);
         rt.next_mouse_sample_at = t0;
         rt.next_metrics_sample_at = t0;
+        rt.next_autonomy_at = t0;
+        rt.defer_sampling_deadlines(now_paused);
+        assert!(rt.next_mouse_sample_at > now_paused);
+        assert!(rt.next_metrics_sample_at > now_paused);
+        assert_eq!(rt.next_autonomy_at, t0, "ordinary sleep must NOT push next_autonomy_at forward");
+
+        // System-pause (hidden/locked/fullscreen) defers sampling AND autonomy/micro-event deadlines
+        rt.next_mouse_sample_at = t0;
+        rt.next_metrics_sample_at = t0;
         rt.next_micro_event_at = Some(t0);
-        rt.defer_paused_deadlines(now_paused);
+        rt.next_autonomy_at = t0;
+        rt.defer_system_paused_deadlines(now_paused);
         assert!(rt.next_mouse_sample_at > now_paused);
         assert!(rt.next_metrics_sample_at > now_paused);
         assert!(rt.next_micro_event_at.unwrap() > now_paused);
+        assert!(rt.next_autonomy_at > now_paused);
     }
 }
