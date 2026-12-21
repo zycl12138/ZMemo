@@ -31,27 +31,37 @@ pub fn rect_covers_any_monitor_fullscreen(
 
 /// Lightweight, zero-permission foreground fullscreen check.
 /// - Windows: single O(1) `GetForegroundWindow` + `GetWindowRect` check (zero `EnumWindows`).
-/// - macOS: short-circuiting front-to-back `CGWindowListCopyWindowInfo` scan (zero Vec allocs).
-pub fn is_foreground_fullscreen(monitors: &[crate::window::geometry::MonitorRect]) -> bool {
+/// - macOS: event-driven `NSWorkspace` cache (`max_age: None` uses pure event-driven cache;
+///   `Some(Duration::ZERO)` forces a fresh geometry scan; `Some(d)` refreshes when `>= d` elapsed).
+pub fn is_foreground_fullscreen_with_max_age(
+    monitors: &[crate::window::geometry::MonitorRect],
+    max_age: Option<std::time::Duration>,
+) -> bool {
     if monitors.is_empty() {
         return false;
     }
 
     #[cfg(target_os = "macos")]
     {
-        macos::is_foreground_fullscreen(monitors)
+        macos::is_foreground_fullscreen_with_max_age(monitors, max_age)
     }
 
     #[cfg(target_os = "windows")]
     {
+        let _ = max_age;
         windows::is_foreground_fullscreen(monitors)
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let _ = monitors;
+        let _ = (monitors, max_age);
         false
     }
+}
+
+/// Convenience wrapper using default event-driven caching.
+pub fn is_foreground_fullscreen(monitors: &[crate::window::geometry::MonitorRect]) -> bool {
+    is_foreground_fullscreen_with_max_age(monitors, None)
 }
 
 /// Lightweight, zero-subprocess system telemetry snapshot for optional desktop pet reactions.

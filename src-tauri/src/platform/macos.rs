@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -52,15 +52,26 @@ const PID_IGNORED_CACHE_MAX_ENTRIES: usize = 256;
 static FULLSCREEN_CHECK_DIRTY: AtomicBool = AtomicBool::new(true);
 static LAST_FULLSCREEN_RESULT: AtomicBool = AtomicBool::new(false);
 static LAST_FRONTMOST_PID: AtomicI32 = AtomicI32::new(-1);
+static LAST_FULLSCREEN_SCAN_MS: AtomicU64 = AtomicU64::new(0);
+
+fn monotonic_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let origin = *START.get_or_init(Instant::now);
+    (origin.elapsed().as_millis().min(u64::MAX as u128) as u64).max(1)
+}
 
 pub fn invalidate_fullscreen_cache() {
     FULLSCREEN_CHECK_DIRTY.store(true, Ordering::Release);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_fullscreen_cached_with<F>(
     dirty: &AtomicBool,
     cached_result: &AtomicBool,
     cached_pid: &AtomicI32,
+    last_scan_ms: &AtomicU64,
+    now_ms: u64,
+    max_age: Option<Duration>,
     current_frontmost_pid: i32,
     compute: F,
 ) -> bool
@@ -70,9 +81,20 @@ where
     let prev_pid = cached_pid.swap(current_frontmost_pid, Ordering::AcqRel);
     let pid_changed = prev_pid != current_frontmost_pid;
     let was_dirty = dirty.swap(false, Ordering::AcqRel);
-    if was_dirty || pid_changed {
+    let prev_scan = last_scan_ms.load(Ordering::Acquire);
+    let expired = match max_age {
+        Some(limit) if limit.is_zero() => true,
+        Some(limit) => {
+            prev_scan == 0
+                || now_ms.saturating_sub(prev_scan)
+                    >= (limit.as_millis().min(u64::MAX as u128) as u64)
+        }
+        None => prev_scan == 0,
+    };
+    if was_dirty || pid_changed || expired {
         let fresh = compute();
         cached_result.store(fresh, Ordering::Release);
+        last_scan_ms.store(now_ms.max(1), Ordering::Release);
         fresh
     } else {
         cached_result.load(Ordering::Acquire)
@@ -317,11 +339,15 @@ pub fn is_screen_locked() -> bool {
     unsafe { cf_dict_bool(&dict, &key).unwrap_or(false) }
 }
 
-/// Event-driven, zero-permission macOS fullscreen detection.
-/// Returns the cached `AtomicBool` in O(1) with ZERO `CGWindowListCopyWindowInfo` calls while
-/// the active app and Space remain unchanged; refreshes in 1 scan whenever `NSWorkspace` notifies
-/// an app/Space switch or frontmost PID changes.
-pub fn is_foreground_fullscreen(monitors: &[MonitorRect]) -> bool {
+/// Event-driven, zero-permission macOS fullscreen detection with optional max-age refresh.
+/// - `max_age == None`: O(1) atomic cache hit while app/Space stay unchanged (0 window scans).
+/// - `max_age == Some(Duration::ZERO)`: forces a fresh geometry scan (catches same-PID/same-Space
+///   borderless fullscreen toggles).
+/// - `max_age == Some(d)`: refreshes if dirty, frontmost PID changed, or `>= d` elapsed.
+pub fn is_foreground_fullscreen_with_max_age(
+    monitors: &[MonitorRect],
+    max_age: Option<Duration>,
+) -> bool {
     if monitors.is_empty() {
         return false;
     }
@@ -333,6 +359,9 @@ pub fn is_foreground_fullscreen(monitors: &[MonitorRect]) -> bool {
         &FULLSCREEN_CHECK_DIRTY,
         &LAST_FULLSCREEN_RESULT,
         &LAST_FRONTMOST_PID,
+        &LAST_FULLSCREEN_SCAN_MS,
+        monotonic_ms(),
+        max_age,
         current_pid,
         || scan_macos_foreground_fullscreen(monitors),
     )
@@ -1365,54 +1394,135 @@ mod tests {
     }
 
     #[test]
-    fn fullscreen_cache_skips_scans_while_clean_and_refreshes_on_invalidation_or_pid_change() {
+    fn fullscreen_cache_skips_scans_while_clean_and_handles_same_pid_borderless_transitions() {
         let dirty = AtomicBool::new(true);
         let cached = AtomicBool::new(false);
         let pid_cache = AtomicI32::new(-1);
+        let last_scan = AtomicU64::new(0);
         let mut scans = 0usize;
 
         // 1. Initial call (dirty = true) scans once and caches result
-        let r1 = resolve_fullscreen_cached_with(&dirty, &cached, &pid_cache, 1001, || {
-            scans += 1;
-            false
-        });
+        let r1 = resolve_fullscreen_cached_with(
+            &dirty,
+            &cached,
+            &pid_cache,
+            &last_scan,
+            1_000,
+            Some(Duration::from_secs(15)),
+            1001,
+            || {
+                scans += 1;
+                false
+            },
+        );
         assert!(!r1);
         assert_eq!(scans, 1);
         assert!(!dirty.load(Ordering::Acquire));
 
-        // 2. Repeated calls with same app PID & clean flag skip CGWindow scan completely (O(1))
-        for _ in 0..10 {
-            let r = resolve_fullscreen_cached_with(&dirty, &cached, &pid_cache, 1001, || {
-                scans += 1;
-                true
-            });
+        // 2. Repeated calls within < 15s with same PID & clean flag skip CGWindow scan (O(1))
+        for offset in [2_000_u64, 5_000, 10_000, 15_999] {
+            let r = resolve_fullscreen_cached_with(
+                &dirty,
+                &cached,
+                &pid_cache,
+                &last_scan,
+                offset,
+                Some(Duration::from_secs(15)),
+                1001,
+                || {
+                    scans += 1;
+                    true
+                },
+            );
             assert!(!r);
         }
-        assert_eq!(scans, 1, "clean fullscreen cache must skip redundant CGWindow scans");
+        assert_eq!(scans, 1, "fresh cache within max_age must skip redundant CGWindow scans");
 
-        // 3. Space/app notification sets dirty = true -> refreshes once and caches new value
-        dirty.store(true, Ordering::Release);
-        let r2 = resolve_fullscreen_cached_with(&dirty, &cached, &pid_cache, 1001, || {
-            scans += 1;
-            true
-        });
-        assert!(r2);
+        // 3. Same-PID same-Space borderless fullscreen entry caught on max_age expiry (15s)
+        //    without needing a PID change or NSWorkspace dirty flag!
+        let r_enter = resolve_fullscreen_cached_with(
+            &dirty,
+            &cached,
+            &pid_cache,
+            &last_scan,
+            16_000,
+            Some(Duration::from_secs(15)),
+            1001,
+            || {
+                scans += 1;
+                true
+            },
+        );
+        assert!(r_enter);
         assert_eq!(scans, 2);
 
-        // Subsequent clean reads return cached `true` with 0 scans
-        let r3 = resolve_fullscreen_cached_with(&dirty, &cached, &pid_cache, 1001, || {
-            scans += 1;
-            false
-        });
-        assert!(r3);
+        // Fresh non-stale cache still returns O(1) `true` without scanning
+        let r_still_fs = resolve_fullscreen_cached_with(
+            &dirty,
+            &cached,
+            &pid_cache,
+            &last_scan,
+            20_000,
+            Some(Duration::from_secs(15)),
+            1001,
+            || {
+                scans += 1;
+                false
+            },
+        );
+        assert!(r_still_fs);
         assert_eq!(scans, 2);
 
-        // 4. Frontmost PID change triggers automatic refresh even if notification was missed
-        let r4 = resolve_fullscreen_cached_with(&dirty, &cached, &pid_cache, 2002, || {
-            scans += 1;
-            false
-        });
-        assert!(!r4);
+        // 4. Same-PID same-Space borderless fullscreen -> windowed exit caught immediately via force_refresh (Duration::ZERO)
+        let r_exit = resolve_fullscreen_cached_with(
+            &dirty,
+            &cached,
+            &pid_cache,
+            &last_scan,
+            21_000,
+            Some(Duration::ZERO),
+            1001,
+            || {
+                scans += 1;
+                false
+            },
+        );
+        assert!(!r_exit);
         assert_eq!(scans, 3);
+        assert!(!cached.load(Ordering::Acquire));
+
+        // 5. Space/app notification (dirty = true) and frontmost PID change also refresh immediately
+        dirty.store(true, Ordering::Release);
+        let r_dirty = resolve_fullscreen_cached_with(
+            &dirty,
+            &cached,
+            &pid_cache,
+            &last_scan,
+            22_000,
+            None,
+            1001,
+            || {
+                scans += 1;
+                true
+            },
+        );
+        assert!(r_dirty);
+        assert_eq!(scans, 4);
+
+        let r_pid = resolve_fullscreen_cached_with(
+            &dirty,
+            &cached,
+            &pid_cache,
+            &last_scan,
+            23_000,
+            None,
+            2002,
+            || {
+                scans += 1;
+                false
+            },
+        );
+        assert!(!r_pid);
+        assert_eq!(scans, 5);
     }
 }

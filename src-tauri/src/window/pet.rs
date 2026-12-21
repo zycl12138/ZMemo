@@ -5566,7 +5566,13 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             && !is_sleeping
             && (need_metrics_sample || need_fullscreen_for_events)
         {
-            fullscreen_active = platform::is_foreground_fullscreen(&cached_monitors);
+            // Force a fresh geometry scan for 15s paused-in-fullscreen rechecks, 15s metrics
+            // samples, and 35-90m micro-events so same-PID same-Space borderless fullscreen
+            // toggles are always caught!
+            fullscreen_active = platform::is_foreground_fullscreen_with_max_age(
+                &cached_monitors,
+                Some(Duration::ZERO),
+            );
             last_fullscreen_check_at = now;
             checked_fullscreen_this_tick = true;
         }
@@ -6525,7 +6531,12 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
         }
         if pending_mouse_charge_points > 0 {
             if !checked_fullscreen_this_tick {
-                fullscreen_active = platform::is_foreground_fullscreen(&cached_monitors);
+                // Moving mouse: use O(1) cache within 15s, refresh at >= 15s (or immediately on
+                // NSWorkspace dirty / PID change) so borderless fullscreen pauses charging cleanly.
+                fullscreen_active = platform::is_foreground_fullscreen_with_max_age(
+                    &cached_monitors,
+                    Some(FULLSCREEN_CHECK_INTERVAL),
+                );
                 last_fullscreen_check_at = now;
             }
             if fullscreen_active {
