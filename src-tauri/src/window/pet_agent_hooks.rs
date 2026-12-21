@@ -599,7 +599,7 @@ fi
 
 PAYLOAD="{\"agentId\":\"${AGENT_ID}\",\"label\":\"${LABEL}\",\"state\":\"${STATE_CLEAN}\"}"
 
-"$CURL_BIN" -sS -X POST "http://127.0.0.1:${PORT}/pet-hook" \
+"$CURL_BIN" -sS --noproxy '*' -X POST "http://127.0.0.1:${PORT}/pet-hook" \
   -H "Content-Type: application/json" \
   -H "X-ZMemo-Token: ${TOKEN}" \
   --connect-timeout 0.2 \
@@ -642,10 +642,11 @@ try {
     $stdinRaw = ""
     if ([Console]::IsInputRedirected) {
         try {
+            $sr = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8)
             $buf = New-Object char[] 4096
-            $count = [Console]::In.ReadBlock($buf, 0, $buf.Length)
-            if ($count -gt 0) {
-                $stdinRaw = New-Object string ($buf, 0, $count)
+            $readCount = $sr.ReadBlock($buf, 0, $buf.Length)
+            if ($readCount -gt 0) {
+                $stdinRaw = New-Object string ($buf, 0, $readCount)
             }
         } catch {
             $stdinRaw = ""
@@ -721,7 +722,8 @@ try {
     $dirName = ($dirName -replace '[\x00-\x1F\x7F"\\]', '').Trim()
 
     if (-not [string]::IsNullOrEmpty($dirName)) {
-        $label = "${prefix}·${dirName}"
+        $sep = [char]0x00B7
+        $label = "${prefix}${sep}${dirName}"
     } else {
         $label = $prefix
     }
@@ -737,6 +739,7 @@ try {
 
     $uri = "http://127.0.0.1:$($cfg.port)/pet-hook"
     $req = [System.Net.HttpWebRequest]::Create($uri)
+    $req.Proxy = $null
     $req.Method = "POST"
     $req.ContentType = "application/json; charset=utf-8"
     $req.Timeout = 400
@@ -1329,15 +1332,12 @@ fn ensure_codex_config_toml_hooks_enabled(path: &Path) -> Result<bool, String> {
             continue;
         }
         if let Some((key, val)) = parse_toml_key_value(line_no_eol) {
-            if in_features && key == "hooks" {
+            if (in_features && key == "hooks") || (!seen_any_section && key == "features.hooks") {
                 if val == "true" {
                     return Ok(false);
                 }
                 hooks_line_idx = Some(idx);
                 break;
-            }
-            if !seen_any_section && key == "features.hooks" && val == "true" {
-                return Ok(false);
             }
         }
     }
@@ -1673,6 +1673,31 @@ mod tests {
             "model = \"o3\"\n\n[features]\n  hooks = true # user comment\nother = 1\n"
         );
 
+        // Case (b2): top-level dotted `features.hooks = false` flipped in-place without duplicate [features]
+        fs::write(
+            &toml_path,
+            "model = \"o3\"\n  features.hooks = false # top-level dotted\n[ui]\ntheme = \"dark\"\n",
+        )
+        .unwrap();
+        assert!(!codex_config_toml_has_hooks_enabled(&toml_path));
+        let wrote_b2 = ensure_codex_config_toml_hooks_enabled(&toml_path).unwrap();
+        assert!(wrote_b2);
+        let text_b2 = fs::read_to_string(&toml_path).unwrap();
+        assert_eq!(
+            text_b2,
+            "model = \"o3\"\n  features.hooks = true # top-level dotted\n[ui]\ntheme = \"dark\"\n"
+        );
+        assert!(
+            !text_b2.contains("[features]"),
+            "must NOT append duplicate [features] section when top-level features.hooks exists"
+        );
+        assert!(codex_config_toml_has_hooks_enabled(&toml_path));
+        let wrote_b2_repeat = ensure_codex_config_toml_hooks_enabled(&toml_path).unwrap();
+        assert!(
+            !wrote_b2_repeat,
+            "must perform 0 writes when top-level features.hooks = true already"
+        );
+
         // Case (c): [features] exists without hooks -> inserts hooks = true under [features]
         fs::write(
             &toml_path,
@@ -1971,6 +1996,10 @@ mod tests {
 
             let mut child = std::process::Command::new(&sh_path)
                 .args(["claude", "coding", "plain"])
+                .env("http_proxy", "http://127.0.0.1:1")
+                .env("HTTP_PROXY", "http://127.0.0.1:1")
+                .env("all_proxy", "socks5://127.0.0.1:1")
+                .env("ALL_PROXY", "socks5://127.0.0.1:1")
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
@@ -2068,11 +2097,17 @@ mod tests {
 
         // Verify both Unix & Windows script templates are properly structured on all platforms
         assert!(UNIX_HELPER_SCRIPT.contains("pet-hook-client.json"));
+        assert!(UNIX_HELPER_SCRIPT.contains("--noproxy '*'"));
         assert!(!UNIX_HELPER_SCRIPT.contains("python3"));
         assert!(!UNIX_HELPER_SCRIPT.contains("jq"));
+        assert!(WIN_HELPER_CMD_SCRIPT.is_ascii());
+        assert!(WIN_HELPER_PS1_SCRIPT.is_ascii());
         assert!(WIN_HELPER_CMD_SCRIPT.contains("zmemo-agent-hook.ps1"));
         assert!(WIN_HELPER_PS1_SCRIPT.contains("pet-hook-client.json"));
         assert!(WIN_HELPER_PS1_SCRIPT.contains("X-ZMemo-Token"));
+        assert!(WIN_HELPER_PS1_SCRIPT.contains("$req.Proxy = $null"));
+        assert!(WIN_HELPER_PS1_SCRIPT.contains("[char]0x00B7"));
+        assert!(WIN_HELPER_PS1_SCRIPT.contains("System.Text.Encoding]::UTF8"));
     }
 
     #[test]
