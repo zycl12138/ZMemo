@@ -5552,22 +5552,23 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             perches_refreshed_this_tick = true;
         }
 
-        // Check foreground fullscreen on-demand BEFORE reading cursor, sampling metrics, or firing
-        // micro-events. Never let a stale <5s perch cache override a real-time check, and never
-        // invoke CGWindowListCopyWindowInfo periodically on floor idle when nothing is due!
+        // Check foreground fullscreen on-demand BEFORE sampling metrics or firing micro-events.
+        // Stationary mouse-charge ticks short-circuit BEFORE querying fullscreen so floor idle
+        // with stationary cursor performs ZERO window enumeration!
         let prev_fullscreen = fullscreen_active;
+        let mut checked_fullscreen_this_tick = false;
         if perches_refreshed_this_tick {
             fullscreen_active =
                 pet_memory::is_external_fullscreen_active(&cached_monitors, &cached_all_windows);
             last_fullscreen_check_at = now;
+            checked_fullscreen_this_tick = true;
         } else if !screen_locked
             && !is_sleeping
-            && (need_metrics_sample
-                || need_fullscreen_for_events
-                || need_cursor_for_mouse_charge)
+            && (need_metrics_sample || need_fullscreen_for_events)
         {
             fullscreen_active = platform::is_foreground_fullscreen(&cached_monitors);
             last_fullscreen_check_at = now;
+            checked_fullscreen_this_tick = true;
         }
         let is_fullscreen_now = fullscreen_active;
         let resumed_from_fullscreen = prev_fullscreen && !fullscreen_active;
@@ -5589,7 +5590,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
         let mut reward_bond_delta: i64 = 0;
         let mut extra_chase_sleep = false;
         let mut cursor_moved_for_memory = false;
-        let mut mouse_charge_points: i64 = 0;
+        let mut pending_mouse_charge_points: i64 = 0;
         let mut life_poll_request: Option<(String, bool, bool)> = None;
         let mut deferred_zmemo_jump = false;
         let mut deferred_climb_autonomy = false;
@@ -5638,7 +5639,9 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                 cursor_moved_for_memory = true;
             }
 
-            // Adaptive zero-permission mouse charge (2s -> 5s -> 10s backoff; 0 when hidden/sleeping/fullscreen/locked)
+            // Adaptive zero-permission mouse charge (2s -> 5s -> 10s backoff; stationary mouse
+            // backs off without touching fullscreen/window APIs; moving mouse verifies O(1)
+            // cached fullscreen outside the lock before awarding charge).
             if need_cursor_for_mouse_charge && now >= rt.next_mouse_sample_at {
                 if rt.rpg_enabled
                     && !rt.deep_sleep_active
@@ -5657,7 +5660,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         rt.last_charge_cursor_pos = cursor;
                     }
                     if moved {
-                        mouse_charge_points = MOUSE_CHARGE_POINTS_PER_TICK;
+                        pending_mouse_charge_points = MOUSE_CHARGE_POINTS_PER_TICK;
                         rt.mouse_sample_interval_secs = 2;
                     } else {
                         rt.mouse_sample_interval_secs = match rt.mouse_sample_interval_secs {
@@ -6520,8 +6523,21 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
         if cursor_moved_for_memory {
             pet_memory::record_reliable_activity(&app);
         }
-        if mouse_charge_points > 0 {
-            pet_rpg::record_mouse_activity(&app, mouse_charge_points);
+        if pending_mouse_charge_points > 0 {
+            if !checked_fullscreen_this_tick {
+                fullscreen_active = platform::is_foreground_fullscreen(&cached_monitors);
+                last_fullscreen_check_at = now;
+            }
+            if fullscreen_active {
+                if let Ok(mut rt) = engine().inner.lock() {
+                    if rt.active && rt.generation == my_gen {
+                        rt.last_charge_cursor_pos = None;
+                        rt.defer_system_paused_deadlines(now);
+                    }
+                }
+            } else {
+                pet_rpg::record_mouse_activity(&app, pending_mouse_charge_points);
+            }
         }
         if deferred_zmemo_jump {
             let zm = collect_zmemo_perch_windows(&app);

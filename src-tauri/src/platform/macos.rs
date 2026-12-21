@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,8 @@ use objc2_app_kit::{
     NSHapticFeedbackManager, NSHapticFeedbackPattern, NSHapticFeedbackPerformanceTime,
     NSHapticFeedbackPerformer, NSNormalWindowLevel, NSRunningApplication, NSScreen,
     NSStatusWindowLevel, NSTrackingArea, NSTrackingAreaOptions, NSWindow,
-    NSWindowCollectionBehavior,
+    NSWindowCollectionBehavior, NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification,
+    NSWorkspaceDidActivateApplicationNotification,
 };
 use objc2_core_foundation::{
     CFBoolean, CFDictionary, CFGetTypeID, CFNumber, CFNumberType, CFString, CFType, CGRect,
@@ -43,6 +45,39 @@ const HOVER_MOVE_THROTTLE: Duration = Duration::from_millis(16);
 const HOVER_MOVE_MIN_DELTA: f64 = 1.5;
 const PID_IGNORED_CACHE_TTL: Duration = Duration::from_secs(60);
 const PID_IGNORED_CACHE_MAX_ENTRIES: usize = 256;
+
+/// Event-driven fullscreen cache invalidated by `NSWorkspaceDidActivateApplicationNotification`,
+/// `NSWorkspaceActiveSpaceDidChangeNotification`, `NSApplicationDidChangeScreenParametersNotification`,
+/// or a frontmost application PID change. Guarantees O(1) zero-scan reads while staying in one app/Space.
+static FULLSCREEN_CHECK_DIRTY: AtomicBool = AtomicBool::new(true);
+static LAST_FULLSCREEN_RESULT: AtomicBool = AtomicBool::new(false);
+static LAST_FRONTMOST_PID: AtomicI32 = AtomicI32::new(-1);
+
+pub fn invalidate_fullscreen_cache() {
+    FULLSCREEN_CHECK_DIRTY.store(true, Ordering::Release);
+}
+
+fn resolve_fullscreen_cached_with<F>(
+    dirty: &AtomicBool,
+    cached_result: &AtomicBool,
+    cached_pid: &AtomicI32,
+    current_frontmost_pid: i32,
+    compute: F,
+) -> bool
+where
+    F: FnOnce() -> bool,
+{
+    let prev_pid = cached_pid.swap(current_frontmost_pid, Ordering::AcqRel);
+    let pid_changed = prev_pid != current_frontmost_pid;
+    let was_dirty = dirty.swap(false, Ordering::AcqRel);
+    if was_dirty || pid_changed {
+        let fresh = compute();
+        cached_result.store(fresh, Ordering::Release);
+        fresh
+    } else {
+        cached_result.load(Ordering::Acquire)
+    }
+}
 
 fn pid_ignored_cache() -> &'static Mutex<HashMap<i32, (bool, Instant)>> {
     static CACHE: OnceLock<Mutex<HashMap<i32, (bool, Instant)>>> = OnceLock::new();
@@ -282,13 +317,28 @@ pub fn is_screen_locked() -> bool {
     unsafe { cf_dict_bool(&dict, &key).unwrap_or(false) }
 }
 
-/// Lightweight, zero-permission macOS fullscreen detection.
-/// Scans `CGWindowListCopyWindowInfo` in front-to-back order with zero `Vec` allocations and
-/// short-circuits immediately when a visible third-party layer-0 window covers any full display.
+/// Event-driven, zero-permission macOS fullscreen detection.
+/// Returns the cached `AtomicBool` in O(1) with ZERO `CGWindowListCopyWindowInfo` calls while
+/// the active app and Space remain unchanged; refreshes in 1 scan whenever `NSWorkspace` notifies
+/// an app/Space switch or frontmost PID changes.
 pub fn is_foreground_fullscreen(monitors: &[MonitorRect]) -> bool {
     if monitors.is_empty() {
         return false;
     }
+    let current_pid = NSWorkspace::sharedWorkspace()
+        .frontmostApplication()
+        .map(|app| app.processIdentifier())
+        .unwrap_or(-1);
+    resolve_fullscreen_cached_with(
+        &FULLSCREEN_CHECK_DIRTY,
+        &LAST_FULLSCREEN_RESULT,
+        &LAST_FRONTMOST_PID,
+        current_pid,
+        || scan_macos_foreground_fullscreen(monitors),
+    )
+}
+
+fn scan_macos_foreground_fullscreen(monitors: &[MonitorRect]) -> bool {
     crate::diagnostics::record_window_enum();
     let options =
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
@@ -772,7 +822,13 @@ define_class!(
     impl ZMemoDrawerHoverTracker {
         #[unsafe(method(screenParametersChanged:))]
         fn screen_parameters_changed(&self, _notification: &NSNotification) {
+            invalidate_fullscreen_cache();
             crate::window::sticky::schedule_display_recovery(&self.ivars().app);
+        }
+
+        #[unsafe(method(workspaceContextChanged:))]
+        fn workspace_context_changed(&self, _notification: &NSNotification) {
+            invalidate_fullscreen_cache();
         }
 
         #[unsafe(method(mouseEntered:))]
@@ -918,9 +974,11 @@ pub fn install_drawer_hover_tracking(app: &AppHandle, window: &WebviewWindow) {
             };
 
             // Remove any previously installed tracking area before attaching a fresh one
+            let workspace_nc = NSWorkspace::sharedWorkspace().notificationCenter();
             DRAWER_HOVER_TRACKING.with(|slot| {
                 if let Some((old_owner, old_area)) = slot.borrow_mut().take() {
                     NSNotificationCenter::defaultCenter().removeObserver(&old_owner);
+                    workspace_nc.removeObserver(&old_owner);
                     content_view.removeTrackingArea(&old_area);
                 }
             });
@@ -938,6 +996,19 @@ pub fn install_drawer_hover_tracking(app: &AppHandle, window: &WebviewWindow) {
                 Some(objc2_app_kit::NSApplicationDidChangeScreenParametersNotification),
                 None,
             );
+            workspace_nc.addObserver_selector_name_object(
+                owner_ref,
+                objc2::sel!(workspaceContextChanged:),
+                Some(NSWorkspaceDidActivateApplicationNotification),
+                None,
+            );
+            workspace_nc.addObserver_selector_name_object(
+                owner_ref,
+                objc2::sel!(workspaceContextChanged:),
+                Some(NSWorkspaceActiveSpaceDidChangeNotification),
+                None,
+            );
+            invalidate_fullscreen_cache();
             let area = NSTrackingArea::initWithRect_options_owner_userInfo(
                 NSTrackingArea::alloc(),
                 content_view.bounds(),
@@ -1291,5 +1362,57 @@ mod tests {
             });
         }
         assert!(cache.len() <= PID_IGNORED_CACHE_MAX_ENTRIES);
+    }
+
+    #[test]
+    fn fullscreen_cache_skips_scans_while_clean_and_refreshes_on_invalidation_or_pid_change() {
+        let dirty = AtomicBool::new(true);
+        let cached = AtomicBool::new(false);
+        let pid_cache = AtomicI32::new(-1);
+        let mut scans = 0usize;
+
+        // 1. Initial call (dirty = true) scans once and caches result
+        let r1 = resolve_fullscreen_cached_with(&dirty, &cached, &pid_cache, 1001, || {
+            scans += 1;
+            false
+        });
+        assert!(!r1);
+        assert_eq!(scans, 1);
+        assert!(!dirty.load(Ordering::Acquire));
+
+        // 2. Repeated calls with same app PID & clean flag skip CGWindow scan completely (O(1))
+        for _ in 0..10 {
+            let r = resolve_fullscreen_cached_with(&dirty, &cached, &pid_cache, 1001, || {
+                scans += 1;
+                true
+            });
+            assert!(!r);
+        }
+        assert_eq!(scans, 1, "clean fullscreen cache must skip redundant CGWindow scans");
+
+        // 3. Space/app notification sets dirty = true -> refreshes once and caches new value
+        dirty.store(true, Ordering::Release);
+        let r2 = resolve_fullscreen_cached_with(&dirty, &cached, &pid_cache, 1001, || {
+            scans += 1;
+            true
+        });
+        assert!(r2);
+        assert_eq!(scans, 2);
+
+        // Subsequent clean reads return cached `true` with 0 scans
+        let r3 = resolve_fullscreen_cached_with(&dirty, &cached, &pid_cache, 1001, || {
+            scans += 1;
+            false
+        });
+        assert!(r3);
+        assert_eq!(scans, 2);
+
+        // 4. Frontmost PID change triggers automatic refresh even if notification was missed
+        let r4 = resolve_fullscreen_cached_with(&dirty, &cached, &pid_cache, 2002, || {
+            scans += 1;
+            false
+        });
+        assert!(!r4);
+        assert_eq!(scans, 3);
     }
 }
