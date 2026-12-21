@@ -1,6 +1,7 @@
 <script lang="ts">
   import SkinDecorations from '../../lib/components/SkinDecorations.svelte';
   import {
+    closeHubWindow,
     getPetCatalog,
     getPetMemorySummary,
     getPetRpgState,
@@ -9,6 +10,7 @@
     listNotes,
     onNotesChanged,
     onPetFocusChanged,
+    onPetHubTab,
     onPetMemoryChanged,
     onPetRpgChanged,
     onSettingsChanged,
@@ -19,6 +21,7 @@
     petOpenMysteryBox,
     petSetFocusMode,
     petStartPomodoro,
+    startHubDrag,
     updateSettings
   } from '../../lib/ipc';
   import type {
@@ -204,7 +207,7 @@
   const propItems = $derived(catalog.items.filter((it) => it.category === 'prop'));
   const automationItems = $derived(catalog.items.filter((it) => it.category === 'automation'));
   const ownedSnacks = $derived(
-    snackItems.filter((it) => (rpg.inventory[it.id] ?? 0) > 0)
+    snackItems.filter((it) => it.price > 0 && (rpg.inventory[it.id] ?? 0) > 0)
   );
 
   const pomoRemainingMs = $derived.by(() => {
@@ -232,6 +235,26 @@
   const currentFocusMeta = $derived(
     FOCUS_MODE_OPTIONS.find((opt) => opt.id === currentFocusMode) ?? FOCUS_MODE_OPTIONS[0]
   );
+
+  function applyHubTab(raw: string): void {
+    const normalized = raw.trim().toLowerCase();
+    if (normalized && VALID_TABS.has(normalized as HubTab)) {
+      activeTab = normalized as HubTab;
+    }
+  }
+
+  function handleHeaderMouseDown(event: MouseEvent): void {
+    if (event.button !== 0) return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest('button, input, select, textarea, a, [data-no-drag]')) {
+      return;
+    }
+    void startHubDrag().catch(() => {});
+  }
+
+  function handleCloseHub(): void {
+    void closeHubWindow().catch(() => {});
+  }
 
   function showToast(message: string): void {
     toastMessage = message;
@@ -299,7 +322,7 @@
 
     void (async () => {
       try {
-        const [uSettings, uRpg, uFocus, uNotes, uMem] = await Promise.all([
+        const [uSettings, uRpg, uFocus, uNotes, uMem, uHubTab] = await Promise.all([
           onSettingsChanged((next) => {
             if (alive) settings = next;
           }),
@@ -316,6 +339,9 @@
           }),
           onPetMemoryChanged((summary) => {
             if (alive) petMemory = summary;
+          }),
+          onPetHubTab((tab) => {
+            if (alive) applyHubTab(tab);
           })
         ]);
 
@@ -325,9 +351,10 @@
           uFocus();
           uNotes();
           uMem();
+          uHubTab();
           return;
         }
-        unlisteners.push(uSettings, uRpg, uFocus, uNotes, uMem);
+        unlisteners.push(uSettings, uRpg, uFocus, uNotes, uMem, uHubTab);
 
         const [initSettings, initRpg, initCatalog] = await Promise.all([
           getSettings(),
@@ -533,9 +560,15 @@
   <div class="hub-shell skin-surface">
     <SkinDecorations skinId={resolvedSkin} compact={true} hideMascot={true} />
 
-    <!-- Top Identity & Wallet Header -->
-    <header class="hub-header" class:has-washi={resolvedSkin === 'strawberry-journal'}>
-      <div class="hub-identity">
+    <!-- Top Identity & Wallet Header (frameless drag handle + close button) -->
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <header
+      class="hub-header"
+      class:has-washi={resolvedSkin === 'strawberry-journal'}
+      data-tauri-drag-region
+      onmousedown={handleHeaderMouseDown}
+    >
+      <div class="hub-identity" data-tauri-drag-region>
         <div class="hub-avatar-ring" aria-hidden="true">
           {#if activePetSpecies === 'xiaoman'}
             <img src={xiaomanAvatar} width="28" height="28" alt="" draggable="false" />
@@ -547,7 +580,7 @@
             {@html PET_AVATAR_PUPPY_SVG}
           {/if}
         </div>
-        <div class="hub-title-block">
+        <div class="hub-title-block" data-tauri-drag-region>
           <div class="hub-title-row">
             <h1 class="hub-title">{SPECIES_NAMES[activePetSpecies]}</h1>
             <span class="hub-level-pill">Lv.{rpg.level}</span>
@@ -564,6 +597,16 @@
       <div class="hub-wallet">
         <span class="hub-metric-pill" title="羁绊值">💛 {rpg.bond}</span>
         <span class="hub-metric-pill is-coins" title="小鱼干余额">🐟 {rpg.coins}</span>
+        <button
+          type="button"
+          class="hub-close-btn"
+          data-no-drag
+          title="关闭养成中心"
+          aria-label="关闭宠物养成中心"
+          onclick={handleCloseHub}
+        >
+          ×
+        </button>
       </div>
     </header>
 
@@ -885,6 +928,7 @@
               </div>
               <div class="hub-shop-grid">
                 {#each group.items as item (item.id)}
+                  {@const isFree = item.price <= 0}
                   {@const owned = rpg.inventory[item.id] ?? 0}
                   {@const atLimit = item.maxOwned > 0 && owned >= item.maxOwned}
                   {@const canAfford = rpg.coins >= item.price}
@@ -895,7 +939,7 @@
                       <div class="hub-item-meta">
                         <div class="hub-item-name-row">
                           <span class="hub-item-name" title={item.name}>{item.name}</span>
-                          {#if owned > 0}
+                          {#if !isFree && owned > 0}
                             <span class="hub-item-owned">
                               {item.maxOwned === 1 ? '已拥有' : `×${owned}`}
                             </span>
@@ -914,26 +958,37 @@
                     {/if}
 
                     <div class="hub-item-foot">
-                      <span class="hub-item-price">🐟 {item.price}</span>
+                      <span class="hub-item-price">{isFree ? '免费' : `🐟 ${item.price}`}</span>
                       <div class="hub-item-actions">
-                        {#if item.category === 'snack' && owned > 0}
+                        {#if isFree}
                           <button
                             type="button"
-                            class="hub-btn is-small"
+                            class="hub-btn is-primary is-small"
                             disabled={busyAction}
                             onclick={() => void handleFeed(item.id, item.name)}
                           >
-                            喂食
+                            免费投喂
+                          </button>
+                        {:else}
+                          {#if item.category === 'snack' && owned > 0}
+                            <button
+                              type="button"
+                              class="hub-btn is-small"
+                              disabled={busyAction}
+                              onclick={() => void handleFeed(item.id, item.name)}
+                            >
+                              喂食
+                            </button>
+                          {/if}
+                          <button
+                            type="button"
+                            class="hub-btn is-primary is-small"
+                            disabled={busyAction || atLimit || !canAfford}
+                            onclick={() => void handleBuy(item)}
+                          >
+                            {atLimit ? '已拥有' : canAfford ? '兑换' : '不足'}
                           </button>
                         {/if}
-                        <button
-                          type="button"
-                          class="hub-btn is-primary is-small"
-                          disabled={busyAction || atLimit || !canAfford}
-                          onclick={() => void handleBuy(item)}
-                        >
-                          {atLimit ? '已拥有' : canAfford ? '兑换' : '不足'}
-                        </button>
                       </div>
                     </div>
                   </article>

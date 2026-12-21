@@ -56,6 +56,13 @@ html[data-runtime="browser"] .hub-shell {
   padding: 14px 16px 10px;
   flex-shrink: 0;
   border-bottom: 1px solid var(--border-subtle);
+  cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.hub-header:active {
+  cursor: grabbing;
 }
 
 .hub-header.has-washi {
@@ -163,6 +170,35 @@ html[data-runtime="browser"] .hub-shell {
   background: var(--accent-soft);
   border-color: var(--accent);
   color: var(--accent);
+}
+
+.hub-close-btn {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  margin-left: 2px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-card);
+  color: var(--text-secondary);
+  font-size: 16px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.hub-close-btn:hover {
+  background: var(--bg-card-hover);
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+
+.hub-close-btn:active {
+  opacity: 0.85;
 }
 
 /* Tab Switcher */

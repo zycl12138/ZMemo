@@ -491,6 +491,21 @@ export async function petOpenHub(tab?: string): Promise<void> {
   return invoke<void>('pet_open_hub', { tab: tab ?? null });
 }
 
+export async function startHubDrag(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await getCurrentWindow().startDragging();
+}
+
+export async function closeHubWindow(): Promise<void> {
+  if (!isTauriRuntime()) {
+    if (typeof window !== 'undefined') {
+      window.close();
+    }
+    return;
+  }
+  await getCurrentWindow().close();
+}
+
 export async function petSetFocusMode(mode: PetFocusMode): Promise<AppSettingsDto> {
   if (!isTauriRuntime()) return mockPetSetFocusMode(mode);
   return invoke<AppSettingsDto>('pet_set_focus_mode', { mode });
@@ -685,6 +700,22 @@ export async function onPetRpgChanged(
     return mockListen<PetRpgStateDto>(EVENT_PET_RPG_CHANGED, handler);
   }
   return listen<PetRpgStateDto>(EVENT_PET_RPG_CHANGED, (event) => handler(event.payload));
+}
+
+export const EVENT_PET_HUB_TAB = 'zmemo://pet-hub-tab' as const;
+
+export async function onPetHubTab(handler: (tab: string) => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<string | { tab?: string }>(EVENT_PET_HUB_TAB, (event) => {
+    const payload = event.payload;
+    if (typeof payload === 'string') {
+      handler(payload);
+    } else if (payload && typeof payload === 'object' && typeof payload.tab === 'string') {
+      handler(payload.tab);
+    }
+  });
 }
 
 export async function onPetFocusChanged(
