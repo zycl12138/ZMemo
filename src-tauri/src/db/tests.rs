@@ -704,6 +704,10 @@ fn v2_event_payloads_serialize_in_exact_contract_camel_case() {
         pomodoro_ends_at_ms: 1_700_000_000_000,
         pomodoro_note_id: Some("n1".to_string()),
         pomodoro_note_title: Some("写周报".to_string()),
+        active_props: vec!["prop-coffee-mug".to_string()],
+        expedition_active: true,
+        hook_state: Some("coding".to_string()),
+        hook_summary: Some("[N27后端] 编写代码中".to_string()),
     })
     .unwrap();
     assert_eq!(pet["focusMode"], "normal");
@@ -712,6 +716,10 @@ fn v2_event_payloads_serialize_in_exact_contract_camel_case() {
     assert_eq!(pet["pomodoroEndsAtMs"], 1_700_000_000_000_i64);
     assert_eq!(pet["pomodoroNoteId"], "n1");
     assert_eq!(pet["pomodoroNoteTitle"], "写周报");
+    assert_eq!(pet["activeProps"][0], "prop-coffee-mug");
+    assert_eq!(pet["expeditionActive"], true);
+    assert_eq!(pet["hookState"], "coding");
+    assert_eq!(pet["hookSummary"], "[N27后端] 编写代码中");
     assert_eq!(pet["chasingCursor"], false);
     assert_eq!(pet["moveSpeed"], 0.0);
     assert!(pet["bubbleText"].is_null());
@@ -1385,4 +1393,61 @@ fn p0b_pet_settings_backward_compatible_deserialization_and_validation() {
     assert_eq!(fallback.pet_strip_align, "center");
     assert_eq!(fallback.pet_focus_mode, "normal");
     assert_eq!(fallback.pet_double_click_action, "ball");
+}
+
+#[test]
+fn p1_pet_hook_settings_defaults_clamp_and_auto_token_generation() {
+    let repo = NoteRepository::open_in_memory().expect("open mem db");
+
+    // 1. Legacy JSON missing P1 hook fields deserializes cleanly with defaults
+    repo.set_meta(META_APP_SETTINGS_JSON, r#"{"skinId":"aurora-glass"}"#)
+        .expect("seed legacy json");
+    let loaded = repo.get_settings().expect("read legacy settings");
+    assert!(!loaded.pet_hook_enabled);
+    assert_eq!(loaded.pet_hook_port, 47891);
+    assert_eq!(loaded.pet_hook_token, "");
+
+    // 2. Enabling petHookEnabled with empty token auto-generates a 24-char alphanumeric token and persists it
+    let patch: UpdateSettingsInput =
+        serde_json::from_str(r#"{"petHookEnabled": true}"#).expect("deserialize enable hook");
+    let enabled = repo.update_settings(patch).expect("enable hook");
+    assert!(enabled.pet_hook_enabled);
+    assert_eq!(enabled.pet_hook_port, 47891);
+    assert_eq!(enabled.pet_hook_token.len(), 24);
+    assert!(
+        enabled
+            .pet_hook_token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric()),
+        "generated token must be 24 ASCII alphanumeric chars"
+    );
+    let reloaded = repo.get_settings().expect("reload hook settings");
+    assert_eq!(reloaded.pet_hook_token, enabled.pet_hook_token);
+
+    // 3. Port clamps safely into 1024..=65535 and maps 0 -> 47891
+    let low = repo
+        .update_settings(UpdateSettingsInput {
+            pet_hook_port: Some(80),
+            ..Default::default()
+        })
+        .expect("clamp low port");
+    assert_eq!(low.pet_hook_port, 1024);
+
+    let zero = repo
+        .update_settings(UpdateSettingsInput {
+            pet_hook_port: Some(0),
+            ..Default::default()
+        })
+        .expect("default zero port");
+    assert_eq!(zero.pet_hook_port, 47891);
+
+    // 4. Disabling hook preserves existing token
+    let disabled = repo
+        .update_settings(UpdateSettingsInput {
+            pet_hook_enabled: Some(false),
+            ..Default::default()
+        })
+        .expect("disable hook");
+    assert!(!disabled.pet_hook_enabled);
+    assert_eq!(disabled.pet_hook_token, enabled.pet_hook_token);
 }

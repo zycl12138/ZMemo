@@ -8,9 +8,10 @@ use serde_json::json;
 use ulid::Ulid;
 
 use crate::db::models::{
-    current_platform, is_valid_pet_activity_level, is_valid_pet_desktop_zone_mode,
-    is_valid_pet_double_click_action, is_valid_pet_focus_mode, is_valid_pet_id, is_valid_pet_mode,
-    is_valid_pet_size, is_valid_pet_strip_align, is_valid_skin_id, normalize_pet_strip_width_pct,
+    current_platform, generate_pet_hook_token, is_valid_pet_activity_level,
+    is_valid_pet_desktop_zone_mode, is_valid_pet_double_click_action, is_valid_pet_focus_mode,
+    is_valid_pet_id, is_valid_pet_mode, is_valid_pet_size, is_valid_pet_strip_align,
+    is_valid_skin_id, normalize_pet_hook_port, normalize_pet_strip_width_pct,
     normalize_update_check_interval_minutes, now_ms, AppSettingsDto, CreateGroupInput,
     CreateNoteInput, GroupDto, ListNotesQuery, NoteDto, StickyWindowDto, TrayBadgeInfo,
     UpdateNoteInput, UpdateSettingsInput,
@@ -1160,6 +1161,8 @@ impl NoteRepository {
         } else {
             settings.pet_double_click_action = "ball".to_string();
         }
+        settings.pet_hook_port = normalize_pet_hook_port(settings.pet_hook_port);
+        settings.pet_hook_token = settings.pet_hook_token.trim().to_string();
         settings.update_check_interval_minutes =
             normalize_update_check_interval_minutes(settings.update_check_interval_minutes);
         settings.resolved_platform = current_platform().to_string();
@@ -1285,6 +1288,18 @@ impl NoteRepository {
         }
         if let Some(v) = input.pet_rpg_enabled {
             settings.pet_rpg_enabled = v;
+        }
+        if let Some(v) = input.pet_hook_enabled {
+            settings.pet_hook_enabled = v;
+        }
+        if let Some(port) = input.pet_hook_port {
+            settings.pet_hook_port = normalize_pet_hook_port(port);
+        }
+        if let Some(token) = input.pet_hook_token {
+            settings.pet_hook_token = token.trim().to_string();
+        }
+        if settings.pet_hook_enabled && settings.pet_hook_token.trim().is_empty() {
+            settings.pet_hook_token = generate_pet_hook_token();
         }
         if let Some(v) = input.auto_check_updates {
             settings.auto_check_updates = v;

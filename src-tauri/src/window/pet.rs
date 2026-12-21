@@ -39,6 +39,8 @@ use crate::window::pet_physics::{
     PetDesktopZoneMode, PetFacing, PetStripAlign, PetSurface, WalkTowardStatus,
     MAX_DIRECT_CLIMB_ATTACH_DIST, PET_WINDOW_SIZE,
 };
+use crate::window::pet_expedition::PetPostcardDto;
+use crate::window::pet_hook;
 use crate::window::pet_rpg::{self, PetRpgPetSnapshot, PomodoroCompletedInfo};
 
 pub const DESKTOP_PET_LABEL: &str = "desktop-pet";
@@ -351,6 +353,7 @@ struct PetRuntime {
     next_mouse_sample_at: Instant,
     mouse_sample_interval_secs: u64,
     last_charge_cursor_pos: Option<(f64, f64)>,
+    expedition_ends_at_ms: i64,
 }
 
 impl PetRuntime {
@@ -434,6 +437,7 @@ impl PetRuntime {
             next_mouse_sample_at: now + Duration::from_secs(2),
             mouse_sample_interval_secs: 2,
             last_charge_cursor_pos: None,
+            expedition_ends_at_ms: 0,
         }
     }
 
@@ -473,6 +477,17 @@ impl PetRuntime {
         if self.body.affection != mirrored_aff {
             self.body.affection = mirrored_aff;
             changed = true;
+        }
+        if self.body.active_props != snap.active_props {
+            self.body.active_props = snap.active_props.clone();
+            changed = true;
+        }
+        if self.body.expedition_active != snap.expedition_active {
+            self.body.expedition_active = snap.expedition_active;
+            changed = true;
+        }
+        if self.expedition_ends_at_ms != snap.expedition_ends_at_ms {
+            self.expedition_ends_at_ms = snap.expedition_ends_at_ms;
         }
         changed
     }
@@ -2815,6 +2830,165 @@ pub fn notify_pet_quick_note_created(app: &AppHandle, title: &str) {
     }
 }
 
+pub fn notify_pet_expedition_started(app: &AppHandle, route_name: &str, duration_minutes: u32) {
+    let maybe_dto = {
+        let mut rt = match engine().inner.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if !rt.active || rt.focus_mode == PetFocusMode::Hidden {
+            None
+        } else {
+            let now = Instant::now();
+            rt.record_user_activity(now);
+            rt.body.mood = "excited".to_string();
+            rt.body.pose = "happy".to_string();
+            rt.body.anim = "hop".to_string();
+            rt.body.bubble_kind = "chat".to_string();
+            rt.body.bubble_text = Some(format!(
+                "出发去「{}」探险啦，{} 分钟后带明信片回来！🧭",
+                route_name, duration_minutes
+            ));
+            rt.bubble_clear_at = Some(now + Duration::from_millis(4200));
+            rt.pose_reset_at = Some(now + Duration::from_millis(2000));
+            rt.pending_reset_kind = RestSettleKind::Natural;
+            Some(rt.dto())
+        }
+    };
+    engine().wake.notify_all();
+    if let Some(dto) = maybe_dto {
+        emit_state(app, &dto);
+    }
+}
+
+pub fn notify_pet_expedition_returned(app: &AppHandle, postcard: &PetPostcardDto) {
+    let maybe_dto = {
+        let mut rt = match engine().inner.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if !rt.active || rt.focus_mode == PetFocusMode::Hidden {
+            None
+        } else {
+            let now = Instant::now();
+            rt.record_user_activity(now);
+            rt.body.mood = "excited".to_string();
+            rt.body.pose = "happy".to_string();
+            rt.body.anim = "hop".to_string();
+            rt.body.bubble_kind = "care".to_string();
+            let bonus_suffix = postcard
+                .bonus_item_name
+                .as_deref()
+                .map(|name| format!(" + {name}"))
+                .unwrap_or_default();
+            rt.body.bubble_text = Some(format!(
+                "{} 探险回来啦！带回「{}」(+{} 小鱼干{}) 📮",
+                postcard.icon, postcard.title, postcard.coins_earned, bonus_suffix
+            ));
+            rt.bubble_clear_at = Some(now + Duration::from_secs(6));
+            rt.pose_reset_at = Some(now + Duration::from_millis(2400));
+            rt.pending_reset_kind = RestSettleKind::Natural;
+            Some(rt.dto())
+        }
+    };
+    engine().wake.notify_all();
+    if let Some(dto) = maybe_dto {
+        emit_state(app, &dto);
+    }
+}
+
+pub fn sync_hook_status_to_pet(
+    app: &AppHandle,
+    primary_state: Option<String>,
+    summary: Option<String>,
+    apply_reaction: bool,
+) {
+    let maybe_dto = {
+        let mut rt = match engine().inner.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let state_changed =
+            rt.body.hook_state != primary_state || rt.body.hook_summary != summary;
+        rt.body.hook_state = primary_state.clone();
+        rt.body.hook_summary = summary.clone();
+
+        if apply_reaction && rt.active && rt.focus_mode != PetFocusMode::Hidden && !rt.dragging {
+            let now = Instant::now();
+            match primary_state.as_deref() {
+                Some("needs_attention") => {
+                    rt.record_user_activity(now);
+                    rt.body.mood = "needy".to_string();
+                    rt.body.pose = "stand".to_string();
+                    rt.body.anim = "alert".to_string();
+                    rt.body.bubble_kind = "care".to_string();
+                    rt.body.bubble_text = summary;
+                    rt.bubble_clear_at = Some(now + Duration::from_secs(8));
+                    rt.pose_reset_at = Some(now + Duration::from_millis(2400));
+                    rt.pending_reset_kind = RestSettleKind::Preserve;
+                }
+                Some("error") => {
+                    rt.record_user_activity(now);
+                    rt.body.mood = "needy".to_string();
+                    rt.body.pose = "worried".to_string();
+                    rt.body.anim = "pout".to_string();
+                    rt.body.bubble_kind = "care".to_string();
+                    rt.body.bubble_text = summary;
+                    rt.bubble_clear_at = Some(now + Duration::from_secs(7));
+                    rt.pose_reset_at = Some(now + Duration::from_millis(2400));
+                    rt.pending_reset_kind = RestSettleKind::Preserve;
+                }
+                Some("success") => {
+                    rt.record_user_activity(now);
+                    rt.body.mood = "excited".to_string();
+                    rt.body.pose = "happy".to_string();
+                    rt.body.anim = "hop".to_string();
+                    rt.body.bubble_kind = "care".to_string();
+                    rt.body.bubble_text = summary;
+                    rt.bubble_clear_at = Some(now + Duration::from_secs(6));
+                    rt.pose_reset_at = Some(now + Duration::from_millis(2400));
+                    rt.pending_reset_kind = RestSettleKind::Natural;
+                }
+                Some("running" | "coding" | "thinking") => {
+                    rt.body.sleeping = false;
+                    rt.deep_sleep_active = false;
+                    rt.body.mood = "cozy".to_string();
+                    if rt.activity == PetActivity::Idle
+                        && matches!(rt.body.surface, PetSurface::Floor | PetSurface::WindowTop)
+                    {
+                        rt.body.pose = "sit".to_string();
+                    }
+                    rt.body.anim = "perk".to_string();
+                    rt.body.bubble_kind = "chat".to_string();
+                    rt.body.bubble_text = summary;
+                    rt.bubble_clear_at = Some(now + Duration::from_secs(5));
+                    rt.pose_reset_at = Some(now + Duration::from_millis(1600));
+                    rt.pending_reset_kind = RestSettleKind::Preserve;
+                }
+                Some("idle") | None => {
+                    if state_changed
+                        && rt.activity == PetActivity::Idle
+                        && matches!(rt.body.surface, PetSurface::Floor | PetSurface::WindowTop)
+                    {
+                        rt.settle_to_rest(now, current_local_hour(), RestSettleKind::Preserve);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if rt.active && (state_changed || apply_reaction) {
+            Some(rt.dto())
+        } else {
+            None
+        }
+    };
+    engine().wake.notify_all();
+    if let Some(dto) = maybe_dto {
+        emit_state(app, &dto);
+    }
+}
+
 // ============================================================================
 // Single In-Window Pet Shuttling Coordinator (Zero Clones, 0% Idle CPU)
 // ============================================================================
@@ -3321,6 +3495,7 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
         .unwrap_or("puppy");
     let companion_days = pet_memory::read_companion_days(app, active_species);
     let rpg_snap = pet_rpg::current_pet_snapshot(app);
+    let (initial_hook_state, initial_hook_summary) = pet_hook::current_pet_hook_display();
     let initial_focus_mode = PetFocusMode::parse(&settings.pet_focus_mode);
     let initial_zone_mode = PetDesktopZoneMode::parse(&settings.pet_desktop_zone_mode);
     let initial_strip_pct = settings.pet_strip_width_pct.clamp(30, 100);
@@ -3411,8 +3586,13 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
                 pomodoro_ends_at_ms: rpg_snap.pomodoro_ends_at_ms,
                 pomodoro_note_id: rpg_snap.pomodoro_note_id.clone(),
                 pomodoro_note_title: rpg_snap.pomodoro_note_title.clone(),
+                active_props: rpg_snap.active_props.clone(),
+                expedition_active: rpg_snap.expedition_active,
+                hook_state: initial_hook_state.clone(),
+                hook_summary: initial_hook_summary.clone(),
                 ..Default::default()
             };
+            rt.expedition_ends_at_ms = rpg_snap.expedition_ends_at_ms;
             rt.next_mouse_sample_at = now + Duration::from_secs(2);
             rt.mouse_sample_interval_secs = 2;
             rt.last_charge_cursor_pos = cursor;
@@ -4330,6 +4510,8 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
 
     loop {
         let mut pomodoro_due_check = false;
+        let mut expedition_due_check = false;
+        let mut hook_refresh_due = false;
         let (
             activity,
             dragging,
@@ -4361,12 +4543,26 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             let now_wall_ms = crate::db::now_ms();
             let mut expired_emit = false;
 
-            // Check Pomodoro deadline outside the engine mutex right after lock release
+            // Check Pomodoro & Expedition deadlines outside the engine mutex right after lock release
             if rt.body.pomodoro_active
                 && rt.body.pomodoro_ends_at_ms > 0
                 && now_wall_ms >= rt.body.pomodoro_ends_at_ms
             {
                 pomodoro_due_check = true;
+            }
+            if rt.body.expedition_active
+                && rt.expedition_ends_at_ms > 0
+                && now_wall_ms >= rt.expedition_ends_at_ms
+            {
+                expedition_due_check = true;
+            }
+            let (hook_changed, next_hook_change_ms) = pet_hook::peek_pet_hook_change(
+                &rt.body.hook_state,
+                &rt.body.hook_summary,
+                now_wall_ms,
+            );
+            if hook_changed {
+                hook_refresh_due = true;
             }
 
             // Detect OS sleep/wake jumps (> 2 min wall-clock gap) so meals expire & life checks catch up cleanly.
@@ -4490,6 +4686,15 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                                     as u64;
                             next_wake = next_wake.min(now + Duration::from_millis(rem_ms));
                         }
+                        if rt.body.expedition_active && rt.expedition_ends_at_ms > 0 {
+                            let rem_ms =
+                                rt.expedition_ends_at_ms.saturating_sub(now_wall_ms).max(0) as u64;
+                            next_wake = next_wake.min(now + Duration::from_millis(rem_ms));
+                        }
+                        if let Some(hook_change_ms) = next_hook_change_ms {
+                            let rem_ms = hook_change_ms.saturating_sub(now_wall_ms).max(0) as u64;
+                            next_wake = next_wake.min(now + Duration::from_millis(rem_ms));
+                        }
                         if mouse_charge_eligible {
                             if now >= rt.next_mouse_sample_at {
                                 need_cursor_for_mouse_charge = true;
@@ -4540,7 +4745,11 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             }
                             next_wake = next_wake.min(rt.next_window_check_at);
                         }
-                        if !pomodoro_due_check && next_wake > now {
+                        if !pomodoro_due_check
+                            && !expedition_due_check
+                            && !hook_refresh_due
+                            && next_wake > now
+                        {
                             let dur = next_wake.saturating_duration_since(now);
                             drop(engine().wake.wait_timeout(rt, dur));
                             last_tick = Instant::now();
@@ -4565,8 +4774,12 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             }
         };
 
-        if pomodoro_due_check {
+        if pomodoro_due_check || expedition_due_check {
             let _ = pet_rpg::check_pomodoro_completion(&app);
+        }
+        if hook_refresh_due {
+            let (next_state, next_summary) = pet_hook::refresh_lazy_on_pet_wake(&app);
+            sync_hook_status_to_pet(&app, next_state, next_summary, false);
         }
 
         // Zero-permission OS lock-screen check (at most once per 5s when not actively dragging).

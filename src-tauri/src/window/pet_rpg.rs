@@ -10,6 +10,10 @@ use crate::state::AppState;
 use crate::window::drawer::DRAWER_LABEL;
 use crate::window::hub::HUB_LABEL;
 use crate::window::pet::DESKTOP_PET_LABEL;
+use crate::window::pet_expedition::{
+    find_expedition_route, pick_story_for_route, ActiveExpeditionDto, ExpeditionRouteDto,
+    PetPostcardDto, EXPEDITION_MIN_HUNGER, MAX_POSTCARDS,
+};
 
 pub const EVENT_PET_RPG_CHANGED: &str = "zmemo://pet-rpg-changed";
 pub const SCHEMA_VERSION: u32 = 1;
@@ -18,6 +22,15 @@ pub const BOX_CYCLE_TARGET: i64 = 3000;
 pub const MAX_PENDING_BOXES: u32 = 9;
 pub const MAX_ACTIVE_PROPS: usize = 2;
 pub const FREE_SNACK_ID: &str = "basic-biscuit";
+pub const AUTO_FEEDER_ID: &str = "auto-feeder";
+pub const LUCKY_BONSAI_ID: &str = "lucky-bonsai";
+pub const TREASURE_CHARM_ID: &str = "treasure-charm";
+/// Passive coin drip from `lucky-bonsai`: +3 coins per full online hour, capped at 24 per burst.
+pub const BONSAI_TICK_MS: i64 = 3_600_000;
+pub const BONSAI_COINS_PER_HOUR: i64 = 3;
+pub const BONSAI_MAX_COINS_PER_BURST: i64 = 24;
+/// Auto-feeder triggers when online hunger drops below 30.
+pub const AUTO_FEEDER_HUNGER_THRESHOLD: i32 = 30;
 
 /// Hunger decays `-6/hour` ONLY while the app is online (`1` point per 10 minutes).
 pub const HUNGER_TICK_MS: i64 = 600_000;
@@ -130,6 +143,12 @@ pub struct PetRpgStateDto {
     pub total_pomodoro_minutes: i64,
     pub total_pomodoro_count: u32,
     pub total_boxes_opened: u32,
+    #[serde(default)]
+    pub active_expedition: Option<ActiveExpeditionDto>,
+    #[serde(default)]
+    pub postcards: Vec<PetPostcardDto>,
+    #[serde(default)]
+    pub total_expeditions: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -150,6 +169,9 @@ pub struct PetRpgPetSnapshot {
     pub pomodoro_note_id: Option<String>,
     pub pomodoro_note_title: Option<String>,
     pub bond: i64,
+    pub active_props: Vec<String>,
+    pub expedition_active: bool,
+    pub expedition_ends_at_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,9 +212,17 @@ pub struct PetRpgStore {
     #[serde(default)]
     pub total_boxes_opened: u32,
     #[serde(default)]
+    pub active_expedition: Option<ActiveExpeditionDto>,
+    #[serde(default)]
+    pub postcards: Vec<PetPostcardDto>,
+    #[serde(default)]
+    pub total_expeditions: u32,
+    #[serde(default)]
     pub last_online_tick_ms: i64,
     #[serde(default)]
     pub last_energy_tick_ms: i64,
+    #[serde(default)]
+    pub last_bonsai_tick_ms: i64,
 }
 
 fn default_schema_version() -> u32 {
@@ -242,13 +272,29 @@ impl PetRpgStore {
             total_pomodoro_minutes: 0,
             total_pomodoro_count: 0,
             total_boxes_opened: 0,
+            active_expedition: None,
+            postcards: Vec::new(),
+            total_expeditions: 0,
             last_online_tick_ms: now_ts_ms,
             last_energy_tick_ms: now_ts_ms,
+            last_bonsai_tick_ms: now_ts_ms,
         }
     }
 
     pub fn is_energized(&self) -> bool {
         self.mood_score >= 80
+    }
+
+    pub fn has_auto_feeder(&self) -> bool {
+        self.inventory.get(AUTO_FEEDER_ID).copied().unwrap_or(0) > 0
+    }
+
+    pub fn has_lucky_bonsai(&self) -> bool {
+        self.inventory.get(LUCKY_BONSAI_ID).copied().unwrap_or(0) > 0
+    }
+
+    pub fn has_treasure_charm(&self) -> bool {
+        self.inventory.get(TREASURE_CHARM_ID).copied().unwrap_or(0) > 0
     }
 
     fn apply_energized_bonus(&self, base: i64) -> i64 {
@@ -257,6 +303,17 @@ impl PetRpgStore {
         }
         if self.is_energized() {
             (base * 125 + 50) / 100
+        } else {
+            base
+        }
+    }
+
+    fn apply_treasure_charm_coin_bonus(&self, base: i64) -> i64 {
+        if base <= 0 {
+            return 0;
+        }
+        if self.has_treasure_charm() {
+            (base * 115 + 50) / 100
         } else {
             base
         }
@@ -296,22 +353,34 @@ impl PetRpgStore {
         self.box_cycle_progress = self.box_cycle_progress.max(0);
         self.pending_boxes = self.pending_boxes.min(MAX_PENDING_BOXES);
         self.inventory.retain(|_, count| *count > 0);
+        self.active_props.retain(|prop_id| {
+            find_catalog_item(prop_id)
+                .map(|it| it.category == "prop")
+                .unwrap_or(false)
+                && self.inventory.get(prop_id).copied().unwrap_or(0) > 0
+        });
         self.active_props.truncate(MAX_ACTIVE_PROPS);
+        self.postcards.truncate(MAX_POSTCARDS);
         if self.last_energy_tick_ms <= 0 {
             self.last_energy_tick_ms = now_ts_ms;
         }
         if self.last_online_tick_ms <= 0 {
             self.last_online_tick_ms = now_ts_ms;
         }
+        if self.last_bonsai_tick_ms <= 0 {
+            self.last_bonsai_tick_ms = now_ts_ms;
+        }
     }
 
     /// Settle offline time upon loading from SQLite:
     /// - Energy recovers `+15/hour` offline (capped at 100).
     /// - Hunger NEVER decays while offline; reset `last_online_tick_ms = now_ts_ms`.
+    /// - `lucky-bonsai` accrues online hours only; reset `last_bonsai_tick_ms = now_ts_ms`.
     pub fn settle_on_load(&mut self, now_ts_ms: i64) {
         self.sanitize(now_ts_ms);
         self.settle_energy_lazy(now_ts_ms);
         self.last_online_tick_ms = now_ts_ms;
+        self.last_bonsai_tick_ms = now_ts_ms;
     }
 
     /// Lazily settle online hunger (`-6/hour`, floor `0`) and energy (`+15/hour`, cap `100`)
@@ -335,6 +404,64 @@ impl PetRpgStore {
                 self.last_online_tick_ms += ticks * HUNGER_TICK_MS;
             }
         }
+    }
+
+    /// Lazily settle online hunger/energy + automation facilities (`auto-feeder`, `lucky-bonsai`).
+    /// Returns `true` when an automation facility mutated persistent inventory/coins so the caller
+    /// can mark `dirty = true` (still ZERO immediate DB writes!).
+    pub fn settle_lazy_timers(&mut self, now_ts_ms: i64) -> bool {
+        self.settle_online_lazy(now_ts_ms);
+        let mut mutated = false;
+
+        // 1. `auto-feeder`: when online hunger < 30, consume 1 cheapest owned paid snack.
+        if self.has_auto_feeder() && self.hunger < AUTO_FEEDER_HUNGER_THRESHOLD {
+            let cheapest_snack = catalog_items()
+                .iter()
+                .filter(|item| {
+                    item.category == "snack"
+                        && item.price > 0
+                        && self.inventory.get(&item.id).copied().unwrap_or(0) > 0
+                })
+                .min_by_key(|item| (item.price, item.id.as_str()));
+
+            if let Some(snack) = cheapest_snack {
+                let qty = self.inventory.get(&snack.id).copied().unwrap_or(0);
+                if qty <= 1 {
+                    self.inventory.remove(&snack.id);
+                } else {
+                    self.inventory.insert(snack.id.clone(), qty - 1);
+                }
+                self.hunger = (self.hunger + snack.hunger_delta).clamp(0, 100);
+                self.mood_score = (self.mood_score + snack.mood_delta).clamp(0, 100);
+                self.energy = (self.energy + snack.energy_delta).clamp(0, 100);
+                mutated = true;
+            }
+        }
+
+        // 2. `lucky-bonsai`: passively adds +3 coins per full online hour elapsed (capped at 24/burst).
+        if self.has_lucky_bonsai() {
+            if self.last_bonsai_tick_ms <= 0 {
+                self.last_bonsai_tick_ms = now_ts_ms;
+            } else if now_ts_ms > self.last_bonsai_tick_ms {
+                let elapsed = now_ts_ms - self.last_bonsai_tick_ms;
+                let full_hours = elapsed / BONSAI_TICK_MS;
+                if full_hours > 0 {
+                    let raw_coins = full_hours.saturating_mul(BONSAI_COINS_PER_HOUR);
+                    let coins_gain = raw_coins.min(BONSAI_MAX_COINS_PER_BURST);
+                    self.coins = self.coins.saturating_add(coins_gain);
+                    if raw_coins >= BONSAI_MAX_COINS_PER_BURST {
+                        self.last_bonsai_tick_ms = now_ts_ms;
+                    } else {
+                        self.last_bonsai_tick_ms += full_hours * BONSAI_TICK_MS;
+                    }
+                    mutated = true;
+                }
+            }
+        } else {
+            self.last_bonsai_tick_ms = now_ts_ms;
+        }
+
+        mutated
     }
 
     fn settle_energy_lazy(&mut self, now_ts_ms: i64) {
@@ -413,6 +540,9 @@ impl PetRpgStore {
             total_pomodoro_minutes: self.total_pomodoro_minutes.max(0),
             total_pomodoro_count: self.total_pomodoro_count,
             total_boxes_opened: self.total_boxes_opened,
+            active_expedition: self.active_expedition.clone(),
+            postcards: self.postcards.clone(),
+            total_expeditions: self.total_expeditions,
         }
     }
 
@@ -436,6 +566,13 @@ impl PetRpgStore {
                 None
             },
             bond: self.bond.max(0),
+            active_props: self.active_props.clone(),
+            expedition_active: self.active_expedition.is_some(),
+            expedition_ends_at_ms: self
+                .active_expedition
+                .as_ref()
+                .map(|e| e.ends_at_ms)
+                .unwrap_or(0),
         }
     }
 }
@@ -532,14 +669,22 @@ impl PetRpgCore {
         self.flush_now(repo, now_ts_ms)
     }
 
-    /// Settle lazy hunger/energy and check whether an active Pomodoro reached `ends_at_ms`.
+    pub fn settle_lazy_timers(&mut self, now_ts_ms: i64) -> bool {
+        let mutated = self.store.settle_lazy_timers(now_ts_ms);
+        if mutated {
+            self.dirty = true;
+        }
+        mutated
+    }
+
+    /// Settle lazy hunger/energy/automation and check whether an active Pomodoro reached `ends_at_ms`.
     /// Returns `Some(PomodoroCompletedInfo)` when a Pomodoro just completed (flushed immediately).
     pub fn tick_and_settle_pomodoro(
         &mut self,
         repo: &NoteRepository,
         now_ts_ms: i64,
     ) -> Result<Option<PomodoroCompletedInfo>, String> {
-        self.store.settle_online_lazy(now_ts_ms);
+        self.settle_lazy_timers(now_ts_ms);
         if self.store.pomodoro.active && now_ts_ms >= self.store.pomodoro.ends_at_ms {
             let duration = self.store.pomodoro.duration_minutes.max(1);
             let base_coins = ((duration as i64) * 4 / 3).clamp(25, 60);
@@ -581,16 +726,26 @@ impl PetRpgCore {
     }
 
     pub fn record_note_created_at(&mut self, now_ts_ms: i64) -> (u32, u32) {
-        self.store.settle_online_lazy(now_ts_ms);
+        self.settle_lazy_timers(now_ts_ms);
         let res = self.store.apply_charge(NOTE_CREATED_CHARGE);
         self.dirty = true;
         res
     }
 
     pub fn record_note_completed_at(&mut self, now_ts_ms: i64) -> (u32, u32) {
-        self.store.settle_online_lazy(now_ts_ms);
+        self.settle_lazy_timers(now_ts_ms);
         self.store.mood_score = (self.store.mood_score + 2).clamp(0, 100);
         let res = self.store.apply_charge(NOTE_COMPLETED_CHARGE);
+        self.dirty = true;
+        res
+    }
+
+    /// Record idempotent Multi-Agent HTTP Hook `success` reward (+10 coins, +15 xp, +40 charge) in memory.
+    pub fn record_hook_success_at(&mut self, now_ts_ms: i64) -> (u32, u32) {
+        self.settle_lazy_timers(now_ts_ms);
+        self.store.coins = self.store.coins.saturating_add(10);
+        self.store.add_xp(15);
+        let res = self.store.apply_charge(40);
         self.dirty = true;
         res
     }
@@ -611,7 +766,7 @@ impl PetRpgCore {
             return (0, 0);
         }
         self.mouse_points_in_window += allowed;
-        self.store.settle_online_lazy(now_ts_ms);
+        self.settle_lazy_timers(now_ts_ms);
         let (_, boxes) = self.store.apply_charge(allowed);
         self.dirty = true;
         (allowed, boxes)
@@ -621,7 +776,7 @@ impl PetRpgCore {
         if delta <= 0 {
             return;
         }
-        self.store.settle_online_lazy(now_ts_ms);
+        self.settle_lazy_timers(now_ts_ms);
         self.store.bond = self.store.bond.saturating_add(delta);
         self.dirty = true;
     }
@@ -632,7 +787,7 @@ impl PetRpgCore {
         item_id: Option<&str>,
         now_ts_ms: i64,
     ) -> Result<(&'static PetCatalogItemDto, PetRpgStateDto), String> {
-        self.store.settle_online_lazy(now_ts_ms);
+        self.settle_lazy_timers(now_ts_ms);
         let target_id = item_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -670,7 +825,7 @@ impl PetRpgCore {
         item_id: &str,
         now_ts_ms: i64,
     ) -> Result<(&'static PetCatalogItemDto, PetRpgStateDto), String> {
-        self.store.settle_online_lazy(now_ts_ms);
+        self.settle_lazy_timers(now_ts_ms);
         let item = find_catalog_item(item_id)
             .ok_or_else(|| format!("unknown catalog item: {item_id}"))?;
         if item.id == FREE_SNACK_ID || item.price <= 0 {
@@ -689,6 +844,9 @@ impl PetRpgCore {
 
         self.store.coins -= item.price;
         self.store.inventory.insert(item.id.clone(), owned + 1);
+        if item.id == LUCKY_BONSAI_ID {
+            self.store.last_bonsai_tick_ms = now_ts_ms;
+        }
         if item.category == "prop"
             && self.store.active_props.len() < MAX_ACTIVE_PROPS
             && !self.store.active_props.contains(&item.id)
@@ -700,12 +858,177 @@ impl PetRpgCore {
         Ok((item, self.store.to_dto()))
     }
 
+    pub fn toggle_prop_at(
+        &mut self,
+        repo: &NoteRepository,
+        prop_id: &str,
+        now_ts_ms: i64,
+    ) -> Result<PetRpgStateDto, String> {
+        self.settle_lazy_timers(now_ts_ms);
+        let trimmed = prop_id.trim();
+        let item = find_catalog_item(trimmed)
+            .ok_or_else(|| format!("未找到桌面摆件：{trimmed}"))?;
+        if item.category != "prop" {
+            return Err(format!("「{}」不是可摆放的桌面摆件", item.name));
+        }
+        if self.store.inventory.get(&item.id).copied().unwrap_or(0) == 0 {
+            return Err(format!("尚未拥有「{}」，先去小铺兑换吧", item.name));
+        }
+
+        if let Some(pos) = self.store.active_props.iter().position(|id| id == &item.id) {
+            self.store.active_props.remove(pos);
+        } else {
+            while self.store.active_props.len() >= MAX_ACTIVE_PROPS {
+                self.store.active_props.remove(0);
+            }
+            self.store.active_props.push(item.id.clone());
+        }
+        self.dirty = true;
+        self.flush_now(repo, now_ts_ms)?;
+        Ok(self.store.to_dto())
+    }
+
+    pub fn start_expedition_at(
+        &mut self,
+        repo: &NoteRepository,
+        route_id: &str,
+        now_ts_ms: i64,
+    ) -> Result<(&'static ExpeditionRouteDto, PetRpgStateDto), String> {
+        self.settle_lazy_timers(now_ts_ms);
+        let route = find_expedition_route(route_id)
+            .ok_or_else(|| format!("未找到探险路线：{}", route_id.trim()))?;
+        if self.store.active_expedition.is_some() {
+            return Err("小伙伴正在探险中，等它带明信片回来再出发吧".to_string());
+        }
+        if self.store.hunger < EXPEDITION_MIN_HUNGER {
+            return Err("肚子有点饿，先喂口吃的再出发吧".to_string());
+        }
+        if self.store.energy < route.energy_cost {
+            return Err(format!(
+                "精力不足（需要 {}，当前 {}），休息一会儿再出发吧",
+                route.energy_cost, self.store.energy
+            ));
+        }
+
+        if self.store.energy >= 100 {
+            self.store.last_energy_tick_ms = now_ts_ms;
+        }
+        self.store.energy = (self.store.energy - route.energy_cost).clamp(0, 100);
+        let duration_ms = (route.duration_minutes as i64).saturating_mul(60_000);
+        self.store.active_expedition = Some(ActiveExpeditionDto {
+            route_id: route.id.clone(),
+            route_name: route.name.clone(),
+            icon: route.icon.clone(),
+            duration_minutes: route.duration_minutes,
+            started_at_ms: now_ts_ms,
+            ends_at_ms: now_ts_ms.saturating_add(duration_ms),
+        });
+        self.dirty = true;
+        self.flush_now(repo, now_ts_ms)?;
+        Ok((route, self.store.to_dto()))
+    }
+
+    pub fn settle_expedition_at(
+        &mut self,
+        repo: &NoteRepository,
+        now_ts_ms: i64,
+    ) -> Result<Option<PetPostcardDto>, String> {
+        self.settle_lazy_timers(now_ts_ms);
+        let Some(active) = self.store.active_expedition.clone() else {
+            return Ok(None);
+        };
+        if now_ts_ms < active.ends_at_ms {
+            return Ok(None);
+        }
+
+        let route = find_expedition_route(&active.route_id);
+        let (min_coins, max_coins) = route
+            .map(|r| (r.min_coins, r.max_coins))
+            .unwrap_or((18, 32));
+        let span = (max_coins - min_coins).max(0) as u64 + 1;
+        let base_coins = min_coins + (self.next_rand() % span) as i64;
+        let energized_coins = self.store.apply_energized_bonus(base_coins);
+        let coins_earned = self.store.apply_treasure_charm_coin_bonus(energized_coins);
+        self.store.coins = self.store.coins.saturating_add(coins_earned);
+
+        // Bonus drop: 35% base + 20% when `treasure-charm` is owned (55% total)
+        let drop_chance: u64 = if self.store.has_treasure_charm() {
+            55
+        } else {
+            35
+        };
+        let mut bonus_item_id: Option<String> = None;
+        let mut bonus_item_name: Option<String> = None;
+        if (self.next_rand() % 100) < drop_chance {
+            let unowned_props: Vec<&PetCatalogItemDto> = catalog_items()
+                .iter()
+                .filter(|it| {
+                    it.category == "prop"
+                        && self.store.inventory.get(&it.id).copied().unwrap_or(0) == 0
+                })
+                .collect();
+            if !unowned_props.is_empty() && (self.next_rand() % 100) < 15 {
+                let picked = unowned_props[(self.next_rand() as usize) % unowned_props.len()];
+                self.store.inventory.insert(picked.id.clone(), 1);
+                if self.store.active_props.len() < MAX_ACTIVE_PROPS
+                    && !self.store.active_props.contains(&picked.id)
+                {
+                    self.store.active_props.push(picked.id.clone());
+                }
+                bonus_item_id = Some(picked.id.clone());
+                bonus_item_name = Some(picked.name.clone());
+            } else {
+                let snacks: Vec<&PetCatalogItemDto> = catalog_items()
+                    .iter()
+                    .filter(|it| {
+                        it.category == "snack"
+                            && it.price > 0
+                            && self.store.inventory.get(&it.id).copied().unwrap_or(0)
+                                < it.max_owned
+                    })
+                    .collect();
+                if !snacks.is_empty() {
+                    let picked = snacks[(self.next_rand() as usize) % snacks.len()];
+                    let owned = self.store.inventory.get(&picked.id).copied().unwrap_or(0);
+                    self.store.inventory.insert(picked.id.clone(), owned + 1);
+                    bonus_item_id = Some(picked.id.clone());
+                    bonus_item_name = Some(picked.name.clone());
+                }
+            }
+        }
+
+        let (title, story) = pick_story_for_route(route, self.next_rand());
+        let postcard = PetPostcardDto {
+            id: ulid::Ulid::new().to_string(),
+            route_id: active.route_id,
+            route_name: active.route_name,
+            title,
+            story,
+            icon: active.icon,
+            coins_earned,
+            bonus_item_id,
+            bonus_item_name,
+            created_at_ms: now_ts_ms,
+        };
+
+        self.store.postcards.insert(0, postcard.clone());
+        self.store.postcards.truncate(MAX_POSTCARDS);
+        self.store.active_expedition = None;
+        self.store.total_expeditions = self.store.total_expeditions.saturating_add(1);
+        self.store.bond = self.store.bond.saturating_add(4);
+        let xp_gain = self.store.apply_energized_bonus(20);
+        self.store.add_xp(xp_gain);
+        self.dirty = true;
+        self.flush_now(repo, now_ts_ms)?;
+        Ok(Some(postcard))
+    }
+
     pub fn open_mystery_box_at(
         &mut self,
         repo: &NoteRepository,
         now_ts_ms: i64,
     ) -> Result<MysteryBoxRewardDto, String> {
-        self.store.settle_online_lazy(now_ts_ms);
+        self.settle_lazy_timers(now_ts_ms);
         if self.store.pending_boxes == 0 {
             return Err("当前没有待开启的桌面盲盒".to_string());
         }
@@ -714,10 +1037,18 @@ impl PetRpgCore {
         self.store.mood_score = (self.store.mood_score + 6).clamp(0, 100);
         self.store.bond = self.store.bond.saturating_add(2);
 
+        // `treasure-charm` boosts item drop rate +20% (50% -> 70%) and coin reward +15%.
+        let item_chance: u64 = if self.store.has_treasure_charm() {
+            70
+        } else {
+            50
+        };
         let roll = self.next_rand() % 100;
-        let (reward_label, coins_added, item_id, item_name) = if roll < 50 {
+        let (reward_label, coins_added, item_id, item_name) = if roll >= item_chance {
             let base_coins = 20 + (self.next_rand() % 26) as i64; // 20..=45
-            let added = self.store.apply_energized_bonus(base_coins);
+            let added = self
+                .store
+                .apply_treasure_charm_coin_bonus(self.store.apply_energized_bonus(base_coins));
             self.store.coins = self.store.coins.saturating_add(added);
             (format!("闪亮小鱼干 +{added}"), added, None, None)
         } else {
@@ -726,7 +1057,9 @@ impl PetRpgCore {
                 .filter(|it| it.category == "snack" && it.id != FREE_SNACK_ID)
                 .collect();
             let base_coins = 12 + (self.next_rand() % 14) as i64; // 12..=25
-            let added = self.store.apply_energized_bonus(base_coins);
+            let added = self
+                .store
+                .apply_treasure_charm_coin_bonus(self.store.apply_energized_bonus(base_coins));
             self.store.coins = self.store.coins.saturating_add(added);
             if !snacks.is_empty() {
                 let picked = snacks[(self.next_rand() as usize) % snacks.len()];
@@ -766,7 +1099,7 @@ impl PetRpgCore {
         note_title: Option<String>,
         now_ts_ms: i64,
     ) -> Result<PetRpgStateDto, String> {
-        self.store.settle_online_lazy(now_ts_ms);
+        self.settle_lazy_timers(now_ts_ms);
         let duration = if duration_minutes == 0 {
             25
         } else {
@@ -805,7 +1138,7 @@ impl PetRpgCore {
         repo: &NoteRepository,
         now_ts_ms: i64,
     ) -> Result<(bool, i64, i64, PetRpgStateDto), String> {
-        self.store.settle_online_lazy(now_ts_ms);
+        self.settle_lazy_timers(now_ts_ms);
         if !self.store.pomodoro.active {
             return Ok((false, 0, 0, self.store.to_dto()));
         }
@@ -887,38 +1220,107 @@ pub fn emit_rpg_changed(app: &AppHandle, dto: &PetRpgStateDto) {
 /// Snapshot current RPG indicators for `DesktopPetStateDto` without touching disk.
 pub fn current_pet_snapshot(app: &AppHandle) -> PetRpgPetSnapshot {
     with_core(app, |core, _repo, ts| {
-        core.store.settle_online_lazy(ts);
+        core.settle_lazy_timers(ts);
         Ok(core.store.pet_snapshot())
     })
     .unwrap_or_default()
 }
 
 pub fn get_pet_rpg_state(app: &AppHandle) -> Result<PetRpgStateDto, String> {
-    let (dto, snap, completed) = with_core(app, |core, repo, ts| {
+    let (dto, snap, completed, settled_postcard) = with_core(app, |core, repo, ts| {
         let completed = core.tick_and_settle_pomodoro(repo, ts)?;
-        Ok((core.store.to_dto(), core.store.pet_snapshot(), completed))
+        let settled_postcard = core.settle_expedition_at(repo, ts)?;
+        let _ = core.flush_if_dirty_throttled(repo, ts);
+        Ok((
+            core.store.to_dto(),
+            core.store.pet_snapshot(),
+            completed,
+            settled_postcard,
+        ))
     })?;
     crate::window::pet::sync_rpg_snapshot_to_pet(app, &snap, completed.as_ref());
-    if completed.is_some() {
+    if let Some(ref postcard) = settled_postcard {
+        crate::window::pet::notify_pet_expedition_returned(app, postcard);
+    }
+    if completed.is_some() || settled_postcard.is_some() {
         emit_rpg_changed(app, &dto);
     }
     Ok(dto)
 }
 
-/// Called by `pet.rs` `controller_loop` when the Pomodoro deadline is reached or periodically.
+/// Called by `pet.rs` `controller_loop` when a Pomodoro or Expedition deadline is reached.
 pub fn check_pomodoro_completion(app: &AppHandle) -> Option<PomodoroCompletedInfo> {
-    let Ok((dto, snap, completed)) = with_core(app, |core, repo, ts| {
+    let Ok((dto, snap, completed, settled_postcard)) = with_core(app, |core, repo, ts| {
         let completed = core.tick_and_settle_pomodoro(repo, ts)?;
+        let settled_postcard = core.settle_expedition_at(repo, ts)?;
         let _ = core.flush_if_dirty_throttled(repo, ts);
-        Ok((core.store.to_dto(), core.store.pet_snapshot(), completed))
+        Ok((
+            core.store.to_dto(),
+            core.store.pet_snapshot(),
+            completed,
+            settled_postcard,
+        ))
     }) else {
         return None;
     };
-    if let Some(ref info) = completed {
-        crate::window::pet::sync_rpg_snapshot_to_pet(app, &snap, Some(info));
+    if completed.is_some() || settled_postcard.is_some() {
+        crate::window::pet::sync_rpg_snapshot_to_pet(app, &snap, completed.as_ref());
+        if let Some(ref postcard) = settled_postcard {
+            crate::window::pet::notify_pet_expedition_returned(app, postcard);
+        }
         emit_rpg_changed(app, &dto);
     }
     completed
+}
+
+pub fn record_hook_success_reward(app: &AppHandle) {
+    let Ok((dto, snap, boxes)) = with_core(app, |core, repo, ts| {
+        let (_, boxes) = core.record_hook_success_at(ts);
+        let _ = core.flush_if_dirty_throttled(repo, ts);
+        Ok((core.store.to_dto(), core.store.pet_snapshot(), boxes))
+    }) else {
+        return;
+    };
+    if boxes > 0 {
+        crate::window::pet::sync_rpg_snapshot_to_pet(app, &snap, None);
+    }
+    if app.get_webview_window(HUB_LABEL).is_some() || boxes > 0 {
+        emit_rpg_changed(app, &dto);
+    }
+}
+
+pub fn pet_start_expedition(app: &AppHandle, route_id: String) -> Result<PetRpgStateDto, String> {
+    let (route, dto, snap) = with_core(app, |core, repo, ts| {
+        let (route, dto) = core.start_expedition_at(repo, &route_id, ts)?;
+        Ok((route, dto, core.store.pet_snapshot()))
+    })?;
+    crate::window::pet::sync_rpg_snapshot_to_pet(app, &snap, None);
+    crate::window::pet::notify_pet_expedition_started(app, &route.name, route.duration_minutes);
+    emit_rpg_changed(app, &dto);
+    Ok(dto)
+}
+
+pub fn pet_settle_expedition(app: &AppHandle) -> Result<PetRpgStateDto, String> {
+    let (dto, snap, settled_postcard) = with_core(app, |core, repo, ts| {
+        let settled = core.settle_expedition_at(repo, ts)?;
+        Ok((core.store.to_dto(), core.store.pet_snapshot(), settled))
+    })?;
+    crate::window::pet::sync_rpg_snapshot_to_pet(app, &snap, None);
+    if let Some(ref postcard) = settled_postcard {
+        crate::window::pet::notify_pet_expedition_returned(app, postcard);
+        emit_rpg_changed(app, &dto);
+    }
+    Ok(dto)
+}
+
+pub fn pet_toggle_prop(app: &AppHandle, prop_id: String) -> Result<PetRpgStateDto, String> {
+    let (dto, snap) = with_core(app, |core, repo, ts| {
+        let dto = core.toggle_prop_at(repo, &prop_id, ts)?;
+        Ok((dto, core.store.pet_snapshot()))
+    })?;
+    crate::window::pet::sync_rpg_snapshot_to_pet(app, &snap, None);
+    emit_rpg_changed(app, &dto);
+    Ok(dto)
 }
 
 pub fn record_note_created(app: &AppHandle) {
@@ -1052,7 +1454,7 @@ pub fn pet_complete_pomodoro_note(
     note_id: Option<String>,
 ) -> Result<PetRpgStateDto, String> {
     let target_note_id = with_core(app, |core, _repo, ts| {
-        core.store.settle_online_lazy(ts);
+        core.settle_lazy_timers(ts);
         let resolved = note_id
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -1341,5 +1743,251 @@ mod tests {
             .expect("buy prop 1");
         assert_eq!(prop1.active_props, vec!["prop-coffee-mug".to_string()]);
         assert!(core.buy_item_at(&repo, "prop-coffee-mug", t0 + 6000).is_err());
+    }
+
+    #[test]
+    fn expedition_routes_embed_three_routes_with_four_plus_stories() {
+        let full = crate::window::pet_expedition::expedition_routes();
+        assert_eq!(full.len(), 3);
+        let ids: Vec<&str> = full.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["balcony-sun", "recycle-treasure", "cyber-roof"]);
+        for r in full {
+            assert!(
+                r.stories.len() >= 4,
+                "route {} must have at least 4 stories",
+                r.id
+            );
+        }
+        let dto = crate::window::pet_expedition::get_expedition_routes();
+        let json = serde_json::to_value(&dto).expect("serialize ExpeditionRoutesDto");
+        assert_eq!(json["routes"][0]["id"], "balcony-sun");
+        assert_eq!(json["routes"][0]["durationMinutes"], 15);
+        assert_eq!(json["routes"][0]["energyCost"], 20);
+        assert_eq!(json["routes"][1]["durationMinutes"], 30);
+        assert_eq!(json["routes"][2]["durationMinutes"], 60);
+    }
+
+    #[test]
+    fn expedition_validation_cross_restart_settlement_postcard_cap_and_charm_bonus() {
+        let repo = NoteRepository::open_in_memory().expect("in-memory repo");
+        let t0 = 1_700_000_000_000_i64;
+        let mut core = PetRpgCore::load_from_repo_at(&repo, t0);
+
+        // 1. Fails gently when hunger < 25
+        core.store.hunger = 20;
+        let hunger_err = core
+            .start_expedition_at(&repo, "balcony-sun", t0)
+            .expect_err("low hunger must fail");
+        assert!(hunger_err.contains("肚子有点饿"));
+
+        // 2. Fails gently when energy < route.energy_cost
+        core.store.hunger = 80;
+        core.store.energy = 15;
+        let energy_err = core
+            .start_expedition_at(&repo, "balcony-sun", t0)
+            .expect_err("low energy must fail");
+        assert!(energy_err.contains("精力不足"));
+
+        // 3. Valid start deducts energy and persists activeExpedition immediately
+        core.store.energy = 90;
+        core.store.mood_score = 85; // energized (+25%)
+        let (_, started) = core
+            .start_expedition_at(&repo, "balcony-sun", t0)
+            .expect("start balcony-sun");
+        assert_eq!(started.energy, 70);
+        assert!(!core.dirty, "start_expedition must flush immediately");
+        let active = started.active_expedition.expect("active expedition set");
+        assert_eq!(active.route_id, "balcony-sun");
+        assert_eq!(active.ends_at_ms, t0 + 15 * 60_000);
+
+        // 4. Fails gently if already on expedition
+        let active_err = core
+            .start_expedition_at(&repo, "recycle-treasure", t0 + 1000)
+            .expect_err("double expedition must fail");
+        assert!(active_err.contains("正在探险"));
+
+        // 5. Simulate restart AFTER ends_at_ms -> cross-restart lazy settlement works!
+        let mut reopened = PetRpgCore::load_from_repo_at(&repo, active.ends_at_ms + 5_000);
+        assert!(reopened.store.active_expedition.is_some());
+        let postcard = reopened
+            .settle_expedition_at(&repo, active.ends_at_ms + 5_000)
+            .expect("settle expedition")
+            .expect("must produce postcard");
+        assert!(reopened.store.active_expedition.is_none());
+        assert_eq!(reopened.store.total_expeditions, 1);
+        assert_eq!(reopened.store.postcards.len(), 1);
+        assert_eq!(postcard.route_id, "balcony-sun");
+        // Energized +25% on 18..=32 => 23..=40
+        assert!(postcard.coins_earned >= 23 && postcard.coins_earned <= 40);
+
+        // 6. `treasure-charm` boosts coins (+15%) and bonus item drop rate (+20%)
+        let mut plain_coins_sum = 0i64;
+        let mut plain_drops = 0u32;
+        let mut charm_coins_sum = 0i64;
+        let mut charm_drops = 0u32;
+
+        let mut plain = PetRpgCore::load_from_repo_at(&repo, t0);
+        plain.rng_state = 0x1234_5678_9ABC_DEF0;
+        let mut charmed = PetRpgCore::load_from_repo_at(&repo, t0);
+        charmed.rng_state = 0x1234_5678_9ABC_DEF0;
+        charmed.store.inventory.insert(TREASURE_CHARM_ID.to_string(), 1);
+
+        for i in 0..80_i64 {
+            let ts = t0 + i * 3_600_000;
+            plain.store.hunger = 80;
+            plain.store.energy = 100;
+            plain.store.mood_score = 70;
+            plain.start_expedition_at(&repo, "cyber-roof", ts).unwrap();
+            let p_card = plain
+                .settle_expedition_at(&repo, ts + 60 * 60_000)
+                .unwrap()
+                .unwrap();
+            plain_coins_sum += p_card.coins_earned;
+            if p_card.bonus_item_id.is_some() {
+                plain_drops += 1;
+            }
+
+            charmed.store.hunger = 80;
+            charmed.store.energy = 100;
+            charmed.store.mood_score = 70;
+            charmed.start_expedition_at(&repo, "cyber-roof", ts).unwrap();
+            let c_card = charmed
+                .settle_expedition_at(&repo, ts + 60 * 60_000)
+                .unwrap()
+                .unwrap();
+            charm_coins_sum += c_card.coins_earned;
+            if c_card.bonus_item_id.is_some() {
+                charm_drops += 1;
+            }
+        }
+        assert!(
+            charm_coins_sum > plain_coins_sum,
+            "treasure-charm must increase expedition coins ({charm_coins_sum} vs {plain_coins_sum})"
+        );
+        assert!(
+            charm_drops > plain_drops,
+            "treasure-charm must increase expedition bonus drops ({charm_drops} vs {plain_drops})"
+        );
+
+        // 7. Postcards strictly capped at newest 100
+        for i in 80..110_i64 {
+            let ts = t0 + i * 3_600_000;
+            plain.store.hunger = 80;
+            plain.store.energy = 100;
+            plain.start_expedition_at(&repo, "balcony-sun", ts).unwrap();
+            plain
+                .settle_expedition_at(&repo, ts + 15 * 60_000)
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(plain.store.postcards.len(), MAX_POSTCARDS);
+        assert!(plain.store.postcards[0].created_at_ms >= plain.store.postcards[99].created_at_ms);
+    }
+
+    #[test]
+    fn pet_toggle_prop_ownership_check_and_max_two_eviction() {
+        let repo = NoteRepository::open_in_memory().expect("in-memory repo");
+        let t0 = 1_700_000_000_000_i64;
+        let mut core = PetRpgCore::load_from_repo_at(&repo, t0);
+        core.store.coins = 1000;
+
+        // Rejects non-prop and unowned prop
+        assert!(core.toggle_prop_at(&repo, "dried-fish", t0).is_err());
+        assert!(core.toggle_prop_at(&repo, "prop-coffee-mug", t0).is_err());
+
+        // Buy 3 props -> first 2 auto-equip
+        core.buy_item_at(&repo, "prop-coffee-mug", t0 + 1000).unwrap();
+        core.buy_item_at(&repo, "prop-mini-plant", t0 + 2000).unwrap();
+        let (_, after_third) = core
+            .buy_item_at(&repo, "prop-cardboard-box", t0 + 3000)
+            .unwrap();
+        assert_eq!(
+            after_third.active_props,
+            vec!["prop-coffee-mug".to_string(), "prop-mini-plant".to_string()]
+        );
+
+        // Toggling 3rd prop evicts oldest (`prop-coffee-mug`) so max 2 remain
+        let swapped = core
+            .toggle_prop_at(&repo, "prop-cardboard-box", t0 + 4000)
+            .expect("equip 3rd prop");
+        assert_eq!(
+            swapped.active_props,
+            vec![
+                "prop-mini-plant".to_string(),
+                "prop-cardboard-box".to_string()
+            ]
+        );
+        assert_eq!(core.store.pet_snapshot().active_props, swapped.active_props);
+
+        // Toggling active prop removes it cleanly
+        let removed = core
+            .toggle_prop_at(&repo, "prop-mini-plant", t0 + 5000)
+            .expect("unequip prop");
+        assert_eq!(removed.active_props, vec!["prop-cardboard-box".to_string()]);
+    }
+
+    #[test]
+    fn lazy_auto_feeder_and_lucky_bonsai_work_with_zero_extra_timers() {
+        let repo = NoteRepository::open_in_memory().expect("in-memory repo");
+        let t0 = 1_700_000_000_000_i64;
+        let mut core = PetRpgCore::load_from_repo_at(&repo, t0);
+        core.store.coins = 1000;
+        core.buy_item_at(&repo, AUTO_FEEDER_ID, t0).unwrap();
+        core.buy_item_at(&repo, "cream-puff", t0).unwrap(); // price 25
+        core.buy_item_at(&repo, "dried-fish", t0).unwrap(); // price 18 (cheapest)
+        core.store.hunger = 32;
+        core.store.mood_score = 50;
+        core.store.energy = 80;
+        core.store.last_online_tick_ms = t0;
+        core.flush_now(&repo, t0).unwrap();
+
+        // Advance 30 minutes online -> hunger decays -3 (32 -> 29 < 30) -> auto-feeder consumes cheapest (`dried-fish`)
+        let t1 = t0 + 30 * 60_000;
+        let mutated = core.settle_lazy_timers(t1);
+        assert!(mutated, "auto-feeder must trigger when hunger < 30");
+        assert!(core.dirty, "auto-feeder mutation must mark dirty");
+        assert_eq!(core.store.inventory.get("dried-fish"), None);
+        assert_eq!(core.store.inventory.get("cream-puff").copied(), Some(1));
+        assert_eq!(core.store.hunger, 29 + 35); // 64
+        assert_eq!(core.store.mood_score, 50 + 14); // 64
+
+        // Out of stock -> graceful no-op with zero errors/penalties
+        core.store.inventory.remove("cream-puff");
+        core.store.hunger = 20;
+        core.dirty = false;
+        let noop = core.settle_lazy_timers(t1 + 60_000);
+        assert!(!noop);
+        assert!(!core.dirty);
+        assert_eq!(core.store.hunger, 20);
+
+        // `lucky-bonsai`: +3 coins/hr online, capped at 24 per burst
+        core.store.coins = 500;
+        core.buy_item_at(&repo, LUCKY_BONSAI_ID, t1 + 60_000).unwrap(); // costs 450 -> 50 left
+        let t_bonsai = t1 + 60_000;
+        assert_eq!(core.store.coins, 50);
+        core.dirty = false;
+
+        // 2.5 online hours -> +6 coins (preserves 30m remainder)
+        assert!(core.settle_lazy_timers(t_bonsai + 150 * 60_000));
+        assert_eq!(core.store.coins, 56);
+        assert!(core.dirty);
+
+        // Another 30m -> completes 3rd full hour -> +3 coins
+        core.dirty = false;
+        assert!(core.settle_lazy_timers(t_bonsai + 180 * 60_000));
+        assert_eq!(core.store.coins, 59);
+
+        // 20 online hours burst -> capped at +24 coins
+        core.dirty = false;
+        assert!(core.settle_lazy_timers(t_bonsai + 23 * 3_600_000));
+        assert_eq!(core.store.coins, 59 + 24);
+
+        // Hook success reward grants +10 coins, +15 xp, +40 charge in memory
+        let coins_before = core.store.coins;
+        let charge_before = core.store.charge_progress;
+        core.record_hook_success_at(t_bonsai + 23 * 3_600_000 + 1000);
+        assert_eq!(core.store.coins, coins_before + 10);
+        assert_eq!(core.store.charge_progress, charge_before + 40);
+        assert!(core.dirty);
     }
 }

@@ -82,8 +82,41 @@ pub fn is_valid_pet_double_click_action(action: &str) -> bool {
     VALID_PET_DOUBLE_CLICK_ACTIONS.contains(&action)
 }
 
+pub const DEFAULT_PET_HOOK_PORT: u16 = 47891;
+pub const PET_HOOK_PORT_MIN: u16 = 1024;
+pub const PET_HOOK_PORT_MAX: u16 = 65535;
+
 pub fn normalize_pet_strip_width_pct(pct: i32) -> i32 {
     pct.clamp(30, 100)
+}
+
+pub fn normalize_pet_hook_port(port: u16) -> u16 {
+    if port == 0 {
+        return DEFAULT_PET_HOOK_PORT;
+    }
+    port.clamp(PET_HOOK_PORT_MIN, PET_HOOK_PORT_MAX)
+}
+
+pub fn generate_pet_hook_token() -> String {
+    const ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut out = String::with_capacity(24);
+    let mut pools = [
+        ulid::Ulid::new().0,
+        ulid::Ulid::new().0,
+        ulid::Ulid::new().0,
+    ];
+    for i in 0..24 {
+        let mut x = (pools[i / 8] >> ((i % 8) * 16)) as u64
+            ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^= x >> 31;
+        pools[i / 8] = pools[i / 8].rotate_left(7) ^ (x as u128);
+        out.push(ALPHABET[(x as usize) % ALPHABET.len()] as char);
+    }
+    out
 }
 
 /// Default logical sprite width (px) when `petSize == "auto"`, resolved by pet ID.
@@ -227,6 +260,12 @@ pub struct AppSettingsDto {
     pub pet_double_click_action: String,
     #[serde(default = "default_true")]
     pub pet_rpg_enabled: bool,
+    #[serde(default)]
+    pub pet_hook_enabled: bool,
+    #[serde(default = "default_pet_hook_port")]
+    pub pet_hook_port: u16,
+    #[serde(default)]
+    pub pet_hook_token: String,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
     #[serde(default = "default_update_check_interval_minutes")]
@@ -309,6 +348,10 @@ fn default_update_check_interval_minutes() -> u64 {
     10
 }
 
+fn default_pet_hook_port() -> u16 {
+    DEFAULT_PET_HOOK_PORT
+}
+
 pub fn normalize_update_check_interval_minutes(minutes: u64) -> u64 {
     if minutes == 0 {
         return default_update_check_interval_minutes();
@@ -345,6 +388,9 @@ impl Default for AppSettingsDto {
             pet_focus_mode: default_pet_focus_mode(),
             pet_double_click_action: default_pet_double_click_action(),
             pet_rpg_enabled: true,
+            pet_hook_enabled: false,
+            pet_hook_port: default_pet_hook_port(),
+            pet_hook_token: String::new(),
             auto_check_updates: true,
             update_check_interval_minutes: default_update_check_interval_minutes(),
             auto_install_updates: false,
@@ -490,6 +536,12 @@ pub struct UpdateSettingsInput {
     #[serde(default)]
     pub pet_rpg_enabled: Option<bool>,
     #[serde(default)]
+    pub pet_hook_enabled: Option<bool>,
+    #[serde(default)]
+    pub pet_hook_port: Option<u16>,
+    #[serde(default)]
+    pub pet_hook_token: Option<String>,
+    #[serde(default)]
     pub auto_check_updates: Option<bool>,
     #[serde(default)]
     pub update_check_interval_minutes: Option<u64>,
@@ -589,6 +641,14 @@ pub struct DesktopPetStateDto {
     pub pomodoro_note_id: Option<String>,
     #[serde(default)]
     pub pomodoro_note_title: Option<String>,
+    #[serde(default)]
+    pub active_props: Vec<String>,
+    #[serde(default)]
+    pub expedition_active: bool,
+    #[serde(default)]
+    pub hook_state: Option<String>,
+    #[serde(default)]
+    pub hook_summary: Option<String>,
 }
 
 fn default_pet_sprite_width() -> f64 {
