@@ -166,6 +166,7 @@
   const currentPetStripAlign = $derived<PetStripAlign>(settings.petStripAlign ?? 'center');
   const currentPetDblClick = $derived<PetDoubleClickAction>(settings.petDoubleClickAction ?? 'ball');
   const rpgEnabled = $derived(settings.petRpgEnabled !== false);
+  const hookEnabled = $derived(Boolean(settings.petHookEnabled));
   const resolvedSkin = $derived(resolveSkinId(settings.skinId, settings.resolvedPlatform));
   const activePetSpecies = $derived<PetSpecies | null>(resolvePetSpecies(currentPetId, resolvedSkin));
   const routineEnabled = $derived(settings.petRoutineEnabled !== false);
@@ -228,6 +229,14 @@
       await petOpenHub('status');
     } catch (err) {
       onnotify(err instanceof Error ? err.message : '打开宠物养成中心失败');
+    }
+  }
+
+  async function handleOpenPetLinks(): Promise<void> {
+    try {
+      await petOpenHub('links');
+    } catch (err) {
+      onnotify(err instanceof Error ? err.message : '打开多 Agent 联动面板失败');
     }
   }
 
@@ -632,9 +641,24 @@
         >
           <span class="pet-hub-launch-main">
             <span class="pet-hub-launch-title">打开宠物养成中心</span>
-            <span class="pet-hub-launch-sub">成长状态 · 番茄陪跑 · 小铺 · 盲盒</span>
+            <span class="pet-hub-launch-sub">成长状态 · 番茄陪跑 · 小铺摆件 · 探险明信片</span>
           </span>
           <span class="pet-hub-launch-arrow" aria-hidden="true">↗</span>
+        </button>
+
+        <button
+          type="button"
+          class="pet-hook-quick-btn"
+          onclick={() => void handleOpenPetLinks()}
+        >
+          <span class="pet-hook-quick-left">
+            <span class="pet-hook-quick-dot" class:is-on={hookEnabled} aria-hidden="true"></span>
+            <span class="pet-hook-quick-title">多 Agent 联动</span>
+          </span>
+          <span class="pet-hook-quick-right">
+            <span>{hookEnabled ? '已开启' : '去配置'}</span>
+            <span aria-hidden="true">↗</span>
+          </span>
         </button>
 
         <div class="group-heading">宠物选择</div>
@@ -1498,6 +1522,54 @@
     font-size: 14px;
     font-weight: 700;
     flex-shrink: 0;
+  }
+
+  .pet-hook-quick-btn {
+    width: 100%;
+    padding: 7px 10px;
+    border-radius: 9px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-card);
+    color: var(--text-primary);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    cursor: pointer;
+    font-size: 11.5px;
+    transition: border-color 140ms ease, color 140ms ease;
+  }
+
+  .pet-hook-quick-btn:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .pet-hook-quick-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 600;
+  }
+
+  .pet-hook-quick-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .pet-hook-quick-dot.is-on {
+    background: #22c55e;
+  }
+
+  .pet-hook-quick-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    color: var(--text-muted);
   }
 
   .pet-grid-2 {

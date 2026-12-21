@@ -3,6 +3,8 @@
   import {
     closeHubWindow,
     getPetCatalog,
+    getPetExpeditionRoutes,
+    getPetHookStatus,
     getPetMemorySummary,
     getPetRpgState,
     getSettings,
@@ -10,28 +12,37 @@
     listNotes,
     onNotesChanged,
     onPetFocusChanged,
+    onPetHookChanged,
     onPetHubTab,
     onPetMemoryChanged,
     onPetRpgChanged,
     onSettingsChanged,
     petBuyItem,
     petCancelPomodoro,
+    petClearHookAgent,
     petCompletePomodoroNote,
     petFeedItem,
     petOpenMysteryBox,
     petSetFocusMode,
+    petSettleExpedition,
+    petStartExpedition,
     petStartPomodoro,
+    petTestHookEvent,
+    petToggleProp,
     startHubDrag,
     updateSettings
   } from '../../lib/ipc';
   import type {
     AppSettingsDto,
+    ExpeditionRouteSummaryDto,
     NoteDto,
     PetCatalogDto,
     PetCatalogItemDto,
     PetDesktopZoneMode,
     PetFocusMode,
+    PetHookStatusDto,
     PetMemorySummaryDto,
+    PetPostcardDto,
     PetRpgStateDto,
     PetStripAlign,
     UnlistenFn
@@ -78,6 +89,84 @@
     { id: 'right', label: '靠右' }
   ];
 
+  const AUTOMATION_PERKS: Readonly<Record<string, string>> = {
+    'auto-feeder': '饱食<30 自动喂库存零食',
+    'lucky-bonsai': '在线每小时自动产 +3 小鱼干',
+    'treasure-charm': '探险与盲盒稀有掉落+20%'
+  };
+
+  function getAutomationPerk(itemId: string): string {
+    return AUTOMATION_PERKS[itemId] ?? '自动化设施持续守护中';
+  }
+
+  function getHookStateMeta(state: string): { label: string; tone: 'attention' | 'error' | 'success' | 'working' | 'idle' } {
+    switch (state.trim().toLowerCase()) {
+      case 'needs_attention':
+        return { label: '等你确认', tone: 'attention' };
+      case 'error':
+        return { label: '异常报错', tone: 'error' };
+      case 'success':
+        return { label: '已完成', tone: 'success' };
+      case 'coding':
+        return { label: '写代码中', tone: 'working' };
+      case 'running':
+        return { label: '执行中', tone: 'working' };
+      case 'thinking':
+        return { label: '思考中', tone: 'working' };
+      default:
+        return { label: state || '空闲', tone: 'idle' };
+    }
+  }
+
+  function formatPostcardDate(ms: number): string {
+    if (!Number.isFinite(ms) || ms <= 0) return '';
+    const d = new Date(ms);
+    const pad = (n: number): string => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function formatRemainingTtl(expiresAtMs: number, currentMs: number): string {
+    const remainSec = Math.max(0, Math.ceil((expiresAtMs - currentMs) / 1000));
+    if (remainSec <= 0) return '即将过期';
+    if (remainSec < 60) return `剩余 ${remainSec}s`;
+    const mins = Math.floor(remainSec / 60);
+    const secs = remainSec % 60;
+    return secs > 0 ? `剩余 ${mins}m ${secs}s` : `剩余 ${mins}m`;
+  }
+
+  function maskHookToken(token: string): string {
+    if (!token) return '未生成';
+    if (token.length <= 8) return '••••••••';
+    return `${token.slice(0, 4)}••••••••${token.slice(-4)}`;
+  }
+
+  async function copyPlainText(text: string): Promise<boolean> {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {
+      // Fallback below
+    }
+    if (typeof document !== 'undefined') {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand('copy');
+        ta.remove();
+        return ok;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
   function readInitialTab(): HubTab {
     if (typeof window === 'undefined') return 'status';
     try {
@@ -122,7 +211,22 @@
       },
       totalPomodoroMinutes: 0,
       totalPomodoroCount: 0,
-      totalBoxesOpened: 0
+      totalBoxesOpened: 0,
+      activeExpedition: null,
+      postcards: [],
+      totalExpeditions: 0
+    };
+  }
+
+  function createFallbackHookStatus(): PetHookStatusDto {
+    return {
+      enabled: false,
+      running: false,
+      port: 47891,
+      token: '',
+      activeAgents: [],
+      primaryState: null,
+      summary: null
     };
   }
 
@@ -158,6 +262,7 @@
     petFocusMode: 'normal',
     petDoubleClickAction: 'ball',
     petRpgEnabled: true,
+    petHookEnabled: false,
     autoCheckUpdates: true,
     updateCheckIntervalMinutes: 10,
     autoInstallUpdates: false,
@@ -166,6 +271,8 @@
 
   let rpg = $state<PetRpgStateDto>(createFallbackRpgState());
   let catalog = $state<PetCatalogDto>({ items: [] });
+  let expeditionRoutes = $state<ExpeditionRouteSummaryDto[]>([]);
+  let hookStatus = $state<PetHookStatusDto>(createFallbackHookStatus());
   let petMemory = $state<PetMemorySummaryDto | null>(null);
   let activeNotes = $state<NoteDto[]>([]);
 
@@ -174,11 +281,14 @@
   let selectedNoteId = $state('');
   let nowMs = $state(Date.now());
   let busyAction = $state(false);
+  let hookBusy = $state(false);
+  let tokenRevealed = $state(false);
   let stripWidthDraft = $state(60);
 
   let toastMessage = $state<string | null>(null);
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   let completionSyncedEndsAt = 0;
+  let expeditionSyncedEndsAt = 0;
 
   const resolvedSkin = $derived(resolveSkinId(settings.skinId, settings.resolvedPlatform));
   const activePetSpecies = $derived<PetSpecies>(
@@ -209,6 +319,40 @@
   const ownedSnacks = $derived(
     snackItems.filter((it) => it.price > 0 && (rpg.inventory[it.id] ?? 0) > 0)
   );
+  const activePropIds = $derived(Array.isArray(rpg.activeProps) ? rpg.activeProps : []);
+  const activePropCount = $derived(activePropIds.length);
+  const activeExpedition = $derived(rpg.activeExpedition ?? null);
+  const sortedPostcards = $derived.by((): PetPostcardDto[] => {
+    const raw = Array.isArray(rpg.postcards) ? rpg.postcards : [];
+    return [...raw].sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
+  });
+  const totalExpeditionsCount = $derived(rpg.totalExpeditions ?? sortedPostcards.length);
+
+  const expRemainingMs = $derived.by(() => {
+    if (!activeExpedition || activeExpedition.endsAtMs <= 0) return 0;
+    return Math.max(0, activeExpedition.endsAtMs - nowMs);
+  });
+
+  const expCountdownText = $derived.by(() => {
+    const totalSec = Math.ceil(expRemainingMs / 1000);
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  });
+
+  const expProgressPct = $derived.by(() => {
+    if (!activeExpedition) return 0;
+    const totalMs = Math.max(
+      1000,
+      activeExpedition.endsAtMs - activeExpedition.startedAtMs ||
+        activeExpedition.durationMinutes * 60_000
+    );
+    const elapsed = Math.max(0, totalMs - expRemainingMs);
+    return Math.min(100, Math.round((elapsed / totalMs) * 100));
+  });
+
+  const hookEndpointUrl = $derived(`http://127.0.0.1:${hookStatus.port || 47891}/pet-hook`);
+  const hookEnabled = $derived(Boolean(settings.petHookEnabled ?? hookStatus.enabled));
 
   const pomoRemainingMs = $derived.by(() => {
     if (!rpg.pomodoro.active || rpg.pomodoro.endsAtMs <= 0) return 0;
@@ -322,7 +466,7 @@
 
     void (async () => {
       try {
-        const [uSettings, uRpg, uFocus, uNotes, uMem, uHubTab] = await Promise.all([
+        const [uSettings, uRpg, uFocus, uNotes, uMem, uHubTab, uHook] = await Promise.all([
           onSettingsChanged((next) => {
             if (alive) settings = next;
           }),
@@ -342,6 +486,9 @@
           }),
           onPetHubTab((tab) => {
             if (alive) applyHubTab(tab);
+          }),
+          onPetHookChanged((status) => {
+            if (alive) hookStatus = status;
           })
         ]);
 
@@ -352,19 +499,24 @@
           uNotes();
           uMem();
           uHubTab();
+          uHook();
           return;
         }
-        unlisteners.push(uSettings, uRpg, uFocus, uNotes, uMem, uHubTab);
+        unlisteners.push(uSettings, uRpg, uFocus, uNotes, uMem, uHubTab, uHook);
 
-        const [initSettings, initRpg, initCatalog] = await Promise.all([
+        const [initSettings, initRpg, initCatalog, initRoutes, initHook] = await Promise.all([
           getSettings(),
           getPetRpgState(),
-          getPetCatalog()
+          getPetCatalog(),
+          getPetExpeditionRoutes().catch(() => ({ routes: [] })),
+          getPetHookStatus().catch(() => createFallbackHookStatus())
         ]);
         if (!alive) return;
         settings = initSettings;
         rpg = initRpg;
         catalog = initCatalog;
+        expeditionRoutes = initRoutes.routes;
+        hookStatus = initHook;
 
         await refreshUnfinishedNotes();
       } catch (err) {
@@ -397,26 +549,52 @@
     };
   });
 
-  // Live Pomodoro countdown ONLY while hub is open and pomodoro is active
+  // Live countdown ONLY while hub is open and Pomodoro, Expedition, or active Hook TTLs need ticking
   $effect(() => {
-    if (!rpg.pomodoro.active) {
+    const pomoOn = rpg.pomodoro.active;
+    const expOn = activeExpedition !== null;
+    const hookTtlOn = activeTab === 'links' && hookStatus.activeAgents.length > 0;
+    if (!pomoOn) {
       completionSyncedEndsAt = 0;
+    }
+    if (!expOn) {
+      expeditionSyncedEndsAt = 0;
+    }
+    if (!pomoOn && !expOn && !hookTtlOn) {
       return;
     }
-    const targetEndsAt = rpg.pomodoro.endsAtMs;
-    nowMs = Date.now();
-    const timer = setInterval(() => {
+    const targetPomoEndsAt = rpg.pomodoro.endsAtMs;
+    const targetExpEndsAt = activeExpedition?.endsAtMs ?? 0;
+
+    const tick = (): void => {
       const current = Date.now();
       nowMs = current;
-      if (targetEndsAt > 0 && current >= targetEndsAt && completionSyncedEndsAt !== targetEndsAt) {
-        completionSyncedEndsAt = targetEndsAt;
+      if (
+        pomoOn &&
+        targetPomoEndsAt > 0 &&
+        current >= targetPomoEndsAt &&
+        completionSyncedEndsAt !== targetPomoEndsAt
+      ) {
+        completionSyncedEndsAt = targetPomoEndsAt;
         void getPetRpgState()
           .then((fresh) => {
             rpg = fresh;
           })
           .catch(() => {});
       }
-    }, 1000);
+      if (
+        expOn &&
+        targetExpEndsAt > 0 &&
+        current >= targetExpEndsAt &&
+        expeditionSyncedEndsAt !== targetExpEndsAt
+      ) {
+        expeditionSyncedEndsAt = targetExpEndsAt;
+        void settleExpeditionWithFeedback(true);
+      }
+    };
+
+    tick();
+    const timer = setInterval(tick, 1000);
     return () => {
       clearInterval(timer);
     };
@@ -554,6 +732,166 @@
       showToast(formatError(err, '更新活动带对齐失败'));
     }
   }
+
+  async function handleToggleProp(item: PetCatalogItemDto): Promise<void> {
+    if (busyAction) return;
+    const wasPlaced = activePropIds.includes(item.id);
+    busyAction = true;
+    try {
+      rpg = await petToggleProp(item.id);
+      const nowPlaced = (rpg.activeProps ?? []).includes(item.id);
+      if (nowPlaced && !wasPlaced) {
+        showToast(`已将 ${item.icon} ${item.name} 摆上桌面（桌面已摆 ${(rpg.activeProps ?? []).length}/2）`);
+      } else if (!nowPlaced && wasPlaced) {
+        showToast(`已收起桌面摆件 ${item.icon} ${item.name}`);
+      }
+    } catch (err) {
+      showToast(formatError(err, '切换桌面摆件失败'));
+    } finally {
+      busyAction = false;
+    }
+  }
+
+  async function handleStartExpedition(route: ExpeditionRouteSummaryDto): Promise<void> {
+    if (busyAction) return;
+    busyAction = true;
+    try {
+      rpg = await petStartExpedition(route.id);
+      nowMs = Date.now();
+      showToast(`🧭 已派出前往「${route.name}」（预计 ${route.durationMinutes} 分钟返程）`);
+    } catch (err) {
+      showToast(formatError(err, '派出探险失败'));
+    } finally {
+      busyAction = false;
+    }
+  }
+
+  async function settleExpeditionWithFeedback(silentIfPending = false): Promise<void> {
+    if (busyAction) return;
+    const prevCount = Array.isArray(rpg.postcards) ? rpg.postcards.length : 0;
+    const prevTopId = sortedPostcards[0]?.id ?? null;
+    busyAction = true;
+    try {
+      const fresh = await petSettleExpedition();
+      rpg = fresh;
+      const nextCards = Array.isArray(fresh.postcards) ? fresh.postcards : [];
+      const newest = [...nextCards].sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0))[0];
+      if (!fresh.activeExpedition && (nextCards.length > prevCount || (newest && newest.id !== prevTopId))) {
+        showToast(
+          newest
+            ? `📮 探险归来！收到明信片《${newest.title}》+${newest.coinsEarned} 小鱼干`
+            : '📮 探险已结算归来！'
+        );
+      } else if (!silentIfPending) {
+        showToast(fresh.activeExpedition ? '宠物还在路上呢，再耐心等一会儿吧' : '当前没有待结算探险');
+      }
+    } catch (err) {
+      if (!silentIfPending) {
+        showToast(formatError(err, '检查探险返程失败'));
+      }
+    } finally {
+      busyAction = false;
+    }
+  }
+
+  function getRouteDisabledReason(route: ExpeditionRouteSummaryDto): string | null {
+    if (activeExpedition) return '探险进行中';
+    if (rpg.hunger < 25) return '饱食不足 25，先喂点零食吧';
+    if (rpg.energy < route.energyCost) return `精力不足 ${route.energyCost}`;
+    return null;
+  }
+
+  async function handleToggleHookEnabled(nextEnabled: boolean): Promise<void> {
+    if (hookBusy) return;
+    hookBusy = true;
+    try {
+      settings = await updateSettings({ petHookEnabled: nextEnabled });
+      hookStatus = await getPetHookStatus();
+      showToast(
+        hookStatus.running
+          ? `已开启本地 Hook 监听（127.0.0.1:${hookStatus.port}）`
+          : '已关闭本地 Hook 监听（0 线程 · 0 写盘）'
+      );
+    } catch (err) {
+      showToast(formatError(err, '切换 Hook 状态失败'));
+    } finally {
+      hookBusy = false;
+    }
+  }
+
+  async function handleCopyHookUrl(): Promise<void> {
+    const ok = await copyPlainText(hookEndpointUrl);
+    showToast(ok ? '已复制本地 Hook 接口地址' : '复制失败，请手动选中复制');
+  }
+
+  async function handleCopyHookToken(): Promise<void> {
+    if (!hookStatus.token) {
+      showToast('Token 尚未生成，请先开启 Hook');
+      return;
+    }
+    const ok = await copyPlainText(hookStatus.token);
+    showToast(ok ? '已复制 X-ZMemo-Token' : '复制失败，请手动选中复制');
+  }
+
+  async function handleCopyCurlCommand(): Promise<void> {
+    const token = hookStatus.token || '<YOUR_TOKEN>';
+    const cmd = `curl -X POST ${hookEndpointUrl} -H "X-ZMemo-Token: ${token}" -H "Content-Type: application/json" -d '{"agentId":"demo-agent","label":"测试Agent","state":"coding","note":"正在运行构建"}'`;
+    const ok = await copyPlainText(cmd);
+    showToast(ok ? '已复制 curl 测试命令到剪贴板' : '复制失败，请检查剪贴板权限');
+  }
+
+  async function handleCopyAgentPrompt(): Promise<void> {
+    const token = hookStatus.token || '<YOUR_TOKEN>';
+    const prompt = [
+      '【ZMemo 桌面宠物状态联动协议（本机回环 · 纯内存 0 写盘）】',
+      `请你在关键节点向本机接口发送 HTTP POST：${hookEndpointUrl}`,
+      `请求头：Content-Type: application/json 且 X-ZMemo-Token: ${token}`,
+      '请求体 JSON：{"agentId":"<唯一英文ID>","label":"<4~8字中文简称>","state":"<状态>","note":"<不超过20字简述>","eventId":"<可选幂等ID>"}',
+      '请为当前会话固定一个唯一的 agentId 与简短 label（避免与并发的其他 Agent 互相覆盖），状态枚举如下：',
+      '- coding / running / thinking：开始编码、执行命令或深度思考时上报',
+      '- needs_attention：需要用户拍板、输入或确认方案时立即上报（桌宠最高优先级提示）',
+      '- success：阶段任务圆满完成时上报（附带唯一 eventId 可让宠物欢呼一次）',
+      '- error：遇到阻塞报错时上报',
+      '- idle：全部工作收尾结束时上报以清除你的状态卡片',
+      '注意：POST 失败请静默忽略，不要阻塞主任务，也不要上报敏感代码或隐私正文。'
+    ].join('\n');
+    const ok = await copyPlainText(prompt);
+    showToast(ok ? '已复制 AI Agent 通用接入提示词' : '复制失败，请检查剪贴板权限');
+  }
+
+  async function handleClearHookAgent(agentId: string | null): Promise<void> {
+    if (hookBusy) return;
+    hookBusy = true;
+    try {
+      hookStatus = await petClearHookAgent(agentId);
+      showToast(agentId ? `已清除 Agent 状态（${agentId}）` : '已清空全部活跃 Agent 状态');
+    } catch (err) {
+      showToast(formatError(err, '清除 Agent 状态失败'));
+    } finally {
+      hookBusy = false;
+    }
+  }
+
+  async function handleSimulateMultiAgentTest(): Promise<void> {
+    if (hookBusy) return;
+    hookBusy = true;
+    try {
+      await petTestHookEvent('demo-build', '前端构建', 'coding', '正在打包资源');
+      await petTestHookEvent('demo-test', '单测回归', 'success', '全部用例通过');
+      hookStatus = await petTestHookEvent(
+        'demo-review',
+        '架构评审',
+        'needs_attention',
+        '有 1 处接口待拍板'
+      );
+      nowMs = Date.now();
+      showToast('已模拟 3 个并发 Agent 状态，可观察优先级与桌宠提示');
+    } catch (err) {
+      showToast(formatError(err, '模拟多 Agent 测试失败'));
+    } finally {
+      hookBusy = false;
+    }
+  }
 </script>
 
 <div class="hub-viewport">
@@ -627,6 +965,12 @@
           {#if tab.id === 'status' && rpg.pendingBoxes > 0}
             <span class="hub-tab-badge" aria-label={`${rpg.pendingBoxes} 个待开盲盒`}>
               {rpg.pendingBoxes}
+            </span>
+          {:else if tab.id === 'postcards' && activeExpedition}
+            <span class="hub-tab-dot" aria-label="探险进行中"></span>
+          {:else if tab.id === 'links' && hookStatus.activeAgents.length > 0}
+            <span class="hub-tab-badge" aria-label={`${hookStatus.activeAgents.length} 个活跃 Agent`}>
+              {hookStatus.activeAgents.length}
             </span>
           {/if}
         </button>
@@ -917,8 +1261,8 @@
 
         {#each [
           { title: '精选零食', subtitle: '即时补充饱食、心情与精力', items: snackItems },
-          { title: '桌面小摆件', subtitle: '装点陪伴氛围，永久持有', items: propItems },
-          { title: '后期自动化设施', subtitle: '轻松挂机守护日常状态', items: automationItems }
+          { title: '桌面小摆件', subtitle: `桌面已摆 ${activePropCount}/2`, items: propItems },
+          { title: '后期自动化设施', subtitle: '拥有即自动生效 · 0 额外配置', items: automationItems }
         ] as group (group.title)}
           {#if group.items.length > 0}
             <div class="hub-shop-section">
@@ -932,16 +1276,17 @@
                   {@const owned = rpg.inventory[item.id] ?? 0}
                   {@const atLimit = item.maxOwned > 0 && owned >= item.maxOwned}
                   {@const canAfford = rpg.coins >= item.price}
+                  {@const isPropPlaced = item.category === 'prop' && activePropIds.includes(item.id)}
                   {@const effects = formatEffects(item)}
-                  <article class="hub-item-card">
+                  <article class="hub-item-card" class:is-placed={isPropPlaced}>
                     <div class="hub-item-top">
                       <span class="hub-item-icon" aria-hidden="true">{item.icon}</span>
                       <div class="hub-item-meta">
                         <div class="hub-item-name-row">
                           <span class="hub-item-name" title={item.name}>{item.name}</span>
                           {#if !isFree && owned > 0}
-                            <span class="hub-item-owned">
-                              {item.maxOwned === 1 ? '已拥有' : `×${owned}`}
+                            <span class="hub-item-owned" class:is-active-badge={isPropPlaced}>
+                              {isPropPlaced ? '桌面摆放中' : item.maxOwned === 1 ? '已拥有' : `×${owned}`}
                             </span>
                           {/if}
                         </div>
@@ -957,6 +1302,13 @@
                       </div>
                     {/if}
 
+                    {#if item.category === 'automation' && owned > 0}
+                      <div class="hub-auto-active-badge">
+                        <span class="hub-auto-dot" aria-hidden="true"></span>
+                        <span>已生效 · {getAutomationPerk(item.id)}</span>
+                      </div>
+                    {/if}
+
                     <div class="hub-item-foot">
                       <span class="hub-item-price">{isFree ? '免费' : `🐟 ${item.price}`}</span>
                       <div class="hub-item-actions">
@@ -969,6 +1321,18 @@
                           >
                             免费投喂
                           </button>
+                        {:else if item.category === 'prop' && owned > 0}
+                          <button
+                            type="button"
+                            class="hub-btn is-small"
+                            class:is-primary={!isPropPlaced}
+                            disabled={busyAction}
+                            onclick={() => void handleToggleProp(item)}
+                          >
+                            {isPropPlaced ? '收起' : '摆上桌面'}
+                          </button>
+                        {:else if item.category === 'automation' && owned > 0}
+                          <span class="hub-auto-pill">已生效</span>
                         {:else}
                           {#if item.category === 'snack' && owned > 0}
                             <button
@@ -998,34 +1362,276 @@
           {/if}
         {/each}
       {:else if activeTab === 'postcards'}
-        <section class="hub-preview-hero" aria-label="探险明信片预告">
-          <span class="hub-roadmap-badge">P1 即将上线</span>
-          <h2 class="hub-preview-title">📮 轻量桌面探险 & 故事明信片</h2>
-          <p class="hub-preview-desc">
-            下一阶段将开放 15 / 30 / 60 分钟轻量探险派遣：你安心工作时，宠物背上小包去森林书店、海边车站或雨天咖啡馆溜达一圈，回来为你寄回带插画与手写短句的纪念明信片。
-          </p>
-          <div class="hub-route-grid">
-            <div class="hub-route-card">
-              <span class="hub-route-time">15 分钟</span>
-              <span class="hub-route-name">街角面包店</span>
-              <span class="hub-route-note">短途散步，带回热乎小点心与随手拍</span>
+        <!-- Active Expedition Live Card -->
+        {#if activeExpedition}
+          <section class="hub-card is-accent" aria-label="进行中的探险">
+            <div class="hub-card-head">
+              <h2 class="hub-card-title">
+                {activeExpedition.icon} 正在前往「{activeExpedition.routeName}」
+              </h2>
+              <span class="hub-card-meta">{activeExpedition.durationMinutes} 分钟行程</span>
             </div>
-            <div class="hub-route-card">
-              <span class="hub-route-time">30 分钟</span>
-              <span class="hub-route-name">森林旧书屋</span>
-              <span class="hub-route-note">安静寻宝，收藏治愈短句主题明信片</span>
+
+            <div class="hub-exp-live-row">
+              <div>
+                <div class="hub-pomo-clock">{expRemainingMs > 0 ? expCountdownText : '00:00'}</div>
+                <div class="hub-pomo-bound">
+                  {expRemainingMs > 0
+                    ? '关掉本窗口也能后台静静探险，跨重启自动结算'
+                    : '小伙伴已经回到桌面门口啦，快来收明信片！'}
+                </div>
+              </div>
+              <button
+                type="button"
+                class="hub-btn is-primary is-small"
+                disabled={busyAction}
+                onclick={() => void settleExpeditionWithFeedback(false)}
+              >
+                检查返程
+              </button>
             </div>
-            <div class="hub-route-card">
-              <span class="hub-route-time">60 分钟</span>
-              <span class="hub-route-name">海边日落灯塔</span>
-              <span class="hub-route-note">远行见闻，偶遇稀有明信片与盲盒礼袋</span>
+
+            <div class="hub-bar-track" aria-label={`探险进度 ${expProgressPct}%`}>
+              <div class="hub-bar-fill" style={`width:${expProgressPct}%`}></div>
             </div>
+          </section>
+        {/if}
+
+        <!-- Expedition Route Picker -->
+        <section class="hub-card" aria-label="派遣挂机探险">
+          <div class="hub-card-head">
+            <h2 class="hub-card-title">🧭 派遣轻探险</h2>
+            <span class="hub-card-meta">饱食 {rpg.hunger} · 精力 {rpg.energy}</span>
           </div>
+
+          {#if expeditionRoutes.length > 0}
+            <div class="hub-route-grid">
+              {#each expeditionRoutes as route (route.id)}
+                {@const disabledReason = getRouteDisabledReason(route)}
+                <article class="hub-route-card">
+                  <div class="hub-route-top">
+                    <span class="hub-route-icon" aria-hidden="true">{route.icon}</span>
+                    <span class="hub-route-time">{route.durationMinutes} 分钟</span>
+                  </div>
+                  <div class="hub-route-name">{route.name}</div>
+                  <p class="hub-route-note">{route.description}</p>
+                  <div class="hub-route-meta-tags">
+                    <span class="hub-effect-tag">⚡ 耗精力 {route.energyCost}</span>
+                    <span class="hub-effect-tag">🐟 {route.minCoins}–{route.maxCoins}</span>
+                  </div>
+                  <button
+                    type="button"
+                    class="hub-btn is-primary is-small hub-route-btn"
+                    disabled={busyAction || disabledReason !== null}
+                    title={disabledReason ?? `派出前往${route.name}`}
+                    onclick={() => void handleStartExpedition(route)}
+                  >
+                    派出探险
+                  </button>
+                  {#if disabledReason}
+                    <span class="hub-route-disabled-hint">{disabledReason}</span>
+                  {/if}
+                </article>
+              {/each}
+            </div>
+          {:else}
+            <p class="hub-note-text">正在加载探险路线…</p>
+          {/if}
+
           <p class="hub-note-text">
-            所有明信片与故事记录均纯本地存储，不强制打卡，随时翻阅。
+            饱食 ≥ 25 且精力足够即可出发；探险途中离线或重启软件都会按时间自动结算并寄回明信片。
           </p>
         </section>
+
+        <!-- Postcards Gallery Wall -->
+        <section class="hub-card" aria-label="故事明信片墙">
+          <div class="hub-card-head">
+            <h2 class="hub-card-title">📮 故事明信片墙</h2>
+            <span class="hub-card-meta">
+              已收集 {sortedPostcards.length} 张 · 累计探险 {totalExpeditionsCount} 次
+            </span>
+          </div>
+
+          {#if sortedPostcards.length === 0}
+            <div class="hub-empty-wall">
+              <span class="hub-empty-icon" aria-hidden="true">✉️</span>
+              <p class="hub-note-text">
+                明信片墙还是空的，挑选一条上面的路线派小伙伴出去逛逛吧！
+              </p>
+            </div>
+          {:else}
+            <div class="hub-postcard-list">
+              {#each sortedPostcards as card (card.id)}
+                <article class="hub-postcard-item">
+                  <div class="hub-postcard-head">
+                    <div class="hub-postcard-title-row">
+                      <span class="hub-postcard-icon" aria-hidden="true">{card.icon}</span>
+                      <span class="hub-postcard-title">{card.title}</span>
+                    </div>
+                    <span class="hub-postcard-route">{card.routeName}</span>
+                  </div>
+                  <p class="hub-postcard-story">{card.story}</p>
+                  <div class="hub-postcard-foot">
+                    <div class="hub-postcard-rewards">
+                      <span class="hub-effect-tag">🐟 +{card.coinsEarned} 小鱼干</span>
+                      {#if card.bonusItemName}
+                        <span class="hub-effect-tag is-bonus">🎁 {card.bonusItemName}</span>
+                      {/if}
+                    </div>
+                    <span class="hub-postcard-date">{formatPostcardDate(card.createdAtMs)}</span>
+                  </div>
+                </article>
+              {/each}
+            </div>
+          {/if}
+        </section>
       {:else}
+        <!-- Multi-Agent Concurrent Local HTTP Hook Dashboard -->
+        <section class="hub-card" aria-label="多 Agent 并发 Hook 联动">
+          <div class="hub-card-head">
+            <div class="hub-hook-title-wrap">
+              <h2 class="hub-card-title">🔌 Multi-Agent 本地 HTTP Hook</h2>
+              <span
+                class="hub-hook-run-badge"
+                class:is-running={hookStatus.running}
+              >
+                <span class="hub-hook-run-dot" aria-hidden="true"></span>
+                <span>{hookStatus.running ? '监听中 · 纯内存 0 写盘' : '已关闭 · 0 线程'}</span>
+              </span>
+            </div>
+            <label class="hub-switch" title={hookEnabled ? '关闭本地 Hook 监听' : '开启本地 Hook 监听'}>
+              <input
+                type="checkbox"
+                checked={hookEnabled}
+                disabled={hookBusy}
+                onchange={(e) =>
+                  void handleToggleHookEnabled((e.currentTarget as HTMLInputElement).checked)}
+              />
+              <span class="hub-switch-label">{hookEnabled ? '已开启' : '未开启'}</span>
+            </label>
+          </div>
+
+          <div class="hub-hook-endpoint-box">
+            <div class="hub-hook-kv-row">
+              <span class="hub-hook-kv-label">本机接口</span>
+              <code class="hub-hook-code" title={hookEndpointUrl}>{hookEndpointUrl}</code>
+              <button
+                type="button"
+                class="hub-btn is-small"
+                onclick={() => void handleCopyHookUrl()}
+              >
+                复制
+              </button>
+            </div>
+            <div class="hub-hook-kv-row">
+              <span class="hub-hook-kv-label">校验 Token</span>
+              <code class="hub-hook-code">
+                {tokenRevealed ? (hookStatus.token || '未生成') : maskHookToken(hookStatus.token)}
+              </code>
+              <div class="hub-hook-mini-actions">
+                <button
+                  type="button"
+                  class="hub-btn is-small"
+                  onclick={() => {
+                    tokenRevealed = !tokenRevealed;
+                  }}
+                >
+                  {tokenRevealed ? '隐藏' : '显示'}
+                </button>
+                <button
+                  type="button"
+                  class="hub-btn is-small"
+                  onclick={() => void handleCopyHookToken()}
+                >
+                  复制
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="hub-hook-copy-tools">
+            <button
+              type="button"
+              class="hub-btn is-small"
+              onclick={() => void handleCopyCurlCommand()}
+            >
+              📋 复制 curl 测试命令
+            </button>
+            <button
+              type="button"
+              class="hub-btn is-small"
+              onclick={() => void handleCopyAgentPrompt()}
+            >
+              🤖 复制 AI Agent 通用接入提示词
+            </button>
+          </div>
+
+          <div class="hub-hook-board">
+            <div class="hub-hook-board-head">
+              <span class="hub-field-label">
+                实时活跃 Agent（{hookStatus.activeAgents.length}/16）
+              </span>
+              <div class="hub-hook-mini-actions">
+                <button
+                  type="button"
+                  class="hub-btn is-primary is-small"
+                  disabled={hookBusy}
+                  onclick={() => void handleSimulateMultiAgentTest()}
+                >
+                  模拟多 Agent 测试
+                </button>
+                {#if hookStatus.activeAgents.length > 0}
+                  <button
+                    type="button"
+                    class="hub-btn is-small"
+                    disabled={hookBusy}
+                    onclick={() => void handleClearHookAgent(null)}
+                  >
+                    清空全部
+                  </button>
+                {/if}
+              </div>
+            </div>
+
+            {#if hookStatus.activeAgents.length === 0}
+              <p class="hub-note-text">
+                暂无活跃 Agent 上报。开启后可由 Claude Code / Codex / Antigravity 或本地脚本并发 POST，按 needs_attention &gt; error &gt; success &gt; coding 优先级在桌宠冒泡提醒。
+              </p>
+            {:else}
+              <div class="hub-agent-list">
+                {#each hookStatus.activeAgents as agent (agent.agentId)}
+                  {@const meta = getHookStateMeta(agent.state)}
+                  <article class="hub-agent-card">
+                    <div class="hub-agent-top">
+                      <div class="hub-agent-id-group">
+                        <span class={`hub-agent-state-pill is-tone-${meta.tone}`}>
+                          {meta.label}
+                        </span>
+                        <span class="hub-agent-label">{agent.label}</span>
+                        <code class="hub-agent-id">{agent.agentId}</code>
+                      </div>
+                      <button
+                        type="button"
+                        class="hub-btn is-small"
+                        disabled={hookBusy}
+                        onclick={() => void handleClearHookAgent(agent.agentId)}
+                      >
+                        清除
+                      </button>
+                    </div>
+                    <div class="hub-agent-bottom">
+                      <span class="hub-agent-note">{agent.note || '无附加说明'}</span>
+                      <span class="hub-agent-ttl">
+                        {formatRemainingTtl(agent.expiresAtMs, nowMs)}
+                      </span>
+                    </div>
+                  </article>
+                {/each}
+              </div>
+            {/if}
+          </div>
+        </section>
+
         <!-- Focus Mode Switcher -->
         <section class="hub-card" aria-label="防打扰状态">
           <div class="hub-card-head">
@@ -1119,17 +1725,6 @@
               </div>
             </div>
           {/if}
-        </section>
-
-        <!-- P1/P2 Future Integration Placeholders -->
-        <section class="hub-card" aria-label="本地 Hook 联动预告">
-          <div class="hub-card-head">
-            <h2 class="hub-card-title">🔌 Multi-Agent 本地 HTTP Hook 联动</h2>
-            <span class="hub-roadmap-badge">P1 规划中</span>
-          </div>
-          <p class="hub-note-text">
-            支持通过本机 `127.0.0.1` 轻量 Hook 接收 Claude Code、Codex 或本地构建脚本状态，让桌面宠物同步为你提示任务完成或需要确认，纯本地回环不经云端。
-          </p>
         </section>
 
         <section class="hub-card" aria-label="养成存档备份预告">

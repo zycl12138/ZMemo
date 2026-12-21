@@ -80,6 +80,9 @@ export interface AppSettingsDto {
   petFocusMode?: PetFocusMode;
   petDoubleClickAction?: PetDoubleClickAction;
   petRpgEnabled?: boolean;
+  petHookEnabled?: boolean;
+  petHookPort?: number;
+  petHookToken?: string;
   autoCheckUpdates: boolean;
   updateCheckIntervalMinutes: number;
   autoInstallUpdates: boolean;
@@ -226,6 +229,10 @@ export interface DesktopPetStateDto {
   pomodoroEndsAtMs?: number;
   pomodoroNoteId?: string | null;
   pomodoroNoteTitle?: string | null;
+  activeProps?: string[];
+  expeditionActive?: boolean;
+  hookState?: string | null;
+  hookSummary?: string | null;
 }
 
 export type PetSignalKind =
@@ -380,6 +387,43 @@ export interface PetCatalogDto {
   items: PetCatalogItemDto[];
 }
 
+export interface ExpeditionRouteSummaryDto {
+  id: string;
+  name: string;
+  icon: string;
+  durationMinutes: number;
+  energyCost: number;
+  minCoins: number;
+  maxCoins: number;
+  description: string;
+}
+
+export interface ExpeditionRoutesDto {
+  routes: ExpeditionRouteSummaryDto[];
+}
+
+export interface ActiveExpeditionDto {
+  routeId: string;
+  routeName: string;
+  icon: string;
+  durationMinutes: number;
+  startedAtMs: number;
+  endsAtMs: number;
+}
+
+export interface PetPostcardDto {
+  id: string;
+  routeId: string;
+  routeName: string;
+  title: string;
+  story: string;
+  icon: string;
+  coinsEarned: number;
+  bonusItemId: string | null;
+  bonusItemName: string | null;
+  createdAtMs: number;
+}
+
 export interface PetRpgStateDto {
   schemaVersion: number;
   level: number;
@@ -402,6 +446,28 @@ export interface PetRpgStateDto {
   totalPomodoroMinutes: number;
   totalPomodoroCount: number;
   totalBoxesOpened: number;
+  activeExpedition?: ActiveExpeditionDto | null;
+  postcards?: PetPostcardDto[];
+  totalExpeditions?: number;
+}
+
+export interface AgentHookItemDto {
+  agentId: string;
+  label: string;
+  state: string;
+  note: string | null;
+  updatedAtMs: number;
+  expiresAtMs: number;
+}
+
+export interface PetHookStatusDto {
+  enabled: boolean;
+  running: boolean;
+  port: number;
+  token: string;
+  activeAgents: AgentHookItemDto[];
+  primaryState: string | null;
+  summary: string | null;
 }
 
 export interface MysteryBoxRewardDto {
@@ -432,5 +498,6 @@ export const EVENT_REMINDER_STATE = 'zmemo://reminder-state' as const;
 export const EVENT_PET_MEMORY_CHANGED = 'zmemo://pet-memory-changed' as const;
 export const EVENT_PET_RPG_CHANGED = 'zmemo://pet-rpg-changed' as const;
 export const EVENT_PET_FOCUS_CHANGED = 'zmemo://pet-focus-changed' as const;
+export const EVENT_PET_HOOK_CHANGED = 'zmemo://pet-hook-changed' as const;
 
 export type UnlistenFn = () => void;

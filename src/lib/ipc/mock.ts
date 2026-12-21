@@ -296,7 +296,11 @@ let mockDesktopPet: DesktopPetStateDto = {
   landingImpact: 0,
   typingPace: 'normal',
   bowlState: initialPreviewVisual.bowlState,
-  companionDays: urlPetPreview.days ?? 1
+  companionDays: urlPetPreview.days ?? 1,
+  activeProps: [],
+  expeditionActive: false,
+  hookState: null,
+  hookSummary: null
 };
 let mockPetActionTimer: ReturnType<typeof setTimeout> | null = null;
 let mockBubbleClearTimer: ReturnType<typeof setTimeout> | null = null;
@@ -575,6 +579,9 @@ function createSeedStore(): MockStore {
       petFocusMode: 'normal',
       petDoubleClickAction: 'ball',
       petRpgEnabled: true,
+      petHookEnabled: false,
+      petHookPort: 47891,
+      petHookToken: 'zmemo-preview-token-8a2f',
       autoCheckUpdates: true,
       updateCheckIntervalMinutes: 10,
       autoInstallUpdates: false,
@@ -641,6 +648,20 @@ function readStore(): MockStore {
               typeof (parsed.settings as Partial<AppSettingsDto>).petRpgEnabled === 'boolean'
                 ? Boolean((parsed.settings as Partial<AppSettingsDto>).petRpgEnabled)
                 : true,
+            petHookEnabled:
+              typeof (parsed.settings as Partial<AppSettingsDto>).petHookEnabled === 'boolean'
+                ? Boolean((parsed.settings as Partial<AppSettingsDto>).petHookEnabled)
+                : false,
+            petHookPort:
+              typeof (parsed.settings as Partial<AppSettingsDto>).petHookPort === 'number' &&
+              Number.isFinite((parsed.settings as Partial<AppSettingsDto>).petHookPort)
+                ? Math.max(1024, Math.min(65535, Math.round(Number((parsed.settings as Partial<AppSettingsDto>).petHookPort))))
+                : 47891,
+            petHookToken:
+              typeof (parsed.settings as Partial<AppSettingsDto>).petHookToken === 'string' &&
+              (parsed.settings as Partial<AppSettingsDto>).petHookToken?.trim()
+                ? String((parsed.settings as Partial<AppSettingsDto>).petHookToken).trim()
+                : 'zmemo-preview-token-8a2f',
             autoCheckUpdates:
               typeof (parsed.settings as Partial<AppSettingsDto>).autoCheckUpdates === 'boolean'
                 ? Boolean((parsed.settings as Partial<AppSettingsDto>).autoCheckUpdates)
@@ -1194,6 +1215,15 @@ export async function mockUpdateSettings(input: Partial<AppSettingsDto>): Promis
   }
   if (input.petRpgEnabled !== undefined) {
     next.petRpgEnabled = Boolean(input.petRpgEnabled);
+  }
+  if (input.petHookEnabled !== undefined) {
+    next.petHookEnabled = Boolean(input.petHookEnabled);
+  }
+  if (input.petHookPort !== undefined && Number.isFinite(Number(input.petHookPort))) {
+    next.petHookPort = Math.max(1024, Math.min(65535, Math.round(Number(input.petHookPort))));
+  }
+  if (input.petHookToken !== undefined && typeof input.petHookToken === 'string' && input.petHookToken.trim()) {
+    next.petHookToken = input.petHookToken.trim();
   }
   if (input.petSize !== undefined || input.petId !== undefined) {
     const prevSize = mockDesktopPet.windowSize ?? 156;
@@ -2281,4 +2311,17 @@ export async function mockPetSetFocusMode(mode: PetFocusMode): Promise<AppSettin
   emitEvent(EVENT_PET_FOCUS_CHANGED, { focusMode: normalized });
   emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
   return updated;
+}
+
+export function syncMockDesktopPetP1(
+  patch: Pick<
+    Partial<DesktopPetStateDto>,
+    'activeProps' | 'expeditionActive' | 'hookState' | 'hookSummary'
+  >
+): void {
+  mockDesktopPet = {
+    ...mockDesktopPet,
+    ...patch
+  };
+  emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
 }

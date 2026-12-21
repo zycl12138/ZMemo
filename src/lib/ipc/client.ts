@@ -69,6 +69,7 @@ import {
   EVENT_NATIVE_HOVER,
   EVENT_NOTES_CHANGED,
   EVENT_PET_FOCUS_CHANGED,
+  EVENT_PET_HOOK_CHANGED,
   EVENT_PET_MEMORY_CHANGED,
   EVENT_PET_RPG_CHANGED,
   EVENT_PET_SIGNAL,
@@ -87,6 +88,7 @@ import {
   type DockSide,
   type DrawerFocusEvent,
   type DrawerStateDto,
+  type ExpeditionRoutesDto,
   type ExportFormat,
   type GroupDto,
   type InWindowPetHostDto,
@@ -99,6 +101,7 @@ import {
   type PetCatalogDto,
   type PetFocusChangedPayload,
   type PetFocusMode,
+  type PetHookStatusDto,
   type PetLifePollResultDto,
   type PetMealFeedResultDto,
   type PetMemorySummaryDto,
@@ -560,6 +563,53 @@ export async function petQuickNoteFromDrop(text: string): Promise<NoteDto> {
   return invoke<NoteDto>('pet_quick_note_from_drop', { text });
 }
 
+export async function getPetExpeditionRoutes(): Promise<ExpeditionRoutesDto> {
+  if (!isTauriRuntime()) return (await import('./mockRpg')).mockGetPetExpeditionRoutes();
+  return invoke<ExpeditionRoutesDto>('get_pet_expedition_routes');
+}
+
+export async function petStartExpedition(routeId: string): Promise<PetRpgStateDto> {
+  if (!isTauriRuntime()) return (await import('./mockRpg')).mockPetStartExpedition(routeId);
+  return invoke<PetRpgStateDto>('pet_start_expedition', { routeId });
+}
+
+export async function petSettleExpedition(): Promise<PetRpgStateDto> {
+  if (!isTauriRuntime()) return (await import('./mockRpg')).mockPetSettleExpedition();
+  return invoke<PetRpgStateDto>('pet_settle_expedition');
+}
+
+export async function petToggleProp(propId: string): Promise<PetRpgStateDto> {
+  if (!isTauriRuntime()) return (await import('./mockRpg')).mockPetToggleProp(propId);
+  return invoke<PetRpgStateDto>('pet_toggle_prop', { propId });
+}
+
+export async function getPetHookStatus(): Promise<PetHookStatusDto> {
+  if (!isTauriRuntime()) return (await import('./mockRpg')).mockGetPetHookStatus();
+  return invoke<PetHookStatusDto>('get_pet_hook_status');
+}
+
+export async function petClearHookAgent(agentId?: string | null): Promise<PetHookStatusDto> {
+  if (!isTauriRuntime()) return (await import('./mockRpg')).mockPetClearHookAgent(agentId ?? null);
+  return invoke<PetHookStatusDto>('pet_clear_hook_agent', { agentId: agentId ?? null });
+}
+
+export async function petTestHookEvent(
+  agentId: string,
+  label: string,
+  state: string,
+  note?: string | null
+): Promise<PetHookStatusDto> {
+  if (!isTauriRuntime()) {
+    return (await import('./mockRpg')).mockPetTestHookEvent(agentId, label, state, note ?? null);
+  }
+  return invoke<PetHookStatusDto>('pet_test_hook_event', {
+    agentId,
+    label,
+    state,
+    note: note ?? null
+  });
+}
+
 // ============================================================
 // Due Note Reminder Card
 // ============================================================
@@ -727,6 +777,15 @@ export async function onPetFocusChanged(
   return listen<PetFocusChangedPayload>(EVENT_PET_FOCUS_CHANGED, (event) =>
     handler(event.payload)
   );
+}
+
+export async function onPetHookChanged(
+  handler: (status: PetHookStatusDto) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return mockListen<PetHookStatusDto>(EVENT_PET_HOOK_CHANGED, handler);
+  }
+  return listen<PetHookStatusDto>(EVENT_PET_HOOK_CHANGED, (event) => handler(event.payload));
 }
 
 // ============================================================

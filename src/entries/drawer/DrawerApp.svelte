@@ -216,6 +216,7 @@
     petFocusMode: 'normal',
     petDoubleClickAction: 'ball',
     petRpgEnabled: true,
+    petHookEnabled: false,
     autoCheckUpdates: true,
     updateCheckIntervalMinutes: 10,
     autoInstallUpdates: false,
