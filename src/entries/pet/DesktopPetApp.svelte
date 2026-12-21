@@ -681,7 +681,19 @@
     const prevMood = petState.mood;
     const nextAnim = normalizePetAnim(nextState.anim);
 
-    petState = nextState;
+    if (settings.petRpgEnabled === false && nextState.activeMicroEvent?.kind === 'coin') {
+      const coinBubble = nextState.activeMicroEvent.bubbleText;
+      petState = {
+        ...nextState,
+        activeMicroEvent: null,
+        bubbleText:
+          nextState.bubbleText && coinBubble && nextState.bubbleText === coinBubble
+            ? null
+            : nextState.bubbleText
+      };
+    } else {
+      petState = nextState;
+    }
 
     if (nextState.focusMode !== undefined) {
       const nextFocus = normalizeFocusMode(nextState.focusMode);
@@ -790,7 +802,13 @@
 
   // Smooth bubble appear, in-place text swap, and fade-out exit
   $effect(() => {
-    const rawText = localBubbleText ?? petState.bubbleText;
+    const suppressedCoinBubble =
+      !rpgEnabled &&
+      petState.activeMicroEvent?.kind === 'coin' &&
+      Boolean(petState.bubbleText) &&
+      petState.bubbleText === petState.activeMicroEvent.bubbleText;
+    const backendBubble = suppressedCoinBubble ? null : petState.bubbleText;
+    const rawText = localBubbleText ?? backendBubble;
     const nextKind = localBubbleText ? localBubbleKind : safeBubbleKind;
     const nextText =
       !menuOpen && !isSleeping && !isMutedFocus && !showPomodoroCompletePrompt ? rawText : null;
@@ -1013,6 +1031,17 @@
           }
           if (nextSettings.petInteractive === false) {
             actorHovered = false;
+          }
+          if (nextSettings.petRpgEnabled === false && petState.activeMicroEvent?.kind === 'coin') {
+            const coinBubble = petState.activeMicroEvent.bubbleText;
+            petState = {
+              ...petState,
+              activeMicroEvent: null,
+              bubbleText:
+                petState.bubbleText && coinBubble && petState.bubbleText === coinBubble
+                  ? null
+                  : petState.bubbleText
+            };
           }
         });
         const u3 = await onPetSignal((evt) => {
@@ -1383,23 +1412,40 @@
   async function handleMicroEventCoinClick(event: MouseEvent): Promise<void> {
     event.stopPropagation();
     const target = activeCoinMicroEvent;
-    if (claimingMicroEvent || !target || isGhostFocus || isMutedFocus || isSleeping) return;
+    if (!rpgEnabled || claimingMicroEvent || !target || isGhostFocus || isMutedFocus || isSleeping) {
+      return;
+    }
     claimingMicroEvent = true;
+    const prevCoins = rpgState !== null && Number.isFinite(rpgState.coins) ? rpgState.coins : null;
     try {
       const nextRpg = await petClaimMicroEvent(target.id);
       applyIncomingRpgState(nextRpg);
       petState = { ...petState, activeMicroEvent: null };
       triggerSnackBurst();
       triggerHearts();
-      const reward =
-        typeof target.coinReward === 'number' && Number.isFinite(target.coinReward) && target.coinReward > 0
-          ? Math.round(target.coinReward)
-          : 0;
-      const line =
-        reward > 0
-          ? `🪙 捡到 +${reward} 小鱼干！真好运～`
-          : target.bubbleText?.trim() || '🪙 捡到闪亮小鱼干啦！';
-      showLocalBubble(line, 'care', 3200);
+      const actualGain =
+        prevCoins !== null && Number.isFinite(nextRpg.coins) && nextRpg.coins > prevCoins
+          ? Math.round(nextRpg.coins - prevCoins)
+          : null;
+      if (actualGain !== null) {
+        showLocalBubble(`🪙 捡到 +${actualGain} 小鱼干！真好运～`, 'care', 3200);
+      } else if (isTauriRuntime()) {
+        // Let the Rust backend's energized reward bubble show without overwriting it with base coinReward
+        if (localBubbleTimer !== null) {
+          clearTimeout(localBubbleTimer);
+          localBubbleTimer = null;
+        }
+        localBubbleText = null;
+      } else {
+        const baseReward =
+          typeof target.coinReward === 'number' &&
+          Number.isFinite(target.coinReward) &&
+          target.coinReward > 0
+            ? Math.round(target.coinReward)
+            : 8;
+        const shownReward = nextRpg.energized ? Math.round(baseReward * 1.25) : baseReward;
+        showLocalBubble(`🪙 捡到 +${shownReward} 小鱼干！真好运～`, 'care', 3200);
+      }
     } catch (err) {
       console.error('[ZMemo] desktop-pet claim micro event failed:', err);
     } finally {

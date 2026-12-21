@@ -12,6 +12,7 @@
     onPetRpgChanged,
     onPetSignal,
     onSettingsChanged,
+    petCompletePomodoroNote,
     petOpenHub,
     petOpenMysteryBox,
     petQuickNoteFromDrop,
@@ -1257,6 +1258,23 @@
     void petOpenHub('status').catch(() => {
       // Ignore transient errors in preview mode
     });
+  }
+
+  async function handleCompletePomodoroNoteFromMenu(): Promise<void> {
+    menuOpen = false;
+    if (effectiveSleeping || !petRpgEnabled) return;
+    try {
+      const updated = await petCompletePomodoroNote();
+      rpgState = updated;
+      if (Number.isFinite(updated.bond)) {
+        affection = Math.max(0, Math.min(100, Math.round(updated.bond)));
+      }
+      triggerHearts();
+      triggerSnackBurst();
+      showSpeechBubble('🎉 已顺手把番茄待办打勾完成！', 3400);
+    } catch {
+      void petOpenHub('status').catch(() => {});
+    }
   }
 
   async function handleMysteryBoxClick(event: MouseEvent): Promise<void> {
@@ -2965,13 +2983,75 @@
     }
     let alive = true;
     let unlistenRpg: UnlistenFn | null = null;
+    let prevPomodoroActive = false;
+    let prevCompletedNoteId: string | null = null;
+    let prevPomodoroCount = -1;
+
+    const applyIncomingRpg = (next: PetRpgStateDto, isInitial: boolean): void => {
+      rpgState = next;
+      if (Number.isFinite(next.bond)) {
+        affection = Math.max(0, Math.min(100, Math.round(next.bond)));
+      }
+      const nextPomoActive = Boolean(next.pomodoro?.active);
+      const nextCompletedId = next.pomodoro?.justCompletedNoteId ?? null;
+      const nextPomoCount = Number.isFinite(next.totalPomodoroCount) ? next.totalPomodoroCount : 0;
+
+      const newlyBoundCompleted = Boolean(nextCompletedId && nextCompletedId !== prevCompletedNoteId);
+      const newlySessionCompleted =
+        !isInitial &&
+        ((prevPomodoroActive && !nextPomoActive && nextPomoCount > prevPomodoroCount) ||
+          (prevPomodoroCount >= 0 && nextPomoCount > prevPomodoroCount));
+
+      prevPomodoroActive = nextPomoActive;
+      prevCompletedNoteId = nextCompletedId;
+      prevPomodoroCount = nextPomoCount;
+
+      if (
+        !isInitial &&
+        (newlyBoundCompleted || newlySessionCompleted) &&
+        !effectiveSleeping &&
+        interactive &&
+        petFocusMode !== 'muted'
+      ) {
+        markExplicitInteraction();
+        if (context === 'drawer') {
+          markUserActivity();
+        } else {
+          wakeIfAsleep();
+        }
+        actionTimer = cancelTimer(actionTimer);
+        typingTimer = cancelTimer(typingTimer);
+        pose = 'happy';
+        anim = 'celebrate';
+        triggerHearts();
+        triggerSnackBurst();
+        if (nextCompletedId) {
+          const rawTitle = (next.pomodoro?.justCompletedNoteTitle ?? '').trim();
+          const shortTitle = rawTitle.length > 12 ? `${rawTitle.slice(0, 12)}…` : rawTitle;
+          showSpeechBubble(
+            shortTitle
+              ? `🍅 番茄完成！右键或进养成中心顺手打勾「${shortTitle}」✨`
+              : '🍅 番茄专注完成！右键或进养成中心顺手打勾待办 ✨',
+            5200
+          );
+        } else {
+          showSpeechBubble('🍅 番茄专注完成啦！辛苦啦，喝口水歇一会儿 ✨', 4600);
+        }
+        const dur = resolveAnimDurationMs('celebrate', sp);
+        actionTimer = scheduleTimer(() => {
+          actionTimer = null;
+          settleToRestPose('natural');
+        }, dur);
+      }
+    };
+
     void getPetRpgState()
       .then((next) => {
-        if (alive) rpgState = next;
+        if (alive) applyIncomingRpg(next, true);
       })
       .catch(() => {});
     void onPetRpgChanged((next) => {
-      if (alive) rpgState = next;
+      if (alive) applyIncomingRpg(next, false);
     })
       .then((fn) => {
         if (alive) {
@@ -3699,6 +3779,18 @@
             </div>
 
             <div class="pet-menu-divider"></div>
+
+            {#if petRpgEnabled && rpgState?.pomodoro?.justCompletedNoteId}
+              <button
+                type="button"
+                class="pet-menu-item"
+                role="menuitem"
+                onclick={() => void handleCompletePomodoroNoteFromMenu()}
+              >
+                <span class="pet-menu-icon">✅</span>
+                <span class="pet-menu-label">完成番茄待办</span>
+              </button>
+            {/if}
 
             <button type="button" class="pet-menu-item" role="menuitem" onclick={feedSnack}>
               <span class="pet-menu-icon">🍪</span>

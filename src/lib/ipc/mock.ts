@@ -2370,6 +2370,16 @@ export function getMockActiveMicroEvent(): PetMicroEventDto | null {
   return mockDesktopPet.activeMicroEvent ? { ...mockDesktopPet.activeMicroEvent } : null;
 }
 
+export function setMockPetAffection(score: number): number {
+  const clamped = Math.max(0, Math.min(100, Math.round(Number(score) || 0)));
+  mockDesktopPet = {
+    ...mockDesktopPet,
+    affection: clamped
+  };
+  emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+  return clamped;
+}
+
 export function getMockPetMemorySnapshot(): PetMemoryStore {
   const mem = readMockMemory();
   return {

@@ -495,9 +495,22 @@
     }
   }
 
+  const MAX_BACKUP_BYTES = 512 * 1024;
+
   function toNonNegInt(raw: unknown): number | null {
     if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) return null;
     return Math.floor(raw);
+  }
+
+  function isPlainRecord(raw: unknown): raw is Record<string, unknown> {
+    return Boolean(raw && typeof raw === 'object' && !Array.isArray(raw));
+  }
+
+  function utf8ByteLength(text: string): number {
+    if (typeof TextEncoder !== 'undefined') {
+      return new TextEncoder().encode(text).length;
+    }
+    return text.length * 2;
   }
 
   function parseBackupPreview(rawText: string): PetBackupSummaryDto {
@@ -505,58 +518,59 @@
     if (!trimmed) {
       throw new Error('请先选择备份文件或粘贴宠物存档 JSON');
     }
+    if (utf8ByteLength(trimmed) > MAX_BACKUP_BYTES) {
+      throw new Error('存档内容超过 512 KB 上限，请确认选择了正确的宠物备份文件');
+    }
     let parsed: unknown;
     try {
       parsed = JSON.parse(trimmed);
     } catch {
       throw new Error('JSON 格式有误，请检查文本是否完整粘贴');
     }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    if (!isPlainRecord(parsed)) {
       throw new Error('存档格式不正确，根节点必须是 JSON 对象');
     }
-    const root = parsed as Record<string, unknown>;
-    const summaryObj =
-      root.summary && typeof root.summary === 'object' && !Array.isArray(root.summary)
-        ? (root.summary as Record<string, unknown>)
-        : null;
-    const rpgObj =
-      root.rpg && typeof root.rpg === 'object' && !Array.isArray(root.rpg)
-        ? (root.rpg as Record<string, unknown>)
-        : root.rpgState && typeof root.rpgState === 'object' && !Array.isArray(root.rpgState)
-          ? (root.rpgState as Record<string, unknown>)
-          : root.petRpg && typeof root.petRpg === 'object' && !Array.isArray(root.petRpg)
-            ? (root.petRpg as Record<string, unknown>)
-            : root.pet_rpg && typeof root.pet_rpg === 'object' && !Array.isArray(root.pet_rpg)
-              ? (root.pet_rpg as Record<string, unknown>)
-              : root;
-
-    const level = toNonNegInt(summaryObj?.level) ?? toNonNegInt(rpgObj.level);
-    const coins = toNonNegInt(summaryObj?.coins) ?? toNonNegInt(rpgObj.coins);
-    if (level === null || level < 1 || coins === null) {
-      throw new Error('未检测到有效的宠物养成存档字段（缺少等级或小鱼干数据）');
+    if (parsed.kind !== 'zmemo-pet-backup') {
+      throw new Error('存档类型不匹配，请使用 ZMemo 导出的宠物备份文件（kind 须为 zmemo-pet-backup）');
     }
-    const bond = toNonNegInt(summaryObj?.bond) ?? toNonNegInt(rpgObj.bond) ?? 0;
-    const postcardsCount =
-      toNonNegInt(summaryObj?.postcardsCount) ??
-      toNonNegInt(summaryObj?.postcards_count) ??
-      (Array.isArray(rpgObj.postcards) ? rpgObj.postcards.length : 0);
+    if (parsed.schemaVersion !== 1) {
+      throw new Error('不支持的宠物备份版本号（仅支持 schemaVersion: 1）');
+    }
 
-    const memObj =
-      root.memory && typeof root.memory === 'object' && !Array.isArray(root.memory)
-        ? (root.memory as Record<string, unknown>)
-        : root.petMemory && typeof root.petMemory === 'object' && !Array.isArray(root.petMemory)
-          ? (root.petMemory as Record<string, unknown>)
-          : root.pet_memory && typeof root.pet_memory === 'object' && !Array.isArray(root.pet_memory)
-            ? (root.pet_memory as Record<string, unknown>)
-            : null;
-    const petsMap =
-      memObj?.pets && typeof memObj.pets === 'object' && !Array.isArray(memObj.pets)
-        ? (memObj.pets as Record<string, unknown>)
-        : null;
-    const companionSpeciesCount =
-      toNonNegInt(summaryObj?.companionSpeciesCount) ??
-      toNonNegInt(summaryObj?.companion_species_count) ??
-      (petsMap ? Object.keys(petsMap).length : 0);
+    const petRpg = parsed.petRpg;
+    if (!isPlainRecord(petRpg) || Object.keys(petRpg).length === 0) {
+      throw new Error('存档缺少有效的 petRpg 数据，无法还原');
+    }
+    if (petRpg.schemaVersion !== 1) {
+      throw new Error('存档中的 petRpg.schemaVersion 无效（须为 1）');
+    }
+
+    const level = toNonNegInt(petRpg.level);
+    const coins = toNonNegInt(petRpg.coins);
+    const bond = toNonNegInt(petRpg.bond);
+    if (level === null || level < 1 || coins === null || bond === null) {
+      throw new Error('存档中的 petRpg 缺少有效的等级、羁绊或小鱼干数值');
+    }
+    if (petRpg.postcards !== undefined && !Array.isArray(petRpg.postcards)) {
+      throw new Error('存档中的明信片数据格式无效');
+    }
+    const postcardsCount = Array.isArray(petRpg.postcards) ? petRpg.postcards.length : 0;
+
+    let companionSpeciesCount = 0;
+    if (parsed.petMemory !== undefined && parsed.petMemory !== null) {
+      if (!isPlainRecord(parsed.petMemory)) {
+        throw new Error('存档中的 petMemory 格式无效');
+      }
+      if (parsed.petMemory.version !== 1) {
+        throw new Error('存档中的 petMemory.version 无效（须为 1）');
+      }
+      if (parsed.petMemory.pets !== undefined) {
+        if (!isPlainRecord(parsed.petMemory.pets)) {
+          throw new Error('存档中的 petMemory.pets 格式无效');
+        }
+        companionSpeciesCount = Object.keys(parsed.petMemory.pets).length;
+      }
+    }
 
     return {
       level,
@@ -1090,7 +1104,7 @@
       settings = await updateSettings({ petSystemMetricsEnabled: nextEnabled });
       showToast(
         nextEnabled
-          ? '已开启系统状态感知（20s 低频采样 · 全屏自动暂停）'
+          ? '已开启系统状态感知（15 秒低频采样 · CPU >75% / 电量 <20%，全屏与休眠自动暂停）'
           : '已关闭系统状态感知'
       );
     } catch (err) {
@@ -1179,6 +1193,13 @@
     const file = input?.files?.[0];
     if (!file) return;
     try {
+      if (file.size > MAX_BACKUP_BYTES) {
+        pendingImportJson = null;
+        pendingImportSummary = null;
+        pendingImportSource = '';
+        backupError = '存档文件超过 512 KB 上限，请确认选择了正确的宠物备份文件';
+        return;
+      }
       const text = await file.text();
       stageBackupImportPreview(text, `文件：${file.name}`);
     } catch {
@@ -2117,7 +2138,7 @@
 
           <label class="hub-toggle-row">
             <span class="hub-toggle-text">
-              系统状态感知（CPU高载 / 低电量，默认关闭，开启后 20s 低频采样且全屏暂停）
+              系统状态感知（15 秒低频采样 · CPU &gt;75% / 电量 &lt;20%，默认关闭，全屏与休眠自动暂停）
             </span>
             <input
               type="checkbox"
