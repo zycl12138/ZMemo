@@ -5,11 +5,18 @@
     consumePetMealFeed,
     getPetAffection,
     getPetMemorySummary,
+    getPetRpgState,
     getSettings,
     isTauriRuntime,
     onPetMemoryChanged,
+    onPetRpgChanged,
     onPetSignal,
     onSettingsChanged,
+    petOpenHub,
+    petOpenMysteryBox,
+    petQuickNoteFromDrop,
+    petSetFocusMode,
+    petStartPomodoro,
     pollPetLifeEvent,
     updateSettings
   } from '../ipc';
@@ -17,7 +24,10 @@
     InWindowPetTargetDto,
     InWindowPetTargetKind,
     PetBowlState,
+    PetDoubleClickAction,
+    PetFocusMode,
     PetLifeEventDto,
+    PetRpgStateDto,
     PetSize,
     UnlistenFn
   } from '../ipc/types';
@@ -146,9 +156,24 @@
   let petSize = $state<PetSize>('auto');
   let petMischiefEnabled = $state(true);
   let petRoutineEnabled = $state(true);
+  let petRpgEnabled = $state(true);
+  let petDoubleClickAction = $state<PetDoubleClickAction>('ball');
+  let petFocusMode = $state<PetFocusMode>('normal');
+  let rpgState = $state<PetRpgStateDto | null>(null);
+  let isDropTarget = $state(false);
   let companionDays = $state(1);
   let bowlState = $state<PetBowlState>('none');
   let typingPace = $state<'normal' | 'fast'>('normal');
+
+  function normalizeDoubleClickAction(raw: unknown): PetDoubleClickAction {
+    if (raw === 'hub' || raw === 'pomodoro' || raw === 'ghost') return raw;
+    return 'ball';
+  }
+
+  function normalizeFocusMode(raw: unknown): PetFocusMode {
+    if (raw === 'ghost' || raw === 'hidden' || raw === 'muted') return raw;
+    return 'normal';
+  }
 
   const species = $derived(resolvePetSpecies(petId, skinId));
   const habitProfile = $derived(resolveHabitProfile(petId, skinId));
@@ -249,6 +274,34 @@
   let menuEl = $state<HTMLDivElement | null>(null);
   let stageWidth = $state(348);
 
+  const pendingBoxesCount = $derived(
+    petRpgEnabled ? Math.max(0, Math.round(Number(rpgState?.pendingBoxes ?? 0))) : 0
+  );
+  const showInWindowMysteryBox = $derived(
+    isStageContext &&
+      pendingBoxesCount > 0 &&
+      !effectiveSleeping &&
+      !petAsleep &&
+      !menuOpen &&
+      !isDragging &&
+      !isAirborne &&
+      !isShuttleDeparting
+  );
+  const showComposeMysteryBox = $derived(
+    context === 'compose' &&
+      pendingBoxesCount > 0 &&
+      !effectiveSleeping &&
+      !petAsleep &&
+      !menuOpen &&
+      !bubbleText &&
+      !isShuttleDeparting
+  );
+  const mysteryBoxOnLeft = $derived(
+    effectiveBowlState !== 'none'
+      ? safeBowlSide === 'right'
+      : petX + petWidth + 28 > stageWidth
+  );
+
   // Non-reactive timers & rAF handles
   const trackedTimers = new Set<ReturnType<typeof setTimeout>>();
   let wanderTimer: ReturnType<typeof setTimeout> | null = null;
@@ -278,6 +331,7 @@
   let activeMealSlot: MealSlot | null = null;
   let mealExpiresAtMs: number | null = null;
   let lifeEventCooldownUntil = 0;
+  let openingMysteryBox = false;
 
   let physicsRaf: number | null = null;
   let ballRaf: number | null = null;
@@ -1190,6 +1244,81 @@
     }
   }
 
+  function openPetHub(): void {
+    menuOpen = false;
+    void petOpenHub('status').catch(() => {
+      // Ignore transient errors in preview mode
+    });
+  }
+
+  async function handleMysteryBoxClick(event: MouseEvent): Promise<void> {
+    event.stopPropagation();
+    if (openingMysteryBox || effectiveSleeping || !petRpgEnabled) return;
+    openingMysteryBox = true;
+    try {
+      const reward = await petOpenMysteryBox();
+      rpgState = reward.state;
+      markExplicitInteraction();
+      if (context === 'drawer') {
+        markUserActivity();
+      } else {
+        wakeIfAsleep();
+      }
+      triggerSnackBurst();
+      triggerHearts();
+      showSpeechBubble(`🎁 开启盲盒：${reward.rewardLabel}！`, 4200);
+    } catch {
+      // Ignore transient mystery box errors
+    } finally {
+      openingMysteryBox = false;
+    }
+  }
+
+  function handleActorDragOver(event: DragEvent): void {
+    if (!interactive || effectiveSleeping) return;
+    event.preventDefault();
+    if (event.dataTransfer) {
+      event.dataTransfer.dropEffect = 'copy';
+    }
+    isDropTarget = true;
+  }
+
+  function handleActorDragLeave(): void {
+    isDropTarget = false;
+  }
+
+  async function handleActorDrop(event: DragEvent): Promise<void> {
+    event.preventDefault();
+    event.stopPropagation();
+    isDropTarget = false;
+    if (!interactive || effectiveSleeping) return;
+    const rawText = event.dataTransfer?.getData('text/plain') ?? '';
+    const trimmed = rawText.trim();
+    if (!trimmed) return;
+    try {
+      await petQuickNoteFromDrop(trimmed);
+      markExplicitInteraction();
+      if (context === 'drawer') {
+        markUserActivity();
+      } else {
+        wakeIfAsleep();
+      }
+      actionTimer = cancelTimer(actionTimer);
+      typingTimer = cancelTimer(typingTimer);
+      pose = 'happy';
+      anim = 'hop';
+      triggerHearts();
+      triggerSnackBurst();
+      showSpeechBubble('记好啦！已存进备忘录～', 3600);
+      actionTimer = scheduleTimer(() => {
+        actionTimer = null;
+        settleToRestPose('natural');
+      }, 1050);
+    } catch {
+      // Ignore transient quick-note errors
+    }
+  }
+
   function triggerShuttleDeparture(
     targetLabel: string | null,
     targetTitle: string | null,
@@ -1440,7 +1569,15 @@
     event.preventDefault();
     event.stopPropagation();
     dblClickBallTimer = cancelTimer(dblClickBallTimer);
-    menuOpen = !menuOpen;
+    const nextOpen = !menuOpen;
+    menuOpen = nextOpen;
+    if (nextOpen && petRpgEnabled && !rpgState) {
+      void getPetRpgState()
+        .then((next) => {
+          rpgState = next;
+        })
+        .catch(() => {});
+    }
   }
 
   function walkToX(targetRawX: number, speedPxPerSec = 78, onArrived?: () => void): void {
@@ -2102,6 +2239,43 @@
     ballRaf = requestAnimationFrame(tick);
   }
 
+  function runConfiguredDoubleClick(): void {
+    const action = petDoubleClickAction;
+    if (action === 'ball') {
+      tossWoolBall();
+      return;
+    }
+    if (action === 'hub') {
+      void petOpenHub('status').catch(() => {});
+      return;
+    }
+    if (action === 'pomodoro') {
+      if (rpgState?.pomodoro?.active) {
+        void petOpenHub('status').catch(() => {});
+      } else {
+        void petStartPomodoro(25)
+          .then((next) => {
+            rpgState = next;
+            showSpeechBubble('🍅 25 分钟专注开始啦，我陪你～', 3200);
+          })
+          .catch(() => {});
+      }
+      return;
+    }
+    if (action === 'ghost') {
+      const nextMode: PetFocusMode = petFocusMode === 'ghost' ? 'normal' : 'ghost';
+      void petSetFocusMode(nextMode)
+        .then((cfg) => {
+          petFocusMode = normalizeFocusMode(cfg.petFocusMode ?? nextMode);
+          showSpeechBubble(
+            petFocusMode === 'ghost' ? '已切换半透明穿透模式～' : '已恢复正常陪伴模式～',
+            2600
+          );
+        })
+        .catch(() => {});
+    }
+  }
+
   function handleActorClick(): void {
     if (!interactive || effectiveSleeping || didDragThisPointer) {
       didDragThisPointer = false;
@@ -2118,25 +2292,24 @@
       fastClickStreak = 1;
     }
 
-    // 3rd+ rapid click cancels any pending double-click ball toss so rapid clicking stays in combo
+    // 3rd+ rapid click cancels any pending double-click action so rapid clicking stays in combo
     if (dblClickBallTimer !== null) {
       dblClickBallTimer = cancelTimer(dblClickBallTimer);
       runProgressiveSingleClick();
       return;
     }
 
-    // Deliberate double-click from calm state (not mid-big-action) arms a short ball-toss window
-    if (
-      isStageContext &&
+    // Deliberate double-click from calm state (not mid-big-action) arms the double-click action window
+    const canDoubleClick =
       fastClickStreak === 2 &&
       now >= clickState.bigActionUntil &&
-      !ballActive
-    ) {
+      (petDoubleClickAction === 'ball' ? isStageContext && !ballActive : true);
+    if (canDoubleClick) {
       triggerHearts();
       dblClickBallTimer = scheduleTimer(() => {
         dblClickBallTimer = null;
         fastClickStreak = 0;
-        tossWoolBall();
+        runConfiguredDoubleClick();
       }, 170);
       return;
     }
@@ -2672,6 +2845,9 @@
         petSize = normalizePetSize(cfg.petSize);
         petMischiefEnabled = cfg.petMischiefEnabled !== false;
         petRoutineEnabled = cfg.petRoutineEnabled !== false;
+        petRpgEnabled = cfg.petRpgEnabled !== false;
+        petDoubleClickAction = normalizeDoubleClickAction(cfg.petDoubleClickAction);
+        petFocusMode = normalizeFocusMode(cfg.petFocusMode);
         if (!petRoutineEnabled) clearMealBowl();
       })
       .catch(() => {});
@@ -2679,6 +2855,9 @@
       if (!alive) return;
       petSize = normalizePetSize(cfg.petSize);
       petMischiefEnabled = cfg.petMischiefEnabled !== false;
+      petRpgEnabled = cfg.petRpgEnabled !== false;
+      petDoubleClickAction = normalizeDoubleClickAction(cfg.petDoubleClickAction);
+      petFocusMode = normalizeFocusMode(cfg.petFocusMode);
       const nextRoutine = cfg.petRoutineEnabled !== false;
       petRoutineEnabled = nextRoutine;
       if (!nextRoutine) {
@@ -2730,6 +2909,38 @@
     return () => {
       alive = false;
       unlistenMem?.();
+    };
+  });
+
+  // Subscribe cleanly to RPG changes when mounted (unlisten on unmount, zero polling!)
+  $effect(() => {
+    const sp = species;
+    const enabled = petRpgEnabled;
+    if (context === 'empty' || !sp || !enabled) {
+      if (!enabled) rpgState = null;
+      return;
+    }
+    let alive = true;
+    let unlistenRpg: UnlistenFn | null = null;
+    void getPetRpgState()
+      .then((next) => {
+        if (alive) rpgState = next;
+      })
+      .catch(() => {});
+    void onPetRpgChanged((next) => {
+      if (alive) rpgState = next;
+    })
+      .then((fn) => {
+        if (alive) {
+          unlistenRpg = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+      unlistenRpg?.();
     };
   });
 
@@ -2843,6 +3054,7 @@
         clearAllTimers();
         menuOpen = false;
         isDragging = false;
+        isDropTarget = false;
         isBeingPetted = false;
         pointerDownActive = false;
         anim = 'none';
@@ -3208,6 +3420,15 @@
           >
             💬
           </button>
+          <button
+            type="button"
+            class="pet-compose-menu-btn"
+            role="menuitem"
+            title="打开宠物养成中心"
+            onclick={openPetHub}
+          >
+            🏠
+          </button>
           {#if otherShuttleTargets.length > 0 && onshuttle}
             <button
               type="button"
@@ -3225,6 +3446,27 @@
             </button>
           {/if}
         </div>
+      {/if}
+
+      {#if showComposeMysteryBox}
+        <button
+          type="button"
+          class="pet-mystery-box is-compose-box"
+          title={`待开启惊喜盲盒 ×${pendingBoxesCount} · 点击拆开`}
+          aria-label={`有 ${pendingBoxesCount} 个惊喜盲盒，点击开启`}
+          onclick={handleMysteryBoxClick}
+        >
+          <svg class="pet-mystery-svg" viewBox="0 0 22 22" width="14" height="14" fill="none" aria-hidden="true">
+            <rect x="3" y="9" width="16" height="10" rx="2.5" fill="#FDE68A" stroke="#D97706" stroke-width="1.5" />
+            <rect x="2" y="6" width="18" height="4" rx="1.6" fill="#FBBF24" stroke="#D97706" stroke-width="1.4" />
+            <path d="M11 6 V19" stroke="#F43F5E" stroke-width="2.2" />
+            <path d="M11 6 C9.5 3.2 6.5 3.2 7.2 5.4 C7.7 6.3 9.5 6.2 11 6 Z" fill="#F43F5E" />
+            <path d="M11 6 C12.5 3.2 15.5 3.2 14.8 5.4 C14.3 6.3 12.5 6.2 11 6 Z" fill="#FB7185" />
+          </svg>
+          {#if pendingBoxesCount > 1}
+            <span class="pet-mystery-count">{pendingBoxesCount}</span>
+          {/if}
+        </button>
       {/if}
 
       {#if showSnackCrumbs}
@@ -3262,14 +3504,18 @@
         class="pet-actor is-compose-actor"
         style={`width:${petWidth}px;height:${petHeight}px;`}
         class:is-noninteractive={!interactive}
+        class:is-drop-target={isDropTarget}
         class:is-departing={isShuttleDeparting}
         class:is-arriving={isShuttleArriving}
         class:is-anim-hop={anim === 'hop' && species === 'xiaoman'}
         class:is-anim-celebrate={anim === 'celebrate' && species === 'xiaoman'}
-        aria-label="桌面宠物，单击互动、摸头撒娇、右键打开互动菜单"
+        aria-label="桌面宠物，单击互动、摸头撒娇、拖入文本快记、右键打开互动菜单"
         tabindex={interactive ? 0 : -1}
         onpointermove={handleActorPointerMove}
         onpointerleave={handleActorPointerLeave}
+        ondragover={handleActorDragOver}
+        ondragleave={handleActorDragLeave}
+        ondrop={handleActorDrop}
         onclick={handleActorClick}
         oncontextmenu={handleActorContextMenu}
       >
@@ -3344,7 +3590,17 @@
                   <span class="pet-menu-heart" class:is-filled={slot <= affectionHearts}>♥</span>
                 {/each}
               </div>
-              <div class="pet-menu-days">{companionDaysText}</div>
+              <div class="pet-menu-days-row">
+                <span class="pet-menu-days">{companionDaysText}</span>
+                {#if petRpgEnabled && rpgState}
+                  <span
+                    class="pet-menu-rpg-pill"
+                    title={`等级 Lv.${rpgState.level} · 小鱼干 ${rpgState.coins}`}
+                  >
+                    Lv.{rpgState.level} · 🐟 {rpgState.coins}
+                  </span>
+                {/if}
+              </div>
             </div>
 
             <div class="pet-menu-divider"></div>
@@ -3419,6 +3675,16 @@
                 {/each}
               </div>
             </div>
+
+            <button
+              type="button"
+              class="pet-menu-item is-shuttle"
+              role="menuitem"
+              onclick={openPetHub}
+            >
+              <span class="pet-menu-icon">🏠</span>
+              <span class="pet-menu-label">养成中心</span>
+            </button>
 
             <button
               type="button"
@@ -3521,6 +3787,29 @@
           />
         {/if}
 
+        <!-- Static Clickable Mystery Box Badge (finite 2s pop ONLY, 0 infinite animations) -->
+        {#if showInWindowMysteryBox}
+          <button
+            type="button"
+            class="pet-mystery-box"
+            class:is-left={mysteryBoxOnLeft}
+            title={`待开启惊喜盲盒 ×${pendingBoxesCount} · 点击拆开`}
+            aria-label={`有 ${pendingBoxesCount} 个惊喜盲盒，点击开启`}
+            onclick={handleMysteryBoxClick}
+          >
+            <svg class="pet-mystery-svg" viewBox="0 0 22 22" width="16" height="16" fill="none" aria-hidden="true">
+              <rect x="3" y="9" width="16" height="10" rx="2.5" fill="#FDE68A" stroke="#D97706" stroke-width="1.5" />
+              <rect x="2" y="6" width="18" height="4" rx="1.6" fill="#FBBF24" stroke="#D97706" stroke-width="1.4" />
+              <path d="M11 6 V19" stroke="#F43F5E" stroke-width="2.2" />
+              <path d="M11 6 C9.5 3.2 6.5 3.2 7.2 5.4 C7.7 6.3 9.5 6.2 11 6 Z" fill="#F43F5E" />
+              <path d="M11 6 C12.5 3.2 15.5 3.2 14.8 5.4 C14.3 6.3 12.5 6.2 11 6 Z" fill="#FB7185" />
+            </svg>
+            {#if pendingBoxesCount > 1}
+              <span class="pet-mystery-count">{pendingBoxesCount}</span>
+            {/if}
+          </button>
+        {/if}
+
         <button
           bind:this={actorEl}
           type="button"
@@ -3529,19 +3818,23 @@
           class:is-sticky-actor={context === 'sticky'}
           class:is-noninteractive={!interactive}
           class:is-dragging={isDragging}
+          class:is-drop-target={isDropTarget}
           class:is-departing={isShuttleDeparting}
           class:is-arriving={isShuttleArriving}
           class:is-anim-hop={anim === 'hop' && species === 'xiaoman'}
           class:is-anim-celebrate={anim === 'celebrate' && species === 'xiaoman'}
           class:is-anim-land={anim === 'land' && !isShuttleArriving}
           class:is-anim-yawn={anim === 'yawn'}
-          aria-label="桌面宠物，单击互动、双击丢毛球、拖动拎起、摸头撒娇、右键打开菜单"
+          aria-label="桌面宠物，单击互动、双击快捷动作、拖动拎起、摸头撒娇、拖入文本快记、右键打开菜单"
           tabindex={interactive ? 0 : -1}
           onpointerdown={handleActorPointerDown}
           onpointermove={handleActorPointerMove}
           onpointerup={handleActorPointerUp}
           onpointercancel={handleActorPointerUp}
           onpointerleave={handleActorPointerLeave}
+          ondragover={handleActorDragOver}
+          ondragleave={handleActorDragLeave}
+          ondrop={handleActorDrop}
           onclick={handleActorClick}
           oncontextmenu={handleActorContextMenu}
         >
@@ -3684,6 +3977,79 @@
 
   .pet-actor.is-dragging {
     cursor: grabbing;
+  }
+
+  .pet-actor.is-drop-target {
+    transform: scale(1.06);
+    filter: drop-shadow(0 0 6px rgba(238, 138, 155, 0.58));
+  }
+
+  /* Static Clickable Mystery Box Badge (strictly finite 2s entrance pop, 0 infinite animations) */
+  .pet-mystery-box {
+    position: absolute;
+    right: -24px;
+    bottom: 4px;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    margin: 0;
+    border-radius: 8px;
+    border: 1px solid rgba(245, 158, 11, 0.56);
+    background: var(--bg-popover, rgba(255, 248, 235, 0.96));
+    box-shadow: 0 3px 10px rgba(180, 108, 18, 0.22);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    pointer-events: auto;
+    z-index: 14;
+    outline: none;
+    -webkit-tap-highlight-color: transparent;
+    transition: transform 140ms ease, box-shadow 140ms ease;
+    animation: zm-pet-box-pop 2000ms cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
+  }
+
+  .pet-mystery-box.is-left {
+    right: auto;
+    left: -24px;
+  }
+
+  .pet-mystery-box.is-compose-box {
+    right: auto;
+    left: -22px;
+    bottom: 3px;
+    width: 20px;
+    height: 20px;
+    border-radius: 7px;
+  }
+
+  .pet-mystery-box:hover {
+    transform: translate3d(0, -2px, 0) scale(1.08);
+  }
+
+  .pet-mystery-box:active {
+    transform: scale(0.94);
+  }
+
+  .pet-mystery-svg {
+    display: block;
+  }
+
+  .pet-mystery-count {
+    position: absolute;
+    top: -5px;
+    right: -5px;
+    min-width: 13px;
+    height: 13px;
+    padding: 0 3px;
+    border-radius: 999px;
+    background: #ef4444;
+    color: #ffffff;
+    font-size: 8px;
+    font-weight: 700;
+    line-height: 13px;
+    text-align: center;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
   }
 
   .pet-actor.is-sticky-actor {
@@ -3908,11 +4274,30 @@
     color: #ff6b93;
   }
 
+  .pet-menu-days-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
   .pet-menu-days {
     font-size: 9.5px;
     font-weight: 500;
     color: var(--text-muted);
     line-height: 1.25;
+  }
+
+  .pet-menu-rpg-pill {
+    padding: 1px 5px;
+    border-radius: 999px;
+    background: var(--accent-soft, rgba(245, 158, 11, 0.16));
+    color: var(--accent, #b45309);
+    font-size: 8.5px;
+    font-weight: 700;
+    line-height: 1.3;
+    white-space: nowrap;
   }
 
   .pet-menu-divider {
@@ -4558,9 +4943,33 @@
     }
   }
 
+  @keyframes zm-pet-box-pop {
+    0% {
+      opacity: 0;
+      transform: translate3d(0, 7px, 0) scale(0.45) rotate(-8deg);
+    }
+    24% {
+      opacity: 1;
+      transform: translate3d(0, -4px, 0) scale(1.12) rotate(5deg);
+    }
+    46% {
+      opacity: 1;
+      transform: translate3d(0, 1px, 0) scale(0.96) rotate(-3deg);
+    }
+    68% {
+      opacity: 1;
+      transform: translate3d(0, -2px, 0) scale(1.03) rotate(1.5deg);
+    }
+    100% {
+      opacity: 1;
+      transform: translate3d(0, 0, 0) scale(1) rotate(0deg);
+    }
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .pet-mover,
     .pet-actor,
+    .pet-mystery-box,
     .pet-flip,
     .pet-tilt-wrap,
     .pet-bubble,
@@ -4577,6 +4986,7 @@
     .pet-bubble,
     .pet-menu,
     .pet-compose-menu,
+    .pet-mystery-box,
     .pet-crumb,
     .pet-overdue-sign,
     .zzz-char,

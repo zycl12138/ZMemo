@@ -3,16 +3,26 @@
   import {
     getDesktopPetState,
     getPetMemorySummary,
+    getPetRpgState,
     getSettings,
     isTauriRuntime,
     onDesktopPetState,
+    onPetFocusChanged,
     onPetMemoryChanged,
+    onPetRpgChanged,
     onPetSignal,
     onSettingsChanged,
+    petCompletePomodoroNote,
     petDragEnd,
     petDragMove,
     petDragStart,
+    petFeedItem,
+    petOpenHub,
+    petOpenMysteryBox,
+    petQuickNoteFromDrop,
     petSetChaseCursor,
+    petSetFocusMode,
+    petStartPomodoro,
     petTriggerAction,
     updateSettings
   } from '../../lib/ipc';
@@ -21,8 +31,11 @@
     DesktopPetAction,
     DesktopPetStateDto,
     PetBubbleKind,
+    PetDoubleClickAction,
+    PetFocusMode,
     PetId,
     PetMoodKind,
+    PetRpgStateDto,
     PetSignalEvent,
     PetSize,
     UnlistenFn
@@ -62,6 +75,39 @@
     xiaoman: '小满'
   };
 
+  const FOCUS_MODE_CYCLE: readonly PetFocusMode[] = ['normal', 'ghost', 'muted', 'hidden'];
+
+  const FOCUS_MODE_META: Readonly<
+    Record<PetFocusMode, { icon: string; shortLabel: string; label: string; nextLabel: string }>
+  > = {
+    normal: { icon: '🔔', shortLabel: '勿扰', label: '正常', nextLabel: '半透明穿透' },
+    ghost: { icon: '👻', shortLabel: '穿透', label: '半透明穿透', nextLabel: '静音' },
+    muted: { icon: '🔇', shortLabel: '静音', label: '静音', nextLabel: '专注隐身' },
+    hidden: { icon: '🙈', shortLabel: '隐身', label: '专注隐身', nextLabel: '正常' }
+  };
+
+  const DOUBLE_CLICK_HINTS: Readonly<Record<PetDoubleClickAction, string>> = {
+    ball: '双击丢球',
+    hub: '双击打开养成中心',
+    pomodoro: '双击专注番茄',
+    ghost: '双击切换半透明穿透'
+  };
+
+  function normalizeFocusMode(raw: unknown): PetFocusMode {
+    if (raw === 'ghost' || raw === 'hidden' || raw === 'muted') return raw;
+    return 'normal';
+  }
+
+  function normalizeDoubleClickAction(raw: unknown): PetDoubleClickAction {
+    if (raw === 'hub' || raw === 'pomodoro' || raw === 'ghost') return raw;
+    return 'ball';
+  }
+
+  function formatShortTitle(title: string, maxChars = 12): string {
+    const trimmed = title.trim() || '待办事项';
+    return trimmed.length > maxChars ? `${trimmed.slice(0, maxChars)}…` : trimmed;
+  }
+
   type MenuActionId =
     | DesktopPetAction
     | 'toggle-chase'
@@ -90,6 +136,9 @@
     petMischiefEnabled: true,
     petRoutineEnabled: true,
     petSize: 'auto',
+    petFocusMode: 'normal',
+    petDoubleClickAction: 'ball',
+    petRpgEnabled: true,
     autoCheckUpdates: true,
     updateCheckIntervalMinutes: 10,
     autoInstallUpdates: false,
@@ -122,6 +171,14 @@
     companionDays: 1
   });
   let companionDaysOverride = $state<number | null>(null);
+  let focusMode = $state<PetFocusMode>('normal');
+  let rpgState = $state<PetRpgStateDto | null>(null);
+  let pendingBoxesCount = $state(0);
+  let pomodoroActiveFlag = $state(false);
+  let completedPomodoroNote = $state<{ id: string; title: string } | null>(null);
+  let localBubbleText = $state<string | null>(null);
+  let localBubbleKind = $state<PetBubbleKind>('care');
+  let isDropTarget = $state(false);
 
   let docHidden = $state(typeof document !== 'undefined' ? document.hidden : false);
   let menuOpen = $state(false);
@@ -166,9 +223,13 @@
   let perkTimer: ReturnType<typeof setTimeout> | null = null;
   let turnTimer: ReturnType<typeof setTimeout> | null = null;
   let bubbleLeaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let localBubbleTimer: ReturnType<typeof setTimeout> | null = null;
   let emoteLeaveTimer: ReturnType<typeof setTimeout> | null = null;
   let ballLeaveTimer: ReturnType<typeof setTimeout> | null = null;
   let zzzLeaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let openingMysteryBox = false;
+  let completingPomodoroNote = false;
+  let quickFeeding = false;
 
   let lastHeartsTriggerAt = 0;
   let lastSnackBurstAt = 0;
@@ -254,6 +315,38 @@
   });
 
   const safeBubbleKind = $derived<PetBubbleKind>(petState.bubbleKind ?? 'chat');
+  const rpgEnabled = $derived(settings.petRpgEnabled !== false);
+  const doubleClickAction = $derived<PetDoubleClickAction>(
+    normalizeDoubleClickAction(settings.petDoubleClickAction)
+  );
+  const isGhostFocus = $derived(focusMode === 'ghost');
+  const isMutedFocus = $derived(focusMode === 'muted');
+  const focusMeta = $derived(FOCUS_MODE_META[focusMode]);
+  const showPomodoroCompletePrompt = $derived(
+    completedPomodoroNote !== null &&
+      !menuOpen &&
+      !isSleeping &&
+      !isGhostFocus &&
+      focusMode !== 'hidden' &&
+      !isMutedFocus
+  );
+  const showPomodoroPill = $derived(
+    pomodoroActiveFlag &&
+      !menuOpen &&
+      !isSleeping &&
+      !isGhostFocus &&
+      focusMode !== 'hidden' &&
+      !showPomodoroCompletePrompt
+  );
+  const showMysteryBox = $derived(
+    rpgEnabled &&
+      pendingBoxesCount > 0 &&
+      !isGhostFocus &&
+      focusMode !== 'hidden' &&
+      !isSleeping &&
+      !menuOpen &&
+      !effectiveDragging
+  );
   const perchLabel = $derived(getZmemoPerchLabel(petState.anchoredZmemoType));
   const isPerchedOnZmemo = $derived(petState.anchoredZmemoType !== null);
 
@@ -300,6 +393,9 @@
       perchLabel !== null &&
       actorHovered &&
       !petState.bubbleText &&
+      !localBubbleText &&
+      !isMutedFocus &&
+      !showPomodoroCompletePrompt &&
       !menuOpen &&
       !effectiveDragging &&
       !isSleeping
@@ -309,13 +405,16 @@
     if (perchLabel) {
       return `${perchLabel} · ${moodMeta.emoji} ${moodMeta.label}（亲密度 ${safeAffection}）`;
     }
-    return `${moodMeta.emoji} ${moodMeta.label} · 亲密度 ${safeAffection}（单击互动、双击丢球、拖拽抛投、右键菜单）`;
+    return `${moodMeta.emoji} ${moodMeta.label} · 亲密度 ${safeAffection}（单击互动、${DOUBLE_CLICK_HINTS[doubleClickAction]}、拖拽抛投、右键菜单）`;
   });
 
   const facingLeft = $derived.by(() => {
     if (isClimbingSurface) return wallOnLeft;
     return petState.facing === 'left';
   });
+  const mysteryBoxOnLeft = $derived(
+    wallOnRight || (!wallOnLeft && !facingLeft && effectiveBowlState !== 'none')
+  );
 
   const landImpactVars = $derived.by(() => {
     const impact = Math.max(0.15, Math.min(1, Number(petState.landingImpact ?? 0.4)));
@@ -369,6 +468,10 @@
       clearTimeout(bubbleLeaveTimer);
       bubbleLeaveTimer = null;
     }
+    if (localBubbleTimer !== null) {
+      clearTimeout(localBubbleTimer);
+      localBubbleTimer = null;
+    }
     if (emoteLeaveTimer !== null) {
       clearTimeout(emoteLeaveTimer);
       emoteLeaveTimer = null;
@@ -411,6 +514,50 @@
     }, 900);
   }
 
+  function showLocalBubble(
+    text: string,
+    kind: PetBubbleKind = 'care',
+    durationMs = 3600
+  ): void {
+    if (docHidden || isSleeping || isMutedFocus) return;
+    if (localBubbleTimer !== null) {
+      clearTimeout(localBubbleTimer);
+      localBubbleTimer = null;
+    }
+    localBubbleText = text;
+    localBubbleKind = kind;
+    localBubbleTimer = setTimeout(() => {
+      localBubbleTimer = null;
+      localBubbleText = null;
+    }, durationMs);
+  }
+
+  function applyIncomingRpgState(nextRpg: PetRpgStateDto): void {
+    rpgState = nextRpg;
+    if (typeof nextRpg.pendingBoxes === 'number' && Number.isFinite(nextRpg.pendingBoxes)) {
+      pendingBoxesCount = Math.max(0, Math.round(nextRpg.pendingBoxes));
+    }
+    pomodoroActiveFlag = Boolean(nextRpg.pomodoro?.active);
+    if (nextRpg.pomodoro?.justCompletedNoteId) {
+      completedPomodoroNote = {
+        id: nextRpg.pomodoro.justCompletedNoteId,
+        title: nextRpg.pomodoro.justCompletedNoteTitle || '待办事项'
+      };
+    } else {
+      completedPomodoroNote = null;
+    }
+  }
+
+  async function refreshRpgState(): Promise<void> {
+    if (!rpgEnabled) return;
+    try {
+      const nextRpg = await getPetRpgState();
+      applyIncomingRpgState(nextRpg);
+    } catch {
+      // Ignore transient RPG load failures
+    }
+  }
+
   function applyIncomingPetState(nextState: DesktopPetStateDto): void {
     const prevPose = petState.pose;
     const prevAnim = normalizePetAnim(petState.anim);
@@ -418,6 +565,22 @@
     const nextAnim = normalizePetAnim(nextState.anim);
 
     petState = nextState;
+
+    if (nextState.focusMode !== undefined) {
+      const nextFocus = normalizeFocusMode(nextState.focusMode);
+      focusMode = nextFocus;
+      if (nextFocus === 'ghost' || nextFocus === 'hidden') {
+        menuOpen = false;
+        actorHovered = false;
+        isDropTarget = false;
+      }
+    }
+    if (typeof nextState.pendingBoxes === 'number' && Number.isFinite(nextState.pendingBoxes)) {
+      pendingBoxesCount = Math.max(0, Math.round(nextState.pendingBoxes));
+    }
+    if (typeof nextState.pomodoroActive === 'boolean') {
+      pomodoroActiveFlag = nextState.pomodoroActive;
+    }
 
     // Sync local drag flag if Rust auto-released drag when mouse button went up outside WebView
     if (nextState.surface !== 'drag' && isDragging) {
@@ -507,8 +670,10 @@
 
   // Smooth bubble appear, in-place text swap, and fade-out exit
   $effect(() => {
-    const nextText = !menuOpen && !isSleeping ? petState.bubbleText : null;
-    const nextKind = safeBubbleKind;
+    const rawText = localBubbleText ?? petState.bubbleText;
+    const nextKind = localBubbleText ? localBubbleKind : safeBubbleKind;
+    const nextText =
+      !menuOpen && !isSleeping && !isMutedFocus && !showPomodoroCompletePrompt ? rawText : null;
     untrack(() => {
       if (nextText) {
         if (bubbleLeaveTimer !== null) {
@@ -526,7 +691,7 @@
       } else {
         prevBubbleRaw = null;
         if (renderedBubbleText && !bubbleLeaving) {
-          if (docHidden || isSleeping) {
+          if (docHidden || isSleeping || isMutedFocus) {
             renderedBubbleText = null;
             bubbleLeaving = false;
           } else {
@@ -657,7 +822,9 @@
       showHearts = false;
       showSnackBurst = false;
       actorHovered = false;
+      isDropTarget = false;
       turnAnimClass = '';
+      localBubbleText = null;
       renderedBubbleText = null;
       bubbleLeaving = false;
       emoteVisible = false;
@@ -677,11 +844,13 @@
       if (document.hidden) {
         menuOpen = false;
         actorHovered = false;
+        isDropTarget = false;
       }
     };
     const onBlur = (): void => {
       menuOpen = false;
       actorHovered = false;
+      isDropTarget = false;
     };
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('blur', onBlur);
@@ -695,16 +864,33 @@
         ]);
         if (!active) return;
         settings = initialSettings;
+        focusMode = normalizeFocusMode(initialPetState.focusMode ?? initialSettings.petFocusMode);
         if (initialMem) {
           companionDaysOverride = initialMem.companionDays;
         }
         applyIncomingPetState(initialPetState);
+        if (
+          !isTauriRuntime() &&
+          initialSettings.petRpgEnabled !== false &&
+          initialPetState.pendingBoxes === undefined
+        ) {
+          void refreshRpgState();
+        }
 
         const u1 = await onDesktopPetState((nextState) => {
           applyIncomingPetState(nextState);
         });
         const u2 = await onSettingsChanged((nextSettings) => {
           settings = nextSettings;
+          if (nextSettings.petFocusMode !== undefined) {
+            const nextFocus = normalizeFocusMode(nextSettings.petFocusMode);
+            focusMode = nextFocus;
+            if (nextFocus === 'ghost' || nextFocus === 'hidden') {
+              menuOpen = false;
+              actorHovered = false;
+              isDropTarget = false;
+            }
+          }
           if (nextSettings.petInteractive === false) {
             actorHovered = false;
           }
@@ -717,14 +903,28 @@
             companionDaysOverride = summary.companionDays;
           }
         });
+        const u5 = await onPetRpgChanged((nextRpg) => {
+          applyIncomingRpgState(nextRpg);
+        });
+        const u6 = await onPetFocusChanged((payload) => {
+          const nextFocus = normalizeFocusMode(payload.focusMode);
+          focusMode = nextFocus;
+          if (nextFocus === 'ghost' || nextFocus === 'hidden') {
+            menuOpen = false;
+            actorHovered = false;
+            isDropTarget = false;
+          }
+        });
 
         if (!active) {
           u1();
           u2();
           u3();
           u4();
+          u5();
+          u6();
         } else {
-          unlisteners.push(u1, u2, u3, u4);
+          unlisteners.push(u1, u2, u3, u4, u5, u6);
         }
       } catch (err) {
         console.error('[ZMemo] desktop-pet init failed:', err);
@@ -915,8 +1115,57 @@
       .catch(() => {});
   }
 
+  function runConfiguredDoubleClick(): void {
+    const action = doubleClickAction;
+    if (action === 'ball') {
+      void petTriggerAction('ball')
+        .then((nextState) => {
+          applyIncomingPetState(nextState);
+        })
+        .catch(() => {});
+      return;
+    }
+    if (action === 'hub') {
+      void petOpenHub('status').catch((err) => {
+        console.error('[ZMemo] desktop-pet open hub failed:', err);
+      });
+      return;
+    }
+    if (action === 'pomodoro') {
+      if (pomodoroActiveFlag) {
+        void petOpenHub('status').catch((err) => {
+          console.error('[ZMemo] desktop-pet open hub failed:', err);
+        });
+      } else {
+        void petStartPomodoro(25)
+          .then((nextRpg) => {
+            applyIncomingRpgState(nextRpg);
+            showLocalBubble('🍅 25 分钟专注开始啦，我陪你～', 'care', 3200);
+          })
+          .catch((err) => {
+            console.error('[ZMemo] desktop-pet start pomodoro failed:', err);
+          });
+      }
+      return;
+    }
+    if (action === 'ghost') {
+      const nextMode: PetFocusMode = isGhostFocus ? 'normal' : 'ghost';
+      void petSetFocusMode(nextMode)
+        .then((updated) => {
+          settings = updated;
+          focusMode = normalizeFocusMode(updated.petFocusMode ?? nextMode);
+          if (focusMode === 'normal') {
+            showLocalBubble('已恢复正常陪伴模式～', 'care', 2400);
+          }
+        })
+        .catch((err) => {
+          console.error('[ZMemo] desktop-pet toggle ghost mode failed:', err);
+        });
+    }
+  }
+
   function handleActorClick(): void {
-    if (!petInteractive) return;
+    if (!petInteractive || isGhostFocus) return;
     if (menuOpen) {
       menuOpen = false;
       return;
@@ -936,7 +1185,7 @@
       fastClickStreak = 1;
     }
 
-    // 3rd+ rapid click cancels any pending double-click ball toss so spam clicking stays in click combo
+    // 3rd+ rapid click cancels any pending double-click action so spam clicking stays in click combo
     if (dblClickBallTimer !== null) {
       clearTimeout(dblClickBallTimer);
       dblClickBallTimer = null;
@@ -944,23 +1193,166 @@
       return;
     }
 
-    // A deliberate 2-click tap from calm state (not mid-big-action) arms a short ball-toss window
-    if (fastClickStreak === 2 && !isBigActionAnim(effectiveAnim) && !petState.ballActive) {
+    // A deliberate 2-click tap from calm state (not mid-big-action) arms the double-click action window
+    const canDoubleClick =
+      fastClickStreak === 2 &&
+      !isBigActionAnim(effectiveAnim) &&
+      (doubleClickAction !== 'ball' || !petState.ballActive);
+    if (canDoubleClick) {
       triggerHearts();
       dblClickBallTimer = setTimeout(() => {
         dblClickBallTimer = null;
         fastClickStreak = 0;
-        void petTriggerAction('ball')
-          .then((nextState) => {
-            applyIncomingPetState(nextState);
-          })
-          .catch(() => {});
+        runConfiguredDoubleClick();
       }, 170);
       return;
     }
 
     // Immediate <16ms click reaction (no 195ms input lag!)
     dispatchImmediateClick();
+  }
+
+  function handleActorDragOver(event: DragEvent): void {
+    if (isGhostFocus || isSleeping) return;
+    event.preventDefault();
+    if (event.dataTransfer) {
+      event.dataTransfer.dropEffect = 'copy';
+    }
+    isDropTarget = true;
+  }
+
+  function handleActorDragLeave(): void {
+    isDropTarget = false;
+  }
+
+  async function handleActorDrop(event: DragEvent): Promise<void> {
+    event.preventDefault();
+    event.stopPropagation();
+    isDropTarget = false;
+    if (isGhostFocus || isSleeping) return;
+    const rawText = event.dataTransfer?.getData('text/plain') ?? '';
+    const trimmed = rawText.trim();
+    if (!trimmed) return;
+    try {
+      await petQuickNoteFromDrop(trimmed);
+      triggerHearts();
+      triggerSnackBurst();
+      showLocalBubble('记好啦！已存进备忘录～', 'care', 3600);
+    } catch (err) {
+      console.error('[ZMemo] desktop-pet quick note drop failed:', err);
+    }
+  }
+
+  async function handleMysteryBoxClick(event: MouseEvent): Promise<void> {
+    event.stopPropagation();
+    if (openingMysteryBox || isGhostFocus || isSleeping) return;
+    openingMysteryBox = true;
+    try {
+      const reward = await petOpenMysteryBox();
+      applyIncomingRpgState(reward.state);
+      triggerSnackBurst();
+      triggerHearts();
+      showLocalBubble(`🎁 开启盲盒：${reward.rewardLabel}！`, 'care', 4200);
+    } catch (err) {
+      console.error('[ZMemo] desktop-pet mystery box failed:', err);
+    } finally {
+      openingMysteryBox = false;
+    }
+  }
+
+  function handlePomodoroPillClick(event: MouseEvent): void {
+    event.stopPropagation();
+    void petOpenHub('status').catch((err) => {
+      console.error('[ZMemo] desktop-pet open hub from pomodoro pill failed:', err);
+    });
+  }
+
+  async function handleCompletePomodoroNote(event: MouseEvent): Promise<void> {
+    event.stopPropagation();
+    if (completingPomodoroNote) return;
+    completingPomodoroNote = true;
+    try {
+      const updated = await petCompletePomodoroNote();
+      applyIncomingRpgState(updated);
+      triggerHearts();
+      triggerSnackBurst();
+      showLocalBubble('🎉 太棒啦！已帮你打勾完成～', 'care', 3400);
+    } catch (err) {
+      console.error('[ZMemo] desktop-pet complete pomodoro note failed:', err);
+    } finally {
+      completingPomodoroNote = false;
+    }
+  }
+
+  function handleDismissPomodoroPrompt(event: MouseEvent): void {
+    event.stopPropagation();
+    completedPomodoroNote = null;
+  }
+
+  async function handleCapsuleFeed(): Promise<void> {
+    menuOpen = false;
+    if (quickFeeding) return;
+    quickFeeding = true;
+    triggerSnackBurst();
+    triggerHearts();
+    try {
+      const nextRpg = await petFeedItem();
+      applyIncomingRpgState(nextRpg);
+      showLocalBubble('咔嚓咔嚓～美味小零食！', 'care', 3000);
+    } catch (err) {
+      console.error('[ZMemo] desktop-pet capsule feed failed:', err);
+    } finally {
+      quickFeeding = false;
+    }
+  }
+
+  async function handleCapsuleFocus(): Promise<void> {
+    menuOpen = false;
+    try {
+      if (pomodoroActiveFlag) {
+        await petOpenHub('status');
+      } else {
+        const nextRpg = await petStartPomodoro(25);
+        applyIncomingRpgState(nextRpg);
+        showLocalBubble('🍅 25 分钟专注开始啦，我陪你～', 'care', 3200);
+      }
+    } catch (err) {
+      console.error('[ZMemo] desktop-pet capsule focus failed:', err);
+    }
+  }
+
+  async function handleCapsuleExplore(): Promise<void> {
+    menuOpen = false;
+    try {
+      await petOpenHub('postcards');
+    } catch (err) {
+      console.error('[ZMemo] desktop-pet open postcards failed:', err);
+    }
+  }
+
+  async function handleCapsuleHub(): Promise<void> {
+    menuOpen = false;
+    try {
+      await petOpenHub('status');
+    } catch (err) {
+      console.error('[ZMemo] desktop-pet open hub failed:', err);
+    }
+  }
+
+  async function handleCapsuleFocusMode(): Promise<void> {
+    menuOpen = false;
+    const curIdx = FOCUS_MODE_CYCLE.indexOf(focusMode);
+    const nextMode = FOCUS_MODE_CYCLE[(curIdx + 1) % FOCUS_MODE_CYCLE.length];
+    try {
+      const updated = await petSetFocusMode(nextMode);
+      settings = updated;
+      focusMode = normalizeFocusMode(updated.petFocusMode ?? nextMode);
+      if (focusMode === 'normal') {
+        showLocalBubble('已恢复正常陪伴模式～', 'care', 2400);
+      }
+    } catch (err) {
+      console.error('[ZMemo] desktop-pet focus mode cycle failed:', err);
+    }
   }
 
   function handleInteractiveBubbleClick(event: MouseEvent): void {
@@ -981,8 +1373,12 @@
   function handleContextMenu(event: MouseEvent): void {
     event.preventDefault();
     // The right-click menu stays available with interaction off (explicit user commands).
-    if (isDragging) return;
-    menuOpen = !menuOpen;
+    if (isDragging || isGhostFocus) return;
+    const nextOpen = !menuOpen;
+    menuOpen = nextOpen;
+    if (nextOpen && rpgEnabled) {
+      void refreshRpgState();
+    }
   }
 
   async function selectPetSize(nextSize: PetSize): Promise<void> {
@@ -1047,12 +1443,15 @@
 <div
   class="desktop-pet-stage"
   class:is-menu-open={menuOpen}
+  class:is-focus-ghost={isGhostFocus}
+  class:is-focus-muted={isMutedFocus}
   style={`width:${stageSize}px;height:${stageSize}px;`}
   data-surface={petState.surface}
   data-pose={effectivePose}
   data-anim={effectiveAnim}
   data-mood={safeMood}
   data-anchored={petState.anchoredZmemoType ?? 'none'}
+  data-focus-mode={focusMode}
   data-sleeping={isSleeping ? 'true' : 'false'}
   onmousedown={handleStageMouseDown}
   oncontextmenu={handleContextMenu}
@@ -1097,6 +1496,48 @@
       </div>
     {/if}
 
+    <!-- Calm Static Pomodoro Companion Pill (zero ticking timers, 0% idle CPU/GPU) -->
+    {#if showPomodoroPill}
+      <button
+        type="button"
+        class="desktop-pomo-pill"
+        title="番茄专注中 · 点击打开养成中心查看进度"
+        aria-label="番茄专注中，点击打开养成中心"
+        onclick={handlePomodoroPillClick}
+      >
+        <span aria-hidden="true">🍅</span>
+        <span>专注中</span>
+      </button>
+    {/if}
+
+    <!-- Pomodoro Bound-Note Completion Interactive Bubble -->
+    {#if showPomodoroCompletePrompt && completedPomodoroNote}
+      <div
+        class="desktop-pomo-done-wrap"
+        style={`max-width:${bubbleMaxWidth}px;`}
+        role="status"
+        aria-live="polite"
+      >
+        <button
+          type="button"
+          class="desktop-pomo-done-btn"
+          title={`专注完成！点击打勾《${completedPomodoroNote.title}》`}
+          onclick={handleCompletePomodoroNote}
+        >
+          专注完成！打勾《{formatShortTitle(completedPomodoroNote.title)}》?
+        </button>
+        <button
+          type="button"
+          class="desktop-pomo-dismiss"
+          title="暂不打勾"
+          aria-label="关闭专注完成提示"
+          onclick={handleDismissPomodoroPrompt}
+        >
+          ×
+        </button>
+      </div>
+    {/if}
+
     <!-- Multi-Kind Speech Bubbles (smooth fade-out & in-place text swap, zero flicker) -->
     {#if renderedBubbleText && !menuOpen}
       {@const bubbleIsInteractive = renderedBubbleKind === 'note' || renderedBubbleKind === 'mischief'}
@@ -1105,6 +1546,7 @@
           <button
             type="button"
             class="desktop-bubble is-interactive"
+            class:has-pomo-pill={showPomodoroPill}
             class:is-note={renderedBubbleKind === 'note'}
             class:is-mischief={renderedBubbleKind === 'mischief'}
             class:is-leaving={bubbleLeaving}
@@ -1125,6 +1567,7 @@
         {:else}
           <div
             class="desktop-bubble"
+            class:has-pomo-pill={showPomodoroPill}
             class:is-chat={renderedBubbleKind === 'chat'}
             class:is-care={renderedBubbleKind === 'care'}
             class:is-leaving={bubbleLeaving}
@@ -1142,7 +1585,12 @@
         {/if}
       {/key}
     {:else if showPerchTooltip}
-      <div class="desktop-perch-tip" style={`max-width:${bubbleMaxWidth}px;`} role="status">
+      <div
+        class="desktop-perch-tip"
+        class:has-pomo-pill={showPomodoroPill}
+        style={`max-width:${bubbleMaxWidth}px;`}
+        role="status"
+      >
         <span class="perch-tip-dot" aria-hidden="true"></span>
         <span>{perchLabel}</span>
       </div>
@@ -1229,24 +1677,50 @@
         />
       {/if}
 
+      {#if showMysteryBox}
+        <button
+          type="button"
+          class="desktop-mystery-box"
+          class:is-left={mysteryBoxOnLeft}
+          title={`待开启惊喜盲盒 ×${pendingBoxesCount} · 点击拆开`}
+          aria-label={`有 ${pendingBoxesCount} 个惊喜盲盒，点击开启`}
+          onclick={handleMysteryBoxClick}
+        >
+          <svg class="mystery-box-svg" viewBox="0 0 22 22" width="18" height="18" fill="none" aria-hidden="true">
+            <rect x="3" y="9" width="16" height="10" rx="2.5" fill="#FDE68A" stroke="#D97706" stroke-width="1.4" />
+            <rect x="2" y="6" width="18" height="4" rx="1.6" fill="#FBBF24" stroke="#D97706" stroke-width="1.3" />
+            <path d="M11 6 V19" stroke="#F43F5E" stroke-width="2.2" />
+            <path d="M11 6 C9.5 3.2 6.5 3.2 7.2 5.4 C7.7 6.3 9.5 6.2 11 6 Z" fill="#F43F5E" />
+            <path d="M11 6 C12.5 3.2 15.5 3.2 14.8 5.4 C14.3 6.3 12.5 6.2 11 6 Z" fill="#FB7185" />
+          </svg>
+          {#if pendingBoxesCount > 1}
+            <span class="mystery-box-count">{pendingBoxesCount}</span>
+          {/if}
+        </button>
+      {/if}
+
       <button
         bind:this={actorEl}
         type="button"
         class="desktop-actor"
         class:is-dragging={effectiveDragging}
         class:is-perched={isPerchedOnZmemo}
+        class:is-drop-target={isDropTarget}
         class:is-anim-hop={effectiveAnim === 'hop' && species === 'xiaoman'}
         class:is-anim-celebrate={effectiveAnim === 'celebrate' && species === 'xiaoman'}
         class:is-anim-land={effectiveAnim === 'land'}
         style={landImpactVars}
         title={actorTitle}
-        aria-label="ZMemo 全桌面宠物，拖拽抛投、单击互动、双击丢毛球、右键打开菜单"
+        aria-label="ZMemo 全桌面宠物，拖拽抛投、单击互动、双击快捷动作、拖入文本快记、右键打开菜单"
         onpointerenter={handleActorPointerEnter}
         onpointerdown={handleActorPointerDown}
         onpointermove={handleActorPointerMove}
         onpointerup={handleActorPointerUp}
         onpointercancel={handleActorPointerCancel}
         onpointerleave={handleActorPointerLeave}
+        ondragover={handleActorDragOver}
+        ondragleave={handleActorDragLeave}
+        ondrop={handleActorDrop}
         onclick={handleActorClick}
       >
         <span
@@ -1316,7 +1790,74 @@
               {/each}
             </span>
           </div>
-          <div class="pet-companion-days">{companionDaysText}</div>
+          <div class="pet-menu-meta-row">
+            <span class="pet-companion-days">{companionDaysText}</span>
+            {#if rpgEnabled && rpgState}
+              <span
+                class="pet-rpg-summary"
+                title={`等级 Lv.${rpgState.level} · 小鱼干 ${rpgState.coins}`}
+              >
+                <span class="pet-rpg-lv">Lv.{rpgState.level}</span>
+                <span class="pet-rpg-coins">🐟 {rpgState.coins}</span>
+              </span>
+            {/if}
+          </div>
+        </div>
+
+        <!-- Top 5-Icon Quick Capsule Bar (additive above all 11 existing menu items) -->
+        <div class="pet-capsule-bar" role="group" aria-label="快捷操作胶囊">
+          <button
+            type="button"
+            class="pet-capsule-btn"
+            title="喂食（免费小饼干/零食）"
+            aria-label="喂食"
+            onclick={() => void handleCapsuleFeed()}
+          >
+            <span class="capsule-icon" aria-hidden="true">🍪</span>
+            <span class="capsule-text">喂食</span>
+          </button>
+          <button
+            type="button"
+            class="pet-capsule-btn"
+            class:is-active={pomodoroActiveFlag}
+            title={pomodoroActiveFlag ? '专注进行中 · 点击查看养成中心' : '开启 25 分钟番茄专注'}
+            aria-label="专注"
+            onclick={() => void handleCapsuleFocus()}
+          >
+            <span class="capsule-icon" aria-hidden="true">🍅</span>
+            <span class="capsule-text">专注</span>
+          </button>
+          <button
+            type="button"
+            class="pet-capsule-btn"
+            title="打开探险明信片"
+            aria-label="探险"
+            onclick={() => void handleCapsuleExplore()}
+          >
+            <span class="capsule-icon" aria-hidden="true">📮</span>
+            <span class="capsule-text">探险</span>
+          </button>
+          <button
+            type="button"
+            class="pet-capsule-btn"
+            title="打开宠物养成中心"
+            aria-label="养成中心"
+            onclick={() => void handleCapsuleHub()}
+          >
+            <span class="capsule-icon" aria-hidden="true">🏠</span>
+            <span class="capsule-text">中心</span>
+          </button>
+          <button
+            type="button"
+            class="pet-capsule-btn"
+            class:is-active={focusMode !== 'normal'}
+            title={`防打扰：当前「${focusMeta.label}」→ 点击切换「${focusMeta.nextLabel}」`}
+            aria-label={`防打扰，当前${focusMeta.label}`}
+            onclick={() => void handleCapsuleFocusMode()}
+          >
+            <span class="capsule-icon" aria-hidden="true">{focusMeta.icon}</span>
+            <span class="capsule-text">{focusMeta.shortLabel}</span>
+          </button>
         </div>
 
         <div class="pet-menu-list">
@@ -1475,10 +2016,26 @@
     font-family: var(--font-sans);
     color: var(--text-primary);
     pointer-events: none;
+    opacity: 1;
+    transition: opacity 220ms ease;
   }
 
   .desktop-pet-stage.is-menu-open {
     pointer-events: auto;
+  }
+
+  .desktop-pet-stage.is-focus-ghost {
+    opacity: 0.42;
+    pointer-events: none;
+  }
+
+  .desktop-pet-stage.is-focus-ghost .desktop-actor,
+  .desktop-pet-stage.is-focus-ghost .desktop-bubble.is-interactive,
+  .desktop-pet-stage.is-focus-ghost .desktop-mystery-box,
+  .desktop-pet-stage.is-focus-ghost .desktop-pomo-pill,
+  .desktop-pet-stage.is-focus-ghost .desktop-pomo-done-wrap,
+  .desktop-pet-stage.is-focus-ghost .pet-mini-menu {
+    pointer-events: none;
   }
 
   .desktop-ball {
@@ -1503,6 +2060,103 @@
   }
 
   /* ============================================================
+   * Calm Static Pomodoro Pill & Completion Prompt (0% idle CPU)
+   * ============================================================ */
+  .desktop-pomo-pill {
+    position: absolute;
+    top: 4px;
+    left: 50%;
+    transform: translateX(-50%);
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 2px 8px;
+    margin: 0;
+    border-radius: 999px;
+    background: var(--pomo-bg);
+    border: 1px solid var(--pomo-border);
+    color: var(--pomo-text);
+    box-shadow: 0 3px 10px rgba(15, 23, 42, 0.14);
+    font-size: 9.5px;
+    font-weight: 600;
+    line-height: 1.3;
+    white-space: nowrap;
+    cursor: pointer;
+    pointer-events: auto;
+    z-index: 13;
+    outline: none;
+    transition: transform 130ms ease, box-shadow 130ms ease;
+  }
+
+  .desktop-pomo-pill:hover {
+    transform: translateX(-50%) translateY(-1px);
+  }
+
+  .desktop-pomo-pill:active {
+    transform: translateX(-50%) scale(0.96);
+  }
+
+  .desktop-pomo-done-wrap {
+    position: absolute;
+    top: 6px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: max-content;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 6px 4px 8px;
+    border-radius: 11px;
+    background: var(--pomo-done-bg);
+    border: 1px solid var(--pomo-done-border);
+    color: var(--pomo-done-text);
+    box-shadow: var(--shadow-popover);
+    pointer-events: auto;
+    z-index: 14;
+    animation: zm-dp-bubble-in 180ms cubic-bezier(0.22, 1, 0.36, 1) 1 backwards;
+  }
+
+  .desktop-pomo-done-btn {
+    border: 0;
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    color: inherit;
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1.3;
+    text-align: left;
+    cursor: pointer;
+    white-space: normal;
+    word-break: break-word;
+  }
+
+  .desktop-pomo-done-btn:hover {
+    text-decoration: underline;
+  }
+
+  .desktop-pomo-dismiss {
+    flex-shrink: 0;
+    width: 16px;
+    height: 16px;
+    border: 0;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.08);
+    color: inherit;
+    font-size: 11px;
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    padding: 0;
+  }
+
+  .desktop-pomo-dismiss:hover {
+    background: rgba(15, 23, 42, 0.16);
+  }
+
+  /* ============================================================
    * Multi-Kind Speech Bubbles (all strictly finite entrance!)
    * ============================================================ */
   .desktop-bubble {
@@ -1516,8 +2170,6 @@
     padding: 5px 9px;
     border-radius: 11px;
     background: var(--bg-popover);
-    -webkit-backdrop-filter: blur(18px);
-    backdrop-filter: blur(18px);
     color: var(--text-primary);
     border: 1px solid var(--border-subtle);
     box-shadow: var(--shadow-popover);
@@ -1530,6 +2182,10 @@
     pointer-events: none;
     z-index: 12;
     animation: zm-dp-bubble-in 180ms cubic-bezier(0.22, 1, 0.36, 1) 1 backwards;
+  }
+
+  .desktop-bubble.has-pomo-pill {
+    top: 28px;
   }
 
   .desktop-bubble.is-interactive {
@@ -1608,8 +2264,6 @@
     padding: 9px 10px 8px;
     border-radius: 4px 4px 10px 4px;
     background: linear-gradient(165deg, var(--bubble-note-bg) 0%, var(--bubble-note-bg-end) 100%);
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
     border: 1px solid var(--bubble-note-border);
     color: var(--bubble-note-text);
     font-weight: 600;
@@ -1690,8 +2344,6 @@
     padding: 3px 8px;
     border-radius: 999px;
     background: var(--bubble-perch-bg);
-    -webkit-backdrop-filter: blur(14px);
-    backdrop-filter: blur(14px);
     border: 1px solid var(--bubble-perch-border);
     color: var(--bubble-perch-text);
     box-shadow: 0 4px 12px rgba(15, 23, 42, 0.14);
@@ -1705,6 +2357,10 @@
     pointer-events: none;
     z-index: 11;
     animation: zm-dp-bubble-in 150ms cubic-bezier(0.22, 1, 0.36, 1) 1 backwards;
+  }
+
+  .desktop-perch-tip.has-pomo-pill {
+    top: 30px;
   }
 
   .perch-tip-dot {
@@ -1791,6 +2447,70 @@
     cursor: grabbing;
   }
 
+  .desktop-actor.is-drop-target {
+    transform: scale(1.06);
+    filter: drop-shadow(0 0 6px var(--drop-ring));
+  }
+
+  /* Static Clickable Desktop Mystery Box (strictly finite 2s entrance pop, 0 infinite animations!) */
+  .desktop-mystery-box {
+    position: absolute;
+    right: -24px;
+    bottom: 6px;
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    margin: 0;
+    border-radius: 9px;
+    border: 1px solid var(--box-border);
+    background: var(--box-bg);
+    box-shadow: var(--box-shadow);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    pointer-events: auto;
+    z-index: 11;
+    outline: none;
+    -webkit-tap-highlight-color: transparent;
+    transition: transform 140ms ease, box-shadow 140ms ease;
+    animation: zm-dp-box-pop 2000ms cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
+  }
+
+  .desktop-mystery-box.is-left {
+    right: auto;
+    left: -24px;
+  }
+
+  .desktop-mystery-box:hover {
+    transform: translate3d(0, -2px, 0) scale(1.08);
+  }
+
+  .desktop-mystery-box:active {
+    transform: scale(0.94);
+  }
+
+  .mystery-box-svg {
+    display: block;
+  }
+
+  .mystery-box-count {
+    position: absolute;
+    top: -5px;
+    right: -5px;
+    min-width: 14px;
+    height: 14px;
+    padding: 0 3px;
+    border-radius: 999px;
+    background: var(--box-count-bg);
+    color: #ffffff;
+    font-size: 8.5px;
+    font-weight: 700;
+    line-height: 14px;
+    text-align: center;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+  }
+
   .desktop-tilt-wrap {
     display: inline-flex;
     align-items: flex-end;
@@ -1849,8 +2569,6 @@
     padding: 4px;
     border-radius: 12px;
     background: var(--bg-popover);
-    -webkit-backdrop-filter: blur(20px);
-    backdrop-filter: blur(20px);
     border: 1px solid var(--border-subtle);
     box-shadow: var(--shadow-popover);
     display: flex;
@@ -1925,11 +2643,96 @@
     line-height: 1.2;
   }
 
+  .pet-menu-meta-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
   .pet-companion-days {
     font-size: 9.5px;
     font-weight: 500;
     color: var(--text-muted);
     line-height: 1.25;
+  }
+
+  .pet-rpg-summary {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 5px;
+    border-radius: 999px;
+    background: var(--rpg-pill-bg);
+    color: var(--rpg-pill-text);
+    font-size: 8.5px;
+    font-weight: 700;
+    line-height: 1.3;
+    flex-shrink: 0;
+  }
+
+  .pet-rpg-lv,
+  .pet-rpg-coins {
+    white-space: nowrap;
+  }
+
+  /* Top 5-Icon Quick Capsule Bar */
+  .pet-capsule-bar {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 2px;
+    padding: 3px;
+    border-radius: 9px;
+    background: var(--capsule-bg);
+    border: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+  }
+
+  .pet-capsule-btn {
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text-secondary);
+    padding: 3px 1px;
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 1px;
+    cursor: pointer;
+    min-width: 0;
+    transition: background-color 120ms ease, color 120ms ease, transform 120ms ease;
+  }
+
+  .pet-capsule-btn:hover {
+    background: var(--capsule-btn-hover);
+    color: var(--accent);
+  }
+
+  .pet-capsule-btn:active {
+    transform: scale(0.94);
+  }
+
+  .pet-capsule-btn.is-active {
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .capsule-icon {
+    font-size: 12px;
+    line-height: 1.1;
+  }
+
+  .capsule-text {
+    font-size: 8.5px;
+    line-height: 1.15;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 100%;
   }
 
   .pet-heart-meter {
@@ -2684,15 +3487,42 @@
     }
   }
 
+  @keyframes zm-dp-box-pop {
+    0% {
+      opacity: 0;
+      transform: translate3d(0, 8px, 0) scale(0.45) rotate(-8deg);
+    }
+    24% {
+      opacity: 1;
+      transform: translate3d(0, -4px, 0) scale(1.12) rotate(5deg);
+    }
+    46% {
+      opacity: 1;
+      transform: translate3d(0, 1px, 0) scale(0.96) rotate(-3deg);
+    }
+    68% {
+      opacity: 1;
+      transform: translate3d(0, -2px, 0) scale(1.03) rotate(1.5deg);
+    }
+    100% {
+      opacity: 1;
+      transform: translate3d(0, 0, 0) scale(1) rotate(0deg);
+    }
+  }
+
   @media (prefers-reduced-motion: reduce) {
+    .desktop-pet-stage,
     .desktop-pet-anchor,
     .desktop-flip,
     .desktop-tilt-wrap,
     .desktop-actor,
+    .desktop-mystery-box,
+    .desktop-pomo-pill,
     .desktop-emote,
     .desktop-hearts,
     .pet-snack-burst,
     .desktop-bubble.is-interactive,
+    .pet-capsule-btn,
     .pet-menu-btn {
       transition-duration: 0ms !important;
     }
@@ -2703,6 +3533,8 @@
     .desktop-bubble,
     .desktop-bubble.is-note,
     .desktop-bubble.is-mischief,
+    .desktop-pomo-done-wrap,
+    .desktop-mystery-box,
     .desktop-perch-tip,
     .desktop-emote,
     .pet-mini-menu,
