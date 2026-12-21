@@ -9,6 +9,32 @@ use tauri::{AppHandle, Manager, WebviewWindow};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::state::AppState;
 
+/// Lightweight, zero-subprocess system telemetry snapshot for optional desktop pet reactions.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SystemMetricsSnapshot {
+    pub cpu_load_pct: Option<f32>,
+    pub battery_pct: Option<u8>,
+    pub on_ac_power: Option<bool>,
+}
+
+/// Sample lightweight OS CPU load & battery metrics using pure OS syscalls (ZERO subprocess spawning).
+pub fn sample_system_metrics() -> SystemMetricsSnapshot {
+    #[cfg(target_os = "macos")]
+    {
+        macos::sample_system_metrics()
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        windows::sample_system_metrics()
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        SystemMetricsSnapshot::default()
+    }
+}
+
 /// Visible window rectangle (either ZMemo's own windows or third-party app windows)
 /// in unified virtual desktop coordinates (top-left logical points on macOS; virtual desktop
 /// physical coordinates on Windows).
@@ -713,6 +739,17 @@ mod tests {
                 !is_windows_translucent_skin(opaque),
                 "expected '{opaque}' to stay opaque on Windows"
             );
+        }
+    }
+
+    #[test]
+    fn sample_system_metrics_returns_bounded_zero_spawn_snapshot() {
+        let snap = sample_system_metrics();
+        if let Some(cpu) = snap.cpu_load_pct {
+            assert!(cpu.is_finite() && (0.0..=200.0).contains(&cpu));
+        }
+        if let Some(bat) = snap.battery_pct {
+            assert!(bat <= 100);
         }
     }
 }

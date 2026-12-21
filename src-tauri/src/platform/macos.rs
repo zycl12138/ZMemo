@@ -32,7 +32,9 @@ use tauri::{AppHandle, Emitter, WebviewWindow};
 use window_vibrancy::{apply_vibrancy, clear_vibrancy, NSVisualEffectMaterial};
 
 use crate::db::NativeHoverPayload;
-use crate::platform::{is_ignored_macos_window_process, ExternalWindowRect};
+use crate::platform::{
+    is_ignored_macos_window_process, ExternalWindowRect, SystemMetricsSnapshot,
+};
 
 const EVENT_NATIVE_HOVER: &str = "zmemo://native-hover";
 const HOVER_MOVE_THROTTLE: Duration = Duration::from_millis(16);
@@ -276,6 +278,31 @@ pub fn is_screen_locked() -> bool {
     let key = CFString::from_static_str("CGSSessionScreenIsLocked");
     // SAFETY: `dict` is a valid retained `CFDictionary` from CoreGraphics and `key` is a static `CFString`.
     unsafe { cf_dict_bool(&dict, &key).unwrap_or(false) }
+}
+
+/// Pure-syscall macOS normalized 1-minute CPU load percentage via `getloadavg(3)` divided by
+/// logical core count (`0..=200%`). ZERO subprocess spawning.
+pub fn sample_system_metrics() -> SystemMetricsSnapshot {
+    extern "C" {
+        fn getloadavg(loadavg: *mut f64, nelem: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    let mut load = [0.0_f64; 1];
+    // SAFETY: `load` is a valid stack buffer of length 1 matching `nelem = 1`.
+    let count = unsafe { getloadavg(load.as_mut_ptr(), 1) };
+    let cpu_load_pct = if count >= 1 && load[0].is_finite() && load[0] >= 0.0 {
+        let cores = std::thread::available_parallelism()
+            .map(|c| c.get() as f64)
+            .unwrap_or(1.0)
+            .max(1.0);
+        Some(((load[0] / cores) * 100.0).clamp(0.0, 200.0) as f32)
+    } else {
+        None
+    };
+    SystemMetricsSnapshot {
+        cpu_load_pct,
+        battery_pct: None,
+        on_ac_power: None,
+    }
 }
 
 /// Perform a subtle native trackpad alignment haptic pulse on the main thread.

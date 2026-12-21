@@ -1,16 +1,19 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use tauri::WebviewWindow;
 use window_vibrancy::{apply_acrylic, apply_mica, clear_acrylic, clear_mica};
-use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
+use windows_sys::Win32::Foundation::{BOOL, FILETIME, HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
+use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows_sys::Win32::System::StationsAndDesktops::{
     CloseDesktop, OpenInputDesktop, DESKTOP_READOBJECTS,
 };
+use windows_sys::Win32::System::Threading::GetSystemTimes;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetCursorPos, GetLayeredWindowAttributes, GetWindowLongPtrW,
@@ -22,6 +25,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::platform::{
     is_ignored_windows_overlay_class, is_windows_translucent_skin, ExternalWindowRect,
+    SystemMetricsSnapshot,
 };
 
 const WIN10_ACRYLIC_TINT: (u8, u8, u8, u8) = (24, 24, 28, 180);
@@ -398,6 +402,92 @@ pub fn is_screen_locked() -> bool {
             let _ = CloseDesktop(hdesk);
             false
         }
+    }
+}
+
+fn prev_windows_cpu_times() -> &'static Mutex<Option<(u64, u64, u64)>> {
+    static PREV: OnceLock<Mutex<Option<(u64, u64, u64)>>> = OnceLock::new();
+    PREV.get_or_init(|| Mutex::new(None))
+}
+
+fn filetime_to_u64(ft: FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+}
+
+/// Pure-Win32 system metrics via `GetSystemTimes` (delta CPU %) and `GetSystemPowerStatus`
+/// (battery % & AC power). ZERO subprocess spawning.
+pub fn sample_system_metrics() -> SystemMetricsSnapshot {
+    let mut idle_ft = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut kernel_ft = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut user_ft = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    // SAFETY: All three pointers reference valid stack `FILETIME` structs.
+    let cpu_load_pct = if unsafe { GetSystemTimes(&mut idle_ft, &mut kernel_ft, &mut user_ft) } != 0
+    {
+        let cur_idle = filetime_to_u64(idle_ft);
+        let cur_kernel = filetime_to_u64(kernel_ft);
+        let cur_user = filetime_to_u64(user_ft);
+        if let Ok(mut prev_guard) = prev_windows_cpu_times().lock() {
+            let pct = prev_guard.and_then(|(prev_idle, prev_kernel, prev_user)| {
+                let idle_delta = cur_idle.saturating_sub(prev_idle);
+                let kernel_delta = cur_kernel.saturating_sub(prev_kernel);
+                let user_delta = cur_user.saturating_sub(prev_user);
+                // In Win32 GetSystemTimes, kernel time includes idle time.
+                let total = kernel_delta.saturating_add(user_delta);
+                if total == 0 {
+                    None
+                } else {
+                    let busy = total.saturating_sub(idle_delta);
+                    Some(((busy as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32)
+                }
+            });
+            *prev_guard = Some((cur_idle, cur_kernel, cur_user));
+            pct
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut power = SYSTEM_POWER_STATUS {
+        ACLineStatus: 255,
+        BatteryFlag: 255,
+        BatteryLifePercent: 255,
+        SystemStatusFlag: 0,
+        BatteryLifeTime: u32::MAX,
+        BatteryFullLifeTime: u32::MAX,
+    };
+    // SAFETY: `power` is a valid stack `SYSTEM_POWER_STATUS` struct.
+    let (battery_pct, on_ac_power) = if unsafe { GetSystemPowerStatus(&mut power) } != 0 {
+        let has_battery = (power.BatteryFlag & 128) == 0 && power.BatteryFlag != 255;
+        let pct = if has_battery && power.BatteryLifePercent <= 100 {
+            Some(power.BatteryLifePercent)
+        } else {
+            None
+        };
+        let ac = match power.ACLineStatus {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        };
+        (pct, ac)
+    } else {
+        (None, None)
+    };
+
+    SystemMetricsSnapshot {
+        cpu_load_pct,
+        battery_pct,
+        on_ac_power,
     }
 }
 

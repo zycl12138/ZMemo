@@ -503,6 +503,34 @@ pub fn record_reliable_activity(app: &AppHandle) {
     }
 }
 
+/// Read a sanitized snapshot of `pet_memory_json` under the memory mutex (0 disk writes).
+pub fn snapshot_pet_memory_for_backup(repo: &NoteRepository) -> PetMemoryStore {
+    let _coord = memory_mutex().lock();
+    load_pet_memory(repo)
+}
+
+/// Reset in-memory memory coordinator cache after a pet-only backup restore and broadcast
+/// `zmemo://pet-memory-changed` + refresh the running desktop pet's companion days.
+pub fn reload_after_backup_restore(app: &AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let settings = state.repo.get_settings().unwrap_or_default();
+    let sp = resolve_concrete_species(&settings.pet_id, &settings.skin_id).unwrap_or("puppy");
+    let summary = {
+        let Ok(mut coord) = memory_mutex().lock() else {
+            return;
+        };
+        coord.last_activity_persisted_ms = 0;
+        coord.last_activity_logical_day = None;
+        let now_dt = current_local_datetime();
+        let store = load_pet_memory(&state.repo);
+        store.summary_for(sp, now_dt, settings.pet_routine_enabled)
+    };
+    let _ = app.emit(EVENT_PET_MEMORY_CHANGED, &summary);
+    crate::window::pet::sync_pet_memory_summary(app, &summary);
+}
+
 /// Read (and initialize `first_seen_date` if needed) memory summary for the requested or active pet.
 pub fn get_pet_memory_summary(
     app: &AppHandle,
@@ -951,6 +979,32 @@ impl PetMemoryStore {
         self.daily.retain(|d| CivilDate::parse(&d.day).is_some());
         self.daily.sort_by(|a, b| a.day.cmp(&b.day));
         self.daily.dedup_by(|a, b| a.day == b.day);
+    }
+
+    /// Strict sanitization applied when importing an external pet-only backup JSON.
+    pub fn sanitize_for_backup(&mut self) {
+        self.sanitize();
+        let mut clean_pets = HashMap::new();
+        for (raw_key, profile) in std::mem::take(&mut self.pets) {
+            if let Some(sp) = normalize_concrete_species(&raw_key) {
+                clean_pets.insert(sp.to_string(), profile);
+            }
+        }
+        self.pets = clean_pets;
+        if self.daily.len() > DAILY_RETENTION_DAYS as usize {
+            let keep_from = self.daily.len() - DAILY_RETENTION_DAYS as usize;
+            self.daily.drain(0..keep_from);
+        }
+        self.celebrated_dates.truncate(200);
+        self.memory_spoken_kinds.truncate(16);
+        self.meals_triggered.truncate(16);
+        self.meals_fed.truncate(16);
+        if self.last_line_indices.len() > 64 {
+            let keys: Vec<String> = self.last_line_indices.keys().skip(64).cloned().collect();
+            for k in keys {
+                self.last_line_indices.remove(&k);
+            }
+        }
     }
 
     /// Ensure `first_seen_date` exists for `species`. Returns `true` if modified.

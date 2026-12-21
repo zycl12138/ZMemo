@@ -1,0 +1,133 @@
+[
+  {
+    "id": "coin-keyboard-corner",
+    "kind": "coin",
+    "title": "键盘缝里的闪光",
+    "bubbleText": "咦！在键盘边角发现几枚亮晶晶的小鱼干，快点我收下吧～",
+    "coinReward": 10
+  },
+  {
+    "id": "coin-window-sill",
+    "kind": "coin",
+    "title": "窗台掉落的零钱",
+    "bubbleText": "叮当！巡逻桌面时捡到一小袋闪亮小鱼干，点我领取哦～",
+    "coinReward": 12
+  },
+  {
+    "id": "coin-sticky-treasure",
+    "kind": "coin",
+    "title": "便签背后的私房钱",
+    "bubbleText": "嘘～从旧便签背面摸出一把亮闪闪的小鱼干，快点我装进口袋！",
+    "coinReward": 15
+  },
+  {
+    "id": "coin-lucky-glint",
+    "kind": "coin",
+    "title": "幸运金币彩蛋",
+    "bubbleText": "哇！今天运气超棒，踢到一枚闪闪发光的大号小鱼干，快来领！",
+    "coinReward": 18
+  },
+  {
+    "id": "book-cozy-reading",
+    "kind": "book",
+    "title": "安静翻书时光",
+    "bubbleText": "翻到一本软绵绵的绘本，我就在旁边安静看书陪你忙呀～",
+    "coinReward": 0
+  },
+  {
+    "id": "book-study-notes",
+    "kind": "book",
+    "title": "认真记笔记",
+    "bubbleText": "偷偷拿小本本记下今天学到的新知识，和你一起慢慢变厉害！",
+    "coinReward": 0
+  },
+  {
+    "id": "book-warm-tea",
+    "kind": "book",
+    "title": "书香配热茶",
+    "bubbleText": "书页沙沙作响的时候最安心啦，你也别忘了抿一口温水哦～",
+    "coinReward": 0
+  },
+  {
+    "id": "book-bookmark-leaf",
+    "kind": "book",
+    "title": "银杏书签",
+    "bubbleText": "在书里夹了一片小小的银杏书签，替你把今天的专注时光收藏起来。",
+    "coinReward": 0
+  },
+  {
+    "id": "whimsy-cloud-watch",
+    "kind": "whimsy",
+    "title": "看云发呆",
+    "bubbleText": "窗外好像飘过一朵长得像小鱼干的云，忍不住多看了两眼呢～",
+    "coinReward": 0
+  },
+  {
+    "id": "whimsy-stretch-paws",
+    "kind": "whimsy",
+    "title": "伸个懒腰",
+    "bubbleText": "呼～伸个大大的懒腰，感觉整只爪子又充满软乎乎的能量啦！",
+    "coinReward": 0
+  },
+  {
+    "id": "whimsy-cheer-whisper",
+    "kind": "whimsy",
+    "title": "悄悄打气",
+    "bubbleText": "不管今天进度条走到哪里，能坚持到现在就已经很棒啦！",
+    "coinReward": 0
+  },
+  {
+    "id": "whimsy-sunbeam-nap",
+    "kind": "whimsy",
+    "title": "桌面光斑",
+    "bubbleText": "屏幕角落这一小块地方暖烘烘的，最适合乖乖蹲着守望你啦。",
+    "coinReward": 0
+  },
+  {
+    "id": "whimsy-star-pocket",
+    "kind": "whimsy",
+    "title": "星星口袋",
+    "bubbleText": "把今天份的小确幸折成纸星星放进口袋，累的时候就掏一颗出来看看～",
+    "coinReward": 0
+  },
+  {
+    "id": "holiday-new-year",
+    "kind": "holiday",
+    "monthDay": "01-01",
+    "title": "元旦快乐",
+    "bubbleText": "新年快乐呀！新的一年我也要在桌面角落天天陪你元气满满～",
+    "coinReward": 0
+  },
+  {
+    "id": "holiday-valentine",
+    "kind": "holiday",
+    "monthDay": "02-14",
+    "title": "温暖情人节",
+    "bubbleText": "今天空气里都是甜甜的味道，送你一颗软乎乎的小爱心～",
+    "coinReward": 0
+  },
+  {
+    "id": "holiday-childrens-day",
+    "kind": "holiday",
+    "monthDay": "06-01",
+    "title": "六一童心日",
+    "bubbleText": "六一快乐！不管长大几岁，今天都允许自己理直气壮地开心一下～",
+    "coinReward": 0
+  },
+  {
+    "id": "holiday-programmers-day",
+    "kind": "holiday",
+    "monthDay": "10-24",
+    "title": "1024 程序员节",
+    "bubbleText": "1024 节日快乐！愿你今天代码一次编译通过，需求清晰无 Bug～",
+    "coinReward": 0
+  },
+  {
+    "id": "holiday-christmas",
+    "kind": "holiday",
+    "monthDay": "12-25",
+    "title": "圣诞快乐",
+    "bubbleText": "叮叮当～圣诞快乐！我把暖呼呼的节日祝福藏在桌面雪花里送给你！",
+    "coinReward": 0
+  }
+]

@@ -10,7 +10,7 @@ use crate::window::pet_memory::{
     self, PetLifePollResultDto, PetMealFeedResultDto, PetMemorySummaryDto, UpdatePetDatesInput,
 };
 use crate::window::pet_rpg::{
-    self, MysteryBoxRewardDto, PetCatalogDto, PetRpgStateDto,
+    self, MysteryBoxRewardDto, PetBackupExportDto, PetCatalogDto, PetRpgStateDto,
 };
 
 #[tauri::command]
@@ -213,6 +213,24 @@ pub fn pet_test_hook_event(
     note: Option<String>,
 ) -> Result<PetHookStatusDto, String> {
     pet_hook::inject_test_hook_event(&app, agent_id, label, state, note)
+}
+
+#[tauri::command]
+pub fn pet_claim_micro_event(
+    app: AppHandle,
+    event_id: String,
+) -> Result<PetRpgStateDto, String> {
+    pet::pet_claim_micro_event(&app, event_id)
+}
+
+#[tauri::command]
+pub fn pet_export_backup(app: AppHandle) -> Result<PetBackupExportDto, String> {
+    pet_rpg::pet_export_backup(&app)
+}
+
+#[tauri::command]
+pub fn pet_import_backup(app: AppHandle, json: String) -> Result<PetRpgStateDto, String> {
+    pet_rpg::pet_import_backup(&app, json)
 }
 
 #[tauri::command]

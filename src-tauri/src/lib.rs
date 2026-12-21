@@ -198,6 +198,9 @@ pub fn run() {
             commands::pet::get_pet_hook_status,
             commands::pet::pet_clear_hook_agent,
             commands::pet::pet_test_hook_event,
+            commands::pet::pet_claim_micro_event,
+            commands::pet::pet_export_backup,
+            commands::pet::pet_import_backup,
             // Note reminder card & background scheduler
             commands::reminder::get_reminder_state,
             commands::reminder::complete_reminder_note,
