@@ -27,13 +27,13 @@
     petImportBackup,
     petOpenMysteryBox,
     petSaveBackupFile,
-    petSetFocusMode,
     petSettleExpedition,
     petStartExpedition,
     petStartPomodoro,
     petTestHookEvent,
     petToggleProp,
     startHubDrag,
+    updatePetDates,
     updateSettings
   } from '../../lib/ipc';
   import type {
@@ -43,17 +43,14 @@
     PetBackupSummaryDto,
     PetCatalogDto,
     PetCatalogItemDto,
-    PetDesktopZoneMode,
-    PetEventFrequency,
     PetFocusMode,
     PetHookStatusDto,
     PetMemorySummaryDto,
     PetPostcardDto,
     PetRpgStateDto,
-    PetStripAlign,
     UnlistenFn
   } from '../../lib/ipc/types';
-  import { formatCompanionDaysLabel } from '../../lib/pet/memory';
+  import { formatCompanionDaysLabel, getTodayDateString } from '../../lib/pet/memory';
   import { getDialogueProvider, type PetDialogueContext } from '../../lib/pet/dialogueProvider';
   import { normalizePetId, resolvePetSpecies, type PetSpecies } from '../../lib/pet/species';
   import xiaomanAvatar from '../../lib/pet/xiaoman/assets/avatar.webp';
@@ -85,30 +82,12 @@
     xiaoman: '小满'
   };
 
-  const FOCUS_MODE_OPTIONS: readonly { id: PetFocusMode; label: string; desc: string }[] = [
-    { id: 'normal', label: '正常互动', desc: '宠物正常陪伴、可点击互动并展示轻气泡' },
-    { id: 'ghost', label: '半透明防误触', desc: '鼠标穿透且半透明静置，不打断点击与写代码' },
-    { id: 'hidden', label: '专注隐身', desc: '暂时隐藏桌面宠物，专注结束后可一键恢复' },
-    { id: 'muted', label: '静音陪伴', desc: '宠物照常陪伴但关闭气泡打扰与轻捣乱提示' }
-  ];
-
-  const STRIP_ALIGN_OPTIONS: readonly { id: PetStripAlign; label: string }[] = [
-    { id: 'left', label: '靠左' },
-    { id: 'center', label: '居中' },
-    { id: 'right', label: '靠右' }
-  ];
-
-  const SEDENTARY_OPTIONS: readonly { minutes: number; label: string }[] = [
-    { minutes: 0, label: '关闭' },
-    { minutes: 60, label: '60 分钟' },
-    { minutes: 90, label: '90 分钟' }
-  ];
-
-  const EVENT_FREQ_OPTIONS: readonly { id: PetEventFrequency; label: string; desc: string }[] = [
-    { id: 'off', label: '静默', desc: '关闭所有主动桌面微事件，仅保留你的主动互动' },
-    { id: 'low', label: '低频', desc: '低干扰节奏，偶尔掉落闪亮小鱼干与轻问候' },
-    { id: 'active', label: '活跃', desc: '更常出现拾取小鱼干与桌面陪伴微事件' }
-  ];
+  const FOCUS_MODE_LABELS: Readonly<Record<PetFocusMode, string>> = {
+    normal: '正常互动',
+    ghost: '半透明防误触',
+    hidden: '专注隐身',
+    muted: '静音陪伴'
+  };
 
   const AUTOMATION_PERKS: Readonly<Record<string, string>> = {
     'auto-feeder': '饱食<30 自动喂库存零食',
@@ -285,7 +264,10 @@
   let hookPortDraft = $state<number | string>(47891);
   let backupBusy = $state(false);
   let tokenRevealed = $state(false);
-  let stripWidthDraft = $state(60);
+  let anniversaryOpen = $state(false);
+  let birthdayInput = $state('');
+  let adoptedDateInput = $state('');
+  let savingDates = $state(false);
   let greetingLine = $state('');
   let showPasteImport = $state(false);
   let pasteImportText = $state('');
@@ -308,22 +290,14 @@
     resolvePetSpecies(normalizePetId(settings.petId), resolvedSkin) ?? 'puppy'
   );
   const currentFocusMode = $derived<PetFocusMode>(settings.petFocusMode ?? 'normal');
-  const currentZoneMode = $derived<PetDesktopZoneMode>(settings.petDesktopZoneMode ?? 'free');
-  const currentStripAlign = $derived<PetStripAlign>(settings.petStripAlign ?? 'center');
-  const currentSystemMetricsEnabled = $derived(Boolean(settings.petSystemMetricsEnabled));
-  const currentSedentaryMinutes = $derived(
-    settings.petSedentaryMinutes === 60 || settings.petSedentaryMinutes === 90
-      ? settings.petSedentaryMinutes
-      : 0
-  );
-  const currentEventFrequency = $derived<PetEventFrequency>(
-    settings.petEventFrequency === 'off' || settings.petEventFrequency === 'active'
-      ? settings.petEventFrequency
-      : 'low'
-  );
-  const currentEventFreqMeta = $derived(
-    EVENT_FREQ_OPTIONS.find((opt) => opt.id === currentEventFrequency) ?? EVENT_FREQ_OPTIONS[1]
-  );
+  const maxDateValue = $derived(petMemory?.todayDate || getTodayDateString());
+  const birthdayPillLabel = $derived.by(() => {
+    const raw = petMemory?.birthday;
+    if (raw && /^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+      return `🎂 ${raw.slice(5)}`;
+    }
+    return '📅 纪念日';
+  });
 
   const xpPercent = $derived.by(() => {
     const target = Math.max(1, rpg.xpForNextLevel || 100);
@@ -405,9 +379,7 @@
     return Math.min(100, Math.round((elapsed / totalMs) * 100));
   });
 
-  const currentFocusMeta = $derived(
-    FOCUS_MODE_OPTIONS.find((opt) => opt.id === currentFocusMode) ?? FOCUS_MODE_OPTIONS[0]
-  );
+  const currentFocusLabel = $derived(FOCUS_MODE_LABELS[currentFocusMode] ?? '正常互动');
 
   function applyHubTab(raw: string): void {
     const normalized = raw.trim().toLowerCase();
@@ -622,12 +594,10 @@
     });
   });
 
-  // Sync strip width draft when settings update externally
+  // Keep anniversary date inputs synced whenever petMemory updates
   $effect(() => {
-    const pct = settings.petStripWidthPct;
-    if (typeof pct === 'number' && Number.isFinite(pct)) {
-      stripWidthDraft = Math.min(100, Math.max(30, Math.round(pct)));
-    }
+    birthdayInput = petMemory?.birthday ?? '';
+    adoptedDateInput = petMemory?.adoptedDate ?? '';
   });
 
   // Sync hook port draft only when the external port actually changes so unrelated
@@ -671,7 +641,9 @@
             if (alive) void refreshUnfinishedNotes();
           }),
           onPetMemoryChanged((summary) => {
-            if (alive) petMemory = summary;
+            if (alive && summary.species === activePetSpecies) {
+              petMemory = summary;
+            }
           }),
           onPetHubTab((tab) => {
             if (alive) applyHubTab(tab);
@@ -918,43 +890,45 @@
     }
   }
 
-  async function handleSelectFocusMode(mode: PetFocusMode): Promise<void> {
-    if (mode === currentFocusMode) return;
-    try {
-      settings = await petSetFocusMode(mode);
-      const label = FOCUS_MODE_OPTIONS.find((o) => o.id === mode)?.label ?? mode;
-      showToast(`防打扰状态已切换为：${label}`);
-    } catch (err) {
-      showToast(formatError(err, '切换防打扰状态失败'));
+  function handleToggleAnniversaryCard(): void {
+    if (activeTab !== 'status') {
+      activeTab = 'status';
+      anniversaryOpen = true;
+      return;
     }
+    anniversaryOpen = !anniversaryOpen;
   }
 
-  async function handleSelectZoneMode(mode: PetDesktopZoneMode): Promise<void> {
-    if (mode === currentZoneMode) return;
-    try {
-      settings = await updateSettings({ petDesktopZoneMode: mode });
-      showToast(mode === 'bottom-strip' ? '已切换为底部微活动带' : '已切换为全桌面自由栖息');
-    } catch (err) {
-      showToast(formatError(err, '更新桌面活动范围失败'));
+  async function savePetDates(nextBirthday: string, nextAdopted: string): Promise<void> {
+    if (savingDates) return;
+    const todayMax = maxDateValue;
+    if (nextBirthday && nextBirthday > todayMax) {
+      birthdayInput = petMemory?.birthday ?? '';
+      showToast('生日不能选择未来的日期');
+      return;
     }
-  }
-
-  async function handleCommitStripWidth(val: number): Promise<void> {
-    const clamped = Math.min(100, Math.max(30, Math.round(val)));
-    stripWidthDraft = clamped;
-    try {
-      settings = await updateSettings({ petStripWidthPct: clamped });
-    } catch (err) {
-      showToast(formatError(err, '更新活动带宽度失败'));
+    if (nextAdopted && nextAdopted > todayMax) {
+      adoptedDateInput = petMemory?.adoptedDate ?? '';
+      showToast('到家日不能选择未来的日期');
+      return;
     }
-  }
-
-  async function handleSelectStripAlign(align: PetStripAlign): Promise<void> {
-    if (align === currentStripAlign) return;
+    savingDates = true;
     try {
-      settings = await updateSettings({ petStripAlign: align });
+      const updated = await updatePetDates({
+        species: activePetSpecies,
+        birthday: nextBirthday ? nextBirthday : null,
+        adoptedDate: nextAdopted ? nextAdopted : null
+      });
+      petMemory = updated;
+      birthdayInput = updated.birthday ?? '';
+      adoptedDateInput = updated.adoptedDate ?? '';
+      showToast('已保存伙伴纪念日');
     } catch (err) {
-      showToast(formatError(err, '更新活动带对齐失败'));
+      birthdayInput = petMemory?.birthday ?? '';
+      adoptedDateInput = petMemory?.adoptedDate ?? '';
+      showToast(formatError(err, '保存伙伴纪念日失败'));
+    } finally {
+      savingDates = false;
     }
   }
 
@@ -1171,40 +1145,6 @@
     }
   }
 
-  async function handleToggleSystemMetrics(nextEnabled: boolean): Promise<void> {
-    try {
-      settings = await updateSettings({ petSystemMetricsEnabled: nextEnabled });
-      showToast(
-        nextEnabled
-          ? '已开启系统状态感知（15 秒低频采样 · CPU >75% / 电量 <20%，全屏与休眠自动暂停）'
-          : '已关闭系统状态感知'
-      );
-    } catch (err) {
-      showToast(formatError(err, '更新系统状态感知失败'));
-    }
-  }
-
-  async function handleSelectSedentaryMinutes(minutes: number): Promise<void> {
-    if (minutes === currentSedentaryMinutes) return;
-    try {
-      settings = await updateSettings({ petSedentaryMinutes: minutes });
-      showToast(minutes > 0 ? `已开启 ${minutes} 分钟久坐温和提醒` : '已关闭久坐提醒');
-    } catch (err) {
-      showToast(formatError(err, '更新久坐提醒失败'));
-    }
-  }
-
-  async function handleSelectEventFrequency(freq: PetEventFrequency): Promise<void> {
-    if (freq === currentEventFrequency) return;
-    try {
-      settings = await updateSettings({ petEventFrequency: freq });
-      const label = EVENT_FREQ_OPTIONS.find((o) => o.id === freq)?.label ?? freq;
-      showToast(`桌面微事件频率已设为：${label}`);
-    } catch (err) {
-      showToast(formatError(err, '更新桌面微事件频率失败'));
-    }
-  }
-
   async function handleExportBackupFile(): Promise<void> {
     if (backupBusy) return;
     backupBusy = true;
@@ -1355,8 +1295,19 @@
           </div>
           <div class="hub-sub-row">
             <span>{formatCompanionDaysLabel(petMemory?.companionDays ?? 1)}</span>
+            <button
+              type="button"
+              class="hub-anniversary-pill"
+              class:is-open={anniversaryOpen && activeTab === 'status'}
+              data-no-drag
+              title="设置伙伴生日与到家日"
+              aria-expanded={anniversaryOpen && activeTab === 'status'}
+              onclick={handleToggleAnniversaryCard}
+            >
+              {birthdayPillLabel}
+            </button>
             {#if currentFocusMode !== 'normal'}
-              <span class="hub-focus-tag">{currentFocusMeta.label}</span>
+              <span class="hub-focus-tag">{currentFocusLabel}</span>
             {/if}
           </div>
         </div>
@@ -1410,6 +1361,90 @@
     <!-- Tab Body -->
     <main class="hub-body zm-scroll">
       {#if activeTab === 'status'}
+        <!-- Collapsible Pet Anniversaries Card -->
+        {#if anniversaryOpen}
+          <section class="hub-card hub-anniversary-card" aria-label="伙伴纪念日">
+            <div class="hub-card-head">
+              <h2 class="hub-card-title">🎂 {SPECIES_NAMES[activePetSpecies]}的纪念日</h2>
+              <button
+                type="button"
+                class="hub-btn is-small"
+                onclick={() => {
+                  anniversaryOpen = false;
+                }}
+              >
+                收起
+              </button>
+            </div>
+
+            <div class="hub-date-row">
+              <label class="hub-date-label" for="hub-pet-birthday">生日</label>
+              <div class="hub-date-controls">
+                <input
+                  id="hub-pet-birthday"
+                  type="date"
+                  class="hub-date-input"
+                  max={maxDateValue}
+                  disabled={savingDates}
+                  value={birthdayInput}
+                  onchange={(e) => {
+                    const val = (e.currentTarget as HTMLInputElement).value;
+                    birthdayInput = val;
+                    void savePetDates(val, adoptedDateInput);
+                  }}
+                />
+                {#if birthdayInput}
+                  <button
+                    type="button"
+                    class="hub-btn is-small"
+                    disabled={savingDates}
+                    onclick={() => {
+                      birthdayInput = '';
+                      void savePetDates('', adoptedDateInput);
+                    }}
+                  >
+                    清空
+                  </button>
+                {/if}
+              </div>
+            </div>
+
+            <div class="hub-date-row">
+              <label class="hub-date-label" for="hub-pet-adopted">到家日</label>
+              <div class="hub-date-controls">
+                <input
+                  id="hub-pet-adopted"
+                  type="date"
+                  class="hub-date-input"
+                  max={maxDateValue}
+                  disabled={savingDates}
+                  value={adoptedDateInput}
+                  onchange={(e) => {
+                    const val = (e.currentTarget as HTMLInputElement).value;
+                    adoptedDateInput = val;
+                    void savePetDates(birthdayInput, val);
+                  }}
+                />
+                {#if adoptedDateInput}
+                  <button
+                    type="button"
+                    class="hub-btn is-small"
+                    disabled={savingDates}
+                    onclick={() => {
+                      adoptedDateInput = '';
+                      void savePetDates(birthdayInput, '');
+                    }}
+                  >
+                    清空
+                  </button>
+                {/if}
+              </div>
+            </div>
+
+            <p class="hub-note-text">仅保存在本机，用于计算陪伴天数与生日/纪念日庆祝。</p>
+          </section>
+        {/if}
+
         <!-- Contextual Dialogue Greeting Card -->
         <section class="hub-card hub-greeting-card" aria-label="伙伴悄悄话">
           <div class="hub-greeting-row">
@@ -2138,158 +2173,6 @@
           </div>
         </section>
 
-        <!-- Focus Mode Switcher -->
-        <section class="hub-card" aria-label="防打扰状态">
-          <div class="hub-card-head">
-            <h2 class="hub-card-title">防打扰状态</h2>
-            <span class="hub-card-meta">{currentFocusMeta.label}</span>
-          </div>
-          <div class="hub-segment-4" role="radiogroup" aria-label="切换防打扰状态">
-            {#each FOCUS_MODE_OPTIONS as opt (opt.id)}
-              <button
-                type="button"
-                role="radio"
-                aria-checked={currentFocusMode === opt.id}
-                class="hub-seg-btn"
-                class:is-selected={currentFocusMode === opt.id}
-                onclick={() => void handleSelectFocusMode(opt.id)}
-              >
-                {opt.label}
-              </button>
-            {/each}
-          </div>
-          <p class="hub-note-text">{currentFocusMeta.desc}</p>
-        </section>
-
-        <!-- Desktop Zone Switcher -->
-        <section class="hub-card" aria-label="桌面活动范围">
-          <div class="hub-card-head">
-            <h2 class="hub-card-title">桌面活动范围</h2>
-            <span class="hub-card-meta">
-              {settings.petMode === 'desktop' ? '全桌面模式生效中' : '切至全桌面模式生效'}
-            </span>
-          </div>
-          <div class="hub-segment-2" role="radiogroup" aria-label="选择桌面活动范围">
-            <button
-              type="button"
-              role="radio"
-              aria-checked={currentZoneMode === 'free'}
-              class="hub-seg-btn"
-              class:is-selected={currentZoneMode === 'free'}
-              onclick={() => void handleSelectZoneMode('free')}
-            >
-              自由栖息
-            </button>
-            <button
-              type="button"
-              role="radio"
-              aria-checked={currentZoneMode === 'bottom-strip'}
-              class="hub-seg-btn"
-              class:is-selected={currentZoneMode === 'bottom-strip'}
-              onclick={() => void handleSelectZoneMode('bottom-strip')}
-            >
-              底部微活动带
-            </button>
-          </div>
-
-          {#if currentZoneMode === 'bottom-strip'}
-            <div class="hub-range-row">
-              <div class="hub-range-head">
-                <span>活动带宽度</span>
-                <span>{stripWidthDraft}%</span>
-              </div>
-              <input
-                type="range"
-                class="hub-range-input"
-                min="30"
-                max="100"
-                step="5"
-                value={stripWidthDraft}
-                oninput={(e) => {
-                  stripWidthDraft = Number((e.currentTarget as HTMLInputElement).value);
-                }}
-                onchange={(e) =>
-                  void handleCommitStripWidth(Number((e.currentTarget as HTMLInputElement).value))}
-              />
-            </div>
-
-            <div class="hub-field-col">
-              <span class="hub-field-label">活动带对齐</span>
-              <div class="hub-segment-3" role="radiogroup" aria-label="底部微活动带对齐方式">
-                {#each STRIP_ALIGN_OPTIONS as opt (opt.id)}
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={currentStripAlign === opt.id}
-                    class="hub-seg-btn"
-                    class:is-selected={currentStripAlign === opt.id}
-                    onclick={() => void handleSelectStripAlign(opt.id)}
-                  >
-                    {opt.label}
-                  </button>
-                {/each}
-              </div>
-            </div>
-          {/if}
-        </section>
-
-        <!-- System Metrics & Desktop Micro-Events Settings Card -->
-        <section class="hub-card" aria-label="系统感知与微事件设置">
-          <div class="hub-card-head">
-            <h2 class="hub-card-title">🩺 系统感知与桌面微事件</h2>
-            <span class="hub-card-meta">低打扰 · 可按需开关</span>
-          </div>
-
-          <label class="hub-toggle-row">
-            <span class="hub-toggle-text">
-              系统状态感知（15 秒低频采样 · CPU &gt;75% / 电量 &lt;20%，默认关闭，全屏与休眠自动暂停）
-            </span>
-            <input
-              type="checkbox"
-              checked={currentSystemMetricsEnabled}
-              onchange={(e) =>
-                void handleToggleSystemMetrics((e.currentTarget as HTMLInputElement).checked)}
-            />
-          </label>
-
-          <div class="hub-field-col">
-            <span class="hub-field-label">久坐温和提醒</span>
-            <div class="hub-segment-3" role="radiogroup" aria-label="久坐温和提醒">
-              {#each SEDENTARY_OPTIONS as opt (opt.minutes)}
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={currentSedentaryMinutes === opt.minutes}
-                  class="hub-seg-btn"
-                  class:is-selected={currentSedentaryMinutes === opt.minutes}
-                  onclick={() => void handleSelectSedentaryMinutes(opt.minutes)}
-                >
-                  {opt.label}
-                </button>
-              {/each}
-            </div>
-          </div>
-
-          <div class="hub-field-col">
-            <span class="hub-field-label">桌面微事件频率</span>
-            <div class="hub-segment-3" role="radiogroup" aria-label="桌面微事件频率">
-              {#each EVENT_FREQ_OPTIONS as opt (opt.id)}
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={currentEventFrequency === opt.id}
-                  class="hub-seg-btn"
-                  class:is-selected={currentEventFrequency === opt.id}
-                  onclick={() => void handleSelectEventFrequency(opt.id)}
-                >
-                  {opt.label}
-                </button>
-              {/each}
-            </div>
-            <p class="hub-note-text">{currentEventFreqMeta.desc}</p>
-          </div>
-        </section>
-
         <!-- Pet Save One-Click Backup & Restore Card -->
         <section class="hub-card" aria-label="宠物存档一键备份与还原">
           <div class="hub-card-head">
@@ -2426,6 +2309,10 @@
             </div>
           {/if}
         </section>
+
+        <p class="hub-links-footer-note">
+          宠物外形、活动方式、陪伴活跃度、防打扰与提醒等设置，请前往主窗口「偏好设置 → 宠物」统一调整。
+        </p>
       {/if}
     </main>
 

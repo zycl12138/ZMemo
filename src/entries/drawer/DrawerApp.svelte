@@ -251,7 +251,7 @@
   let updateCheck = $state<UpdateCheckResultDto | null>(null);
   let settingsLoaded = $state(false);
   let checkingMenuUpdate = $state(false);
-  let settingsInitialTab = $state<'general' | 'appearance' | 'pet' | 'data' | 'about'>('general');
+  let settingsInitialTab = $state<'general' | 'appearance' | 'pet' | 'about'>('general');
   let previewOpacity = $state<number | null>(null);
   let previewFontSizePx = $state<number | null>(null);
   let previewListDensity = $state<ListDensity | null>(null);
@@ -1352,7 +1352,7 @@
   }
 
   function openSettingsPopover(
-    tab: 'general' | 'appearance' | 'pet' | 'data' | 'about' = 'general'
+    tab: 'general' | 'appearance' | 'pet' | 'about' = 'general'
   ): void {
     settingsInitialTab = tab;
     activePopover = 'settings';
