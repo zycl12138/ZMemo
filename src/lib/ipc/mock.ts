@@ -29,11 +29,13 @@ import {
   type PetBowlState,
   type PetDesktopZoneMode,
   type PetDoubleClickAction,
+  type PetEventFrequency,
   type PetFocusMode,
   type PetId,
   type PetLifePollResultDto,
   type PetMealFeedResultDto,
   type PetMemorySummaryDto,
+  type PetMicroEventDto,
   type PetMode,
   type PetSignalKind,
   type PetSize,
@@ -130,6 +132,8 @@ const VALID_PET_FOCUS_MODES: ReadonlySet<PetFocusMode> = new Set<PetFocusMode>([
 ]);
 const VALID_PET_DBLCLICK_ACTIONS: ReadonlySet<PetDoubleClickAction> =
   new Set<PetDoubleClickAction>(['ball', 'hub', 'pomodoro', 'ghost']);
+const VALID_PET_EVENT_FREQUENCIES: ReadonlySet<PetEventFrequency> =
+  new Set<PetEventFrequency>(['off', 'low', 'active']);
 const VALID_PET_POSES: ReadonlySet<DesktopPetPose> = new Set<DesktopPetPose>([
   'sit',
   'stand',
@@ -300,7 +304,8 @@ let mockDesktopPet: DesktopPetStateDto = {
   activeProps: [],
   expeditionActive: false,
   hookState: null,
-  hookSummary: null
+  hookSummary: null,
+  activeMicroEvent: null
 };
 let mockPetActionTimer: ReturnType<typeof setTimeout> | null = null;
 let mockBubbleClearTimer: ReturnType<typeof setTimeout> | null = null;
@@ -395,6 +400,19 @@ function normalizePetDoubleClickAction(raw: unknown): PetDoubleClickAction {
     return raw as PetDoubleClickAction;
   }
   return 'ball';
+}
+
+function normalizePetEventFrequency(raw: unknown): PetEventFrequency {
+  if (typeof raw === 'string' && VALID_PET_EVENT_FREQUENCIES.has(raw as PetEventFrequency)) {
+    return raw as PetEventFrequency;
+  }
+  return 'low';
+}
+
+function normalizePetSedentaryMinutes(raw: unknown): number {
+  const n = Number(raw);
+  if (n === 60 || n === 90) return n;
+  return 0;
 }
 
 function normalizePetStripWidthPct(raw: unknown): number {
@@ -582,6 +600,9 @@ function createSeedStore(): MockStore {
       petHookEnabled: false,
       petHookPort: 47891,
       petHookToken: 'zmemo-preview-token-8a2f',
+      petSystemMetricsEnabled: false,
+      petEventFrequency: 'low',
+      petSedentaryMinutes: 0,
       autoCheckUpdates: true,
       updateCheckIntervalMinutes: 10,
       autoInstallUpdates: false,
@@ -662,6 +683,16 @@ function readStore(): MockStore {
               (parsed.settings as Partial<AppSettingsDto>).petHookToken?.trim()
                 ? String((parsed.settings as Partial<AppSettingsDto>).petHookToken).trim()
                 : 'zmemo-preview-token-8a2f',
+            petSystemMetricsEnabled:
+              typeof (parsed.settings as Partial<AppSettingsDto>).petSystemMetricsEnabled === 'boolean'
+                ? Boolean((parsed.settings as Partial<AppSettingsDto>).petSystemMetricsEnabled)
+                : false,
+            petEventFrequency: normalizePetEventFrequency(
+              (parsed.settings as Partial<AppSettingsDto>).petEventFrequency
+            ),
+            petSedentaryMinutes: normalizePetSedentaryMinutes(
+              (parsed.settings as Partial<AppSettingsDto>).petSedentaryMinutes
+            ),
             autoCheckUpdates:
               typeof (parsed.settings as Partial<AppSettingsDto>).autoCheckUpdates === 'boolean'
                 ? Boolean((parsed.settings as Partial<AppSettingsDto>).autoCheckUpdates)
@@ -1224,6 +1255,15 @@ export async function mockUpdateSettings(input: Partial<AppSettingsDto>): Promis
   }
   if (input.petHookToken !== undefined && typeof input.petHookToken === 'string' && input.petHookToken.trim()) {
     next.petHookToken = input.petHookToken.trim();
+  }
+  if (input.petSystemMetricsEnabled !== undefined) {
+    next.petSystemMetricsEnabled = Boolean(input.petSystemMetricsEnabled);
+  }
+  if (input.petEventFrequency !== undefined) {
+    next.petEventFrequency = normalizePetEventFrequency(input.petEventFrequency);
+  }
+  if (input.petSedentaryMinutes !== undefined) {
+    next.petSedentaryMinutes = normalizePetSedentaryMinutes(input.petSedentaryMinutes);
   }
   if (input.petSize !== undefined || input.petId !== undefined) {
     const prevSize = mockDesktopPet.windowSize ?? 156;
@@ -2316,7 +2356,7 @@ export async function mockPetSetFocusMode(mode: PetFocusMode): Promise<AppSettin
 export function syncMockDesktopPetP1(
   patch: Pick<
     Partial<DesktopPetStateDto>,
-    'activeProps' | 'expeditionActive' | 'hookState' | 'hookSummary'
+    'activeProps' | 'expeditionActive' | 'hookState' | 'hookSummary' | 'activeMicroEvent'
   >
 ): void {
   mockDesktopPet = {
@@ -2324,4 +2364,57 @@ export function syncMockDesktopPetP1(
     ...patch
   };
   emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+}
+
+export function getMockActiveMicroEvent(): PetMicroEventDto | null {
+  return mockDesktopPet.activeMicroEvent ? { ...mockDesktopPet.activeMicroEvent } : null;
+}
+
+export function setMockPetAffection(score: number): number {
+  const clamped = Math.max(0, Math.min(100, Math.round(Number(score) || 0)));
+  mockDesktopPet = {
+    ...mockDesktopPet,
+    affection: clamped
+  };
+  emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+  return clamped;
+}
+
+export function getMockPetMemorySnapshot(): PetMemoryStore {
+  const mem = readMockMemory();
+  return {
+    ...mem,
+    pets: { ...mem.pets },
+    daily: [...mem.daily],
+    celebratedDates: [...mem.celebratedDates],
+    memorySpokenKinds: [...mem.memorySpokenKinds],
+    mealsTriggered: [...mem.mealsTriggered],
+    mealsFed: [...mem.mealsFed],
+    lastLineIndices: { ...mem.lastLineIndices }
+  };
+}
+
+export function restoreMockPetMemorySnapshot(raw: unknown): void {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+  const candidate = raw as Partial<PetMemoryStore>;
+  const merged: PetMemoryStore = {
+    ...createEmptyPetMemoryStore(),
+    ...candidate,
+    pets:
+      candidate.pets && typeof candidate.pets === 'object' && !Array.isArray(candidate.pets)
+        ? candidate.pets
+        : {},
+    daily: Array.isArray(candidate.daily) ? candidate.daily : [],
+    celebratedDates: Array.isArray(candidate.celebratedDates) ? candidate.celebratedDates : [],
+    memorySpokenKinds: Array.isArray(candidate.memorySpokenKinds) ? candidate.memorySpokenKinds : [],
+    mealsTriggered: Array.isArray(candidate.mealsTriggered) ? candidate.mealsTriggered : [],
+    mealsFed: Array.isArray(candidate.mealsFed) ? candidate.mealsFed : [],
+    lastLineIndices:
+      candidate.lastLineIndices && typeof candidate.lastLineIndices === 'object'
+        ? candidate.lastLineIndices
+        : {}
+  };
+  persistMockMemory(merged);
+  const sp = resolveMockConcreteSpecies();
+  emitEvent(EVENT_PET_MEMORY_CHANGED, buildMockMemorySummary(merged, sp));
 }

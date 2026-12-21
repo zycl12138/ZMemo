@@ -12,6 +12,7 @@
     onPetRpgChanged,
     onPetSignal,
     onSettingsChanged,
+    petCompletePomodoroNote,
     petOpenHub,
     petOpenMysteryBox,
     petQuickNoteFromDrop,
@@ -57,7 +58,6 @@
   import { getHabitTimeBand, selectInWindowHabit } from './habits';
   import {
     ALL_DONE_LINES,
-    CARE_LINES,
     EMPTY_STATE_TEXT,
     FEED_LINES,
     LATE_NIGHT_LINE,
@@ -72,6 +72,7 @@
     getAffectionTierLabel,
     pickRandomLine
   } from './lines';
+  import { getDialogueProvider } from './dialogueProvider';
   import {
     PET_SIZE_OPTIONS,
     isLateNight,
@@ -359,7 +360,6 @@
   let lastPettedLineIdx = -1;
   let lastAllDoneLineIdx = -1;
   let lastFeedLineIdx = -1;
-  let lastCareLineIdx = -1;
   let lastNeedyLineIdx = -1;
   const clickState = createClickState();
   let lastActorClickAt = 0;
@@ -1260,6 +1260,23 @@
     });
   }
 
+  async function handleCompletePomodoroNoteFromMenu(): Promise<void> {
+    menuOpen = false;
+    if (effectiveSleeping || !petRpgEnabled) return;
+    try {
+      const updated = await petCompletePomodoroNote();
+      rpgState = updated;
+      if (Number.isFinite(updated.bond)) {
+        affection = Math.max(0, Math.min(100, Math.round(updated.bond)));
+      }
+      triggerHearts();
+      triggerSnackBurst();
+      showSpeechBubble('🎉 已顺手把番茄待办打勾完成！', 3400);
+    } catch {
+      void petOpenHub('status').catch(() => {});
+    }
+  }
+
   async function handleMysteryBoxClick(event: MouseEvent): Promise<void> {
     event.stopPropagation();
     if (openingMysteryBox || effectiveSleeping || !petRpgEnabled) return;
@@ -1528,27 +1545,67 @@
     addAffection(1);
     actionTimer = cancelTimer(actionTimer);
     typingTimer = cancelTimer(typingTimer);
-    const dur = resolveAnimDurationMs('wave', species ?? 'cat');
+    const activeSpecies = species ?? 'puppy';
+    const dur = resolveAnimDurationMs('wave', activeSpecies);
     clickState.bigActionUntil = Date.now() + dur;
     pose = context === 'compose' ? 'sit' : 'stand';
     anim = 'wave';
-    let line: string;
-    if (isLateNight()) {
-      line = LATE_NIGHT_LINE;
-    } else if (todoStats.active > 0 && Math.random() < 0.45) {
-      line = `还有 ${todoStats.active} 项待办，我陪你一件件慢慢划掉～`;
-    } else if (todoStats.done > 0 && todoStats.active === 0 && Math.random() < 0.5) {
-      line = `今天已经清空 ${todoStats.done} 项啦，超级棒！✨`;
-    } else if (Math.random() < 0.35) {
-      const picked = pickRandomLine(CARE_LINES, lastCareLineIdx);
-      lastCareLineIdx = picked.index;
-      line = picked.text;
-    } else {
-      const picked = pickRandomLine(species === 'xiaoman' ? XIAOMAN_WARM_LINES : WARM_LINES, lastWarmLineIdx);
+
+    let lastPostcardTitle: string | null = null;
+    if (rpgState && Array.isArray(rpgState.postcards) && rpgState.postcards.length > 0) {
+      let newest = rpgState.postcards[0];
+      for (const card of rpgState.postcards) {
+        if ((card.createdAtMs || 0) > (newest.createdAtMs || 0)) {
+          newest = card;
+        }
+      }
+      lastPostcardTitle = newest?.title ?? null;
+    }
+
+    let line = '';
+    try {
+      line = getDialogueProvider().speak({
+        species: activeSpecies,
+        hunger: rpgState?.hunger ?? 75,
+        moodScore: rpgState?.moodScore ?? 75,
+        energized: rpgState?.energized ?? false,
+        energy: rpgState?.energy ?? 75,
+        level: rpgState?.level ?? 1,
+        bond: rpgState?.bond ?? affection,
+        companionDays,
+        lastPostcardTitle,
+        activeHookSummary: null,
+        pomodoroActive: Boolean(rpgState?.pomodoro?.active),
+        hourOfDay: new Date().getHours(),
+        pendingTodoCount: todoStats.active
+      });
+    } catch {
+      const picked = pickRandomLine(
+        activeSpecies === 'xiaoman' ? XIAOMAN_WARM_LINES : WARM_LINES,
+        lastWarmLineIdx
+      );
       lastWarmLineIdx = picked.index;
       line = picked.text;
     }
-    showSpeechBubble(line, 3600);
+
+    if (!line.trim()) {
+      const picked = pickRandomLine(
+        activeSpecies === 'xiaoman' ? XIAOMAN_WARM_LINES : WARM_LINES,
+        lastWarmLineIdx
+      );
+      lastWarmLineIdx = picked.index;
+      line = picked.text;
+    }
+
+    if (petRpgEnabled && !rpgState) {
+      void getPetRpgState()
+        .then((next) => {
+          rpgState = next;
+        })
+        .catch(() => {});
+    }
+
+    showSpeechBubble(line, 3800);
     actionTimer = scheduleTimer(() => {
       actionTimer = null;
       settleToRestPose('preserve');
@@ -2926,13 +2983,21 @@
     }
     let alive = true;
     let unlistenRpg: UnlistenFn | null = null;
+
+    const syncIncomingRpg = (next: PetRpgStateDto): void => {
+      rpgState = next;
+      if (Number.isFinite(next.bond)) {
+        affection = Math.max(0, Math.min(100, Math.round(next.bond)));
+      }
+    };
+
     void getPetRpgState()
       .then((next) => {
-        if (alive) rpgState = next;
+        if (alive) syncIncomingRpg(next);
       })
       .catch(() => {});
     void onPetRpgChanged((next) => {
-      if (alive) rpgState = next;
+      if (alive) syncIncomingRpg(next);
     })
       .then((fn) => {
         if (alive) {
@@ -3015,14 +3080,56 @@
     return onPet(handlePetEvent);
   });
 
-  // Subscribe to cross-window reminder signals for drawer/sticky/compose pets
+  // Subscribe to cross-window reminder & Pomodoro completion signals for drawer/sticky/compose pets
   $effect(() => {
-    if (context === 'empty' || !species) return;
+    const sp = species;
+    if (context === 'empty' || !sp) return;
     let active = true;
     let unlisten: UnlistenFn | null = null;
     void onPetSignal((evt) => {
-      if (!active || evt.signal !== 'reminder') return;
-      triggerReminderReaction(evt.count ?? 1);
+      if (!active) return;
+      if (evt.signal === 'reminder') {
+        triggerReminderReaction(evt.count ?? 1);
+        return;
+      }
+      if (
+        evt.signal === 'pomodoro-completed' &&
+        petRpgEnabled &&
+        !effectiveSleeping &&
+        interactive &&
+        petFocusMode !== 'muted'
+      ) {
+        markExplicitInteraction();
+        if (context === 'drawer') {
+          markUserActivity();
+        } else {
+          wakeIfAsleep();
+        }
+        actionTimer = cancelTimer(actionTimer);
+        typingTimer = cancelTimer(typingTimer);
+        pose = 'happy';
+        anim = 'celebrate';
+        triggerHearts();
+        triggerSnackBurst();
+        const completedNoteId = rpgState?.pomodoro?.justCompletedNoteId ?? null;
+        if (completedNoteId) {
+          const rawTitle = (rpgState?.pomodoro?.justCompletedNoteTitle ?? '').trim();
+          const shortTitle = rawTitle.length > 12 ? `${rawTitle.slice(0, 12)}…` : rawTitle;
+          showSpeechBubble(
+            shortTitle
+              ? `🍅 番茄完成！右键或进养成中心顺手打勾「${shortTitle}」✨`
+              : '🍅 番茄专注完成！右键或进养成中心顺手打勾待办 ✨',
+            5200
+          );
+        } else {
+          showSpeechBubble('🍅 番茄专注完成啦！辛苦啦，喝口水歇一会儿 ✨', 4600);
+        }
+        const dur = resolveAnimDurationMs('celebrate', sp);
+        actionTimer = scheduleTimer(() => {
+          actionTimer = null;
+          settleToRestPose('natural');
+        }, dur);
+      }
     })
       .then((fn) => {
         if (active) {
@@ -3660,6 +3767,18 @@
             </div>
 
             <div class="pet-menu-divider"></div>
+
+            {#if petRpgEnabled && rpgState?.pomodoro?.justCompletedNoteId}
+              <button
+                type="button"
+                class="pet-menu-item"
+                role="menuitem"
+                onclick={() => void handleCompletePomodoroNoteFromMenu()}
+              >
+                <span class="pet-menu-icon">✅</span>
+                <span class="pet-menu-label">完成番茄待办</span>
+              </button>
+            {/if}
 
             <button type="button" class="pet-menu-item" role="menuitem" onclick={feedSnack}>
               <span class="pet-menu-icon">🍪</span>

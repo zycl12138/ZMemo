@@ -1444,6 +1444,215 @@ html[data-skin="cyber-neon"] .hub-agent-state-pill.is-tone-working {
   cursor: pointer;
 }
 
+/* P2 Greeting Banner & Companion Statistics */
+.hub-greeting-card {
+  background: var(--bg-card);
+  border-color: var(--border-subtle);
+}
+
+.hub-greeting-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.hub-greeting-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.hub-greeting-tag {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.hub-greeting-text {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.hub-greeting-btn {
+  flex-shrink: 0;
+  align-self: center;
+}
+
+.hub-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.hub-summary-tile {
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hub-summary-label {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.hub-summary-value {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.hub-summary-sub {
+  font-size: 10px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+/* P2 System Metrics Toggle & Save Backup / Restore */
+.hub-toggle-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 9px;
+  border-radius: 9px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  cursor: pointer;
+}
+
+.hub-toggle-text {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-primary);
+  flex: 1;
+  min-width: 0;
+}
+
+.hub-toggle-row input[type='checkbox'] {
+  width: 15px;
+  height: 15px;
+  margin-top: 2px;
+  accent-color: var(--accent);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.hub-privacy-note {
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.hub-backup-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.hub-hidden-file-input {
+  display: none;
+}
+
+.hub-backup-paste-box {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.hub-backup-textarea {
+  width: 100%;
+  min-height: 78px;
+  padding: 8px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10.5px;
+  line-height: 1.45;
+  resize: vertical;
+  outline: none;
+}
+
+.hub-backup-textarea:focus {
+  border-color: var(--accent);
+}
+
+.hub-backup-paste-actions,
+.hub-backup-confirm-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.hub-backup-error {
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: rgba(244, 63, 94, 0.14);
+  border: 1px solid rgba(244, 63, 94, 0.36);
+  color: #be123c;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.hub-backup-preview {
+  padding: 9px 10px;
+  border-radius: 9px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.hub-backup-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.hub-backup-preview-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.hub-backup-preview-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+html[data-skin="aurora-glass"] .hub-backup-error,
+html[data-skin="cyber-neon"] .hub-backup-error {
+  color: #fda4af;
+}
+
+@media (prefers-color-scheme: dark) {
+  html[data-skin="macos-native"] .hub-backup-error,
+  html[data-skin="windows-native"] .hub-backup-error {
+    color: #fda4af;
+  }
+}
+
 /* Toast */
 .hub-toast {
   position: absolute;

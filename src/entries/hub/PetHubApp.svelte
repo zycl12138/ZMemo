@@ -21,7 +21,9 @@
     petCancelPomodoro,
     petClearHookAgent,
     petCompletePomodoroNote,
+    petExportBackup,
     petFeedItem,
+    petImportBackup,
     petOpenMysteryBox,
     petSetFocusMode,
     petSettleExpedition,
@@ -36,9 +38,11 @@
     AppSettingsDto,
     ExpeditionRouteSummaryDto,
     NoteDto,
+    PetBackupSummaryDto,
     PetCatalogDto,
     PetCatalogItemDto,
     PetDesktopZoneMode,
+    PetEventFrequency,
     PetFocusMode,
     PetHookStatusDto,
     PetMemorySummaryDto,
@@ -48,6 +52,7 @@
     UnlistenFn
   } from '../../lib/ipc/types';
   import { formatCompanionDaysLabel } from '../../lib/pet/memory';
+  import { getDialogueProvider, type PetDialogueContext } from '../../lib/pet/dialogueProvider';
   import { normalizePetId, resolvePetSpecies, type PetSpecies } from '../../lib/pet/species';
   import xiaomanAvatar from '../../lib/pet/xiaoman/assets/avatar.webp';
   import {
@@ -87,6 +92,18 @@
     { id: 'left', label: '靠左' },
     { id: 'center', label: '居中' },
     { id: 'right', label: '靠右' }
+  ];
+
+  const SEDENTARY_OPTIONS: readonly { minutes: number; label: string }[] = [
+    { minutes: 0, label: '关闭' },
+    { minutes: 60, label: '60 分钟' },
+    { minutes: 90, label: '90 分钟' }
+  ];
+
+  const EVENT_FREQ_OPTIONS: readonly { id: PetEventFrequency; label: string; desc: string }[] = [
+    { id: 'off', label: '静默', desc: '关闭所有主动桌面微事件，仅保留你的主动互动' },
+    { id: 'low', label: '低频', desc: '低干扰节奏，偶尔掉落闪亮小鱼干与轻问候' },
+    { id: 'active', label: '活跃', desc: '更常出现拾取小鱼干与桌面陪伴微事件' }
   ];
 
   const AUTOMATION_PERKS: Readonly<Record<string, string>> = {
@@ -263,6 +280,9 @@
     petDoubleClickAction: 'ball',
     petRpgEnabled: true,
     petHookEnabled: false,
+    petSystemMetricsEnabled: false,
+    petEventFrequency: 'low',
+    petSedentaryMinutes: 0,
     autoCheckUpdates: true,
     updateCheckIntervalMinutes: 10,
     autoInstallUpdates: false,
@@ -282,8 +302,17 @@
   let nowMs = $state(Date.now());
   let busyAction = $state(false);
   let hookBusy = $state(false);
+  let backupBusy = $state(false);
   let tokenRevealed = $state(false);
   let stripWidthDraft = $state(60);
+  let greetingLine = $state('');
+  let showPasteImport = $state(false);
+  let pasteImportText = $state('');
+  let pendingImportJson = $state<string | null>(null);
+  let pendingImportSource = $state('');
+  let pendingImportSummary = $state<PetBackupSummaryDto | null>(null);
+  let backupError = $state<string | null>(null);
+  let backupFileInputEl = $state<HTMLInputElement | null>(null);
 
   let toastMessage = $state<string | null>(null);
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
@@ -299,6 +328,20 @@
   const currentFocusMode = $derived<PetFocusMode>(settings.petFocusMode ?? 'normal');
   const currentZoneMode = $derived<PetDesktopZoneMode>(settings.petDesktopZoneMode ?? 'free');
   const currentStripAlign = $derived<PetStripAlign>(settings.petStripAlign ?? 'center');
+  const currentSystemMetricsEnabled = $derived(Boolean(settings.petSystemMetricsEnabled));
+  const currentSedentaryMinutes = $derived(
+    settings.petSedentaryMinutes === 60 || settings.petSedentaryMinutes === 90
+      ? settings.petSedentaryMinutes
+      : 0
+  );
+  const currentEventFrequency = $derived<PetEventFrequency>(
+    settings.petEventFrequency === 'off' || settings.petEventFrequency === 'active'
+      ? settings.petEventFrequency
+      : 'low'
+  );
+  const currentEventFreqMeta = $derived(
+    EVENT_FREQ_OPTIONS.find((opt) => opt.id === currentEventFrequency) ?? EVENT_FREQ_OPTIONS[1]
+  );
 
   const xpPercent = $derived.by(() => {
     const target = Math.max(1, rpg.xpForNextLevel || 100);
@@ -426,6 +469,145 @@
     return list;
   }
 
+  function buildDialogueContext(): PetDialogueContext {
+    return {
+      species: activePetSpecies,
+      hunger: rpg.hunger,
+      moodScore: rpg.moodScore,
+      energized: rpg.energized,
+      energy: rpg.energy,
+      level: rpg.level,
+      bond: rpg.bond,
+      companionDays: petMemory?.companionDays ?? 1,
+      lastPostcardTitle: sortedPostcards[0]?.title ?? null,
+      activeHookSummary: hookStatus.summary,
+      pomodoroActive: rpg.pomodoro.active,
+      hourOfDay: new Date().getHours(),
+      pendingTodoCount: activeNotes.length
+    };
+  }
+
+  function refreshGreeting(): void {
+    try {
+      greetingLine = getDialogueProvider().speak(buildDialogueContext());
+    } catch {
+      greetingLine = '我会一直乖乖陪在你身边，慢慢来就好～';
+    }
+  }
+
+  const MAX_BACKUP_BYTES = 512 * 1024;
+
+  function toNonNegInt(raw: unknown): number | null {
+    if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) return null;
+    return Math.floor(raw);
+  }
+
+  function isPlainRecord(raw: unknown): raw is Record<string, unknown> {
+    return Boolean(raw && typeof raw === 'object' && !Array.isArray(raw));
+  }
+
+  function utf8ByteLength(text: string): number {
+    if (typeof TextEncoder !== 'undefined') {
+      return new TextEncoder().encode(text).length;
+    }
+    return text.length * 2;
+  }
+
+  function parseBackupPreview(rawText: string): PetBackupSummaryDto {
+    const trimmed = rawText.trim();
+    if (!trimmed) {
+      throw new Error('请先选择备份文件或粘贴宠物存档 JSON');
+    }
+    if (utf8ByteLength(trimmed) > MAX_BACKUP_BYTES) {
+      throw new Error('存档内容超过 512 KB 上限，请确认选择了正确的宠物备份文件');
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      throw new Error('JSON 格式有误，请检查文本是否完整粘贴');
+    }
+    if (!isPlainRecord(parsed)) {
+      throw new Error('存档格式不正确，根节点必须是 JSON 对象');
+    }
+    if (parsed.kind !== 'zmemo-pet-backup') {
+      throw new Error('存档类型不匹配，请使用 ZMemo 导出的宠物备份文件（kind 须为 zmemo-pet-backup）');
+    }
+    if (parsed.schemaVersion !== 1) {
+      throw new Error('不支持的宠物备份版本号（仅支持 schemaVersion: 1）');
+    }
+
+    const petRpg = parsed.petRpg;
+    if (!isPlainRecord(petRpg) || Object.keys(petRpg).length === 0) {
+      throw new Error('存档缺少有效的 petRpg 数据，无法还原');
+    }
+    if (petRpg.schemaVersion !== 1) {
+      throw new Error('存档中的 petRpg.schemaVersion 无效（须为 1）');
+    }
+
+    const level = toNonNegInt(petRpg.level);
+    const coins = toNonNegInt(petRpg.coins);
+    const bond = toNonNegInt(petRpg.bond);
+    if (level === null || level < 1 || coins === null || bond === null) {
+      throw new Error('存档中的 petRpg 缺少有效的等级、羁绊或小鱼干数值');
+    }
+    if (
+      typeof petRpg.hunger !== 'number' ||
+      !Number.isFinite(petRpg.hunger) ||
+      typeof petRpg.moodScore !== 'number' ||
+      !Number.isFinite(petRpg.moodScore) ||
+      typeof petRpg.energy !== 'number' ||
+      !Number.isFinite(petRpg.energy)
+    ) {
+      throw new Error('存档中的 petRpg 状态数值（饱食/心情/精力）必须是有效数字');
+    }
+    if (petRpg.postcards !== undefined && !Array.isArray(petRpg.postcards)) {
+      throw new Error('存档中的明信片数据格式无效');
+    }
+    const postcardsCount = Array.isArray(petRpg.postcards) ? petRpg.postcards.length : 0;
+
+    let companionSpeciesCount = 0;
+    if (parsed.petMemory !== undefined && parsed.petMemory !== null) {
+      if (!isPlainRecord(parsed.petMemory)) {
+        throw new Error('存档中的 petMemory 格式无效');
+      }
+      if (parsed.petMemory.version !== 1) {
+        throw new Error('存档中的 petMemory.version 无效（须为 1）');
+      }
+      if (parsed.petMemory.pets !== undefined) {
+        if (!isPlainRecord(parsed.petMemory.pets)) {
+          throw new Error('存档中的 petMemory.pets 格式无效');
+        }
+        companionSpeciesCount = Object.keys(parsed.petMemory.pets).length;
+      }
+    }
+
+    return {
+      level,
+      bond,
+      coins,
+      postcardsCount,
+      companionSpeciesCount
+    };
+  }
+
+  function triggerJsonDownload(content: string, fileName: string): void {
+    if (typeof document === 'undefined' || typeof URL === 'undefined') return;
+    const blob = new Blob([content], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    try {
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName || 'zmemo-pet-backup.json';
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+  }
+
   async function refreshUnfinishedNotes(): Promise<void> {
     try {
       const all = await listNotes({ includeArchived: false });
@@ -521,6 +703,7 @@
         hookStatus = initHook;
 
         await refreshUnfinishedNotes();
+        if (alive) refreshGreeting();
       } catch (err) {
         if (alive) showToast(formatError(err, '加载宠物养成状态失败'));
       }
@@ -543,7 +726,10 @@
     let alive = true;
     void getPetMemorySummary(sp)
       .then((summary) => {
-        if (alive) petMemory = summary;
+        if (alive) {
+          petMemory = summary;
+          if (!greetingLine) refreshGreeting();
+        }
       })
       .catch(() => {});
     return () => {
@@ -922,6 +1108,153 @@
       hookBusy = false;
     }
   }
+
+  async function handleToggleSystemMetrics(nextEnabled: boolean): Promise<void> {
+    try {
+      settings = await updateSettings({ petSystemMetricsEnabled: nextEnabled });
+      showToast(
+        nextEnabled
+          ? '已开启系统状态感知（15 秒低频采样 · CPU >75% / 电量 <20%，全屏与休眠自动暂停）'
+          : '已关闭系统状态感知'
+      );
+    } catch (err) {
+      showToast(formatError(err, '更新系统状态感知失败'));
+    }
+  }
+
+  async function handleSelectSedentaryMinutes(minutes: number): Promise<void> {
+    if (minutes === currentSedentaryMinutes) return;
+    try {
+      settings = await updateSettings({ petSedentaryMinutes: minutes });
+      showToast(minutes > 0 ? `已开启 ${minutes} 分钟久坐温和提醒` : '已关闭久坐提醒');
+    } catch (err) {
+      showToast(formatError(err, '更新久坐提醒失败'));
+    }
+  }
+
+  async function handleSelectEventFrequency(freq: PetEventFrequency): Promise<void> {
+    if (freq === currentEventFrequency) return;
+    try {
+      settings = await updateSettings({ petEventFrequency: freq });
+      const label = EVENT_FREQ_OPTIONS.find((o) => o.id === freq)?.label ?? freq;
+      showToast(`桌面微事件频率已设为：${label}`);
+    } catch (err) {
+      showToast(formatError(err, '更新桌面微事件频率失败'));
+    }
+  }
+
+  async function handleExportBackupFile(): Promise<void> {
+    if (backupBusy) return;
+    backupBusy = true;
+    backupError = null;
+    try {
+      const exported = await petExportBackup();
+      triggerJsonDownload(exported.json, exported.fileName);
+      const { level, coins, postcardsCount } = exported.summary;
+      showToast(`已导出存档：Lv.${level} · ${coins} 小鱼干 · ${postcardsCount} 张明信片`);
+    } catch (err) {
+      const msg = formatError(err, '导出宠物存档失败');
+      backupError = msg;
+      showToast(msg);
+    } finally {
+      backupBusy = false;
+    }
+  }
+
+  async function handleCopyBackupJson(): Promise<void> {
+    if (backupBusy) return;
+    backupBusy = true;
+    backupError = null;
+    try {
+      const exported = await petExportBackup();
+      const ok = await copyPlainText(exported.json);
+      const { level, coins, postcardsCount } = exported.summary;
+      showToast(
+        ok
+          ? `已复制存档 JSON：Lv.${level} · ${coins} 小鱼干 · ${postcardsCount} 张明信片`
+          : '复制失败，请使用「导出存档文件」'
+      );
+    } catch (err) {
+      const msg = formatError(err, '复制宠物存档失败');
+      backupError = msg;
+      showToast(msg);
+    } finally {
+      backupBusy = false;
+    }
+  }
+
+  function stageBackupImportPreview(rawJson: string, sourceLabel: string): void {
+    backupError = null;
+    try {
+      const summary = parseBackupPreview(rawJson);
+      pendingImportJson = rawJson;
+      pendingImportSource = sourceLabel;
+      pendingImportSummary = summary;
+    } catch (err) {
+      pendingImportJson = null;
+      pendingImportSummary = null;
+      pendingImportSource = '';
+      backupError = formatError(err, '无法解析宠物存档 JSON');
+    }
+  }
+
+  async function handleBackupFilePicked(event: Event): Promise<void> {
+    const input = event.currentTarget as HTMLInputElement | null;
+    const file = input?.files?.[0];
+    if (!file) return;
+    try {
+      if (file.size > MAX_BACKUP_BYTES) {
+        pendingImportJson = null;
+        pendingImportSummary = null;
+        pendingImportSource = '';
+        backupError = '存档文件超过 512 KB 上限，请确认选择了正确的宠物备份文件';
+        return;
+      }
+      const text = await file.text();
+      stageBackupImportPreview(text, `文件：${file.name}`);
+    } catch {
+      backupError = '读取本地文件失败，请重试';
+    } finally {
+      if (input) input.value = '';
+    }
+  }
+
+  function handleParsePastedBackup(): void {
+    stageBackupImportPreview(pasteImportText, '粘贴的 JSON 文本');
+  }
+
+  function cancelPendingImport(): void {
+    pendingImportJson = null;
+    pendingImportSummary = null;
+    pendingImportSource = '';
+    backupError = null;
+  }
+
+  async function handleConfirmImportBackup(): Promise<void> {
+    if (backupBusy || !pendingImportJson) return;
+    backupBusy = true;
+    backupError = null;
+    try {
+      const restored = await petImportBackup(pendingImportJson);
+      rpg = restored;
+      const freshMem = await getPetMemorySummary(activePetSpecies).catch(() => null);
+      if (freshMem) petMemory = freshMem;
+      pendingImportJson = null;
+      pendingImportSummary = null;
+      pendingImportSource = '';
+      pasteImportText = '';
+      showPasteImport = false;
+      refreshGreeting();
+      const cardsLen = Array.isArray(restored.postcards) ? restored.postcards.length : 0;
+      showToast(`✅ 存档已还原：Lv.${restored.level} · ${restored.coins} 小鱼干 · ${cardsLen} 张明信片`);
+    } catch (err) {
+      const msg = formatError(err, '还原宠物存档失败');
+      backupError = msg;
+      showToast(msg);
+    } finally {
+      backupBusy = false;
+    }
+  }
 </script>
 
 <div class="hub-viewport">
@@ -1010,6 +1343,25 @@
     <!-- Tab Body -->
     <main class="hub-body zm-scroll">
       {#if activeTab === 'status'}
+        <!-- Contextual Dialogue Greeting Card -->
+        <section class="hub-card hub-greeting-card" aria-label="伙伴悄悄话">
+          <div class="hub-greeting-row">
+            <div class="hub-greeting-body">
+              <span class="hub-greeting-tag">💬 {SPECIES_NAMES[activePetSpecies]}想对你说</span>
+              <p class="hub-greeting-text">
+                {greetingLine || '今天也在桌角乖乖陪着你，慢慢来就好～'}
+              </p>
+            </div>
+            <button
+              type="button"
+              class="hub-btn is-small hub-greeting-btn"
+              onclick={refreshGreeting}
+            >
+              换一句
+            </button>
+          </div>
+        </section>
+
         <!-- Mystery Box Banner when pendingBoxes > 0 -->
         {#if rpg.pendingBoxes > 0}
           <section class="hub-card is-accent" aria-label="惊喜盲盒">
@@ -1277,6 +1629,36 @@
               专注结束后奖励小鱼干与经验；中途取消零惩罚，关掉本窗口也能后台静静计时。
             </p>
           {/if}
+        </section>
+
+        <!-- Compact Companion Statistics Card -->
+        <section class="hub-card" aria-label="陪伴统计">
+          <div class="hub-card-head">
+            <h2 class="hub-card-title">📊 陪伴统计</h2>
+            <span class="hub-card-meta">累计成长记录</span>
+          </div>
+          <div class="hub-summary-grid">
+            <div class="hub-summary-tile">
+              <span class="hub-summary-label">🍅 番茄专注</span>
+              <span class="hub-summary-value">{rpg.totalPomodoroCount} 次</span>
+              <span class="hub-summary-sub">累计 {rpg.totalPomodoroMinutes} 分钟</span>
+            </div>
+            <div class="hub-summary-tile">
+              <span class="hub-summary-label">🧭 挂机探险</span>
+              <span class="hub-summary-value">{totalExpeditionsCount} 次</span>
+              <span class="hub-summary-sub">已收 {sortedPostcards.length} 张明信片</span>
+            </div>
+            <div class="hub-summary-tile">
+              <span class="hub-summary-label">🎁 拆开盲盒</span>
+              <span class="hub-summary-value">{rpg.totalBoxesOpened} 个</span>
+              <span class="hub-summary-sub">待开 {rpg.pendingBoxes} 个</span>
+            </div>
+            <div class="hub-summary-tile">
+              <span class="hub-summary-label">📮 故事收藏</span>
+              <span class="hub-summary-value">{sortedPostcards.length} 张</span>
+              <span class="hub-summary-sub">羁绊 {rpg.bond} · Lv.{rpg.level}</span>
+            </div>
+          </div>
         </section>
       {:else if activeTab === 'shop'}
         <section class="hub-card" aria-label="小铺余额">
@@ -1757,14 +2139,198 @@
           {/if}
         </section>
 
-        <section class="hub-card" aria-label="养成存档备份预告">
+        <!-- System Metrics & Desktop Micro-Events Settings Card -->
+        <section class="hub-card" aria-label="系统感知与微事件设置">
           <div class="hub-card-head">
-            <h2 class="hub-card-title">💾 宠物养成存档备份与迁移</h2>
-            <span class="hub-roadmap-badge">P2 规划中</span>
+            <h2 class="hub-card-title">🩺 系统感知与桌面微事件</h2>
+            <span class="hub-card-meta">低打扰 · 可按需开关</span>
           </div>
-          <p class="hub-note-text">
-            一键导出与恢复纯本地 JSON 养成存档，换机或重装系统时无损保留等级、羁绊、小鱼干、道具背包与探险明信片。
-          </p>
+
+          <label class="hub-toggle-row">
+            <span class="hub-toggle-text">
+              系统状态感知（15 秒低频采样 · CPU &gt;75% / 电量 &lt;20%，默认关闭，全屏与休眠自动暂停）
+            </span>
+            <input
+              type="checkbox"
+              checked={currentSystemMetricsEnabled}
+              onchange={(e) =>
+                void handleToggleSystemMetrics((e.currentTarget as HTMLInputElement).checked)}
+            />
+          </label>
+
+          <div class="hub-field-col">
+            <span class="hub-field-label">久坐温和提醒</span>
+            <div class="hub-segment-3" role="radiogroup" aria-label="久坐温和提醒">
+              {#each SEDENTARY_OPTIONS as opt (opt.minutes)}
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={currentSedentaryMinutes === opt.minutes}
+                  class="hub-seg-btn"
+                  class:is-selected={currentSedentaryMinutes === opt.minutes}
+                  onclick={() => void handleSelectSedentaryMinutes(opt.minutes)}
+                >
+                  {opt.label}
+                </button>
+              {/each}
+            </div>
+          </div>
+
+          <div class="hub-field-col">
+            <span class="hub-field-label">桌面微事件频率</span>
+            <div class="hub-segment-3" role="radiogroup" aria-label="桌面微事件频率">
+              {#each EVENT_FREQ_OPTIONS as opt (opt.id)}
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={currentEventFrequency === opt.id}
+                  class="hub-seg-btn"
+                  class:is-selected={currentEventFrequency === opt.id}
+                  onclick={() => void handleSelectEventFrequency(opt.id)}
+                >
+                  {opt.label}
+                </button>
+              {/each}
+            </div>
+            <p class="hub-note-text">{currentEventFreqMeta.desc}</p>
+          </div>
+        </section>
+
+        <!-- Pet Save One-Click Backup & Restore Card -->
+        <section class="hub-card" aria-label="宠物存档一键备份与还原">
+          <div class="hub-card-head">
+            <h2 class="hub-card-title">💾 宠物存档一键备份与还原</h2>
+            <span class="hub-card-meta">纯本地 JSON</span>
+          </div>
+
+          <div class="hub-privacy-note">
+            仅备份/还原宠物养成与陪伴记忆，绝不包含或改动任何便签与分组。
+          </div>
+
+          <div class="hub-backup-grid">
+            <button
+              type="button"
+              class="hub-btn is-primary is-small"
+              disabled={backupBusy}
+              onclick={() => void handleExportBackupFile()}
+            >
+              ⬇️ 导出存档文件 (.json)
+            </button>
+            <button
+              type="button"
+              class="hub-btn is-small"
+              disabled={backupBusy}
+              onclick={() => void handleCopyBackupJson()}
+            >
+              📋 复制存档 JSON
+            </button>
+            <button
+              type="button"
+              class="hub-btn is-small"
+              disabled={backupBusy}
+              onclick={() => backupFileInputEl?.click()}
+            >
+              📂 从文件导入还原
+            </button>
+            <button
+              type="button"
+              class="hub-btn is-small"
+              disabled={backupBusy}
+              onclick={() => {
+                showPasteImport = !showPasteImport;
+                backupError = null;
+              }}
+            >
+              {showPasteImport ? '收起粘贴框' : '📝 粘贴 JSON 还原'}
+            </button>
+          </div>
+
+          <input
+            bind:this={backupFileInputEl}
+            type="file"
+            accept=".json,application/json"
+            class="hub-hidden-file-input"
+            onchange={(e) => void handleBackupFilePicked(e)}
+          />
+
+          {#if showPasteImport}
+            <div class="hub-backup-paste-box">
+              <textarea
+                class="hub-backup-textarea"
+                rows="4"
+                placeholder="请在此粘贴之前导出的宠物存档 JSON 内容…"
+                bind:value={pasteImportText}
+              ></textarea>
+              <div class="hub-backup-paste-actions">
+                <button
+                  type="button"
+                  class="hub-btn is-primary is-small"
+                  disabled={backupBusy || !pasteImportText.trim()}
+                  onclick={handleParsePastedBackup}
+                >
+                  解析并预览存档
+                </button>
+                {#if pasteImportText}
+                  <button
+                    type="button"
+                    class="hub-btn is-small"
+                    disabled={backupBusy}
+                    onclick={() => {
+                      pasteImportText = '';
+                      backupError = null;
+                    }}
+                  >
+                    清空
+                  </button>
+                {/if}
+              </div>
+            </div>
+          {/if}
+
+          {#if backupError}
+            <div class="hub-backup-error" role="alert">{backupError}</div>
+          {/if}
+
+          {#if pendingImportSummary && pendingImportJson}
+            <div class="hub-backup-preview" role="region" aria-label="待还原存档预览">
+              <div class="hub-backup-preview-head">
+                <span class="hub-backup-preview-title">待还原存档预览</span>
+                <span class="hub-card-meta">{pendingImportSource}</span>
+              </div>
+              <div class="hub-backup-preview-tags">
+                <span class="hub-effect-tag">Lv.{pendingImportSummary.level}</span>
+                <span class="hub-effect-tag">💛 羁绊 {pendingImportSummary.bond}</span>
+                <span class="hub-effect-tag">🐟 {pendingImportSummary.coins} 小鱼干</span>
+                <span class="hub-effect-tag">📮 {pendingImportSummary.postcardsCount} 张明信片</span>
+                {#if pendingImportSummary.companionSpeciesCount > 0}
+                  <span class="hub-effect-tag">
+                    🐾 {pendingImportSummary.companionSpeciesCount} 位伙伴记忆
+                  </span>
+                {/if}
+              </div>
+              <p class="hub-note-text">
+                确认还原将覆盖当前宠物养成进度与陪伴记忆，你的便签与分组完全不受影响。
+              </p>
+              <div class="hub-backup-confirm-row">
+                <button
+                  type="button"
+                  class="hub-btn is-primary is-small"
+                  disabled={backupBusy}
+                  onclick={() => void handleConfirmImportBackup()}
+                >
+                  {backupBusy ? '还原中…' : '确认还原存档'}
+                </button>
+                <button
+                  type="button"
+                  class="hub-btn is-small"
+                  disabled={backupBusy}
+                  onclick={cancelPendingImport}
+                >
+                  取消
+                </button>
+              </div>
+            </div>
+          {/if}
         </section>
       {/if}
     </main>

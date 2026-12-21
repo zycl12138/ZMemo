@@ -10,6 +10,7 @@ export type PetDesktopZoneMode = 'free' | 'bottom-strip';
 export type PetStripAlign = 'left' | 'center' | 'right';
 export type PetFocusMode = 'normal' | 'ghost' | 'hidden' | 'muted';
 export type PetDoubleClickAction = 'ball' | 'hub' | 'pomodoro' | 'ghost';
+export type PetEventFrequency = 'off' | 'low' | 'active';
 
 export interface GroupDto {
   id: string;
@@ -83,6 +84,9 @@ export interface AppSettingsDto {
   petHookEnabled?: boolean;
   petHookPort?: number;
   petHookToken?: string;
+  petSystemMetricsEnabled?: boolean;
+  petEventFrequency?: PetEventFrequency;
+  petSedentaryMinutes?: number;
   autoCheckUpdates: boolean;
   updateCheckIntervalMinutes: number;
   autoInstallUpdates: boolean;
@@ -198,6 +202,14 @@ export type PetBubbleKind = 'chat' | 'note' | 'care' | 'mischief';
 export type PetBowlState = 'none' | 'waiting' | 'eating';
 export type ZMemoPerchKind = 'compose' | 'list' | 'note' | 'group' | 'drawer';
 
+export interface PetMicroEventDto {
+  id: string;
+  kind: string;
+  title: string;
+  bubbleText: string;
+  coinReward: number;
+}
+
 export interface DesktopPetStateDto {
   x: number;
   y: number;
@@ -233,6 +245,7 @@ export interface DesktopPetStateDto {
   expeditionActive?: boolean;
   hookState?: string | null;
   hookSummary?: string | null;
+  activeMicroEvent?: PetMicroEventDto | null;
 }
 
 export type PetSignalKind =
@@ -242,7 +255,8 @@ export type PetSignalKind =
   | 'typing'
   | 'overdue'
   | 'celebrate'
-  | 'reminder';
+  | 'reminder'
+  | 'pomodoro-completed';
 
 export interface PetSignalEvent {
   signal: PetSignalKind;
@@ -468,6 +482,20 @@ export interface PetHookStatusDto {
   activeAgents: AgentHookItemDto[];
   primaryState: string | null;
   summary: string | null;
+}
+
+export interface PetBackupSummaryDto {
+  level: number;
+  bond: number;
+  coins: number;
+  postcardsCount: number;
+  companionSpeciesCount: number;
+}
+
+export interface PetBackupExportDto {
+  json: string;
+  fileName: string;
+  summary: PetBackupSummaryDto;
 }
 
 export interface MysteryBoxRewardDto {
