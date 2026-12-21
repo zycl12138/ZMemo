@@ -88,6 +88,7 @@ import {
   type CreateNoteInput,
   type DesktopPetAction,
   type DesktopPetStateDto,
+  type DetectedAgentHookDto,
   type DiagnosticsExportDto,
   type DockProximityEvent,
   type DockSide,
@@ -123,6 +124,7 @@ import {
   type StickySleepEvent,
   type StickyWindowDto,
   type SyncStatusDto,
+  type ToggleLocalAgentHookResultDto,
   type UnlistenFn,
   type UpdateCheckResultDto,
   type UpdateNoteInput,
@@ -642,6 +644,24 @@ export async function petTestHookEvent(
     label,
     state,
     note: note ?? null
+  });
+}
+
+export async function petScanLocalAgents(): Promise<DetectedAgentHookDto[]> {
+  if (!isTauriRuntime()) return (await import('./mockRpg')).mockPetScanLocalAgents();
+  return invoke<DetectedAgentHookDto[]>('pet_scan_local_agents');
+}
+
+export async function petToggleLocalAgentHook(
+  agentId: string,
+  enabled: boolean
+): Promise<ToggleLocalAgentHookResultDto> {
+  if (!isTauriRuntime()) {
+    return (await import('./mockRpg')).mockPetToggleLocalAgentHook(agentId, enabled);
+  }
+  return invoke<ToggleLocalAgentHookResultDto>('pet_toggle_local_agent_hook', {
+    agentId,
+    enabled
   });
 }
 

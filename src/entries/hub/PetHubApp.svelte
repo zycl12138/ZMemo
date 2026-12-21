@@ -27,10 +27,12 @@
     petImportBackup,
     petOpenMysteryBox,
     petSaveBackupFile,
+    petScanLocalAgents,
     petSettleExpedition,
     petStartExpedition,
     petStartPomodoro,
     petTestHookEvent,
+    petToggleLocalAgentHook,
     petToggleProp,
     startHubDrag,
     updatePetDates,
@@ -38,6 +40,7 @@
   } from '../../lib/ipc';
   import type {
     AppSettingsDto,
+    DetectedAgentHookDto,
     ExpeditionRouteSummaryDto,
     NoteDto,
     PetBackupSummaryDto,
@@ -97,6 +100,23 @@
 
   function getAutomationPerk(itemId: string): string {
     return AUTOMATION_PERKS[itemId] ?? '自动化设施持续守护中';
+  }
+
+  function getLocalAgentBadge(id: string): { code: string; tone: string } {
+    switch (id.trim().toLowerCase()) {
+      case 'claude':
+        return { code: 'CL', tone: 'claude' };
+      case 'codex':
+        return { code: 'CX', tone: 'codex' };
+      case 'antigravity':
+        return { code: 'AG', tone: 'antigravity' };
+      case 'cursor':
+        return { code: 'CU', tone: 'cursor' };
+      case 'gemini_cli':
+        return { code: 'GM', tone: 'gemini' };
+      default:
+        return { code: id.trim().slice(0, 2).toUpperCase() || 'AI', tone: 'default' };
+    }
   }
 
   function getHookStateMeta(state: string): { label: string; tone: 'attention' | 'error' | 'success' | 'working' | 'idle' } {
@@ -262,6 +282,10 @@
   let busyAction = $state(false);
   let hookBusy = $state(false);
   let hookPortDraft = $state<number | string>(47891);
+  let detectedAgents = $state<DetectedAgentHookDto[]>([]);
+  let scanningAgents = $state(false);
+  let hasScannedAgents = $state(false);
+  let togglingAgentId = $state<string | null>(null);
   let backupBusy = $state(false);
   let tokenRevealed = $state(false);
   let anniversaryOpen = $state(false);
@@ -283,6 +307,7 @@
   let expeditionSyncedEndsAt = 0;
   let hookExpirySyncedKey = '';
   let hookExpirySyncInFlight = false;
+  let agentScanInFlight = false;
   let prevHookPort = 47891;
 
   const resolvedSkin = $derived(resolveSkinId(settings.skinId, settings.resolvedPlatform));
@@ -356,6 +381,10 @@
     `http://127.0.0.1:${hookStatus.port || settings.petHookPort || 47891}/pet-hook`
   );
   const hookEnabled = $derived(Boolean(settings.petHookEnabled ?? hookStatus.enabled));
+  const installedAgents = $derived(detectedAgents.filter((agent) => agent.installed));
+  const enabledLocalAgentCount = $derived(
+    detectedAgents.filter((agent) => agent.hookEnabled).length
+  );
 
   const pomoRemainingMs = $derived.by(() => {
     if (!rpg.pomodoro.active || rpg.pomodoro.endsAtMs <= 0) return 0;
@@ -384,7 +413,12 @@
   function applyHubTab(raw: string): void {
     const normalized = raw.trim().toLowerCase();
     if (normalized && VALID_TABS.has(normalized as HubTab)) {
-      activeTab = normalized as HubTab;
+      const nextTab = normalized as HubTab;
+      const alreadyOnLinks = activeTab === 'links' && nextTab === 'links';
+      activeTab = nextTab;
+      if (alreadyOnLinks) {
+        void scanLocalAgents(false);
+      }
     }
   }
 
@@ -714,6 +748,15 @@
     };
   });
 
+  // Auto-scan locally installed Agents whenever Tab 4 ("links") is entered
+  $effect(() => {
+    if (activeTab === 'links') {
+      untrack(() => {
+        void scanLocalAgents(false);
+      });
+    }
+  });
+
   // Live countdown ONLY while hub is open and Pomodoro, Expedition, or active Hook TTLs need ticking
   $effect(() => {
     const pomoOn = rpg.pomodoro.active;
@@ -1007,6 +1050,73 @@
     if (rpg.hunger < 25) return '饱食不足 25，先喂点零食吧';
     if (rpg.energy < route.energyCost) return `精力不足 ${route.energyCost}`;
     return null;
+  }
+
+  async function scanLocalAgents(showFeedback = false): Promise<void> {
+    if (agentScanInFlight) return;
+    agentScanInFlight = true;
+    scanningAgents = true;
+    try {
+      const agents = await petScanLocalAgents();
+      detectedAgents = agents;
+      hasScannedAgents = true;
+      if (showFeedback) {
+        const installedCount = agents.filter((agent) => agent.installed).length;
+        showToast(
+          installedCount > 0
+            ? `扫描完成，发现 ${installedCount} 个本机 Agent`
+            : '扫描完成，暂未检测到已安装的本机 Agent'
+        );
+      }
+    } catch (err) {
+      hasScannedAgents = true;
+      if (showFeedback) {
+        showToast(formatError(err, '扫描本机 Agent 失败'));
+      }
+    } finally {
+      agentScanInFlight = false;
+      scanningAgents = false;
+    }
+  }
+
+  async function handleToggleLocalAgent(
+    agent: DetectedAgentHookDto,
+    nextEnabled: boolean,
+    inputEl: HTMLInputElement | null = null
+  ): Promise<void> {
+    if (togglingAgentId !== null || hookBusy) {
+      if (inputEl) inputEl.checked = agent.hookEnabled;
+      return;
+    }
+    togglingAgentId = agent.id;
+    try {
+      const res = await petToggleLocalAgentHook(agent.id, nextEnabled);
+      detectedAgents = res.agents;
+      hookStatus = res.hookStatus;
+      if (res.autoToggledListener) {
+        const freshSettings = await getSettings().catch(() => null);
+        if (freshSettings) settings = freshSettings;
+      }
+      if (nextEnabled) {
+        showToast(
+          res.autoToggledListener === 'started'
+            ? `已开启 ${agent.name} 联动，并自动启动本地监听`
+            : `已开启 ${agent.name} 联动`
+        );
+      } else {
+        showToast(
+          res.autoToggledListener === 'stopped'
+            ? `已关闭 ${agent.name} 联动，并自动停止本地监听`
+            : `已关闭 ${agent.name} 联动`
+        );
+      }
+    } catch (err) {
+      if (inputEl) inputEl.checked = agent.hookEnabled;
+      showToast(formatError(err, `切换 ${agent.name} 联动失败`));
+      void scanLocalAgents(false);
+    } finally {
+      togglingAgentId = null;
+    }
   }
 
   async function handleToggleHookEnabled(nextEnabled: boolean): Promise<void> {
@@ -2006,137 +2116,112 @@
           {/if}
         </section>
       {:else}
-        <!-- Multi-Agent Concurrent Local HTTP Hook Dashboard -->
-        <section class="hub-card" aria-label="多 Agent 并发 Hook 联动">
+        <!-- Local Agent Auto-Scan & Per-Agent Hook Toggle Dashboard -->
+        <section class="hub-card" aria-label="本机 Agent 联动">
           <div class="hub-card-head">
-            <div class="hub-hook-title-wrap">
-              <h2 class="hub-card-title">🔌 Multi-Agent 本地 HTTP Hook</h2>
+            <h2 class="hub-card-title">🤖 本机 Agent 联动</h2>
+            <div class="hub-hook-head-right">
               <span
                 class="hub-hook-run-badge"
                 class:is-running={hookStatus.running}
               >
                 <span class="hub-hook-run-dot" aria-hidden="true"></span>
-                <span>{hookStatus.running ? '监听中 · 纯内存 0 写盘' : '已关闭 · 0 线程'}</span>
+                <span>
+                  {hookStatus.running
+                    ? `监听中 · ${enabledLocalAgentCount} 个已接入`
+                    : '未开启 · 0 线程'}
+                </span>
               </span>
-            </div>
-            <label class="hub-switch" title={hookEnabled ? '关闭本地 Hook 监听' : '开启本地 Hook 监听'}>
-              <input
-                type="checkbox"
-                checked={hookEnabled}
-                disabled={hookBusy}
-                onchange={(e) =>
-                  void handleToggleHookEnabled((e.currentTarget as HTMLInputElement).checked)}
-              />
-              <span class="hub-switch-label">{hookEnabled ? '已开启' : '未开启'}</span>
-            </label>
-          </div>
-
-          <div class="hub-hook-endpoint-box">
-            <div class="hub-hook-kv-row">
-              <label class="hub-hook-kv-label" for="hub-hook-port-input">监听端口</label>
-              <input
-                id="hub-hook-port-input"
-                type="number"
-                class="hub-hook-port-input"
-                min="1024"
-                max="65535"
-                step="1"
-                disabled={hookBusy}
-                bind:value={hookPortDraft}
-                onblur={() => void handleCommitHookPort()}
-                onkeydown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    void handleCommitHookPort();
-                  }
-                }}
-              />
-              <span class="hub-hook-port-hint">1024–65535 · 默认 47891</span>
-            </div>
-            <div class="hub-hook-kv-row">
-              <span class="hub-hook-kv-label">本机接口</span>
-              <code class="hub-hook-code" title={hookEndpointUrl}>{hookEndpointUrl}</code>
               <button
                 type="button"
                 class="hub-btn is-small"
-                onclick={() => void handleCopyHookUrl()}
+                disabled={scanningAgents}
+                onclick={() => void scanLocalAgents(true)}
               >
-                复制
+                {scanningAgents ? '扫描中…' : '重新扫描'}
               </button>
             </div>
-            <div class="hub-hook-kv-row">
-              <span class="hub-hook-kv-label">校验 Token</span>
-              <code class="hub-hook-code">
-                {tokenRevealed ? (hookStatus.token || '未生成') : maskHookToken(hookStatus.token)}
-              </code>
-              <div class="hub-hook-mini-actions">
-                <button
-                  type="button"
-                  class="hub-btn is-small"
-                  onclick={() => {
-                    tokenRevealed = !tokenRevealed;
-                  }}
-                >
-                  {tokenRevealed ? '隐藏' : '显示'}
-                </button>
-                <button
-                  type="button"
-                  class="hub-btn is-small"
-                  onclick={() => void handleCopyHookToken()}
-                >
-                  复制
-                </button>
-              </div>
+          </div>
+
+          <!-- Detected Local Agents Toggle List -->
+          {#if scanningAgents && !hasScannedAgents && installedAgents.length === 0}
+            <p class="hub-note-text">正在扫描本机已安装的 Agent…</p>
+          {:else if installedAgents.length > 0}
+            <div class="hub-local-agent-list">
+              {#each installedAgents as agent (agent.id)}
+                {@const badge = getLocalAgentBadge(agent.id)}
+                {@const switchDisabled = togglingAgentId === agent.id || hookBusy}
+                <div class="hub-local-agent-row" class:is-enabled={agent.hookEnabled}>
+                  <div class="hub-local-agent-main">
+                    <span
+                      class={`hub-local-agent-badge is-agent-${badge.tone}`}
+                      aria-hidden="true"
+                    >
+                      {badge.code}
+                    </span>
+                    <div class="hub-local-agent-info">
+                      <span class="hub-local-agent-name" title={agent.configPath}>
+                        {agent.name}
+                      </span>
+                      <span class="hub-local-agent-sub">
+                        {agent.hookEnabled ? '已开启 · 自动上报工作状态' : '未开启'}
+                      </span>
+                      {#if agent.note}
+                        <span class="hub-local-agent-note">{agent.note}</span>
+                      {/if}
+                    </div>
+                  </div>
+                  <label
+                    class="hub-switch"
+                    title={agent.hookEnabled ? `关闭 ${agent.name} 联动` : `开启 ${agent.name} 联动`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={agent.hookEnabled}
+                      disabled={switchDisabled}
+                      onchange={(e) => {
+                        const inputEl = e.currentTarget as HTMLInputElement;
+                        void handleToggleLocalAgent(agent, inputEl.checked, inputEl);
+                      }}
+                    />
+                    <span class="hub-switch-label">
+                      {togglingAgentId === agent.id
+                        ? '处理中'
+                        : agent.hookEnabled
+                          ? '已开启'
+                          : '未开启'}
+                    </span>
+                  </label>
+                </div>
+              {/each}
             </div>
-          </div>
+          {:else}
+            <p class="hub-note-text">
+              未检测到本机已安装的 Claude Code、Codex、Antigravity、Cursor 或 Gemini CLI；若使用自定义脚本，可展开下方「高级与自定义接入」。
+            </p>
+          {/if}
 
-          <div class="hub-hook-copy-tools">
-            <button
-              type="button"
-              class="hub-btn is-small"
-              onclick={() => void handleCopyCurlCommand()}
-            >
-              📋 复制 curl 测试命令
-            </button>
-            <button
-              type="button"
-              class="hub-btn is-small"
-              onclick={() => void handleCopyAgentPrompt()}
-            >
-              🤖 复制 AI Agent 通用接入提示词
-            </button>
-          </div>
-
+          <!-- Real-Time Multi-Agent Concurrent Status Board -->
           <div class="hub-hook-board">
             <div class="hub-hook-board-head">
               <span class="hub-field-label">
                 实时活跃 Agent（{hookStatus.activeAgents.length}/16）
               </span>
-              <div class="hub-hook-mini-actions">
+              {#if hookStatus.activeAgents.length > 0}
                 <button
                   type="button"
-                  class="hub-btn is-primary is-small"
+                  class="hub-btn is-small"
                   disabled={hookBusy}
-                  onclick={() => void handleSimulateMultiAgentTest()}
+                  onclick={() => void handleClearHookAgent(null)}
                 >
-                  模拟多 Agent 测试
+                  清空全部
                 </button>
-                {#if hookStatus.activeAgents.length > 0}
-                  <button
-                    type="button"
-                    class="hub-btn is-small"
-                    disabled={hookBusy}
-                    onclick={() => void handleClearHookAgent(null)}
-                  >
-                    清空全部
-                  </button>
-                {/if}
-              </div>
+              {/if}
             </div>
 
             {#if hookStatus.activeAgents.length === 0}
               <p class="hub-note-text">
-                暂无活跃 Agent 上报。开启后可由 Claude Code / Codex / Antigravity 或本地脚本并发 POST，按 needs_attention &gt; error &gt; success &gt; coding 优先级在桌宠冒泡提醒。
+                开启上方对应 Agent 开关后，并发运行中的任务状态会自动出现在这里并在桌宠冒泡提醒。
               </p>
             {:else}
               <div class="hub-agent-list">
@@ -2171,6 +2256,117 @@
               </div>
             {/if}
           </div>
+
+          <!-- Default-Collapsed Advanced & Custom Integration Panel -->
+          <details class="hub-hook-advanced">
+            <summary class="hub-hook-advanced-summary">
+              高级与自定义接入（监听服务、端口、Token 与自定义脚本）
+            </summary>
+            <div class="hub-hook-advanced-body">
+              <div class="hub-hook-endpoint-box">
+                <div class="hub-hook-kv-row hub-hook-manual-row">
+                  <span class="hub-hook-kv-label">本地监听</span>
+                  <span class="hub-hook-manual-desc">
+                    {hookStatus.running ? '监听中 · 纯内存 0 写盘' : '已关闭 · 0 线程'}
+                  </span>
+                  <label
+                    class="hub-switch"
+                    title={hookEnabled ? '关闭本地 HTTP 监听' : '开启本地 HTTP 监听'}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={hookEnabled}
+                      disabled={hookBusy}
+                      onchange={(e) =>
+                        void handleToggleHookEnabled((e.currentTarget as HTMLInputElement).checked)}
+                    />
+                    <span class="hub-switch-label">{hookEnabled ? '已开启' : '未开启'}</span>
+                  </label>
+                </div>
+                <div class="hub-hook-kv-row">
+                  <label class="hub-hook-kv-label" for="hub-hook-port-input">监听端口</label>
+                  <input
+                    id="hub-hook-port-input"
+                    type="number"
+                    class="hub-hook-port-input"
+                    min="1024"
+                    max="65535"
+                    step="1"
+                    disabled={hookBusy}
+                    bind:value={hookPortDraft}
+                    onblur={() => void handleCommitHookPort()}
+                    onkeydown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void handleCommitHookPort();
+                      }
+                    }}
+                  />
+                  <span class="hub-hook-port-hint">1024–65535 · 默认 47891</span>
+                </div>
+                <div class="hub-hook-kv-row">
+                  <span class="hub-hook-kv-label">本机接口</span>
+                  <code class="hub-hook-code" title={hookEndpointUrl}>{hookEndpointUrl}</code>
+                  <button
+                    type="button"
+                    class="hub-btn is-small"
+                    onclick={() => void handleCopyHookUrl()}
+                  >
+                    复制
+                  </button>
+                </div>
+                <div class="hub-hook-kv-row">
+                  <span class="hub-hook-kv-label">校验 Token</span>
+                  <code class="hub-hook-code">
+                    {tokenRevealed ? (hookStatus.token || '未生成') : maskHookToken(hookStatus.token)}
+                  </code>
+                  <div class="hub-hook-mini-actions">
+                    <button
+                      type="button"
+                      class="hub-btn is-small"
+                      onclick={() => {
+                        tokenRevealed = !tokenRevealed;
+                      }}
+                    >
+                      {tokenRevealed ? '隐藏' : '显示'}
+                    </button>
+                    <button
+                      type="button"
+                      class="hub-btn is-small"
+                      onclick={() => void handleCopyHookToken()}
+                    >
+                      复制
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="hub-hook-copy-tools">
+                <button
+                  type="button"
+                  class="hub-btn is-small"
+                  onclick={() => void handleCopyCurlCommand()}
+                >
+                  📋 复制 curl 测试命令
+                </button>
+                <button
+                  type="button"
+                  class="hub-btn is-small"
+                  onclick={() => void handleCopyAgentPrompt()}
+                >
+                  🤖 复制 AI Agent 通用接入提示词
+                </button>
+                <button
+                  type="button"
+                  class="hub-btn is-small hub-hook-test-btn"
+                  disabled={hookBusy}
+                  onclick={() => void handleSimulateMultiAgentTest()}
+                >
+                  🧪 模拟多 Agent 测试
+                </button>
+              </div>
+            </div>
+          </details>
         </section>
 
         <!-- Pet Save One-Click Backup & Restore Card -->
