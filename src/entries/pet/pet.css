@@ -94,6 +94,31 @@ button {
   --box-shadow: 0 4px 12px rgba(180, 108, 18, 0.24);
   --box-count-bg: #ef4444;
   --drop-ring: rgba(238, 138, 155, 0.55);
+
+  /* P1 expedition pill & multi-agent hook badges (zero backdrop-filter) */
+  --exp-bg: rgba(239, 246, 255, 0.96);
+  --exp-border: rgba(59, 130, 246, 0.36);
+  --exp-text: #1d4ed8;
+
+  --hook-attn-bg: rgba(255, 247, 230, 0.98);
+  --hook-attn-border: rgba(245, 158, 11, 0.54);
+  --hook-attn-text: #92400e;
+  --hook-attn-dot: #f59e0b;
+
+  --hook-err-bg: rgba(255, 241, 242, 0.98);
+  --hook-err-border: rgba(244, 63, 94, 0.52);
+  --hook-err-text: #9f1239;
+  --hook-err-dot: #f43f5e;
+
+  --hook-ok-bg: rgba(236, 253, 245, 0.98);
+  --hook-ok-border: rgba(16, 185, 129, 0.5);
+  --hook-ok-text: #065f46;
+  --hook-ok-dot: #10b981;
+
+  --hook-work-bg: rgba(240, 249, 255, 0.98);
+  --hook-work-border: rgba(14, 165, 233, 0.48);
+  --hook-work-text: #075985;
+  --hook-work-dot: #0ea5e9;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -148,6 +173,30 @@ button {
     --box-shadow: 0 5px 14px rgba(0, 0, 0, 0.42);
     --box-count-bg: #f43f5e;
     --drop-ring: rgba(255, 132, 170, 0.65);
+
+    --exp-bg: rgba(23, 37, 64, 0.96);
+    --exp-border: rgba(96, 165, 250, 0.46);
+    --exp-text: #bfdbfe;
+
+    --hook-attn-bg: rgba(66, 46, 18, 0.97);
+    --hook-attn-border: rgba(251, 191, 36, 0.56);
+    --hook-attn-text: #fef3c7;
+    --hook-attn-dot: #fbbf24;
+
+    --hook-err-bg: rgba(74, 22, 34, 0.97);
+    --hook-err-border: rgba(251, 113, 133, 0.56);
+    --hook-err-text: #ffe4e6;
+    --hook-err-dot: #fb7185;
+
+    --hook-ok-bg: rgba(16, 56, 42, 0.97);
+    --hook-ok-border: rgba(52, 211, 153, 0.52);
+    --hook-ok-text: #d1fae5;
+    --hook-ok-dot: #34d399;
+
+    --hook-work-bg: rgba(18, 44, 68, 0.97);
+    --hook-work-border: rgba(56, 189, 248, 0.5);
+    --hook-work-text: #e0f2fe;
+    --hook-work-dot: #38bdf8;
   }
 }
 
@@ -208,6 +257,25 @@ html[data-skin="aurora-glass"] {
   --box-bg: rgba(58, 42, 20, 0.96);
   --box-border: rgba(251, 191, 36, 0.56);
   --drop-ring: rgba(45, 212, 191, 0.65);
+  --exp-bg: rgba(22, 42, 68, 0.96);
+  --exp-border: rgba(96, 165, 250, 0.46);
+  --exp-text: #bfdbfe;
+  --hook-attn-bg: rgba(62, 44, 18, 0.97);
+  --hook-attn-border: rgba(251, 191, 36, 0.56);
+  --hook-attn-text: #fef3c7;
+  --hook-attn-dot: #fbbf24;
+  --hook-err-bg: rgba(70, 22, 36, 0.97);
+  --hook-err-border: rgba(251, 113, 133, 0.56);
+  --hook-err-text: #ffe4e6;
+  --hook-err-dot: #fb7185;
+  --hook-ok-bg: rgba(14, 54, 42, 0.97);
+  --hook-ok-border: rgba(52, 211, 153, 0.52);
+  --hook-ok-text: #d1fae5;
+  --hook-ok-dot: #34d399;
+  --hook-work-bg: rgba(16, 44, 68, 0.97);
+  --hook-work-border: rgba(56, 189, 248, 0.52);
+  --hook-work-text: #e0f2fe;
+  --hook-work-dot: #38bdf8;
 }
 
 html[data-skin="cyber-neon"] {
@@ -247,6 +315,25 @@ html[data-skin="cyber-neon"] {
   --box-bg: rgba(52, 36, 14, 0.96);
   --box-border: rgba(251, 191, 36, 0.62);
   --drop-ring: rgba(31, 240, 255, 0.68);
+  --exp-bg: rgba(12, 30, 56, 0.96);
+  --exp-border: rgba(56, 189, 248, 0.54);
+  --exp-text: #bae6fd;
+  --hook-attn-bg: rgba(56, 38, 12, 0.97);
+  --hook-attn-border: rgba(251, 191, 36, 0.62);
+  --hook-attn-text: #fef3c7;
+  --hook-attn-dot: #fbbf24;
+  --hook-err-bg: rgba(68, 16, 34, 0.97);
+  --hook-err-border: rgba(255, 93, 143, 0.62);
+  --hook-err-text: #ffe4ef;
+  --hook-err-dot: #fb7185;
+  --hook-ok-bg: rgba(10, 52, 40, 0.97);
+  --hook-ok-border: rgba(52, 211, 153, 0.56);
+  --hook-ok-text: #d1fae5;
+  --hook-ok-dot: #34d399;
+  --hook-work-bg: rgba(10, 34, 58, 0.97);
+  --hook-work-border: rgba(31, 240, 255, 0.54);
+  --hook-work-text: #e0f7ff;
+  --hook-work-dot: #1ff0ff;
 }
 
 /* Browser preview helper frame */

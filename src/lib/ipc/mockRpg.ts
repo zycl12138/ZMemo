@@ -1,16 +1,25 @@
 import {
+  EVENT_PET_HOOK_CHANGED,
   EVENT_PET_RPG_CHANGED,
+  type ActiveExpeditionDto,
+  type AgentHookItemDto,
+  type ExpeditionRoutesDto,
+  type ExpeditionRouteSummaryDto,
   type MysteryBoxRewardDto,
   type NoteDto,
   type PetCatalogDto,
   type PetCatalogItemDto,
+  type PetHookStatusDto,
+  type PetPostcardDto,
   type PetRpgStateDto
 } from './types';
 import {
   emitMockEvent,
   mockCreateNote,
+  mockGetSettings,
   mockListNotes,
-  mockToggleNoteDone
+  mockToggleNoteDone,
+  syncMockDesktopPetP1
 } from './mock';
 
 const RPG_STORAGE_KEY = 'zmemo.preview.pet_rpg.v1';
@@ -19,133 +28,234 @@ let mockPomodoroTimer: ReturnType<typeof setTimeout> | null = null;
 function buildMockPetCatalogItems(): PetCatalogItemDto[] {
   return [
     {
-      id: 'snack_fish_crisp',
-      name: '小鱼干脆饼',
+      id: 'basic-biscuit',
+      name: '基础小饼干',
+      category: 'snack',
+      price: 0,
+      icon: '🍪',
+      description: '永久免费的兜底口粮，随时都能喂饱小伙伴',
+      hungerDelta: 25,
+      moodDelta: 4,
+      energyDelta: 0,
+      bondDelta: 2,
+      maxOwned: 99
+    },
+    {
+      id: 'dried-fish',
+      name: '小鱼干冻干',
       category: 'snack',
       price: 18,
       icon: '🐟',
-      description: '香脆不油腻，迅速补充饱食度并提升一点好感。',
-      hungerDelta: 22,
-      moodDelta: 8,
-      energyDelta: 4,
-      bondDelta: 3,
-      maxOwned: 99
-    },
-    {
-      id: 'snack_salmon_can',
-      name: '三文鱼鲜肉罐',
-      category: 'snack',
-      price: 42,
-      icon: '🥫',
-      description: '豪华主食罐头，饱食与心情双双拉满，元气满满！',
-      hungerDelta: 42,
-      moodDelta: 18,
-      energyDelta: 10,
-      bondDelta: 8,
-      maxOwned: 99
-    },
-    {
-      id: 'snack_berry_souffle',
-      name: '草莓云朵舒芙蕾',
-      category: 'snack',
-      price: 32,
-      icon: '🍰',
-      description: '蓬松绵软的下午茶点心，特别讨宠物欢心。',
-      hungerDelta: 16,
-      moodDelta: 26,
-      energyDelta: 12,
-      bondDelta: 6,
-      maxOwned: 99
-    },
-    {
-      id: 'snack_honey_jelly',
-      name: '元气蜂蜜冻',
-      category: 'snack',
-      price: 26,
-      icon: '🍯',
-      description: '清甜补精力，加班陪跑后的最佳小奖励。',
-      hungerDelta: 12,
-      moodDelta: 10,
-      energyDelta: 28,
+      description: '酥脆鲜香的精选冻干，饱食与心情双双提升',
+      hungerDelta: 35,
+      moodDelta: 14,
+      energyDelta: 5,
       bondDelta: 4,
       maxOwned: 99
     },
     {
-      id: 'prop_yarn_basket',
-      name: '毛线球小竹篮',
+      id: 'cream-puff',
+      name: '奶油小泡芙',
+      category: 'snack',
+      price: 25,
+      icon: '🧁',
+      description: '甜甜软软的下午茶点心，轻松拉满元气好心情',
+      hungerDelta: 28,
+      moodDelta: 22,
+      energyDelta: 6,
+      bondDelta: 5,
+      maxOwned: 99
+    },
+    {
+      id: 'iced-coffee',
+      name: '冰美式回神',
+      category: 'snack',
+      price: 30,
+      icon: '🧋',
+      description: '加班搭子的提神特饮，快速补充大量精力',
+      hungerDelta: 10,
+      moodDelta: 12,
+      energyDelta: 35,
+      bondDelta: 4,
+      maxOwned: 99
+    },
+    {
+      id: 'lucky-cookie',
+      name: '幸运饼干',
+      category: 'snack',
+      price: 40,
+      icon: '🥠',
+      description: '藏着好运纸条的松脆饼干，大幅提升心情与亲密度',
+      hungerDelta: 20,
+      moodDelta: 28,
+      energyDelta: 12,
+      bondDelta: 8,
+      maxOwned: 99
+    },
+    {
+      id: 'prop-coffee-mug',
+      name: '咖啡杯',
       category: 'prop',
       price: 80,
-      icon: '🧶',
-      description: '摆在桌面角落的毛线篮，陪伴气氛更温馨。',
+      icon: '☕',
+      description: '摆在桌宠身旁的温热马克杯，陪你安心码字',
       hungerDelta: 0,
-      moodDelta: 6,
+      moodDelta: 0,
       energyDelta: 0,
-      bondDelta: 5,
+      bondDelta: 0,
       maxOwned: 1
     },
     {
-      id: 'prop_warm_lamp',
-      name: '迷你暖光小夜灯',
+      id: 'prop-mini-plant',
+      name: '桌面小盆栽',
       category: 'prop',
-      price: 120,
+      price: 110,
+      icon: '🪴',
+      description: '一抹清新绿意，护眼又解压的桌面小摆件',
+      hungerDelta: 0,
+      moodDelta: 0,
+      energyDelta: 0,
+      bondDelta: 0,
+      maxOwned: 1
+    },
+    {
+      id: 'prop-cardboard-box',
+      name: '小纸箱',
+      category: 'prop',
+      price: 140,
+      icon: '📦',
+      description: '谁能拒绝一个刚好钻得进去的温暖快递箱呢',
+      hungerDelta: 0,
+      moodDelta: 0,
+      energyDelta: 0,
+      bondDelta: 0,
+      maxOwned: 1
+    },
+    {
+      id: 'prop-night-lamp',
+      name: '暖光小夜灯',
+      category: 'prop',
+      price: 170,
       icon: '🛋️',
-      description: '深夜写代码或整理清单时，散发柔和暖光陪伴。',
+      description: '柔柔的暖黄光晕，深夜赶工也有温馨陪伴',
       hungerDelta: 0,
-      moodDelta: 10,
-      energyDelta: 6,
-      bondDelta: 8,
+      moodDelta: 0,
+      energyDelta: 0,
+      bondDelta: 0,
       maxOwned: 1
     },
     {
-      id: 'prop_sakura_cushion',
-      name: '软绵樱花坐垫',
+      id: 'prop-story-book',
+      name: '翻开的小书',
       category: 'prop',
-      price: 150,
-      icon: '🌸',
-      description: '让宠物小憩时更快恢复精力，元气状态更持久。',
+      price: 200,
+      icon: '📖',
+      description: '放在身边的口袋故事书，增添安静书卷气息',
       hungerDelta: 0,
-      moodDelta: 12,
-      energyDelta: 10,
-      bondDelta: 10,
+      moodDelta: 0,
+      energyDelta: 0,
+      bondDelta: 0,
       maxOwned: 1
     },
     {
-      id: 'auto_smart_bowl',
-      name: '定时自动喂食碗',
+      id: 'auto-feeder',
+      name: '自动喂食器',
       category: 'automation',
-      price: 260,
+      price: 320,
       icon: '🥣',
-      description: '忙碌时自动投喂基础小饼干，保持基础饱食不掉线。',
+      description: '后期自动化设施：饱食<30 时自动投喂库存零食',
       hungerDelta: 0,
-      moodDelta: 5,
-      energyDelta: 5,
-      bondDelta: 12,
+      moodDelta: 0,
+      energyDelta: 0,
+      bondDelta: 0,
       maxOwned: 1
     },
     {
-      id: 'auto_solar_pad',
-      name: '阳光充能小地毯',
+      id: 'lucky-bonsai',
+      name: '招财小盆栽',
       category: 'automation',
-      price: 360,
-      icon: '☀️',
-      description: '静止小憩也能缓慢积攒行为充能与小鱼干。',
+      price: 450,
+      icon: '🌿',
+      description: '后期自动化设施：在线每小时自动产 +3 小鱼干',
       hungerDelta: 0,
-      moodDelta: 8,
-      energyDelta: 12,
-      bondDelta: 15,
+      moodDelta: 0,
+      energyDelta: 0,
+      bondDelta: 0,
+      maxOwned: 1
+    },
+    {
+      id: 'treasure-charm',
+      name: '寻宝幸运符',
+      category: 'automation',
+      price: 580,
+      icon: '🎐',
+      description: '后期自动化设施：探险与盲盒稀有掉落+20%',
+      hungerDelta: 0,
+      moodDelta: 0,
+      energyDelta: 0,
+      bondDelta: 0,
       maxOwned: 1
     }
   ];
 }
 
+const MOCK_EXPEDITION_ROUTES: ExpeditionRouteSummaryDto[] = [
+  {
+    id: 'corner-bakery',
+    name: '街角面包店',
+    icon: '🥐',
+    durationMinutes: 15,
+    energyCost: 20,
+    minCoins: 18,
+    maxCoins: 32,
+    description: '短途散步去闻刚出炉的黄油香，顺手带回热乎小点心与随手拍。'
+  },
+  {
+    id: 'forest-bookshop',
+    name: '森林旧书屋',
+    icon: '🌲',
+    durationMinutes: 30,
+    energyCost: 35,
+    minCoins: 36,
+    maxCoins: 62,
+    description: '穿过落叶小路去翻翻旧书，收藏治愈短句与安静午后见闻。'
+  },
+  {
+    id: 'sunset-lighthouse',
+    name: '海边日落灯塔',
+    icon: '🌅',
+    durationMinutes: 60,
+    energyCost: 60,
+    minCoins: 75,
+    maxCoins: 120,
+    description: '沿着海风吹拂的堤岸远行，偶遇稀有故事明信片与丰厚小鱼干。'
+  }
+];
+
+const MOCK_POSTCARD_TEMPLATES: Record<string, { title: string; story: string }> = {
+  'corner-bakery': {
+    title: '刚出炉的黄油可颂香',
+    story: '在街角面包店门口晒了会儿太阳，老板塞给我一小块酥脆边角料，回来路上一直忍不住哼小调。'
+  },
+  'forest-bookshop': {
+    title: '夹在旧书里的银杏叶',
+    story: '森林书屋的木窗透着斜阳，我在书架最底层发现了夹着金色银杏叶的笔记，顺手拍下来寄给你。'
+  },
+  'sunset-lighthouse': {
+    title: '橘子汽水色的晚霞灯塔',
+    story: '海风把云吹成了柔软的棉花糖，灯塔刚亮起第一盏暖灯，觉得今晚的你也一定会顺顺利利。'
+  }
+};
+
 function createInitialMockRpgState(): PetRpgStateDto {
+  const now = Date.now();
   return {
     schemaVersion: 1,
     level: 2,
     xp: 45,
     xpForNextLevel: 120,
     bond: 38,
-    coins: 160,
+    coins: 260,
     hunger: 74,
     moodScore: 86,
     energized: true,
@@ -156,9 +266,10 @@ function createInitialMockRpgState(): PetRpgStateDto {
     boxCycleTarget: 3000,
     pendingBoxes: 1,
     inventory: {
-      snack_fish_crisp: 2
+      'dried-fish': 2,
+      'prop-coffee-mug': 1
     },
-    activeProps: [],
+    activeProps: ['prop-coffee-mug'],
     pomodoro: {
       active: false,
       durationMinutes: 25,
@@ -171,7 +282,24 @@ function createInitialMockRpgState(): PetRpgStateDto {
     },
     totalPomodoroMinutes: 50,
     totalPomodoroCount: 2,
-    totalBoxesOpened: 1
+    totalBoxesOpened: 1,
+    activeExpedition: null,
+    postcards: [
+      {
+        id: 'pc_preview_01',
+        routeId: 'corner-bakery',
+        routeName: '街角面包店',
+        title: '刚出炉的黄油可颂香',
+        story:
+          '在街角面包店门口晒了会儿太阳，老板塞给我一小块酥脆边角料，回来路上一直忍不住哼小调。',
+        icon: '🥐',
+        coinsEarned: 24,
+        bonusItemId: 'dried-fish',
+        bonusItemName: '小鱼干冻干',
+        createdAtMs: now - 7200_000
+      }
+    ],
+    totalExpeditions: 1
   };
 }
 
@@ -225,6 +353,57 @@ function settleMockPomodoroCompletion(state: PetRpgStateDto): void {
   syncMockEnergized(state);
 }
 
+function settleMockExpeditionIfReady(state: PetRpgStateDto): boolean {
+  const active = state.activeExpedition;
+  if (!active || Date.now() < active.endsAtMs) return false;
+  const route =
+    MOCK_EXPEDITION_ROUTES.find((r) => r.id === active.routeId) ?? MOCK_EXPEDITION_ROUTES[0];
+  const tpl = MOCK_POSTCARD_TEMPLATES[route.id] ?? {
+    title: `${route.name}的小纪念`,
+    story: '出去转了一圈，带回了沿途收集的小惊喜。'
+  };
+  const baseCoins = Math.round((route.minCoins + route.maxCoins) / 2);
+  const coinsEarned = state.energized ? Math.round(baseCoins * 1.25) : baseCoins;
+  state.coins += coinsEarned;
+  applyMockXp(state, Math.round(14 + route.durationMinutes * 0.6));
+  state.bond += 4;
+  state.moodScore = clampRpgStat(state.moodScore + 6);
+
+  const hasCharm = (state.inventory['treasure-charm'] ?? 0) > 0;
+  let bonusItemId: string | null = null;
+  let bonusItemName: string | null = null;
+  if (hasCharm || ((state.totalExpeditions ?? 0) % 2 === 0)) {
+    const snacks = buildMockPetCatalogItems().filter((it) => it.category === 'snack' && it.price > 0);
+    const picked = snacks[(state.totalExpeditions ?? 0) % snacks.length];
+    if (picked) {
+      bonusItemId = picked.id;
+      bonusItemName = picked.name;
+      state.inventory[picked.id] = (state.inventory[picked.id] ?? 0) + 1;
+    }
+  }
+
+  const card: PetPostcardDto = {
+    id: `pc_${Date.now().toString(36)}`,
+    routeId: route.id,
+    routeName: route.name,
+    title: tpl.title,
+    story: tpl.story,
+    icon: route.icon,
+    coinsEarned,
+    bonusItemId,
+    bonusItemName,
+    createdAtMs: Date.now()
+  };
+
+  const prevCards = Array.isArray(state.postcards) ? state.postcards : [];
+  state.postcards = [card, ...prevCards].slice(0, 100);
+  state.totalExpeditions = (state.totalExpeditions ?? prevCards.length) + 1;
+  state.activeExpedition = null;
+  syncMockEnergized(state);
+  syncMockDesktopPetP1({ expeditionActive: false });
+  return true;
+}
+
 function readMockRpgState(): PetRpgStateDto {
   let state: PetRpgStateDto;
   if (typeof window !== 'undefined') {
@@ -238,11 +417,19 @@ function readMockRpgState(): PetRpgStateDto {
           ...parsed,
           inventory:
             parsed.inventory && typeof parsed.inventory === 'object' ? { ...parsed.inventory } : base.inventory,
-          activeProps: Array.isArray(parsed.activeProps) ? [...parsed.activeProps] : base.activeProps,
+          activeProps: Array.isArray(parsed.activeProps) ? [...parsed.activeProps].slice(0, 2) : base.activeProps,
           pomodoro:
             parsed.pomodoro && typeof parsed.pomodoro === 'object'
               ? { ...base.pomodoro, ...parsed.pomodoro }
-              : base.pomodoro
+              : base.pomodoro,
+          activeExpedition: parsed.activeExpedition ?? null,
+          postcards: Array.isArray(parsed.postcards) ? [...parsed.postcards] : base.postcards,
+          totalExpeditions:
+            typeof parsed.totalExpeditions === 'number'
+              ? parsed.totalExpeditions
+              : Array.isArray(parsed.postcards)
+                ? parsed.postcards.length
+                : base.totalExpeditions
         };
       } else {
         state = createInitialMockRpgState();
@@ -254,11 +441,18 @@ function readMockRpgState(): PetRpgStateDto {
     state = createInitialMockRpgState();
   }
 
+  let mutated = false;
   if (state.pomodoro.active && state.pomodoro.endsAtMs > 0 && Date.now() >= state.pomodoro.endsAtMs) {
     settleMockPomodoroCompletion(state);
-    persistMockRpgState(state);
+    mutated = true;
+  }
+  if (settleMockExpeditionIfReady(state)) {
+    mutated = true;
   }
   syncMockEnergized(state);
+  if (mutated) {
+    persistMockRpgState(state);
+  }
   return state;
 }
 
@@ -276,12 +470,20 @@ function cloneRpgState(state: PetRpgStateDto): PetRpgStateDto {
     ...state,
     inventory: { ...state.inventory },
     activeProps: [...state.activeProps],
-    pomodoro: { ...state.pomodoro }
+    pomodoro: { ...state.pomodoro },
+    activeExpedition: state.activeExpedition ? { ...state.activeExpedition } : null,
+    postcards: Array.isArray(state.postcards) ? state.postcards.map((c) => ({ ...c })) : [],
+    totalExpeditions: state.totalExpeditions ?? 0
   };
 }
 
 export async function mockGetPetRpgState(): Promise<PetRpgStateDto> {
-  return cloneRpgState(readMockRpgState());
+  const state = readMockRpgState();
+  syncMockDesktopPetP1({
+    activeProps: [...state.activeProps],
+    expeditionActive: Boolean(state.activeExpedition)
+  });
+  return cloneRpgState(state);
 }
 
 export async function mockGetPetCatalog(): Promise<PetCatalogDto> {
@@ -290,10 +492,10 @@ export async function mockGetPetCatalog(): Promise<PetCatalogDto> {
 
 export async function mockPetFeedItem(itemId: string | null): Promise<PetRpgStateDto> {
   const state = readMockRpgState();
-  if (!itemId) {
-    state.hunger = clampRpgStat(state.hunger + 12);
+  if (!itemId || itemId === 'basic-biscuit') {
+    state.hunger = clampRpgStat(state.hunger + 25);
     state.moodScore = clampRpgStat(state.moodScore + 4);
-    state.bond += 1;
+    state.bond += 2;
     applyMockXp(state, 6);
   } else {
     const item = buildMockPetCatalogItems().find((it) => it.id === itemId);
@@ -336,14 +538,37 @@ export async function mockPetBuyItem(itemId: string): Promise<PetRpgStateDto> {
   }
   state.coins -= item.price;
   state.inventory[itemId] = owned + 1;
-  if ((item.category === 'prop' || item.category === 'automation') && !state.activeProps.includes(itemId)) {
+  if (item.category === 'prop' && !state.activeProps.includes(itemId) && state.activeProps.length < 2) {
     state.activeProps.push(itemId);
-    state.moodScore = clampRpgStat(state.moodScore + item.moodDelta);
-    state.energy = clampRpgStat(state.energy + item.energyDelta);
-    state.bond += item.bondDelta;
   }
   syncMockEnergized(state);
   persistMockRpgState(state);
+  syncMockDesktopPetP1({ activeProps: [...state.activeProps] });
+  const snapshot = cloneRpgState(state);
+  emitMockEvent(EVENT_PET_RPG_CHANGED, snapshot);
+  return snapshot;
+}
+
+export async function mockPetToggleProp(propId: string): Promise<PetRpgStateDto> {
+  const state = readMockRpgState();
+  const item = buildMockPetCatalogItems().find((it) => it.id === propId && it.category === 'prop');
+  if (!item) {
+    throw new Error(`未找到桌面摆件：${propId}`);
+  }
+  if ((state.inventory[propId] ?? 0) <= 0) {
+    throw new Error(`尚未拥有摆件：${item.name}`);
+  }
+  const idx = state.activeProps.indexOf(propId);
+  if (idx >= 0) {
+    state.activeProps.splice(idx, 1);
+  } else {
+    if (state.activeProps.length >= 2) {
+      state.activeProps.shift();
+    }
+    state.activeProps.push(propId);
+  }
+  persistMockRpgState(state);
+  syncMockDesktopPetP1({ activeProps: [...state.activeProps] });
   const snapshot = cloneRpgState(state);
   emitMockEvent(EVENT_PET_RPG_CHANGED, snapshot);
   return snapshot;
@@ -356,7 +581,7 @@ export async function mockPetOpenMysteryBox(): Promise<MysteryBoxRewardDto> {
   }
   state.pendingBoxes -= 1;
   state.totalBoxesOpened += 1;
-  const snacks = buildMockPetCatalogItems().filter((it) => it.category === 'snack');
+  const snacks = buildMockPetCatalogItems().filter((it) => it.category === 'snack' && it.price > 0);
   const roll = state.totalBoxesOpened % 3;
   let coinsAdded = 0;
   let itemId: string | null = null;
@@ -483,4 +708,179 @@ export async function mockPetQuickNoteFromDrop(text: string): Promise<NoteDto> {
   const title = (lines[0] ?? trimmed).slice(0, 120);
   const content = lines.length > 1 ? lines.slice(1).join('\n') : '';
   return mockCreateNote({ title, content, groupId: null });
+}
+
+// ============================================================
+// P1: Expeditions & Postcards
+// ============================================================
+
+export async function mockGetPetExpeditionRoutes(): Promise<ExpeditionRoutesDto> {
+  return {
+    routes: MOCK_EXPEDITION_ROUTES.map((r) => ({ ...r }))
+  };
+}
+
+export async function mockPetStartExpedition(routeId: string): Promise<PetRpgStateDto> {
+  const state = readMockRpgState();
+  if (state.activeExpedition) {
+    throw new Error('宠物正在探险途中，等它回来再出发吧');
+  }
+  const route = MOCK_EXPEDITION_ROUTES.find((r) => r.id === routeId);
+  if (!route) {
+    throw new Error(`未找到探险路线：${routeId}`);
+  }
+  if (state.hunger < 25) {
+    throw new Error('饱食度不足 25，先喂点零食再出发吧');
+  }
+  if (state.energy < route.energyCost) {
+    throw new Error(`精力不足 ${route.energyCost}，先休息一会儿再出发`);
+  }
+  const now = Date.now();
+  const active: ActiveExpeditionDto = {
+    routeId: route.id,
+    routeName: route.name,
+    icon: route.icon,
+    durationMinutes: route.durationMinutes,
+    startedAtMs: now,
+    endsAtMs: now + route.durationMinutes * 60_000
+  };
+  state.energy = clampRpgStat(state.energy - route.energyCost);
+  state.activeExpedition = active;
+  syncMockEnergized(state);
+  persistMockRpgState(state);
+  syncMockDesktopPetP1({ expeditionActive: true });
+  const snapshot = cloneRpgState(state);
+  emitMockEvent(EVENT_PET_RPG_CHANGED, snapshot);
+  return snapshot;
+}
+
+export async function mockPetSettleExpedition(): Promise<PetRpgStateDto> {
+  const state = readMockRpgState();
+  const settled = settleMockExpeditionIfReady(state);
+  if (settled) {
+    persistMockRpgState(state);
+  }
+  const snapshot = cloneRpgState(state);
+  if (settled) {
+    emitMockEvent(EVENT_PET_RPG_CHANGED, snapshot);
+  }
+  return snapshot;
+}
+
+// ============================================================
+// P1: Multi-Agent Concurrent Hook (Pure In-Memory Mock)
+// ============================================================
+
+const mockHookAgents = new Map<string, AgentHookItemDto>();
+
+function hookStatePriority(state: string): number {
+  switch (state) {
+    case 'needs_attention':
+      return 5;
+    case 'error':
+      return 4;
+    case 'success':
+      return 3;
+    case 'coding':
+    case 'running':
+    case 'thinking':
+      return 2;
+    default:
+      return 1;
+  }
+}
+
+async function buildMockHookStatus(): Promise<PetHookStatusDto> {
+  const now = Date.now();
+  for (const [id, item] of mockHookAgents.entries()) {
+    if (item.expiresAtMs <= now) {
+      mockHookAgents.delete(id);
+    }
+  }
+  const settings = await mockGetSettings();
+  const enabled = Boolean(settings.petHookEnabled);
+  const port = settings.petHookPort ?? 47891;
+  const token = settings.petHookToken ?? 'zmemo-preview-token-8a2f';
+
+  const activeAgents = Array.from(mockHookAgents.values())
+    .sort((a, b) => {
+      const diff = hookStatePriority(b.state) - hookStatePriority(a.state);
+      return diff !== 0 ? diff : b.updatedAtMs - a.updatedAtMs;
+    })
+    .map((item) => ({ ...item }));
+
+  let primaryState: string | null = null;
+  let summary: string | null = null;
+  if (activeAgents.length > 0) {
+    const top = activeAgents[0];
+    primaryState = top.state;
+    const others = activeAgents.length - 1;
+    const suffix = others > 0 ? ` · 另有 ${others} 个` : '';
+    const detail = top.note ? ` ${top.note}` : '';
+    summary = `[${top.label}]${detail}${suffix}`.trim();
+  }
+
+  return {
+    enabled,
+    running: enabled,
+    port,
+    token,
+    activeAgents,
+    primaryState,
+    summary
+  };
+}
+
+export async function mockGetPetHookStatus(): Promise<PetHookStatusDto> {
+  return buildMockHookStatus();
+}
+
+export async function mockPetClearHookAgent(agentId: string | null): Promise<PetHookStatusDto> {
+  if (!agentId) {
+    mockHookAgents.clear();
+  } else {
+    mockHookAgents.delete(agentId);
+  }
+  const status = await buildMockHookStatus();
+  syncMockDesktopPetP1({
+    hookState: status.primaryState,
+    hookSummary: status.summary
+  });
+  emitMockEvent(EVENT_PET_HOOK_CHANGED, status);
+  return status;
+}
+
+export async function mockPetTestHookEvent(
+  agentId: string,
+  label: string,
+  state: string,
+  note: string | null
+): Promise<PetHookStatusDto> {
+  const cleanId = agentId.trim() || 'demo-agent';
+  const cleanLabel = label.trim() || cleanId;
+  const cleanState = state.trim().toLowerCase() || 'coding';
+  if (cleanState === 'idle') {
+    mockHookAgents.delete(cleanId);
+  } else {
+    const now = Date.now();
+    if (!mockHookAgents.has(cleanId) && mockHookAgents.size >= 16) {
+      const oldestKey = mockHookAgents.keys().next().value;
+      if (oldestKey) mockHookAgents.delete(oldestKey);
+    }
+    mockHookAgents.set(cleanId, {
+      agentId: cleanId,
+      label: cleanLabel,
+      state: cleanState,
+      note: note ? note.trim().slice(0, 28) : null,
+      updatedAtMs: now,
+      expiresAtMs: now + 600_000
+    });
+  }
+  const status = await buildMockHookStatus();
+  syncMockDesktopPetP1({
+    hookState: status.primaryState,
+    hookSummary: status.summary
+  });
+  emitMockEvent(EVENT_PET_HOOK_CHANGED, status);
+  return status;
 }

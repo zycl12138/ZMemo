@@ -2,6 +2,7 @@
   import { untrack } from 'svelte';
   import {
     getDesktopPetState,
+    getPetCatalog,
     getPetMemorySummary,
     getPetRpgState,
     getSettings,
@@ -31,6 +32,7 @@
     DesktopPetAction,
     DesktopPetStateDto,
     PetBubbleKind,
+    PetCatalogItemDto,
     PetDoubleClickAction,
     PetFocusMode,
     PetId,
@@ -42,6 +44,7 @@
   } from '../../lib/ipc/types';
   import PetSprite from '../../lib/pet/PetSprite.svelte';
   import PetBowl from '../../lib/pet/PetBowl.svelte';
+  import PetPropOverlay from '../../lib/pet/PetPropOverlay.svelte';
   import { formatCompanionDaysLabel } from '../../lib/pet/memory';
   import { normalizeBowlState } from '../../lib/pet/routine';
   import {
@@ -139,6 +142,7 @@
     petFocusMode: 'normal',
     petDoubleClickAction: 'ball',
     petRpgEnabled: true,
+    petHookEnabled: false,
     autoCheckUpdates: true,
     updateCheckIntervalMinutes: 10,
     autoInstallUpdates: false,
@@ -168,13 +172,20 @@
     landingImpact: 0,
     typingPace: 'normal',
     bowlState: 'none',
-    companionDays: 1
+    companionDays: 1,
+    activeProps: [],
+    expeditionActive: false,
+    hookState: null,
+    hookSummary: null
   });
   let companionDaysOverride = $state<number | null>(null);
   let focusMode = $state<PetFocusMode>('normal');
   let rpgState = $state<PetRpgStateDto | null>(null);
+  let purchasableSnacks = $state<PetCatalogItemDto[]>([]);
+  let snackCatalogLoaded = false;
   let pendingBoxesCount = $state(0);
   let pomodoroActiveFlag = $state(false);
+  let expeditionActiveFlag = $state(false);
   let completedPomodoroNote = $state<{ id: string; title: string } | null>(null);
   let localBubbleText = $state<string | null>(null);
   let localBubbleKind = $state<PetBubbleKind>('care');
@@ -338,6 +349,72 @@
       focusMode !== 'hidden' &&
       !showPomodoroCompletePrompt
   );
+  const showExpeditionPill = $derived(
+    expeditionActiveFlag &&
+      !menuOpen &&
+      !isSleeping &&
+      !isGhostFocus &&
+      focusMode !== 'hidden' &&
+      !showPomodoroCompletePrompt
+  );
+  const hasTopStatusPill = $derived(showPomodoroPill || showExpeditionPill);
+  const effectiveActiveProps = $derived<string[]>(
+    petState.activeProps !== undefined ? petState.activeProps : (rpgState?.activeProps ?? [])
+  );
+  const showPropOverlay = $derived(
+    rpgEnabled &&
+      effectiveActiveProps.length > 0 &&
+      !isClimbingSurface &&
+      petState.surface !== 'air' &&
+      !effectiveDragging &&
+      focusMode !== 'hidden'
+  );
+  const normalizedHookState = $derived((petState.hookState ?? '').trim().toLowerCase());
+  const trimmedHookSummary = $derived((petState.hookSummary ?? '').trim());
+  const showHookBadge = $derived(
+    Boolean(normalizedHookState && normalizedHookState !== 'idle' && trimmedHookSummary) &&
+      !menuOpen &&
+      !isSleeping &&
+      !isMutedFocus &&
+      !isGhostFocus &&
+      focusMode !== 'hidden' &&
+      !showPomodoroCompletePrompt &&
+      !petState.bubbleText &&
+      !renderedBubbleText &&
+      !localBubbleText
+  );
+  const hookBadgeTone = $derived.by(() => {
+    if (normalizedHookState === 'needs_attention') return 'attention';
+    if (normalizedHookState === 'error') return 'error';
+    if (normalizedHookState === 'success') return 'success';
+    return 'working';
+  });
+  const firstOwnedSnack = $derived.by((): { id: string; name: string; icon: string; count: number } | null => {
+    const inv = rpgState?.inventory;
+    if (!inv) return null;
+    if (purchasableSnacks.length > 0) {
+      for (const item of purchasableSnacks) {
+        const count = inv[item.id] ?? 0;
+        if (count > 0) {
+          return { id: item.id, name: item.name, icon: item.icon, count };
+        }
+      }
+      return null;
+    }
+    const fallbackOrder: readonly { id: string; name: string; icon: string }[] = [
+      { id: 'dried-fish', name: '小鱼干冻干', icon: '🐟' },
+      { id: 'cream-puff', name: '奶油小泡芙', icon: '🧁' },
+      { id: 'iced-coffee', name: '冰美式回神', icon: '🧋' },
+      { id: 'lucky-cookie', name: '幸运饼干', icon: '🥠' }
+    ];
+    for (const item of fallbackOrder) {
+      const count = inv[item.id] ?? 0;
+      if (count > 0) {
+        return { ...item, count };
+      }
+    }
+    return null;
+  });
   const showMysteryBox = $derived(
     rpgEnabled &&
       pendingBoxesCount > 0 &&
@@ -538,6 +615,9 @@
       pendingBoxesCount = Math.max(0, Math.round(nextRpg.pendingBoxes));
     }
     pomodoroActiveFlag = Boolean(nextRpg.pomodoro?.active);
+    if (nextRpg.activeExpedition !== undefined) {
+      expeditionActiveFlag = Boolean(nextRpg.activeExpedition);
+    }
     if (nextRpg.pomodoro?.justCompletedNoteId) {
       completedPomodoroNote = {
         id: nextRpg.pomodoro.justCompletedNoteId,
@@ -545,6 +625,17 @@
       };
     } else {
       completedPomodoroNote = null;
+    }
+  }
+
+  async function ensureSnackCatalogLoaded(): Promise<void> {
+    if (snackCatalogLoaded || !rpgEnabled) return;
+    snackCatalogLoaded = true;
+    try {
+      const cat = await getPetCatalog();
+      purchasableSnacks = cat.items.filter((it) => it.category === 'snack' && it.price > 0);
+    } catch {
+      snackCatalogLoaded = false;
     }
   }
 
@@ -580,6 +671,9 @@
     }
     if (typeof nextState.pomodoroActive === 'boolean') {
       pomodoroActiveFlag = nextState.pomodoroActive;
+    }
+    if (typeof nextState.expeditionActive === 'boolean') {
+      expeditionActiveFlag = nextState.expeditionActive;
     }
 
     // Sync local drag flag if Rust auto-released drag when mouse button went up outside WebView
@@ -1267,6 +1361,20 @@
     });
   }
 
+  function handleExpeditionPillClick(event: MouseEvent): void {
+    event.stopPropagation();
+    void petOpenHub('postcards').catch((err) => {
+      console.error('[ZMemo] desktop-pet open postcards from expedition pill failed:', err);
+    });
+  }
+
+  function handleHookBadgeClick(event: MouseEvent): void {
+    event.stopPropagation();
+    void petOpenHub('links').catch((err) => {
+      console.error('[ZMemo] desktop-pet open links from hook badge failed:', err);
+    });
+  }
+
   async function handleCompletePomodoroNote(event: MouseEvent): Promise<void> {
     event.stopPropagation();
     if (completingPomodoroNote) return;
@@ -1296,9 +1404,17 @@
     triggerSnackBurst();
     triggerHearts();
     try {
-      const nextRpg = await petFeedItem();
+      if (!rpgState && rpgEnabled) {
+        await refreshRpgState();
+      }
+      const snack = firstOwnedSnack;
+      const nextRpg = await petFeedItem(snack ? snack.id : null);
       applyIncomingRpgState(nextRpg);
-      showLocalBubble('咔嚓咔嚓～美味小零食！', 'care', 3000);
+      showLocalBubble(
+        snack ? `咔嚓咔嚓～吃了${snack.name}！` : '咔嚓咔嚓～免费小饼干真香！',
+        'care',
+        3000
+      );
     } catch (err) {
       console.error('[ZMemo] desktop-pet capsule feed failed:', err);
     } finally {
@@ -1378,6 +1494,7 @@
     menuOpen = nextOpen;
     if (nextOpen && rpgEnabled) {
       void refreshRpgState();
+      void ensureSnackCatalogLoaded();
     }
   }
 
@@ -1496,17 +1613,53 @@
       </div>
     {/if}
 
-    <!-- Calm Static Pomodoro Companion Pill (zero ticking timers, 0% idle CPU/GPU) -->
-    {#if showPomodoroPill}
+    <!-- Calm Static Top Status Pills (Pomodoro & Expedition, zero ticking timers, 0% idle CPU/GPU) -->
+    {#if hasTopStatusPill}
+      <div class="desktop-top-pills">
+        {#if showPomodoroPill}
+          <button
+            type="button"
+            class="desktop-pomo-pill"
+            title="番茄专注中 · 点击打开养成中心查看进度"
+            aria-label="番茄专注中，点击打开养成中心"
+            onclick={handlePomodoroPillClick}
+          >
+            <span aria-hidden="true">🍅</span>
+            <span>专注中</span>
+          </button>
+        {/if}
+        {#if showExpeditionPill}
+          <button
+            type="button"
+            class="desktop-expedition-pill"
+            title="宠物探险中 · 点击查看探险进度与明信片"
+            aria-label="宠物探险中，点击打开探险明信片"
+            onclick={handleExpeditionPillClick}
+          >
+            <span aria-hidden="true">🧭</span>
+            <span>探险中</span>
+          </button>
+        {/if}
+      </div>
+    {/if}
+
+    <!-- Crisp Color-Coded Multi-Agent Hook Status Badge (zero infinite animations) -->
+    {#if showHookBadge}
       <button
         type="button"
-        class="desktop-pomo-pill"
-        title="番茄专注中 · 点击打开养成中心查看进度"
-        aria-label="番茄专注中，点击打开养成中心"
-        onclick={handlePomodoroPillClick}
+        class="desktop-hook-badge"
+        class:has-top-pill={hasTopStatusPill}
+        class:is-hook-attention={hookBadgeTone === 'attention'}
+        class:is-hook-error={hookBadgeTone === 'error'}
+        class:is-hook-success={hookBadgeTone === 'success'}
+        class:is-hook-working={hookBadgeTone === 'working'}
+        style={`max-width:${bubbleMaxWidth}px;`}
+        title={`${trimmedHookSummary} · 点击打开多 Agent 联动面板`}
+        aria-label={`外部 Agent 状态：${trimmedHookSummary}，点击打开联动面板`}
+        onclick={handleHookBadgeClick}
       >
-        <span aria-hidden="true">🍅</span>
-        <span>专注中</span>
+        <span class="hook-badge-dot" aria-hidden="true"></span>
+        <span class="hook-badge-text">{trimmedHookSummary}</span>
       </button>
     {/if}
 
@@ -1546,7 +1699,7 @@
           <button
             type="button"
             class="desktop-bubble is-interactive"
-            class:has-pomo-pill={showPomodoroPill}
+            class:has-pomo-pill={hasTopStatusPill}
             class:is-note={renderedBubbleKind === 'note'}
             class:is-mischief={renderedBubbleKind === 'mischief'}
             class:is-leaving={bubbleLeaving}
@@ -1567,7 +1720,7 @@
         {:else}
           <div
             class="desktop-bubble"
-            class:has-pomo-pill={showPomodoroPill}
+            class:has-pomo-pill={hasTopStatusPill}
             class:is-chat={renderedBubbleKind === 'chat'}
             class:is-care={renderedBubbleKind === 'care'}
             class:is-leaving={bubbleLeaving}
@@ -1584,16 +1737,21 @@
           </div>
         {/if}
       {/key}
-    {:else if showPerchTooltip}
+    {:else if showPerchTooltip && !showHookBadge}
       <div
         class="desktop-perch-tip"
-        class:has-pomo-pill={showPomodoroPill}
+        class:has-pomo-pill={hasTopStatusPill}
         style={`max-width:${bubbleMaxWidth}px;`}
         role="status"
       >
         <span class="perch-tip-dot" aria-hidden="true"></span>
         <span>{perchLabel}</span>
       </div>
+    {/if}
+
+    <!-- Static Ground-Level Desktop Prop Overlay (strictly beside pet & behind Xiaoman) -->
+    {#if showPropOverlay}
+      <PetPropOverlay activeProps={effectiveActiveProps} />
     {/if}
 
     <!-- Pet Anchor Wrapper -->
@@ -1809,11 +1967,13 @@
           <button
             type="button"
             class="pet-capsule-btn"
-            title="喂食（免费小饼干/零食）"
+            title={firstOwnedSnack
+              ? `喂食：${firstOwnedSnack.icon} ${firstOwnedSnack.name}（库存 ×${firstOwnedSnack.count}）`
+              : '喂食（免费小饼干）'}
             aria-label="喂食"
             onclick={() => void handleCapsuleFeed()}
           >
-            <span class="capsule-icon" aria-hidden="true">🍪</span>
+            <span class="capsule-icon" aria-hidden="true">{firstOwnedSnack ? firstOwnedSnack.icon : '🍪'}</span>
             <span class="capsule-text">喂食</span>
           </button>
           <button
@@ -2033,6 +2193,8 @@
   .desktop-pet-stage.is-focus-ghost .desktop-bubble.is-interactive,
   .desktop-pet-stage.is-focus-ghost .desktop-mystery-box,
   .desktop-pet-stage.is-focus-ghost .desktop-pomo-pill,
+  .desktop-pet-stage.is-focus-ghost .desktop-expedition-pill,
+  .desktop-pet-stage.is-focus-ghost .desktop-hook-badge,
   .desktop-pet-stage.is-focus-ghost .desktop-pomo-done-wrap,
   .desktop-pet-stage.is-focus-ghost .pet-mini-menu {
     pointer-events: none;
@@ -2060,22 +2222,30 @@
   }
 
   /* ============================================================
-   * Calm Static Pomodoro Pill & Completion Prompt (0% idle CPU)
+   * Calm Static Top Status Pills & Multi-Agent Hook Badge (0% idle CPU)
    * ============================================================ */
-  .desktop-pomo-pill {
+  .desktop-top-pills {
     position: absolute;
     top: 4px;
     left: 50%;
     transform: translateX(-50%);
     display: inline-flex;
     align-items: center;
+    justify-content: center;
+    gap: 4px;
+    max-width: calc(100% - 8px);
+    pointer-events: none;
+    z-index: 13;
+  }
+
+  .desktop-pomo-pill,
+  .desktop-expedition-pill {
+    display: inline-flex;
+    align-items: center;
     gap: 3px;
-    padding: 2px 8px;
+    padding: 2px 7px;
     margin: 0;
     border-radius: 999px;
-    background: var(--pomo-bg);
-    border: 1px solid var(--pomo-border);
-    color: var(--pomo-text);
     box-shadow: 0 3px 10px rgba(15, 23, 42, 0.14);
     font-size: 9.5px;
     font-weight: 600;
@@ -2083,17 +2253,123 @@
     white-space: nowrap;
     cursor: pointer;
     pointer-events: auto;
-    z-index: 13;
     outline: none;
     transition: transform 130ms ease, box-shadow 130ms ease;
   }
 
-  .desktop-pomo-pill:hover {
+  .desktop-pomo-pill {
+    background: var(--pomo-bg);
+    border: 1px solid var(--pomo-border);
+    color: var(--pomo-text);
+  }
+
+  .desktop-expedition-pill {
+    background: var(--exp-bg);
+    border: 1px solid var(--exp-border);
+    color: var(--exp-text);
+  }
+
+  .desktop-pomo-pill:hover,
+  .desktop-expedition-pill:hover {
+    transform: translateY(-1px);
+  }
+
+  .desktop-pomo-pill:active,
+  .desktop-expedition-pill:active {
+    transform: scale(0.96);
+  }
+
+  .desktop-hook-badge {
+    position: absolute;
+    top: 6px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: max-content;
+    margin: 0;
+    padding: 5px 9px;
+    border-radius: 12px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1.32;
+    text-align: left;
+    white-space: normal;
+    word-break: break-word;
+    cursor: pointer;
+    pointer-events: auto;
+    z-index: 12;
+    outline: none;
+    -webkit-tap-highlight-color: transparent;
+    box-shadow: var(--shadow-popover);
+    transition: transform 130ms ease;
+    animation: zm-dp-bubble-in 170ms cubic-bezier(0.22, 1, 0.36, 1) 1 backwards;
+  }
+
+  .desktop-hook-badge.has-top-pill {
+    top: 28px;
+  }
+
+  .desktop-hook-badge:hover {
     transform: translateX(-50%) translateY(-1px);
   }
 
-  .desktop-pomo-pill:active {
-    transform: translateX(-50%) scale(0.96);
+  .desktop-hook-badge:active {
+    transform: translateX(-50%) scale(0.97);
+  }
+
+  .desktop-hook-badge.is-hook-attention {
+    background: var(--hook-attn-bg);
+    border: 1px solid var(--hook-attn-border);
+    color: var(--hook-attn-text);
+  }
+
+  .desktop-hook-badge.is-hook-error {
+    background: var(--hook-err-bg);
+    border: 1px solid var(--hook-err-border);
+    color: var(--hook-err-text);
+  }
+
+  .desktop-hook-badge.is-hook-success {
+    background: var(--hook-ok-bg);
+    border: 1px solid var(--hook-ok-border);
+    color: var(--hook-ok-text);
+  }
+
+  .desktop-hook-badge.is-hook-working {
+    background: var(--hook-work-bg);
+    border: 1px solid var(--hook-work-border);
+    color: var(--hook-work-text);
+  }
+
+  .hook-badge-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  .desktop-hook-badge.is-hook-attention .hook-badge-dot {
+    background: var(--hook-attn-dot);
+  }
+
+  .desktop-hook-badge.is-hook-error .hook-badge-dot {
+    background: var(--hook-err-dot);
+  }
+
+  .desktop-hook-badge.is-hook-success .hook-badge-dot {
+    background: var(--hook-ok-dot);
+  }
+
+  .desktop-hook-badge.is-hook-working .hook-badge-dot {
+    background: var(--hook-work-dot);
+  }
+
+  .hook-badge-text {
+    display: inline-block;
+    min-width: 0;
   }
 
   .desktop-pomo-done-wrap {
@@ -3518,6 +3794,8 @@
     .desktop-actor,
     .desktop-mystery-box,
     .desktop-pomo-pill,
+    .desktop-expedition-pill,
+    .desktop-hook-badge,
     .desktop-emote,
     .desktop-hearts,
     .pet-snack-burst,
@@ -3533,6 +3811,7 @@
     .desktop-bubble,
     .desktop-bubble.is-note,
     .desktop-bubble.is-mischief,
+    .desktop-hook-badge,
     .desktop-pomo-done-wrap,
     .desktop-mystery-box,
     .desktop-perch-tip,
