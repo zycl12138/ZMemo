@@ -1,0 +1,2152 @@
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::db::UpdateSettingsInput;
+use crate::state::AppState;
+use crate::window::drawer::EVENT_SETTINGS_CHANGED;
+use crate::window::pet_hook::{self, PetHookStatusDto};
+
+const ZMEMO_HOOK_MARKER: &str = "zmemo-agent-hook";
+const CLIENT_CONFIG_FILE: &str = "pet-hook-client.json";
+const HOOKS_SUBDIR: &str = "hooks";
+#[cfg(not(target_os = "windows"))]
+const UNIX_HELPER_SCRIPT_FILE: &str = "zmemo-agent-hook.sh";
+#[cfg(target_os = "windows")]
+const WIN_HELPER_CMD_FILE: &str = "zmemo-agent-hook.cmd";
+#[cfg(target_os = "windows")]
+const WIN_HELPER_PS1_FILE: &str = "zmemo-agent-hook.ps1";
+
+const CORRUPT_JSON_SCAN_NOTE: &str = "配置文件 JSON 格式异常，请先检查后再开启";
+const CORRUPT_JSON_WRITE_ERR: &str = "配置文件 JSON 格式异常，已取消修改以避免覆盖原有配置";
+const CODEX_TOML_DISABLED_NOTE: &str = "提示：Codex config.toml 未开启 hooks 开关";
+
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedAgentHookDto {
+    pub id: String,
+    pub name: String,
+    pub installed: bool,
+    pub hook_enabled: bool,
+    pub config_path: String,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToggleLocalAgentHookResultDto {
+    pub agents: Vec<DetectedAgentHookDto>,
+    pub hook_status: PetHookStatusDto,
+    pub auto_toggled_listener: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScanEnv {
+    pub home_dir: PathBuf,
+    pub app_data_dir: PathBuf,
+    pub search_dirs: Vec<PathBuf>,
+    pub extra_app_paths: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentKind {
+    Claude,
+    Codex,
+    Antigravity,
+    Cursor,
+    GeminiCli,
+}
+
+const ALL_AGENTS: [AgentKind; 5] = [
+    AgentKind::Claude,
+    AgentKind::Codex,
+    AgentKind::Antigravity,
+    AgentKind::Cursor,
+    AgentKind::GeminiCli,
+];
+
+impl AgentKind {
+    fn parse(id: &str) -> Option<Self> {
+        match id {
+            "claude" => Some(Self::Claude),
+            "codex" => Some(Self::Codex),
+            "antigravity" => Some(Self::Antigravity),
+            "cursor" => Some(Self::Cursor),
+            "gemini_cli" => Some(Self::GeminiCli),
+            _ => None,
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
+            Self::Cursor => "cursor",
+            Self::GeminiCli => "gemini_cli",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code",
+            Self::Codex => "Codex",
+            Self::Antigravity => "Antigravity",
+            Self::Cursor => "Cursor",
+            Self::GeminiCli => "Gemini CLI",
+        }
+    }
+
+    fn display_config_path(self) -> &'static str {
+        match self {
+            Self::Claude => "~/.claude/settings.json",
+            Self::Codex => "~/.codex/hooks.json",
+            Self::Antigravity => "~/.gemini/config/hooks.json",
+            Self::Cursor => "~/.cursor/hooks.json",
+            Self::GeminiCli => "~/.gemini/settings.json",
+        }
+    }
+
+    fn config_path(self, home_dir: &Path) -> PathBuf {
+        match self {
+            Self::Claude => home_dir.join(".claude").join("settings.json"),
+            Self::Codex => home_dir.join(".codex").join("hooks.json"),
+            Self::Antigravity => home_dir.join(".gemini").join("config").join("hooks.json"),
+            Self::Cursor => home_dir.join(".cursor").join("hooks.json"),
+            Self::GeminiCli => home_dir.join(".gemini").join("settings.json"),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct RuntimeHookClientConfig<'a> {
+    enabled: bool,
+    port: u16,
+    token: &'a str,
+}
+
+impl ScanEnv {
+    pub fn from_app(app: &AppHandle) -> Result<Self, String> {
+        let home_dir = resolve_home_dir().ok_or_else(|| "无法定位用户主目录".to_string())?;
+        let app_data_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|e| format!("无法解析应用数据目录: {e}"))?;
+
+        let mut search_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|raw| std::env::split_paths(&raw).collect())
+            .unwrap_or_default();
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            search_dirs.push(home_dir.join(".local").join("bin"));
+            search_dirs.push(PathBuf::from("/opt/homebrew/bin"));
+            search_dirs.push(PathBuf::from("/usr/local/bin"));
+            search_dirs.push(home_dir.join(".npm-global").join("bin"));
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(appdata) = std::env::var_os("APPDATA") {
+                search_dirs.push(PathBuf::from(appdata).join("npm"));
+            }
+            search_dirs.push(home_dir.join(".local").join("bin"));
+            if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
+                search_dirs.push(
+                    PathBuf::from(local_appdata)
+                        .join("Programs")
+                        .join("cursor"),
+                );
+            }
+        }
+
+        let mut extra_app_paths = Vec::new();
+        #[cfg(target_os = "macos")]
+        {
+            extra_app_paths.push(PathBuf::from("/Applications/Cursor.app"));
+            extra_app_paths.push(home_dir.join("Applications").join("Cursor.app"));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
+                extra_app_paths.push(
+                    PathBuf::from(local_appdata)
+                        .join("Programs")
+                        .join("cursor")
+                        .join("Cursor.exe"),
+                );
+            }
+        }
+
+        Ok(Self {
+            home_dir,
+            app_data_dir,
+            search_dirs,
+            extra_app_paths,
+        })
+    }
+}
+
+fn resolve_home_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            if !profile.is_empty() {
+                return Some(PathBuf::from(profile));
+            }
+        }
+        let drive = std::env::var_os("HOMEDRIVE")?;
+        let path = std::env::var_os("HOMEPATH")?;
+        if drive.is_empty() || path.is_empty() {
+            return None;
+        }
+        let mut combined = drive;
+        combined.push(path);
+        Some(PathBuf::from(combined))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+}
+
+// ============================================================================
+// Fast Zero-Subprocess Scanner
+// ============================================================================
+
+fn find_binary_in_dirs(search_dirs: &[PathBuf], names: &[&str]) -> bool {
+    for dir in search_dirs {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        for name in names {
+            #[cfg(target_os = "windows")]
+            {
+                let candidates = [
+                    format!("{name}.exe"),
+                    format!("{name}.cmd"),
+                    format!("{name}.bat"),
+                    (*name).to_string(),
+                ];
+                for candidate in candidates {
+                    if dir.join(candidate).is_file() {
+                        return true;
+                    }
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                if dir.join(name).is_file() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_cursor_app_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower == "cursor.app" || lower == "cursor.exe"
+        })
+        .unwrap_or(false)
+}
+
+fn is_agent_installed(env: &ScanEnv, kind: AgentKind) -> bool {
+    match kind {
+        AgentKind::Claude => {
+            env.home_dir.join(".claude").is_dir()
+                || find_binary_in_dirs(&env.search_dirs, &["claude"])
+        }
+        AgentKind::Codex => {
+            env.home_dir.join(".codex").is_dir()
+                || find_binary_in_dirs(&env.search_dirs, &["codex"])
+        }
+        AgentKind::Antigravity => {
+            env.home_dir.join(".gemini").join("antigravity-cli").is_dir()
+                || find_binary_in_dirs(&env.search_dirs, &["agy", "antigravity"])
+        }
+        AgentKind::Cursor => {
+            env.home_dir.join(".cursor").is_dir()
+                || env
+                    .extra_app_paths
+                    .iter()
+                    .any(|p| is_cursor_app_path(p) && p.exists())
+                || find_binary_in_dirs(&env.search_dirs, &["cursor"])
+        }
+        AgentKind::GeminiCli => {
+            // CRITICAL: Never treat bare ~/.gemini dir as Gemini CLI because Antigravity also uses ~/.gemini.
+            env.home_dir.join(".gemini").join("settings.json").is_file()
+                || find_binary_in_dirs(&env.search_dirs, &["gemini"])
+        }
+    }
+}
+
+fn is_zmemo_command(cmd: &str) -> bool {
+    cmd.contains(ZMEMO_HOOK_MARKER)
+}
+
+fn json_contains_zmemo_command(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::String(cmd)) = map.get("command") {
+                if is_zmemo_command(cmd) {
+                    return true;
+                }
+            }
+            map.values().any(json_contains_zmemo_command)
+        }
+        Value::Array(items) => items.iter().any(json_contains_zmemo_command),
+        _ => false,
+    }
+}
+
+fn inspect_agent_hook_status(env: &ScanEnv, kind: AgentKind) -> (bool, Option<String>) {
+    let config_path = kind.config_path(&env.home_dir);
+    if !config_path.exists() {
+        return (false, None);
+    }
+
+    let raw = match fs::read_to_string(&config_path) {
+        Ok(text) => text,
+        Err(_) => return (false, Some(CORRUPT_JSON_SCAN_NOTE.to_string())),
+    };
+
+    let parsed: Value = match serde_json::from_str::<Value>(&raw) {
+        Ok(v) if v.is_object() => v,
+        _ => return (false, Some(CORRUPT_JSON_SCAN_NOTE.to_string())),
+    };
+
+    let hook_enabled = match kind {
+        AgentKind::Antigravity => {
+            parsed.get("zmemo-pet").is_some() || json_contains_zmemo_command(&parsed)
+        }
+        AgentKind::Claude | AgentKind::Codex | AgentKind::Cursor | AgentKind::GeminiCli => parsed
+            .get("hooks")
+            .map(json_contains_zmemo_command)
+            .unwrap_or(false),
+    };
+
+    let note = if kind == AgentKind::Codex && hook_enabled {
+        let toml_path = env.home_dir.join(".codex").join("config.toml");
+        if !codex_config_toml_has_hooks_enabled(&toml_path) {
+            Some(CODEX_TOML_DISABLED_NOTE.to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    (hook_enabled, note)
+}
+
+pub fn scan_local_agents_in_env(env: &ScanEnv) -> Vec<DetectedAgentHookDto> {
+    let mut detected = Vec::new();
+    for kind in ALL_AGENTS {
+        if !is_agent_installed(env, kind) {
+            continue;
+        }
+        let (hook_enabled, note) = inspect_agent_hook_status(env, kind);
+        detected.push(DetectedAgentHookDto {
+            id: kind.id().to_string(),
+            name: kind.name().to_string(),
+            installed: true,
+            hook_enabled,
+            config_path: kind.display_config_path().to_string(),
+            note,
+        });
+    }
+    detected
+}
+
+pub fn scan_local_agents(app: &AppHandle) -> Result<Vec<DetectedAgentHookDto>, String> {
+    let env = ScanEnv::from_app(app)?;
+    Ok(scan_local_agents_in_env(&env))
+}
+
+// ============================================================================
+// Runtime Client Config (Zero-SSD-Wear) & Helper Script Generation
+// ============================================================================
+
+pub fn sync_runtime_client_config(app: &AppHandle, enabled: bool, port: u16, token: &str) {
+    let Ok(app_data_dir) = app.path().app_data_dir() else {
+        return;
+    };
+    if let Err(err) = sync_runtime_client_config_at(&app_data_dir, enabled, port, token) {
+        crate::diagnostics::record_log(
+            "WARN",
+            "pet-agent-hooks",
+            format!("failed to sync pet-hook-client.json: {err}"),
+        );
+    }
+}
+
+/// Zero-SSD-wear writer for `<app_data_dir>/hooks/pet-hook-client.json`.
+/// Returns `Ok(true)` if the file was written, or `Ok(false)` if skipped with ZERO disk writes.
+pub fn sync_runtime_client_config_at(
+    app_data_dir: &Path,
+    enabled: bool,
+    port: u16,
+    token: &str,
+) -> Result<bool, String> {
+    let cfg_path = app_data_dir.join(HOOKS_SUBDIR).join(CLIENT_CONFIG_FILE);
+    if !enabled && !cfg_path.exists() {
+        return Ok(false);
+    }
+
+    let payload = RuntimeHookClientConfig {
+        enabled,
+        port,
+        token,
+    };
+    let content = serde_json::to_string(&payload)
+        .map_err(|e| format!("序列化 pet-hook-client.json 失败: {e}"))?;
+
+    if cfg_path.exists() {
+        if let Ok(existing) = fs::read(&cfg_path) {
+            if existing == content.as_bytes() {
+                return Ok(false);
+            }
+        }
+    }
+
+    atomic_write_text(&cfg_path, &content, Some(0o600))?;
+    Ok(true)
+}
+
+fn write_if_changed(path: &Path, content: &str, unix_mode: Option<u32>) -> Result<bool, String> {
+    if path.exists() {
+        if let Ok(existing) = fs::read(path) {
+            if existing == content.as_bytes() {
+                return Ok(false);
+            }
+        }
+    }
+    atomic_write_text(path, content, unix_mode)?;
+    Ok(true)
+}
+
+#[cfg(any(not(target_os = "windows"), test))]
+const UNIX_HELPER_SCRIPT: &str = r#"#!/bin/sh
+AGENT="${1:-agent}"
+STATE="${2:-coding}"
+MODE="${3:-plain}"
+
+case "$MODE" in
+  cursor)
+    printf '{"continue":true}\n'
+    ;;
+  gemini)
+    printf '{"decision":"allow"}\n'
+    ;;
+  *)
+    printf '{}\n'
+    ;;
+esac
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+CLIENT_CFG="$SCRIPT_DIR/pet-hook-client.json"
+
+drain_stdin() {
+  if [ ! -t 0 ]; then
+    head -c 4096 >/dev/null 2>&1 || dd bs=4096 count=1 >/dev/null 2>&1 || :
+  fi
+}
+
+if [ ! -f "$CLIENT_CFG" ]; then
+  drain_stdin
+  exit 0
+fi
+
+CFG_RAW="$(cat "$CLIENT_CFG" 2>/dev/null || :)"
+case "$CFG_RAW" in
+  *'"enabled":true'*|*'"enabled": true'*)
+    ;;
+  *)
+    drain_stdin
+    exit 0
+    ;;
+esac
+
+AWK_BIN="/usr/bin/awk"
+[ -x "$AWK_BIN" ] || AWK_BIN="awk"
+CURL_BIN="/usr/bin/curl"
+[ -x "$CURL_BIN" ] || CURL_BIN="curl"
+
+PORT="$(printf '%s' "$CFG_RAW" | "$AWK_BIN" '{
+  if (match($0, /"port"[[:space:]]*:[[:space:]]*[0-9]+/)) {
+    s = substr($0, RSTART, RLENGTH)
+    sub(/^"port"[[:space:]]*:[[:space:]]*/, "", s)
+    print s
+    exit
+  }
+}' 2>/dev/null || :)"
+
+TOKEN="$(printf '%s' "$CFG_RAW" | "$AWK_BIN" '{
+  if (match($0, /"token"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
+    s = substr($0, RSTART, RLENGTH)
+    sub(/^"token"[[:space:]]*:[[:space:]]*"/, "", s)
+    sub(/"$/, "", s)
+    print s
+    exit
+  }
+}' 2>/dev/null || :)"
+
+if [ -z "$PORT" ] || [ -z "$TOKEN" ]; then
+  drain_stdin
+  exit 0
+fi
+
+STDIN_RAW=""
+if [ ! -t 0 ]; then
+  STDIN_RAW="$( (head -c 4096 2>/dev/null || dd bs=4096 count=1 2>/dev/null) | LC_ALL=C tr '\r\n\t' '   ' || : )"
+fi
+
+extract_json_str() {
+  printf '%s' "$1" | "$AWK_BIN" -v key="$2" '{
+    pat = "\"" key "\"[[:space:]]*:[[:space:]]*\"([^\"\\\\]|\\\\.)*\""
+    if (match($0, pat)) {
+      s = substr($0, RSTART, RLENGTH)
+      sub("^\\\"" key "\\\"[[:space:]]*:[[:space:]]*\\\"", "", s)
+      sub(/"$/, "", s)
+      gsub(/\\\\/, "\\", s)
+      gsub(/\\"/, "\"", s)
+      print s
+      exit
+    }
+  }' 2>/dev/null || :
+}
+
+extract_first_workspace() {
+  printf '%s' "$1" | "$AWK_BIN" '{
+    if (match($0, /"workspace_roots"[[:space:]]*:[[:space:]]*\[[[:space:]]*"([^"\\]|\\.)*"/)) {
+      s = substr($0, RSTART, RLENGTH)
+      sub(/^"workspace_roots"[[:space:]]*:[[:space:]]*\[[[:space:]]*"/, "", s)
+      sub(/"$/, "", s)
+      gsub(/\\\\/, "\\", s)
+      gsub(/\\"/, "\"", s)
+      print s
+      exit
+    }
+  }' 2>/dev/null || :
+}
+
+sanitize_json() {
+  printf '%s' "$1" | LC_ALL=C tr -d '\000-\037\177"\\'
+}
+
+SESSION_ID=""
+WORK_DIR=""
+if [ -n "$STDIN_RAW" ]; then
+  SESSION_ID="$(extract_json_str "$STDIN_RAW" "session_id")"
+  if [ -z "$SESSION_ID" ]; then
+    SESSION_ID="$(extract_json_str "$STDIN_RAW" "conversation_id")"
+  fi
+  WORK_DIR="$(extract_json_str "$STDIN_RAW" "cwd")"
+  if [ -z "$WORK_DIR" ]; then
+    WORK_DIR="$(extract_first_workspace "$STDIN_RAW")"
+  fi
+fi
+
+if [ -z "$SESSION_ID" ]; then
+  SESSION_ID="${ORCA_PANE_KEY:-$PPID}"
+fi
+if [ -z "$WORK_DIR" ]; then
+  WORK_DIR="$PWD"
+fi
+
+AGENT_CLEAN="$(printf '%s' "$AGENT" | LC_ALL=C tr -cd 'A-Za-z0-9_-' | cut -c1-16)"
+[ -n "$AGENT_CLEAN" ] || AGENT_CLEAN="agent"
+STATE_CLEAN="$(printf '%s' "$STATE" | LC_ALL=C tr -cd 'A-Za-z0-9_' | cut -c1-24)"
+[ -n "$STATE_CLEAN" ] || STATE_CLEAN="coding"
+SESSION_SHORT="$(printf '%s' "$SESSION_ID" | LC_ALL=C tr -cd 'A-Za-z0-9._-' | cut -c1-44)"
+[ -n "$SESSION_SHORT" ] || SESSION_SHORT="$PPID"
+AGENT_ID="$(printf '%s:%s' "$AGENT_CLEAN" "$SESSION_SHORT" | cut -c1-64)"
+
+case "$AGENT_CLEAN" in
+  claude) PREFIX="Claude" ;;
+  codex) PREFIX="Codex" ;;
+  antigravity) PREFIX="AGY" ;;
+  cursor) PREFIX="Cursor" ;;
+  gemini_cli) PREFIX="Gemini" ;;
+  *) PREFIX="$AGENT_CLEAN" ;;
+esac
+
+DIR_NAME=""
+if [ -n "$WORK_DIR" ]; then
+  DIR_NAME="$(basename -- "$WORK_DIR" 2>/dev/null || :)"
+  DIR_NAME="$(sanitize_json "$DIR_NAME")"
+fi
+
+if [ -n "$DIR_NAME" ] && [ "$DIR_NAME" != "/" ] && [ "$DIR_NAME" != "." ]; then
+  LABEL="${PREFIX}·${DIR_NAME}"
+else
+  LABEL="$PREFIX"
+fi
+
+PAYLOAD="{\"agentId\":\"${AGENT_ID}\",\"label\":\"${LABEL}\",\"state\":\"${STATE_CLEAN}\"}"
+
+"$CURL_BIN" -sS --noproxy '*' -X POST "http://127.0.0.1:${PORT}/pet-hook" \
+  -H "Content-Type: application/json" \
+  -H "X-ZMemo-Token: ${TOKEN}" \
+  --connect-timeout 0.2 \
+  --max-time 0.4 \
+  -d "$PAYLOAD" \
+  </dev/null >/dev/null 2>&1 &
+
+exit 0
+"#;
+
+#[cfg(any(target_os = "windows", test))]
+const WIN_HELPER_CMD_SCRIPT: &str = "@echo off\r\n\"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"%~dp0zmemo-agent-hook.ps1\" %*\r\nexit /b 0\r\n";
+
+#[cfg(any(target_os = "windows", test))]
+const WIN_HELPER_PS1_SCRIPT: &str = r#"param(
+    [string]$Agent = "agent",
+    [string]$State = "coding",
+    [string]$Mode = "plain"
+)
+
+if ($Mode -eq "cursor") {
+    [Console]::Out.WriteLine('{"continue":true}')
+} elseif ($Mode -eq "gemini") {
+    [Console]::Out.WriteLine('{"decision":"allow"}')
+} else {
+    [Console]::Out.WriteLine('{}')
+}
+[Console]::Out.Flush()
+
+try {
+    $cfgPath = Join-Path $PSScriptRoot "pet-hook-client.json"
+    if (-not (Test-Path -LiteralPath $cfgPath)) {
+        exit 0
+    }
+    $cfg = Get-Content -LiteralPath $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if (-not $cfg.enabled -or -not $cfg.port -or -not $cfg.token) {
+        exit 0
+    }
+
+    $stdinRaw = ""
+    if ([Console]::IsInputRedirected) {
+        try {
+            $sr = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8)
+            $buf = New-Object char[] 4096
+            $readCount = $sr.ReadBlock($buf, 0, $buf.Length)
+            if ($readCount -gt 0) {
+                $stdinRaw = New-Object string ($buf, 0, $readCount)
+            }
+        } catch {
+            $stdinRaw = ""
+        }
+    }
+
+    $parsed = $null
+    if (-not [string]::IsNullOrWhiteSpace($stdinRaw)) {
+        try {
+            $parsed = $stdinRaw | ConvertFrom-Json
+        } catch {
+            $parsed = $null
+        }
+    }
+
+    $sessionId = ""
+    $workDir = ""
+    if ($null -ne $parsed) {
+        if ($parsed.PSObject.Properties["session_id"] -and $parsed.session_id) {
+            $sessionId = [string]$parsed.session_id
+        } elseif ($parsed.PSObject.Properties["conversation_id"] -and $parsed.conversation_id) {
+            $sessionId = [string]$parsed.conversation_id
+        }
+        if ($parsed.PSObject.Properties["cwd"] -and $parsed.cwd) {
+            $workDir = [string]$parsed.cwd
+        } elseif ($parsed.PSObject.Properties["workspace_roots"] -and $parsed.workspace_roots) {
+            $roots = @($parsed.workspace_roots)
+            if ($roots.Count -gt 0) {
+                $workDir = [string]$roots[0]
+            }
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($sessionId)) {
+        if (-not [string]::IsNullOrWhiteSpace($env:ORCA_PANE_KEY)) {
+            $sessionId = $env:ORCA_PANE_KEY
+        } else {
+            $sessionId = [string]$PID
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($workDir)) {
+        $workDir = (Get-Location).Path
+    }
+
+    $agentClean = ($Agent -replace '[^A-Za-z0-9_-]', '')
+    if ([string]::IsNullOrEmpty($agentClean)) { $agentClean = "agent" }
+    $stateClean = ($State -replace '[^A-Za-z0-9_]', '')
+    if ([string]::IsNullOrEmpty($stateClean)) { $stateClean = "coding" }
+    $sessionClean = ($sessionId -replace '[^A-Za-z0-9._-]', '')
+    if ([string]::IsNullOrEmpty($sessionClean)) { $sessionClean = [string]$PID }
+    if ($sessionClean.Length -gt 44) { $sessionClean = $sessionClean.Substring(0, 44) }
+
+    $agentId = "${agentClean}:${sessionClean}"
+    if ($agentId.Length -gt 64) { $agentId = $agentId.Substring(0, 64) }
+
+    $prefix = switch ($agentClean) {
+        "claude" { "Claude" }
+        "codex" { "Codex" }
+        "antigravity" { "AGY" }
+        "cursor" { "Cursor" }
+        "gemini_cli" { "Gemini" }
+        default { $agentClean }
+    }
+
+    $dirName = ""
+    if (-not [string]::IsNullOrWhiteSpace($workDir)) {
+        try {
+            $dirName = Split-Path -Leaf $workDir
+        } catch {
+            $dirName = ""
+        }
+    }
+    $dirName = ($dirName -replace '[\x00-\x1F\x7F"\\]', '').Trim()
+
+    if (-not [string]::IsNullOrEmpty($dirName)) {
+        $sep = [char]0x00B7
+        $label = "${prefix}${sep}${dirName}"
+    } else {
+        $label = $prefix
+    }
+    if ($label.Length -gt 16) { $label = $label.Substring(0, 16) }
+
+    $payloadObj = @{
+        agentId = $agentId
+        label   = $label
+        state   = $stateClean
+    }
+    $payloadJson = $payloadObj | ConvertTo-Json -Compress
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($payloadJson)
+
+    $uri = "http://127.0.0.1:$($cfg.port)/pet-hook"
+    $req = [System.Net.HttpWebRequest]::Create($uri)
+    $req.Proxy = $null
+    $req.Method = "POST"
+    $req.ContentType = "application/json; charset=utf-8"
+    $req.Timeout = 400
+    $req.ReadWriteTimeout = 400
+    $req.Headers.Add("X-ZMemo-Token", [string]$cfg.token)
+    $req.ContentLength = $bytes.Length
+
+    $reqStream = $req.GetRequestStream()
+    $reqStream.Write($bytes, 0, $bytes.Length)
+    $reqStream.Close()
+
+    $resp = $req.GetResponse()
+    $resp.Close()
+} catch {
+    # Never fail or block the calling Agent
+}
+
+exit 0
+"#;
+
+fn ensure_helper_scripts(app_data_dir: &Path) -> Result<PathBuf, String> {
+    let hooks_dir = app_data_dir.join(HOOKS_SUBDIR);
+    #[cfg(target_os = "windows")]
+    {
+        let cmd_path = hooks_dir.join(WIN_HELPER_CMD_FILE);
+        let ps1_path = hooks_dir.join(WIN_HELPER_PS1_FILE);
+        write_if_changed(&ps1_path, WIN_HELPER_PS1_SCRIPT, None)?;
+        write_if_changed(&cmd_path, WIN_HELPER_CMD_SCRIPT, None)?;
+        Ok(cmd_path)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let sh_path = hooks_dir.join(UNIX_HELPER_SCRIPT_FILE);
+        write_if_changed(&sh_path, UNIX_HELPER_SCRIPT, Some(0o700))?;
+        Ok(sh_path)
+    }
+}
+
+fn format_hook_command(script_path: &Path, agent: &str, state: &str, mode: &str) -> String {
+    let raw = script_path.to_string_lossy();
+    #[cfg(target_os = "windows")]
+    {
+        format!("\"{raw}\" {agent} {state} {mode}")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let escaped = raw.replace('\'', "'\\''");
+        format!("'{escaped}' {agent} {state} {mode}")
+    }
+}
+
+// ============================================================================
+// Cross-Platform Atomic Text Write (Pure Stdlib)
+// ============================================================================
+
+fn atomic_write_text(path: &Path, content: &str, unix_mode: Option<u32>) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("创建目录失败 ({}): {e}", parent.display()))?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config");
+    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_path = parent.join(format!(".{file_name}.zmemo-tmp-{pid}-{seq}"));
+
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("创建临时文件失败 ({}): {e}", tmp_path.display()))?;
+        if let Err(e) = file.write_all(content.as_bytes()).and_then(|_| file.flush()) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("写入临时文件失败 ({}): {e}", tmp_path.display()));
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        if let Some(mode) = unix_mode {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode)) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("设置文件权限失败 ({}): {e}", tmp_path.display()));
+            }
+        }
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("替换目标文件失败 ({}): {e}", path.display()));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = unix_mode;
+        if !path.exists() {
+            if let Err(e) = fs::rename(&tmp_path, path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("写入目标文件失败 ({}): {e}", path.display()));
+            }
+            return Ok(());
+        }
+
+        let bak_path = parent.join(format!(".{file_name}.zmemo-bak-{pid}-{seq}"));
+        if let Err(e) = fs::rename(path, &bak_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("备份原文件失败 ({}): {e}", path.display()));
+        }
+        match fs::rename(&tmp_path, path) {
+            Ok(()) => {
+                let _ = fs::remove_file(&bak_path);
+                Ok(())
+            }
+            Err(e) => {
+                let _ = fs::rename(&bak_path, path);
+                let _ = fs::remove_file(&tmp_path);
+                Err(format!("替换目标文件失败 ({}): {e}", path.display()))
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Non-Destructive JSON & Codex config.toml Merge / Removal
+// ============================================================================
+
+fn load_or_init_json_object(path: &Path) -> Result<Map<String, Value>, String> {
+    if !path.exists() {
+        return Ok(Map::new());
+    }
+    let raw =
+        fs::read_to_string(path).map_err(|e| format!("读取配置文件失败 ({}): {e}", path.display()))?;
+    let parsed: Value =
+        serde_json::from_str(&raw).map_err(|_| CORRUPT_JSON_WRITE_ERR.to_string())?;
+    match parsed {
+        Value::Object(map) => Ok(map),
+        _ => Err(CORRUPT_JSON_WRITE_ERR.to_string()),
+    }
+}
+
+fn write_json_object(path: &Path, root: &Map<String, Value>) -> Result<(), String> {
+    let mut formatted = serde_json::to_string_pretty(&Value::Object(root.clone()))
+        .map_err(|e| format!("序列化配置文件失败 ({}): {e}", path.display()))?;
+    formatted.push('\n');
+    atomic_write_text(path, &formatted, None)
+}
+
+/// Strip ZMemo-owned entries from an event array (supports both flat `{ command }` entries
+/// and nested matcher groups `{ hooks: [{ command }] }`). Returns `true` if any entry was removed.
+fn strip_zmemo_from_event_array(arr: &mut Vec<Value>) -> bool {
+    let mut removed_any = false;
+    let mut kept = Vec::with_capacity(arr.len());
+
+    for mut item in arr.drain(..) {
+        if let Some(obj) = item.as_object_mut() {
+            if let Some(Value::String(cmd)) = obj.get("command") {
+                if is_zmemo_command(cmd) {
+                    removed_any = true;
+                    continue;
+                }
+            }
+            if let Some(Value::Array(inner)) = obj.get_mut("hooks") {
+                let before = inner.len();
+                inner.retain(|sub| {
+                    !sub.as_object()
+                        .and_then(|m| m.get("command"))
+                        .and_then(Value::as_str)
+                        .map(is_zmemo_command)
+                        .unwrap_or(false)
+                });
+                if inner.len() != before {
+                    removed_any = true;
+                    if inner.is_empty() {
+                        continue;
+                    }
+                }
+            }
+        }
+        kept.push(item);
+    }
+
+    *arr = kept;
+    removed_any
+}
+
+/// Strip ZMemo entries across `root["hooks"]`. Removes an event key ONLY if its array became
+/// empty AND at least one ZMemo entry was removed from it.
+fn strip_zmemo_from_hooks_map(root: &mut Map<String, Value>) -> Result<bool, String> {
+    let Some(hooks_val) = root.get_mut("hooks") else {
+        return Ok(false);
+    };
+    let hooks_map = hooks_val
+        .as_object_mut()
+        .ok_or_else(|| CORRUPT_JSON_WRITE_ERR.to_string())?;
+
+    let mut removed_any = false;
+    let mut empty_keys_to_remove = Vec::new();
+
+    for (event_name, event_val) in hooks_map.iter_mut() {
+        if let Some(arr) = event_val.as_array_mut() {
+            if strip_zmemo_from_event_array(arr) {
+                removed_any = true;
+                if arr.is_empty() {
+                    empty_keys_to_remove.push(event_name.clone());
+                }
+            }
+        }
+    }
+
+    for key in empty_keys_to_remove {
+        hooks_map.remove(&key);
+    }
+
+    Ok(removed_any)
+}
+
+fn ensure_hooks_map(root: &mut Map<String, Value>) -> Result<&mut Map<String, Value>, String> {
+    if !root.contains_key("hooks") {
+        root.insert("hooks".to_string(), Value::Object(Map::new()));
+    }
+    root.get_mut("hooks")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| CORRUPT_JSON_WRITE_ERR.to_string())
+}
+
+fn append_hook_entry(
+    hooks_map: &mut Map<String, Value>,
+    event_name: &str,
+    entry: Value,
+) -> Result<(), String> {
+    if !hooks_map.contains_key(event_name) {
+        hooks_map.insert(event_name.to_string(), Value::Array(Vec::new()));
+    }
+    let arr = hooks_map
+        .get_mut(event_name)
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| CORRUPT_JSON_WRITE_ERR.to_string())?;
+    arr.push(entry);
+    Ok(())
+}
+
+fn apply_claude_hook(env: &ScanEnv, script_path: Option<&Path>, enabled: bool) -> Result<(), String> {
+    let path = AgentKind::Claude.config_path(&env.home_dir);
+    if !enabled {
+        if !path.exists() {
+            return Ok(());
+        }
+        let mut root = load_or_init_json_object(&path)?;
+        if strip_zmemo_from_hooks_map(&mut root)? {
+            write_json_object(&path, &root)?;
+        }
+        return Ok(());
+    }
+
+    let script = script_path.ok_or_else(|| "缺少 Hook 脚本路径".to_string())?;
+    let mut root = load_or_init_json_object(&path)?;
+    strip_zmemo_from_hooks_map(&mut root)?;
+    let hooks_map = ensure_hooks_map(&mut root)?;
+
+    const EVENTS: &[(&str, &str)] = &[
+        ("UserPromptSubmit", "coding"),
+        ("PermissionRequest", "needs_attention"),
+        ("PostToolUseFailure", "error"),
+        ("StopFailure", "error"),
+        ("Stop", "success"),
+        ("SessionEnd", "idle"),
+    ];
+    for (event, state) in EVENTS {
+        let cmd = format_hook_command(script, "claude", state, "plain");
+        let entry = json!({
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": cmd,
+                    "timeout": 5,
+                    "async": true
+                }
+            ]
+        });
+        append_hook_entry(hooks_map, event, entry)?;
+    }
+
+    write_json_object(&path, &root)
+}
+
+fn apply_codex_hook(env: &ScanEnv, script_path: Option<&Path>, enabled: bool) -> Result<(), String> {
+    let hooks_path = AgentKind::Codex.config_path(&env.home_dir);
+    if !enabled {
+        if !hooks_path.exists() {
+            return Ok(());
+        }
+        let mut root = load_or_init_json_object(&hooks_path)?;
+        if strip_zmemo_from_hooks_map(&mut root)? {
+            write_json_object(&hooks_path, &root)?;
+        }
+        // NEVER disable [features] hooks = true in config.toml on disable!
+        return Ok(());
+    }
+
+    let script = script_path.ok_or_else(|| "缺少 Hook 脚本路径".to_string())?;
+    let mut root = load_or_init_json_object(&hooks_path)?;
+    strip_zmemo_from_hooks_map(&mut root)?;
+    let hooks_map = ensure_hooks_map(&mut root)?;
+
+    const EVENTS: &[(&str, &str)] = &[
+        ("UserPromptSubmit", "coding"),
+        ("PermissionRequest", "needs_attention"),
+        ("Stop", "success"),
+        ("Interrupt", "idle"),
+    ];
+    for (event, state) in EVENTS {
+        let cmd = format_hook_command(script, "codex", state, "plain");
+        let entry = json!({
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": cmd,
+                    "timeout": 5
+                }
+            ]
+        });
+        append_hook_entry(hooks_map, event, entry)?;
+    }
+
+    write_json_object(&hooks_path, &root)?;
+    let toml_path = env.home_dir.join(".codex").join("config.toml");
+    ensure_codex_config_toml_hooks_enabled(&toml_path)?;
+    Ok(())
+}
+
+fn apply_antigravity_hook(
+    env: &ScanEnv,
+    script_path: Option<&Path>,
+    enabled: bool,
+) -> Result<(), String> {
+    let path = AgentKind::Antigravity.config_path(&env.home_dir);
+    if !enabled {
+        if !path.exists() {
+            return Ok(());
+        }
+        let mut root = load_or_init_json_object(&path)?;
+        if root.remove("zmemo-pet").is_some() {
+            write_json_object(&path, &root)?;
+        }
+        return Ok(());
+    }
+
+    let script = script_path.ok_or_else(|| "缺少 Hook 脚本路径".to_string())?;
+    let mut root = load_or_init_json_object(&path)?;
+    let cmd_coding = format_hook_command(script, "antigravity", "coding", "plain");
+    let cmd_success = format_hook_command(script, "antigravity", "success", "plain");
+
+    root.insert(
+        "zmemo-pet".to_string(),
+        json!({
+            "PreInvocation": [
+                {
+                    "type": "command",
+                    "command": cmd_coding,
+                    "timeout": 5
+                }
+            ],
+            "PostInvocation": [
+                {
+                    "type": "command",
+                    "command": cmd_success,
+                    "timeout": 5
+                }
+            ],
+            "Stop": [
+                {
+                    "type": "command",
+                    "command": cmd_success,
+                    "timeout": 5
+                }
+            ]
+        }),
+    );
+
+    write_json_object(&path, &root)
+}
+
+fn apply_cursor_hook(
+    env: &ScanEnv,
+    script_path: Option<&Path>,
+    enabled: bool,
+) -> Result<(), String> {
+    let path = AgentKind::Cursor.config_path(&env.home_dir);
+    if !enabled {
+        if !path.exists() {
+            return Ok(());
+        }
+        let mut root = load_or_init_json_object(&path)?;
+        if strip_zmemo_from_hooks_map(&mut root)? {
+            write_json_object(&path, &root)?;
+        }
+        return Ok(());
+    }
+
+    let script = script_path.ok_or_else(|| "缺少 Hook 脚本路径".to_string())?;
+    let mut root = load_or_init_json_object(&path)?;
+    strip_zmemo_from_hooks_map(&mut root)?;
+    root.entry("version".to_string()).or_insert_with(|| json!(1));
+    let hooks_map = ensure_hooks_map(&mut root)?;
+
+    let cmd_coding = format_hook_command(script, "cursor", "coding", "cursor");
+    let cmd_success = format_hook_command(script, "cursor", "success", "plain");
+    append_hook_entry(hooks_map, "beforeSubmitPrompt", json!({ "command": cmd_coding }))?;
+    append_hook_entry(hooks_map, "stop", json!({ "command": cmd_success }))?;
+
+    write_json_object(&path, &root)
+}
+
+fn apply_gemini_cli_hook(
+    env: &ScanEnv,
+    script_path: Option<&Path>,
+    enabled: bool,
+) -> Result<(), String> {
+    let path = AgentKind::GeminiCli.config_path(&env.home_dir);
+    if !enabled {
+        if !path.exists() {
+            return Ok(());
+        }
+        let mut root = load_or_init_json_object(&path)?;
+        if strip_zmemo_from_hooks_map(&mut root)? {
+            write_json_object(&path, &root)?;
+        }
+        return Ok(());
+    }
+
+    let script = script_path.ok_or_else(|| "缺少 Hook 脚本路径".to_string())?;
+    let mut root = load_or_init_json_object(&path)?;
+    strip_zmemo_from_hooks_map(&mut root)?;
+    let hooks_map = ensure_hooks_map(&mut root)?;
+
+    let cmd_coding = format_hook_command(script, "gemini_cli", "coding", "gemini");
+    let cmd_success = format_hook_command(script, "gemini_cli", "success", "gemini");
+
+    append_hook_entry(
+        hooks_map,
+        "BeforeAgent",
+        json!({
+            "matcher": "*",
+            "hooks": [
+                {
+                    "name": "zmemo-pet-coding",
+                    "type": "command",
+                    "command": cmd_coding,
+                    "timeout": 5000
+                }
+            ]
+        }),
+    )?;
+    append_hook_entry(
+        hooks_map,
+        "AfterAgent",
+        json!({
+            "matcher": "*",
+            "hooks": [
+                {
+                    "name": "zmemo-pet-success",
+                    "type": "command",
+                    "command": cmd_success,
+                    "timeout": 5000
+                }
+            ]
+        }),
+    )?;
+
+    write_json_object(&path, &root)
+}
+
+// ============================================================================
+// Surgical Codex config.toml [features] hooks = true Helper
+// ============================================================================
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            '#' if !in_single && !in_double => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn parse_toml_section_header(line: &str) -> Option<&str> {
+    let code = strip_toml_comment(line).trim();
+    if code.starts_with('[') && code.ends_with(']') {
+        if code.starts_with("[[") && code.ends_with("]]") {
+            return Some("");
+        }
+        return Some(code[1..code.len() - 1].trim());
+    }
+    None
+}
+
+fn parse_toml_key_value(line: &str) -> Option<(&str, &str)> {
+    let code = strip_toml_comment(line);
+    let (k, v) = code.split_once('=')?;
+    let key = k.trim();
+    let val = v.trim();
+    if key.is_empty() {
+        return None;
+    }
+    Some((key, val))
+}
+
+fn codex_config_toml_has_hooks_enabled(path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let mut in_features = false;
+    let mut seen_any_section = false;
+    for line in raw.lines() {
+        if let Some(section) = parse_toml_section_header(line) {
+            seen_any_section = true;
+            in_features = section == "features";
+            continue;
+        }
+        if let Some((key, val)) = parse_toml_key_value(line) {
+            if in_features && key == "hooks" {
+                return val == "true";
+            }
+            if !seen_any_section && key == "features.hooks" {
+                return val == "true";
+            }
+        }
+    }
+    false
+}
+
+/// Surgically ensures `[features]` contains `hooks = true` in `~/.codex/config.toml`.
+/// Returns `Ok(true)` if the file was modified/created, `Ok(false)` if already enabled (0 writes).
+fn ensure_codex_config_toml_hooks_enabled(path: &Path) -> Result<bool, String> {
+    if !path.exists() {
+        atomic_write_text(path, "[features]\nhooks = true\n", None)?;
+        return Ok(true);
+    }
+
+    let raw =
+        fs::read_to_string(path).map_err(|e| format!("读取 Codex config.toml 失败: {e}"))?;
+    let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+
+    if raw.trim().is_empty() {
+        let content = format!("[features]{eol}hooks = true{eol}");
+        atomic_write_text(path, &content, None)?;
+        return Ok(true);
+    }
+
+    let mut segments: Vec<String> = raw.split_inclusive('\n').map(str::to_string).collect();
+    if segments.is_empty() {
+        segments.push(raw.clone());
+    }
+
+    let mut features_header_idx: Option<usize> = None;
+    let mut in_features = false;
+    let mut seen_any_section = false;
+    let mut hooks_line_idx: Option<usize> = None;
+
+    for (idx, seg) in segments.iter().enumerate() {
+        let line_no_eol = seg.trim_end_matches(&['\r', '\n'][..]);
+        if let Some(section) = parse_toml_section_header(line_no_eol) {
+            seen_any_section = true;
+            if section == "features" {
+                in_features = true;
+                if features_header_idx.is_none() {
+                    features_header_idx = Some(idx);
+                }
+            } else {
+                in_features = false;
+            }
+            continue;
+        }
+        if let Some((key, val)) = parse_toml_key_value(line_no_eol) {
+            if (in_features && key == "hooks") || (!seen_any_section && key == "features.hooks") {
+                if val == "true" {
+                    return Ok(false);
+                }
+                hooks_line_idx = Some(idx);
+                break;
+            }
+        }
+    }
+
+    if let Some(idx) = hooks_line_idx {
+        // Case (b): Flip existing `hooks = false` line preserving indent, spacing, inline comments & EOL.
+        let orig = &segments[idx];
+        let line_eol = if orig.ends_with("\r\n") {
+            "\r\n"
+        } else if orig.ends_with('\n') {
+            "\n"
+        } else {
+            ""
+        };
+        let body = &orig[..orig.len() - line_eol.len()];
+        let eq_pos = body.find('=').unwrap_or(body.len());
+        let lhs_and_eq = &body[..=eq_pos];
+        let after_eq = &body[eq_pos + 1..];
+        let code_after_eq = strip_toml_comment(after_eq);
+        let comment_part = &after_eq[code_after_eq.len()..];
+
+        let leading_ws_len = code_after_eq
+            .bytes()
+            .take_while(|b| *b == b' ' || *b == b'\t')
+            .count();
+        let leading_ws = &code_after_eq[..leading_ws_len];
+        let trimmed_end = code_after_eq.trim_end_matches(&[' ', '\t'][..]);
+        let trailing_ws = &code_after_eq[trimmed_end.len()..];
+
+        segments[idx] = format!("{lhs_and_eq}{leading_ws}true{trailing_ws}{comment_part}{line_eol}");
+        let updated = segments.concat();
+        atomic_write_text(path, &updated, None)?;
+        return Ok(true);
+    }
+
+    if let Some(header_idx) = features_header_idx {
+        // Case (c): `[features]` exists without `hooks` -> insert `hooks = true` right under `[features]`.
+        if !segments[header_idx].ends_with('\n') {
+            segments[header_idx].push_str(eol);
+        }
+        segments.insert(header_idx + 1, format!("hooks = true{eol}"));
+        let updated = segments.concat();
+        atomic_write_text(path, &updated, None)?;
+        return Ok(true);
+    }
+
+    // Case (d): `[features]` missing -> append `\n[features]\nhooks = true\n`.
+    let mut updated = raw;
+    if !updated.ends_with('\n') {
+        updated.push_str(eol);
+    }
+    updated.push_str(eol);
+    updated.push_str("[features]");
+    updated.push_str(eol);
+    updated.push_str("hooks = true");
+    updated.push_str(eol);
+    atomic_write_text(path, &updated, None)?;
+    Ok(true)
+}
+
+// ============================================================================
+// Toggle Entrypoint (Env-Testable Core + Tauri AppHandle Wrapper)
+// ============================================================================
+
+pub fn toggle_agent_hook_in_env(
+    env: &ScanEnv,
+    agent_id: &str,
+    enabled: bool,
+) -> Result<Vec<DetectedAgentHookDto>, String> {
+    let kind = AgentKind::parse(agent_id)
+        .ok_or_else(|| format!("不支持的 Agent 类型: {agent_id}"))?;
+
+    let script_path = if enabled {
+        Some(ensure_helper_scripts(&env.app_data_dir)?)
+    } else {
+        None
+    };
+
+    match kind {
+        AgentKind::Claude => apply_claude_hook(env, script_path.as_deref(), enabled)?,
+        AgentKind::Codex => apply_codex_hook(env, script_path.as_deref(), enabled)?,
+        AgentKind::Antigravity => apply_antigravity_hook(env, script_path.as_deref(), enabled)?,
+        AgentKind::Cursor => apply_cursor_hook(env, script_path.as_deref(), enabled)?,
+        AgentKind::GeminiCli => apply_gemini_cli_hook(env, script_path.as_deref(), enabled)?,
+    }
+
+    Ok(scan_local_agents_in_env(env))
+}
+
+pub fn toggle_local_agent_hook(
+    app: &AppHandle,
+    agent_id: &str,
+    enabled: bool,
+) -> Result<ToggleLocalAgentHookResultDto, String> {
+    let env = ScanEnv::from_app(app)?;
+    let agents = toggle_agent_hook_in_env(&env, agent_id, enabled)?;
+
+    let mut auto_toggled_listener: Option<String> = None;
+    let state = app.state::<AppState>();
+    let current_settings = state.repo.get_settings()?;
+
+    if enabled {
+        if !current_settings.pet_hook_enabled {
+            let updated = state.repo.update_settings(UpdateSettingsInput {
+                pet_hook_enabled: Some(true),
+                ..Default::default()
+            })?;
+            pet_hook::sync_from_settings(app, &updated);
+            let final_settings = state.repo.get_settings().unwrap_or(updated);
+            let _ = app.emit(EVENT_SETTINGS_CHANGED, &final_settings);
+            auto_toggled_listener = Some("started".to_string());
+        } else {
+            let st = pet_hook::get_pet_hook_status();
+            sync_runtime_client_config(app, st.enabled && st.running, st.port, &st.token);
+        }
+    } else {
+        let any_hook_enabled = agents.iter().any(|a| a.hook_enabled);
+        if !any_hook_enabled && current_settings.pet_hook_enabled {
+            let updated = state.repo.update_settings(UpdateSettingsInput {
+                pet_hook_enabled: Some(false),
+                ..Default::default()
+            })?;
+            pet_hook::sync_from_settings(app, &updated);
+            let _ = app.emit(EVENT_SETTINGS_CHANGED, &updated);
+            auto_toggled_listener = Some("stopped".to_string());
+        }
+    }
+
+    let hook_status = pet_hook::get_pet_hook_status();
+    Ok(ToggleLocalAgentHookResultDto {
+        agents,
+        hook_status,
+        auto_toggled_listener,
+    })
+}
+
+// ============================================================================
+// Unit Tests (Strictly Isolated in std::env::temp_dir() — NEVER Touch Real Home)
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempEnvGuard {
+        root: PathBuf,
+        env: ScanEnv,
+    }
+
+    impl TempEnvGuard {
+        fn new(tag: &str) -> Self {
+            let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "zmemo-agent-hooks-test-{}-{}-{}",
+                tag,
+                std::process::id(),
+                seq
+            ));
+            let home_dir = root.join("home");
+            let app_data_dir = root.join("Application Support").join("com.zmemo.test");
+            let bin_dir = root.join("bin");
+            fs::create_dir_all(&home_dir).expect("create temp home");
+            fs::create_dir_all(&app_data_dir).expect("create temp app_data_dir");
+            fs::create_dir_all(&bin_dir).expect("create temp bin_dir");
+            Self {
+                root,
+                env: ScanEnv {
+                    home_dir,
+                    app_data_dir,
+                    search_dirs: vec![bin_dir],
+                    extra_app_paths: Vec::new(),
+                },
+            }
+        }
+    }
+
+    impl Drop for TempEnvGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn scan_detects_only_installed_agents_and_no_false_gemini_cli_for_antigravity() {
+        let mut t = TempEnvGuard::new("scan");
+        // Only Antigravity exists under ~/.gemini/antigravity-cli — must NOT detect gemini_cli!
+        fs::create_dir_all(t.env.home_dir.join(".gemini").join("antigravity-cli")).unwrap();
+        fs::create_dir_all(t.env.home_dir.join(".claude")).unwrap();
+
+        let agents = scan_local_agents_in_env(&t.env);
+        let ids: Vec<&str> = agents.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, vec!["claude", "antigravity"]);
+        assert!(agents.iter().all(|a| a.installed && !a.hook_enabled));
+
+        // Now add Cursor via extra_app_paths and Gemini CLI via ~/.gemini/settings.json
+        let fake_cursor = t.root.join("Cursor.app");
+        fs::create_dir_all(&fake_cursor).unwrap();
+        t.env.extra_app_paths.push(fake_cursor);
+        fs::write(t.env.home_dir.join(".gemini").join("settings.json"), "{}").unwrap();
+
+        let agents2 = scan_local_agents_in_env(&t.env);
+        let ids2: Vec<&str> = agents2.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids2, vec!["claude", "antigravity", "cursor", "gemini_cli"]);
+    }
+
+    #[test]
+    fn claude_enable_idempotent_and_disable_preserves_third_party_hooks() {
+        let t = TempEnvGuard::new("claude");
+        let settings_path = t.env.home_dir.join(".claude").join("settings.json");
+        fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+
+        let initial = json!({
+            "theme": "dark",
+            "permissions": { "allow": ["Bash(ls:*)"] },
+            "hooks": {
+                "UserPromptSubmit": [
+                    {
+                        "hooks": [
+                            { "type": "command", "command": "kb hook prompt", "timeout": 5 }
+                        ]
+                    }
+                ],
+                "Stop": [
+                    {
+                        "hooks": [
+                            { "type": "command", "command": "orca notify stop" },
+                            { "type": "command", "command": "herdr ping" }
+                        ]
+                    }
+                ],
+                "CustomEvent": []
+            }
+        });
+        fs::write(&settings_path, serde_json::to_string_pretty(&initial).unwrap()).unwrap();
+
+        // Enable twice -> idempotent (no duplicate ZMemo entries)
+        let after_first = toggle_agent_hook_in_env(&t.env, "claude", true).unwrap();
+        let claude = after_first.iter().find(|a| a.id == "claude").unwrap();
+        assert!(claude.hook_enabled);
+        assert_eq!(claude.note, None);
+
+        toggle_agent_hook_in_env(&t.env, "claude", true).unwrap();
+        let parsed: Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(parsed["theme"], "dark");
+        assert_eq!(parsed["permissions"]["allow"][0], "Bash(ls:*)");
+        // UserPromptSubmit has kb + 1 ZMemo entry
+        let ups = parsed["hooks"]["UserPromptSubmit"].as_array().unwrap();
+        assert_eq!(ups.len(), 2);
+        assert_eq!(ups[0]["hooks"][0]["command"], "kb hook prompt");
+        assert!(ups[1]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains(ZMEMO_HOOK_MARKER));
+        assert_eq!(ups[1]["hooks"][0]["async"], true);
+        assert_eq!(ups[1]["hooks"][0]["timeout"], 5);
+        // All 6 Claude events present
+        for ev in [
+            "UserPromptSubmit",
+            "PermissionRequest",
+            "PostToolUseFailure",
+            "StopFailure",
+            "Stop",
+            "SessionEnd",
+        ] {
+            assert!(parsed["hooks"][ev].is_array(), "missing event {ev}");
+        }
+
+        // Disable -> strips ONLY ZMemo entries, preserves kb/orca/herdr and pre-existing empty CustomEvent
+        let after_disable = toggle_agent_hook_in_env(&t.env, "claude", false).unwrap();
+        let claude_off = after_disable.iter().find(|a| a.id == "claude").unwrap();
+        assert!(!claude_off.hook_enabled);
+
+        let restored: Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(restored["theme"], "dark");
+        assert_eq!(restored["permissions"]["allow"][0], "Bash(ls:*)");
+        assert_eq!(restored["hooks"]["UserPromptSubmit"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            restored["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"],
+            "kb hook prompt"
+        );
+        assert_eq!(
+            restored["hooks"]["Stop"][0]["hooks"][0]["command"],
+            "orca notify stop"
+        );
+        assert_eq!(
+            restored["hooks"]["Stop"][0]["hooks"][1]["command"],
+            "herdr ping"
+        );
+        assert!(restored["hooks"].get("PermissionRequest").is_none());
+        assert!(restored["hooks"].get("SessionEnd").is_none());
+        assert!(restored["hooks"].get("CustomEvent").is_some());
+    }
+
+    #[test]
+    fn codex_enable_disable_and_config_toml_all_four_cases() {
+        let t = TempEnvGuard::new("codex");
+        let codex_dir = t.env.home_dir.join(".codex");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let hooks_path = codex_dir.join("hooks.json");
+        let toml_path = codex_dir.join("config.toml");
+
+        // Pre-existing third-party hook in hooks.json
+        fs::write(
+            &hooks_path,
+            serde_json::to_string_pretty(&json!({
+                "hooks": {
+                    "Stop": [{ "hooks": [{ "type": "command", "command": "orca codex-stop" }] }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Case (a): already hooks = true -> 0 writes
+        fs::write(&toml_path, "model = \"o3\"\n\n[features]\nhooks = true # keep\n").unwrap();
+        let wrote_a = ensure_codex_config_toml_hooks_enabled(&toml_path).unwrap();
+        assert!(!wrote_a, "must not write config.toml when hooks = true already");
+
+        // Case (b): hooks = false flipped to true preserving indent and inline comment
+        fs::write(
+            &toml_path,
+            "model = \"o3\"\n\n[features]\n  hooks = false # user comment\nother = 1\n",
+        )
+        .unwrap();
+        assert!(!codex_config_toml_has_hooks_enabled(&toml_path));
+        let wrote_b = ensure_codex_config_toml_hooks_enabled(&toml_path).unwrap();
+        assert!(wrote_b);
+        let text_b = fs::read_to_string(&toml_path).unwrap();
+        assert_eq!(
+            text_b,
+            "model = \"o3\"\n\n[features]\n  hooks = true # user comment\nother = 1\n"
+        );
+
+        // Case (b2): top-level dotted `features.hooks = false` flipped in-place without duplicate [features]
+        fs::write(
+            &toml_path,
+            "model = \"o3\"\n  features.hooks = false # top-level dotted\n[ui]\ntheme = \"dark\"\n",
+        )
+        .unwrap();
+        assert!(!codex_config_toml_has_hooks_enabled(&toml_path));
+        let wrote_b2 = ensure_codex_config_toml_hooks_enabled(&toml_path).unwrap();
+        assert!(wrote_b2);
+        let text_b2 = fs::read_to_string(&toml_path).unwrap();
+        assert_eq!(
+            text_b2,
+            "model = \"o3\"\n  features.hooks = true # top-level dotted\n[ui]\ntheme = \"dark\"\n"
+        );
+        assert!(
+            !text_b2.contains("[features]"),
+            "must NOT append duplicate [features] section when top-level features.hooks exists"
+        );
+        assert!(codex_config_toml_has_hooks_enabled(&toml_path));
+        let wrote_b2_repeat = ensure_codex_config_toml_hooks_enabled(&toml_path).unwrap();
+        assert!(
+            !wrote_b2_repeat,
+            "must perform 0 writes when top-level features.hooks = true already"
+        );
+
+        // Case (c): [features] exists without hooks -> inserts hooks = true under [features]
+        fs::write(
+            &toml_path,
+            "model = \"o3\"\n\n[features]\nexperimental = true\n\n[ui]\ntheme = \"dark\"\n",
+        )
+        .unwrap();
+        let wrote_c = ensure_codex_config_toml_hooks_enabled(&toml_path).unwrap();
+        assert!(wrote_c);
+        let text_c = fs::read_to_string(&toml_path).unwrap();
+        assert_eq!(
+            text_c,
+            "model = \"o3\"\n\n[features]\nhooks = true\nexperimental = true\n\n[ui]\ntheme = \"dark\"\n"
+        );
+
+        // Case (d): missing [features] -> appends section on toggle enable
+        fs::write(&toml_path, "model = \"o3\"\n").unwrap();
+        let agents_on = toggle_agent_hook_in_env(&t.env, "codex", true).unwrap();
+        let codex_on = agents_on.iter().find(|a| a.id == "codex").unwrap();
+        assert!(codex_on.hook_enabled);
+        assert_eq!(codex_on.note, None);
+        let text_d = fs::read_to_string(&toml_path).unwrap();
+        assert_eq!(text_d, "model = \"o3\"\n\n[features]\nhooks = true\n");
+
+        // If user manually turns off config.toml hooks, scan warns with note
+        fs::write(&toml_path, "[features]\nhooks = false\n").unwrap();
+        let warned = scan_local_agents_in_env(&t.env);
+        let codex_warn = warned.iter().find(|a| a.id == "codex").unwrap();
+        assert!(codex_warn.hook_enabled);
+        assert_eq!(
+            codex_warn.note.as_deref(),
+            Some(CODEX_TOML_DISABLED_NOTE)
+        );
+
+        // Re-enable to restore hooks = true, then disable -> must NOT disable config.toml!
+        toggle_agent_hook_in_env(&t.env, "codex", true).unwrap();
+        assert!(codex_config_toml_has_hooks_enabled(&toml_path));
+
+        let agents_off = toggle_agent_hook_in_env(&t.env, "codex", false).unwrap();
+        let codex_off = agents_off.iter().find(|a| a.id == "codex").unwrap();
+        assert!(!codex_off.hook_enabled);
+        assert!(
+            codex_config_toml_has_hooks_enabled(&toml_path),
+            "disabling ZMemo Codex hook must NEVER turn off config.toml hooks = true"
+        );
+
+        // Third-party hook in hooks.json preserved
+        let hooks_json: Value =
+            serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
+        assert_eq!(hooks_json["hooks"]["Stop"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            hooks_json["hooks"]["Stop"][0]["hooks"][0]["command"],
+            "orca codex-stop"
+        );
+        assert!(hooks_json["hooks"].get("UserPromptSubmit").is_none());
+    }
+
+    #[test]
+    fn antigravity_enable_disable_preserves_other_plugins_byte_equivalent() {
+        let t = TempEnvGuard::new("antigravity");
+        fs::create_dir_all(t.env.home_dir.join(".gemini").join("antigravity-cli")).unwrap();
+        let hooks_path = t.env.home_dir.join(".gemini").join("config").join("hooks.json");
+        fs::create_dir_all(hooks_path.parent().unwrap()).unwrap();
+
+        let original = json!({
+            "orca-status": {
+                "PreInvocation": [{ "type": "command", "command": "orca hook pre" }]
+            },
+            "kb-memory": {
+                "PreInvocation": [{ "type": "command", "command": "kb hook pre" }]
+            },
+            "herdr": {
+                "Stop": [{ "type": "command", "command": "herdr stop" }]
+            }
+        });
+        fs::write(&hooks_path, serde_json::to_string_pretty(&original).unwrap()).unwrap();
+
+        let agents_on = toggle_agent_hook_in_env(&t.env, "antigravity", true).unwrap();
+        let agy = agents_on.iter().find(|a| a.id == "antigravity").unwrap();
+        assert!(agy.hook_enabled);
+
+        let enabled_json: Value =
+            serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
+        assert!(enabled_json.get("zmemo-pet").is_some());
+        assert_eq!(enabled_json["orca-status"], original["orca-status"]);
+        assert_eq!(enabled_json["kb-memory"], original["kb-memory"]);
+        assert_eq!(enabled_json["herdr"], original["herdr"]);
+
+        let agents_off = toggle_agent_hook_in_env(&t.env, "antigravity", false).unwrap();
+        let agy_off = agents_off.iter().find(|a| a.id == "antigravity").unwrap();
+        assert!(!agy_off.hook_enabled);
+
+        let disabled_json: Value =
+            serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
+        assert!(disabled_json.get("zmemo-pet").is_none());
+        assert_eq!(disabled_json, original);
+    }
+
+    #[test]
+    fn cursor_and_gemini_cli_enable_disable_and_preservation() {
+        let t = TempEnvGuard::new("cursor-gemini");
+        // Cursor
+        let cursor_dir = t.env.home_dir.join(".cursor");
+        fs::create_dir_all(&cursor_dir).unwrap();
+        let cursor_path = cursor_dir.join("hooks.json");
+        fs::write(
+            &cursor_path,
+            serde_json::to_string_pretty(&json!({
+                "hooks": {
+                    "stop": [{ "command": "custom-cursor-stop" }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let agents_c = toggle_agent_hook_in_env(&t.env, "cursor", true).unwrap();
+        assert!(agents_c.iter().find(|a| a.id == "cursor").unwrap().hook_enabled);
+        let c_json: Value =
+            serde_json::from_str(&fs::read_to_string(&cursor_path).unwrap()).unwrap();
+        assert_eq!(c_json["version"], 1);
+        assert_eq!(c_json["hooks"]["beforeSubmitPrompt"].as_array().unwrap().len(), 1);
+        assert!(c_json["hooks"]["beforeSubmitPrompt"][0]["command"]
+            .as_str()
+            .unwrap()
+            .ends_with(" cursor coding cursor"));
+        assert_eq!(c_json["hooks"]["stop"].as_array().unwrap().len(), 2);
+        assert_eq!(c_json["hooks"]["stop"][0]["command"], "custom-cursor-stop");
+        assert!(c_json["hooks"]["stop"][1]["command"]
+            .as_str()
+            .unwrap()
+            .ends_with(" cursor success plain"));
+
+        toggle_agent_hook_in_env(&t.env, "cursor", false).unwrap();
+        let c_off: Value =
+            serde_json::from_str(&fs::read_to_string(&cursor_path).unwrap()).unwrap();
+        assert_eq!(c_off["version"], 1);
+        assert!(c_off["hooks"].get("beforeSubmitPrompt").is_none());
+        assert_eq!(c_off["hooks"]["stop"].as_array().unwrap().len(), 1);
+        assert_eq!(c_off["hooks"]["stop"][0]["command"], "custom-cursor-stop");
+
+        // Gemini CLI
+        let gemini_path = t.env.home_dir.join(".gemini").join("settings.json");
+        fs::create_dir_all(gemini_path.parent().unwrap()).unwrap();
+        fs::write(
+            &gemini_path,
+            serde_json::to_string_pretty(&json!({
+                "selectedAuthType": "oauth",
+                "hooks": {
+                    "BeforeAgent": [
+                        {
+                            "matcher": "*",
+                            "hooks": [{ "name": "other", "type": "command", "command": "other-tool" }]
+                        }
+                    ]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let agents_g = toggle_agent_hook_in_env(&t.env, "gemini_cli", true).unwrap();
+        assert!(agents_g.iter().find(|a| a.id == "gemini_cli").unwrap().hook_enabled);
+        let g_json: Value =
+            serde_json::from_str(&fs::read_to_string(&gemini_path).unwrap()).unwrap();
+        assert_eq!(g_json["selectedAuthType"], "oauth");
+        assert_eq!(g_json["hooks"]["BeforeAgent"].as_array().unwrap().len(), 2);
+        assert_eq!(g_json["hooks"]["BeforeAgent"][1]["matcher"], "*");
+        assert_eq!(
+            g_json["hooks"]["BeforeAgent"][1]["hooks"][0]["name"],
+            "zmemo-pet-coding"
+        );
+        assert_eq!(
+            g_json["hooks"]["BeforeAgent"][1]["hooks"][0]["timeout"],
+            5000
+        );
+        assert_eq!(
+            g_json["hooks"]["AfterAgent"][0]["hooks"][0]["name"],
+            "zmemo-pet-success"
+        );
+
+        toggle_agent_hook_in_env(&t.env, "gemini_cli", false).unwrap();
+        let g_off: Value =
+            serde_json::from_str(&fs::read_to_string(&gemini_path).unwrap()).unwrap();
+        assert_eq!(g_off["selectedAuthType"], "oauth");
+        assert_eq!(g_off["hooks"]["BeforeAgent"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            g_off["hooks"]["BeforeAgent"][0]["hooks"][0]["command"],
+            "other-tool"
+        );
+        assert!(g_off["hooks"].get("AfterAgent").is_none());
+    }
+
+    #[test]
+    fn corrupt_json_returns_error_without_overwriting_file() {
+        let t = TempEnvGuard::new("corrupt");
+        let claude_path = t.env.home_dir.join(".claude").join("settings.json");
+        fs::create_dir_all(claude_path.parent().unwrap()).unwrap();
+        let broken = "{ invalid json,,, ";
+        fs::write(&claude_path, broken).unwrap();
+
+        // Scan reports malformed note
+        let scanned = scan_local_agents_in_env(&t.env);
+        let claude = scanned.iter().find(|a| a.id == "claude").unwrap();
+        assert!(!claude.hook_enabled);
+        assert_eq!(claude.note.as_deref(), Some(CORRUPT_JSON_SCAN_NOTE));
+
+        // Toggle enable returns Err and preserves original corrupt file byte-for-byte
+        let err = toggle_agent_hook_in_env(&t.env, "claude", true).unwrap_err();
+        assert_eq!(err, CORRUPT_JSON_WRITE_ERR);
+        assert_eq!(fs::read_to_string(&claude_path).unwrap(), broken);
+
+        // Toggle disable also refuses to overwrite corrupt file
+        let err_off = toggle_agent_hook_in_env(&t.env, "claude", false).unwrap_err();
+        assert_eq!(err_off, CORRUPT_JSON_WRITE_ERR);
+        assert_eq!(fs::read_to_string(&claude_path).unwrap(), broken);
+    }
+
+    #[test]
+    fn path_with_spaces_escaped_and_unix_script_passes_sh_syntax_check() {
+        let t = TempEnvGuard::new("spaces");
+        fs::create_dir_all(t.env.home_dir.join(".claude")).unwrap();
+        toggle_agent_hook_in_env(&t.env, "claude", true).unwrap();
+
+        let settings_path = t.env.home_dir.join(".claude").join("settings.json");
+        let parsed: Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        let cmd = parsed["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert!(cmd.contains("Application Support"));
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert!(cmd.starts_with('\''));
+            assert!(cmd.contains("zmemo-agent-hook.sh' claude coding plain"));
+            let sh_path = t
+                .env
+                .app_data_dir
+                .join(HOOKS_SUBDIR)
+                .join(UNIX_HELPER_SCRIPT_FILE);
+            assert!(sh_path.is_file());
+            let output = std::process::Command::new("/bin/sh")
+                .arg("-n")
+                .arg(&sh_path)
+                .output()
+                .expect("run sh -n on helper script");
+            assert!(
+                output.status.success(),
+                "sh -n failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+
+            // Also verify script prints expected JSON immediately when client config is absent
+            let run_cursor = std::process::Command::new(&sh_path)
+                .args(["cursor", "coding", "cursor"])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .expect("execute helper script in cursor mode");
+            assert!(run_cursor.status.success());
+            assert_eq!(
+                String::from_utf8_lossy(&run_cursor.stdout).trim(),
+                r#"{"continue":true}"#
+            );
+
+            let run_gemini = std::process::Command::new(&sh_path)
+                .args(["gemini_cli", "coding", "gemini"])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .expect("execute helper script in gemini mode");
+            assert!(run_gemini.status.success());
+            assert_eq!(
+                String::from_utf8_lossy(&run_gemini.stdout).trim(),
+                r#"{"decision":"allow"}"#
+            );
+
+            // End-to-end test: run helper script against a real local loopback listener
+            let listener =
+                std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind test listener");
+            let port = listener.local_addr().unwrap().port();
+            sync_runtime_client_config_at(&t.env.app_data_dir, true, port, "e2eTok99").unwrap();
+
+            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            let server = std::thread::spawn(move || {
+                let _ = listener.set_nonblocking(false);
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let mut buf = [0u8; 4096];
+                    let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    );
+                    let _ = tx.send(req_str);
+                }
+            });
+
+            let mut child = std::process::Command::new(&sh_path)
+                .args(["claude", "coding", "plain"])
+                .env("http_proxy", "http://127.0.0.1:1")
+                .env("HTTP_PROXY", "http://127.0.0.1:1")
+                .env("all_proxy", "socks5://127.0.0.1:1")
+                .env("ALL_PROXY", "socks5://127.0.0.1:1")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn helper script");
+            {
+                let stdin = child.stdin.as_mut().unwrap();
+                stdin
+                    .write_all(br#"{"session_id":"sess-42","cwd":"/tmp/my\"project/ZMemo"}"#)
+                    .unwrap();
+            }
+            let out = child.wait_with_output().expect("wait helper script");
+            assert!(out.status.success());
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}");
+
+            let raw_http = rx
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .expect("receive POST from helper script");
+            let _ = server.join();
+            assert!(
+                raw_http.contains("POST /pet-hook "),
+                "unexpected request: {raw_http}"
+            );
+            assert!(
+                raw_http.to_ascii_lowercase().contains("x-zmemo-token: e2etok99"),
+                "missing token header: {raw_http}"
+            );
+            let (_, body) = raw_http.split_once("\r\n\r\n").unwrap();
+            let posted: Value = serde_json::from_str(body)
+                .unwrap_or_else(|e| panic!("invalid JSON body `{body}`: {e}"));
+            assert_eq!(posted["agentId"], "claude:sess-42");
+            assert_eq!(posted["label"], "Claude·ZMemo");
+            assert_eq!(posted["state"], "coding");
+
+            // Second E2E test: conversation_id + workspace_roots + Chinese directory name
+            let listener2 =
+                std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind test listener 2");
+            let port2 = listener2.local_addr().unwrap().port();
+            sync_runtime_client_config_at(&t.env.app_data_dir, true, port2, "e2eTok99").unwrap();
+
+            let (tx2, rx2) = std::sync::mpsc::channel::<String>();
+            let server2 = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener2.accept() {
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let mut buf = [0u8; 4096];
+                    let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    );
+                    let _ = tx2.send(req_str);
+                }
+            });
+
+            let mut child2 = std::process::Command::new(&sh_path)
+                .args(["cursor", "coding", "cursor"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn helper script 2");
+            {
+                let stdin = child2.stdin.as_mut().unwrap();
+                stdin
+                    .write_all(
+                        r#"{"conversation_id":"conv-7","workspace_roots":["/tmp/个人项目"]}"#
+                            .as_bytes(),
+                    )
+                    .unwrap();
+            }
+            let out2 = child2.wait_with_output().expect("wait helper script 2");
+            assert!(out2.status.success());
+            assert_eq!(
+                String::from_utf8_lossy(&out2.stdout).trim(),
+                r#"{"continue":true}"#
+            );
+
+            let raw_http2 = rx2
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .expect("receive POST 2 from helper script");
+            let _ = server2.join();
+            let (_, body2) = raw_http2.split_once("\r\n\r\n").unwrap();
+            let posted2: Value = serde_json::from_str(body2)
+                .unwrap_or_else(|e| panic!("invalid JSON body2 `{body2}`: {e}"));
+            assert_eq!(posted2["agentId"], "cursor:conv-7");
+            assert_eq!(posted2["label"], "Cursor·个人项目");
+            assert_eq!(posted2["state"], "coding");
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            assert!(cmd.starts_with('"'));
+            assert!(cmd.contains("zmemo-agent-hook.cmd\" claude coding plain"));
+        }
+
+        // Verify both Unix & Windows script templates are properly structured on all platforms
+        assert!(UNIX_HELPER_SCRIPT.contains("pet-hook-client.json"));
+        assert!(UNIX_HELPER_SCRIPT.contains("--noproxy '*'"));
+        assert!(!UNIX_HELPER_SCRIPT.contains("python3"));
+        assert!(!UNIX_HELPER_SCRIPT.contains("jq"));
+        assert!(WIN_HELPER_CMD_SCRIPT.is_ascii());
+        assert!(WIN_HELPER_PS1_SCRIPT.is_ascii());
+        assert!(WIN_HELPER_CMD_SCRIPT.contains("zmemo-agent-hook.ps1"));
+        assert!(WIN_HELPER_PS1_SCRIPT.contains("pet-hook-client.json"));
+        assert!(WIN_HELPER_PS1_SCRIPT.contains("X-ZMemo-Token"));
+        assert!(WIN_HELPER_PS1_SCRIPT.contains("$req.Proxy = $null"));
+        assert!(WIN_HELPER_PS1_SCRIPT.contains("[char]0x00B7"));
+        assert!(WIN_HELPER_PS1_SCRIPT.contains("System.Text.Encoding]::UTF8"));
+    }
+
+    #[test]
+    fn sync_runtime_client_config_zero_ssd_wear() {
+        let t = TempEnvGuard::new("zero-wear");
+        let hooks_dir = t.env.app_data_dir.join(HOOKS_SUBDIR);
+        let cfg_path = hooks_dir.join(CLIENT_CONFIG_FILE);
+
+        // 1. Disabled & file absent -> ZERO disk writes (doesn't even create hooks/ dir)
+        let wrote1 = sync_runtime_client_config_at(&t.env.app_data_dir, false, 47891, "").unwrap();
+        assert!(!wrote1);
+        assert!(!cfg_path.exists());
+        assert!(!hooks_dir.exists());
+
+        // 2. Enabled -> writes once
+        let wrote2 =
+            sync_runtime_client_config_at(&t.env.app_data_dir, true, 47891, "tok123").unwrap();
+        assert!(wrote2);
+        assert!(cfg_path.is_file());
+        assert_eq!(
+            fs::read_to_string(&cfg_path).unwrap(),
+            r#"{"enabled":true,"port":47891,"token":"tok123"}"#
+        );
+
+        // 3. Same content -> ZERO disk writes
+        let wrote3 =
+            sync_runtime_client_config_at(&t.env.app_data_dir, true, 47891, "tok123").unwrap();
+        assert!(!wrote3);
+
+        // 4. Disabled when file exists -> updates to enabled:false once, then 0 writes on repeat
+        let wrote4 =
+            sync_runtime_client_config_at(&t.env.app_data_dir, false, 47891, "tok123").unwrap();
+        assert!(wrote4);
+        assert_eq!(
+            fs::read_to_string(&cfg_path).unwrap(),
+            r#"{"enabled":false,"port":47891,"token":"tok123"}"#
+        );
+        let wrote5 =
+            sync_runtime_client_config_at(&t.env.app_data_dir, false, 47891, "tok123").unwrap();
+        assert!(!wrote5);
+    }
+}
