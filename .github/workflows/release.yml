@@ -241,11 +241,12 @@ jobs:
           repo: ZMemo-releases
           releaseId: ${{ needs.prepare-release.outputs.release_id }}
           updaterJsonPreferNsis: true
-          tagName: v__VERSION__
-          releaseName: 'ZMemo v__VERSION__'
+          tagName: v${{ needs.prepare-release.outputs.version }}
+          releaseName: "ZMemo v${{ needs.prepare-release.outputs.version }}"
           releaseBody: ${{ needs.prepare-release.outputs.body }}
           releaseDraft: true
           prerelease: false
+          retryAttempts: 2
           args: ${{ matrix.args }}
 
   publish-release:
