@@ -41,8 +41,10 @@ import {
   mockPetDragEnd,
   mockPetDragMove,
   mockPetDragStart,
+  mockPetOpenHub,
   mockPetSetChaseCursor,
   mockPetSetClickThrough,
+  mockPetSetFocusMode,
   mockPetTriggerAction,
   mockPinNoteToMenubar,
   mockPollPetLifeEvent,
@@ -66,7 +68,9 @@ import {
   EVENT_INWINDOW_PET_HOST,
   EVENT_NATIVE_HOVER,
   EVENT_NOTES_CHANGED,
+  EVENT_PET_FOCUS_CHANGED,
   EVENT_PET_MEMORY_CHANGED,
+  EVENT_PET_RPG_CHANGED,
   EVENT_PET_SIGNAL,
   EVENT_REMINDER_STATE,
   EVENT_SETTINGS_CHANGED,
@@ -87,13 +91,18 @@ import {
   type GroupDto,
   type InWindowPetHostDto,
   type ListNotesQuery,
+  type MysteryBoxRewardDto,
   type NativeHoverEvent,
   type NoteDto,
   type NotesChangedEvent,
   type OpenStickyInput,
+  type PetCatalogDto,
+  type PetFocusChangedPayload,
+  type PetFocusMode,
   type PetLifePollResultDto,
   type PetMealFeedResultDto,
   type PetMemorySummaryDto,
+  type PetRpgStateDto,
   type PetSignalEvent,
   type PetSignalKind,
   type ReminderCardStateDto,
@@ -127,6 +136,9 @@ export function getCurrentWindowLabel(): string {
     }
     if (window.location.pathname.endsWith('reminder.html')) {
       return 'reminder-card';
+    }
+    if (window.location.pathname.endsWith('hub.html')) {
+      return 'pet-hub';
     }
     const params = new URLSearchParams(window.location.search);
     const id = params.get('id');
@@ -461,6 +473,79 @@ export async function consumePetMealFeed(
 }
 
 // ============================================================
+// Pet RPG, On-Demand Hub & Focus Mode
+// ============================================================
+
+export async function getPetRpgState(): Promise<PetRpgStateDto> {
+  if (!isTauriRuntime()) return (await import('./mockRpg')).mockGetPetRpgState();
+  return invoke<PetRpgStateDto>('get_pet_rpg_state');
+}
+
+export async function getPetCatalog(): Promise<PetCatalogDto> {
+  if (!isTauriRuntime()) return (await import('./mockRpg')).mockGetPetCatalog();
+  return invoke<PetCatalogDto>('get_pet_catalog');
+}
+
+export async function petOpenHub(tab?: string): Promise<void> {
+  if (!isTauriRuntime()) return mockPetOpenHub(tab);
+  return invoke<void>('pet_open_hub', { tab: tab ?? null });
+}
+
+export async function petSetFocusMode(mode: PetFocusMode): Promise<AppSettingsDto> {
+  if (!isTauriRuntime()) return mockPetSetFocusMode(mode);
+  return invoke<AppSettingsDto>('pet_set_focus_mode', { mode });
+}
+
+export async function petFeedItem(itemId?: string | null): Promise<PetRpgStateDto> {
+  if (!isTauriRuntime()) return (await import('./mockRpg')).mockPetFeedItem(itemId ?? null);
+  return invoke<PetRpgStateDto>('pet_feed_item', { itemId: itemId ?? null });
+}
+
+export async function petBuyItem(itemId: string): Promise<PetRpgStateDto> {
+  if (!isTauriRuntime()) return (await import('./mockRpg')).mockPetBuyItem(itemId);
+  return invoke<PetRpgStateDto>('pet_buy_item', { itemId });
+}
+
+export async function petOpenMysteryBox(): Promise<MysteryBoxRewardDto> {
+  if (!isTauriRuntime()) return (await import('./mockRpg')).mockPetOpenMysteryBox();
+  return invoke<MysteryBoxRewardDto>('pet_open_mystery_box');
+}
+
+export async function petStartPomodoro(
+  minutes: number,
+  noteId?: string | null,
+  noteTitle?: string | null
+): Promise<PetRpgStateDto> {
+  if (!isTauriRuntime()) {
+    return (await import('./mockRpg')).mockPetStartPomodoro(
+      minutes,
+      noteId ?? null,
+      noteTitle ?? null
+    );
+  }
+  return invoke<PetRpgStateDto>('pet_start_pomodoro', {
+    minutes,
+    noteId: noteId ?? null,
+    noteTitle: noteTitle ?? null
+  });
+}
+
+export async function petCancelPomodoro(): Promise<PetRpgStateDto> {
+  if (!isTauriRuntime()) return (await import('./mockRpg')).mockPetCancelPomodoro();
+  return invoke<PetRpgStateDto>('pet_cancel_pomodoro');
+}
+
+export async function petCompletePomodoroNote(): Promise<PetRpgStateDto> {
+  if (!isTauriRuntime()) return (await import('./mockRpg')).mockPetCompletePomodoroNote();
+  return invoke<PetRpgStateDto>('pet_complete_pomodoro_note');
+}
+
+export async function petQuickNoteFromDrop(text: string): Promise<NoteDto> {
+  if (!isTauriRuntime()) return (await import('./mockRpg')).mockPetQuickNoteFromDrop(text);
+  return invoke<NoteDto>('pet_quick_note_from_drop', { text });
+}
+
+// ============================================================
 // Due Note Reminder Card
 // ============================================================
 
@@ -591,6 +676,26 @@ export async function onPetMemoryChanged(
     return mockListen<PetMemorySummaryDto>(EVENT_PET_MEMORY_CHANGED, handler);
   }
   return listen<PetMemorySummaryDto>(EVENT_PET_MEMORY_CHANGED, (event) => handler(event.payload));
+}
+
+export async function onPetRpgChanged(
+  handler: (state: PetRpgStateDto) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return mockListen<PetRpgStateDto>(EVENT_PET_RPG_CHANGED, handler);
+  }
+  return listen<PetRpgStateDto>(EVENT_PET_RPG_CHANGED, (event) => handler(event.payload));
+}
+
+export async function onPetFocusChanged(
+  handler: (payload: PetFocusChangedPayload) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return mockListen<PetFocusChangedPayload>(EVENT_PET_FOCUS_CHANGED, handler);
+  }
+  return listen<PetFocusChangedPayload>(EVENT_PET_FOCUS_CHANGED, (event) =>
+    handler(event.payload)
+  );
 }
 
 // ============================================================

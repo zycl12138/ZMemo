@@ -10,16 +10,23 @@
     isTauriRuntime,
     onPetMemoryChanged,
     onUpdateProgress,
+    petOpenHub,
+    petSetFocusMode,
     runAutoArchive,
     updatePetDates
   } from '../../../lib/ipc';
   import type {
     AppSettingsDto,
     ExportFormat,
+    PetActivityLevel,
+    PetDesktopZoneMode,
+    PetDoubleClickAction,
+    PetFocusMode,
     PetId,
     PetMemorySummaryDto,
     PetMode,
     PetSize,
+    PetStripAlign,
     SyncStatusDto,
     UnlistenFn,
     UpdateCheckResultDto,
@@ -122,9 +129,43 @@
     pixel: '像素'
   };
 
+  const PET_FOCUS_OPTIONS: readonly { id: PetFocusMode; label: string }[] = [
+    { id: 'normal', label: '正常' },
+    { id: 'ghost', label: '半透明防误触' },
+    { id: 'hidden', label: '专注隐身' },
+    { id: 'muted', label: '静音' }
+  ];
+
+  const PET_ACTIVITY_OPTIONS: readonly { id: PetActivityLevel; label: string }[] = [
+    { id: 'quiet', label: '安静（极省电）' },
+    { id: 'balanced', label: '适中（推荐）' },
+    { id: 'lively', label: '活泼' }
+  ];
+
+  const PET_STRIP_ALIGN_OPTIONS: readonly { id: PetStripAlign; label: string }[] = [
+    { id: 'left', label: '左' },
+    { id: 'center', label: '中' },
+    { id: 'right', label: '右' }
+  ];
+
+  const PET_DBLCLICK_OPTIONS: readonly { id: PetDoubleClickAction; label: string }[] = [
+    { id: 'ball', label: '抛毛线球（默认）' },
+    { id: 'hub', label: '打开养成中心' },
+    { id: 'pomodoro', label: '番茄专注' },
+    { id: 'ghost', label: '防打扰穿透' }
+  ];
+
+  let stripWidthInput = $state(60);
+
   const currentPetId = $derived<PetId>(normalizePetId(settings.petId));
   const currentPetMode = $derived<PetMode>(settings.petMode === 'desktop' ? 'desktop' : 'in-window');
   const currentPetSize = $derived<PetSize>(normalizePetSize(settings.petSize));
+  const currentPetFocusMode = $derived<PetFocusMode>(settings.petFocusMode ?? 'normal');
+  const currentPetActivityLevel = $derived<PetActivityLevel>(settings.petActivityLevel ?? 'balanced');
+  const currentPetZoneMode = $derived<PetDesktopZoneMode>(settings.petDesktopZoneMode ?? 'free');
+  const currentPetStripAlign = $derived<PetStripAlign>(settings.petStripAlign ?? 'center');
+  const currentPetDblClick = $derived<PetDoubleClickAction>(settings.petDoubleClickAction ?? 'ball');
+  const rpgEnabled = $derived(settings.petRpgEnabled !== false);
   const resolvedSkin = $derived(resolveSkinId(settings.skinId, settings.resolvedPlatform));
   const activePetSpecies = $derived<PetSpecies | null>(resolvePetSpecies(currentPetId, resolvedSkin));
   const routineEnabled = $derived(settings.petRoutineEnabled !== false);
@@ -182,6 +223,49 @@
     await onupdatesettings({ petSize });
   }
 
+  async function handleOpenPetHub(): Promise<void> {
+    try {
+      await petOpenHub('status');
+    } catch (err) {
+      onnotify(err instanceof Error ? err.message : '打开宠物养成中心失败');
+    }
+  }
+
+  async function handleSelectFocusMode(mode: PetFocusMode): Promise<void> {
+    if (mode === currentPetFocusMode) return;
+    try {
+      await petSetFocusMode(mode);
+    } catch (err) {
+      onnotify(err instanceof Error ? err.message : '切换防打扰状态失败');
+    }
+  }
+
+  async function handleSelectActivityLevel(level: PetActivityLevel): Promise<void> {
+    if (level === currentPetActivityLevel) return;
+    await onupdatesettings({ petActivityLevel: level });
+  }
+
+  async function handleSelectZoneMode(mode: PetDesktopZoneMode): Promise<void> {
+    if (mode === currentPetZoneMode) return;
+    await onupdatesettings({ petDesktopZoneMode: mode });
+  }
+
+  async function handleCommitStripWidth(val: number): Promise<void> {
+    const clamped = Math.min(100, Math.max(30, Math.round(val)));
+    stripWidthInput = clamped;
+    await onupdatesettings({ petStripWidthPct: clamped });
+  }
+
+  async function handleSelectStripAlign(align: PetStripAlign): Promise<void> {
+    if (align === currentPetStripAlign) return;
+    await onupdatesettings({ petStripAlign: align });
+  }
+
+  async function handleSelectDoubleClick(action: PetDoubleClickAction): Promise<void> {
+    if (action === currentPetDblClick) return;
+    await onupdatesettings({ petDoubleClickAction: action });
+  }
+
   async function handleReplayOnboarding(): Promise<void> {
     await onupdatesettings({ onboardingDone: false });
     onclose();
@@ -192,6 +276,10 @@
     leaveDelay = settings.leaveCollapseDelayMs;
     archiveHours = settings.autoArchiveDoneHours;
     shortcutText = settings.globalShortcut;
+    stripWidthInput =
+      typeof settings.petStripWidthPct === 'number' && Number.isFinite(settings.petStripWidthPct)
+        ? Math.min(100, Math.max(30, Math.round(settings.petStripWidthPct)))
+        : 60;
   });
 
   $effect(() => {
@@ -537,6 +625,18 @@
     {:else if activeTab === 'pet'}
       <!-- Desktop Pet Companion -->
       <div class="setting-group">
+        <button
+          type="button"
+          class="pet-hub-launch-btn"
+          onclick={() => void handleOpenPetHub()}
+        >
+          <span class="pet-hub-launch-main">
+            <span class="pet-hub-launch-title">打开宠物养成中心</span>
+            <span class="pet-hub-launch-sub">成长状态 · 番茄陪跑 · 小铺 · 盲盒</span>
+          </span>
+          <span class="pet-hub-launch-arrow" aria-hidden="true">↗</span>
+        </button>
+
         <div class="group-heading">宠物选择</div>
         <div class="pet-option-grid" role="radiogroup" aria-label="选择桌面宠物">
           {#each PET_OPTIONS as opt (opt.id)}
@@ -604,6 +704,141 @@
             {/each}
           </div>
         </div>
+
+        <div class="pet-mode-box">
+          <div class="pet-mode-head">防打扰状态</div>
+          <div class="pet-grid-2" role="radiogroup" aria-label="防打扰状态">
+            {#each PET_FOCUS_OPTIONS as opt (opt.id)}
+              <button
+                type="button"
+                role="radio"
+                aria-checked={currentPetFocusMode === opt.id}
+                class="pet-mode-btn"
+                class:is-selected={currentPetFocusMode === opt.id}
+                onclick={() => void handleSelectFocusMode(opt.id)}
+              >
+                {opt.label}
+              </button>
+            {/each}
+          </div>
+        </div>
+
+        <div class="pet-mode-box">
+          <div class="pet-mode-head">活力频率</div>
+          <div class="pet-grid-3" role="radiogroup" aria-label="宠物活力频率">
+            {#each PET_ACTIVITY_OPTIONS as opt (opt.id)}
+              <button
+                type="button"
+                role="radio"
+                aria-checked={currentPetActivityLevel === opt.id}
+                class="pet-mode-btn pet-compact-btn"
+                class:is-selected={currentPetActivityLevel === opt.id}
+                title={opt.label}
+                onclick={() => void handleSelectActivityLevel(opt.id)}
+              >
+                {opt.label}
+              </button>
+            {/each}
+          </div>
+        </div>
+
+        {#if currentPetMode === 'desktop'}
+          <div class="pet-mode-box">
+            <div class="pet-mode-head">桌面活动范围</div>
+            <div class="pet-grid-2" role="radiogroup" aria-label="桌面活动范围">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={currentPetZoneMode === 'free'}
+                class="pet-mode-btn"
+                class:is-selected={currentPetZoneMode === 'free'}
+                onclick={() => void handleSelectZoneMode('free')}
+              >
+                自由栖息
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={currentPetZoneMode === 'bottom-strip'}
+                class="pet-mode-btn"
+                class:is-selected={currentPetZoneMode === 'bottom-strip'}
+                onclick={() => void handleSelectZoneMode('bottom-strip')}
+              >
+                底部微活动带
+              </button>
+            </div>
+
+            {#if currentPetZoneMode === 'bottom-strip'}
+              <div class="pet-strip-control">
+                <div class="pet-strip-head">
+                  <span>活动带宽度</span>
+                  <span>{stripWidthInput}%</span>
+                </div>
+                <input
+                  type="range"
+                  class="pet-strip-range"
+                  min="30"
+                  max="100"
+                  step="5"
+                  value={stripWidthInput}
+                  oninput={(e) => {
+                    stripWidthInput = Number((e.currentTarget as HTMLInputElement).value);
+                  }}
+                  onchange={(e) =>
+                    void handleCommitStripWidth(Number((e.currentTarget as HTMLInputElement).value))}
+                />
+              </div>
+              <div class="pet-strip-align-row">
+                <span class="pet-strip-align-label">对齐位置</span>
+                <div class="pet-grid-3 pet-align-seg" role="radiogroup" aria-label="活动带对齐位置">
+                  {#each PET_STRIP_ALIGN_OPTIONS as opt (opt.id)}
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={currentPetStripAlign === opt.id}
+                      class="pet-mode-btn pet-compact-btn"
+                      class:is-selected={currentPetStripAlign === opt.id}
+                      onclick={() => void handleSelectStripAlign(opt.id)}
+                    >
+                      {opt.label}
+                    </button>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+          </div>
+        {/if}
+
+        <div class="pet-mode-box">
+          <div class="pet-mode-head">双击动作</div>
+          <div class="pet-grid-2" role="radiogroup" aria-label="双击宠物动作">
+            {#each PET_DBLCLICK_OPTIONS as opt (opt.id)}
+              <button
+                type="button"
+                role="radio"
+                aria-checked={currentPetDblClick === opt.id}
+                class="pet-mode-btn pet-compact-btn"
+                class:is-selected={currentPetDblClick === opt.id}
+                title={opt.label}
+                onclick={() => void handleSelectDoubleClick(opt.id)}
+              >
+                {opt.label}
+              </button>
+            {/each}
+          </div>
+        </div>
+
+        <label class="toggle-row">
+          <span>轻养成显示（小鱼干、盲盒与番茄陪跑）</span>
+          <input
+            type="checkbox"
+            checked={rpgEnabled}
+            onchange={() =>
+              void onupdatesettings({
+                petRpgEnabled: !rpgEnabled
+              })}
+          />
+        </label>
 
         <label class="toggle-row">
           <span>宠物互动</span>
@@ -1219,6 +1454,115 @@
   .export-btn:hover {
     border-color: var(--accent);
     color: var(--accent);
+  }
+
+  .pet-hub-launch-btn {
+    width: 100%;
+    padding: 9px 11px;
+    border-radius: 10px;
+    border: 1px solid var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    cursor: pointer;
+    text-align: left;
+    transition: opacity 140ms ease, background-color 140ms ease;
+  }
+
+  .pet-hub-launch-btn:hover {
+    opacity: 0.92;
+  }
+
+  .pet-hub-launch-main {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .pet-hub-launch-title {
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--accent);
+  }
+
+  .pet-hub-launch-sub {
+    font-size: 10.5px;
+    color: var(--text-secondary);
+  }
+
+  .pet-hub-launch-arrow {
+    font-size: 14px;
+    font-weight: 700;
+    flex-shrink: 0;
+  }
+
+  .pet-grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 4px;
+    padding: 3px;
+    border-radius: 8px;
+    background: var(--bg-chip);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .pet-grid-3 {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 3px;
+    padding: 3px;
+    border-radius: 8px;
+    background: var(--bg-chip);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .pet-compact-btn {
+    padding: 4px 4px;
+    font-size: 10.5px;
+  }
+
+  .pet-strip-control {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding-top: 2px;
+  }
+
+  .pet-strip-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .pet-strip-range {
+    width: 100%;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+
+  .pet-strip-align-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .pet-strip-align-label {
+    font-size: 11px;
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .pet-align-seg {
+    flex: 1;
+    max-width: 168px;
   }
 
   .pet-option-grid {
