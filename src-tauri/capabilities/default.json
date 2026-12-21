@@ -5,6 +5,7 @@
   "windows": ["drawer", "sticky-*", "desktop-pet", "pet-hub", "reminder-card"],
   "permissions": [
     "core:default",
+    "core:window:allow-close",
     "core:window:allow-start-dragging",
     "core:window:allow-set-size",
     "core:window:allow-set-content-protected",

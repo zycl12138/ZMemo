@@ -68,8 +68,16 @@ pub fn catalog_items() -> &'static [PetCatalogItemDto] {
     })
 }
 
-pub fn get_catalog() -> Vec<PetCatalogItemDto> {
-    catalog_items().to_vec()
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PetCatalogDto {
+    pub items: Vec<PetCatalogItemDto>,
+}
+
+pub fn get_catalog() -> PetCatalogDto {
+    PetCatalogDto {
+        items: catalog_items().to_vec(),
+    }
 }
 
 pub fn find_catalog_item(item_id: &str) -> Option<&'static PetCatalogItemDto> {
@@ -869,6 +877,11 @@ pub fn emit_rpg_changed(app: &AppHandle, dto: &PetRpgStateDto) {
             let _ = app.emit_to(label, EVENT_PET_RPG_CHANGED, dto);
         }
     }
+    if let Some(host_label) = crate::window::pet::current_inwindow_pet_host_label() {
+        if host_label.starts_with("sticky-") && app.get_webview_window(&host_label).is_some() {
+            let _ = app.emit_to(&host_label, EVENT_PET_RPG_CHANGED, dto);
+        }
+    }
 }
 
 /// Snapshot current RPG indicators for `DesktopPetStateDto` without touching disk.
@@ -1103,7 +1116,10 @@ mod tests {
 
     #[test]
     fn catalog_loads_all_items_with_free_fallback_snack() {
-        let items = get_catalog();
+        let catalog = get_catalog();
+        let json = serde_json::to_value(&catalog).expect("serialize PetCatalogDto");
+        assert!(json["items"].is_array(), "PetCatalogDto must serialize as {{ items: [...] }}");
+        let items = catalog.items;
         assert_eq!(items.len(), 13);
         let biscuit = find_catalog_item(FREE_SNACK_ID).expect("free basic-biscuit must exist");
         assert_eq!(biscuit.price, 0);

@@ -1,6 +1,6 @@
 use tauri::{AppHandle, State};
 
-use crate::db::{CreateNoteInput, DesktopPetStateDto, InWindowPetHostDto, NoteDto};
+use crate::db::{AppSettingsDto, CreateNoteInput, DesktopPetStateDto, InWindowPetHostDto, NoteDto};
 use crate::state::AppState;
 use crate::window::hub;
 use crate::window::pet;
@@ -8,7 +8,7 @@ use crate::window::pet_memory::{
     self, PetLifePollResultDto, PetMealFeedResultDto, PetMemorySummaryDto, UpdatePetDatesInput,
 };
 use crate::window::pet_rpg::{
-    self, MysteryBoxRewardDto, PetCatalogItemDto, PetRpgStateDto,
+    self, MysteryBoxRewardDto, PetCatalogDto, PetRpgStateDto,
 };
 
 #[tauri::command]
@@ -120,7 +120,7 @@ pub fn get_pet_rpg_state(app: AppHandle) -> Result<PetRpgStateDto, String> {
 }
 
 #[tauri::command]
-pub fn get_pet_catalog() -> Vec<PetCatalogItemDto> {
+pub fn get_pet_catalog() -> PetCatalogDto {
     pet_rpg::get_catalog()
 }
 
@@ -130,7 +130,7 @@ pub async fn pet_open_hub(app: AppHandle, tab: Option<String>) -> Result<(), Str
 }
 
 #[tauri::command]
-pub fn pet_set_focus_mode(app: AppHandle, mode: String) -> Result<String, String> {
+pub fn pet_set_focus_mode(app: AppHandle, mode: String) -> Result<AppSettingsDto, String> {
     pet::pet_set_focus_mode(&app, &mode)
 }
 
@@ -152,11 +152,11 @@ pub fn pet_open_mystery_box(app: AppHandle) -> Result<MysteryBoxRewardDto, Strin
 #[tauri::command]
 pub fn pet_start_pomodoro(
     app: AppHandle,
-    duration_minutes: u32,
+    minutes: u32,
     note_id: Option<String>,
     note_title: Option<String>,
 ) -> Result<PetRpgStateDto, String> {
-    pet_rpg::pet_start_pomodoro(&app, duration_minutes, note_id, note_title)
+    pet_rpg::pet_start_pomodoro(&app, minutes, note_id, note_title)
 }
 
 #[tauri::command]

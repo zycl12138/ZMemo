@@ -2548,20 +2548,21 @@ fn apply_focus_mode_window(app: &AppHandle, mode: PetFocusMode) {
 
 /// Set 4-state focus mode (`normal | ghost | hidden | muted`), persist into settings, update the
 /// desktop pet window & controller loop, and emit `zmemo://pet-focus-changed`.
-pub fn pet_set_focus_mode(app: &AppHandle, mode: &str) -> Result<String, String> {
+pub fn pet_set_focus_mode(app: &AppHandle, mode: &str) -> Result<AppSettingsDto, String> {
     let normalized = mode.trim().to_lowercase();
     if !is_valid_pet_focus_mode(&normalized) {
         return Err(format!("invalid petFocusMode: {mode}"));
     }
     let parsed = PetFocusMode::parse(&normalized);
 
-    if let Some(state) = app.try_state::<AppState>() {
-        let updated = state.repo.update_settings(UpdateSettingsInput {
-            pet_focus_mode: Some(normalized.clone()),
-            ..Default::default()
-        })?;
-        let _ = app.emit(EVENT_SETTINGS_CHANGED, &updated);
-    }
+    let state = app
+        .try_state::<AppState>()
+        .ok_or_else(|| "application state not initialized".to_string())?;
+    let updated = state.repo.update_settings(UpdateSettingsInput {
+        pet_focus_mode: Some(normalized.clone()),
+        ..Default::default()
+    })?;
+    let _ = app.emit(EVENT_SETTINGS_CHANGED, &updated);
 
     let maybe_dto = {
         let mut rt = engine()
@@ -2597,10 +2598,10 @@ pub fn pet_set_focus_mode(app: &AppHandle, mode: &str) -> Result<String, String>
     let _ = app.emit(
         EVENT_PET_FOCUS_CHANGED,
         PetFocusChangedPayload {
-            focus_mode: normalized.clone(),
+            focus_mode: normalized,
         },
     );
-    Ok(normalized)
+    Ok(updated)
 }
 
 pub fn sync_rpg_snapshot_to_pet(
@@ -2843,6 +2844,14 @@ impl Default for InWindowPetHostState {
 fn inwindow_host_state() -> &'static Mutex<InWindowPetHostState> {
     static HOST: OnceLock<Mutex<InWindowPetHostState>> = OnceLock::new();
     HOST.get_or_init(|| Mutex::new(InWindowPetHostState::default()))
+}
+
+/// Read the current in-window pet host window label (e.g. `"drawer"` or `"sticky-<id>"`).
+pub fn current_inwindow_pet_host_label() -> Option<String> {
+    inwindow_host_state()
+        .lock()
+        .ok()
+        .map(|st| st.host_label.clone())
 }
 
 fn label_for_sticky_kind(kind: &str) -> &'static str {

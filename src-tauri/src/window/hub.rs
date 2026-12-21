@@ -15,8 +15,8 @@ fn sanitize_tab(tab: Option<&str>) -> Option<&'static str> {
     match tab.map(str::trim).map(str::to_lowercase).as_deref() {
         Some("status") => Some("status"),
         Some("shop") => Some("shop"),
-        Some("expedition") => Some("expedition"),
-        Some("settings") => Some("settings"),
+        Some("postcards") | Some("expedition") => Some("postcards"),
+        Some("links") | Some("settings") => Some("links"),
         _ => None,
     }
 }
@@ -81,4 +81,22 @@ pub async fn open_pet_hub_window(app: AppHandle, tab: Option<String>) -> Result<
     tauri::async_runtime::spawn_blocking(move || open_pet_hub_window_blocking(&app, tab))
         .await
         .map_err(|e| format!("failed to join open_pet_hub_window task: {e}"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_tab_accepts_canonical_names_and_legacy_aliases() {
+        assert_eq!(sanitize_tab(Some("status")), Some("status"));
+        assert_eq!(sanitize_tab(Some("shop")), Some("shop"));
+        assert_eq!(sanitize_tab(Some("postcards")), Some("postcards"));
+        assert_eq!(sanitize_tab(Some("links")), Some("links"));
+        assert_eq!(sanitize_tab(Some("expedition")), Some("postcards"));
+        assert_eq!(sanitize_tab(Some("settings")), Some("links"));
+        assert_eq!(sanitize_tab(Some("  POSTCARDS ")), Some("postcards"));
+        assert_eq!(sanitize_tab(Some("unknown")), None);
+        assert_eq!(sanitize_tab(None), None);
+    }
 }
