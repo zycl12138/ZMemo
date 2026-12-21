@@ -121,12 +121,23 @@ fn regions_need_passthrough(regions: &[Region], frame_width: f64, frame_height: 
 }
 
 #[cfg(any(target_os = "macos", test))]
+fn point_in_frame(cursor: (f64, f64), frame: (f64, f64, f64, f64)) -> bool {
+    let (cx, cy) = cursor;
+    let (fx, fy, fw, fh) = frame;
+    cx >= fx && cx < fx + fw && cy >= fy && cy < fy + fh
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn should_skip_passthrough_move(
     now: Instant,
     last_refresh: Option<Instant>,
     cursor: (f64, f64),
     last_cursor: Option<(f64, f64)>,
+    bypass_for_active_surface: bool,
 ) -> bool {
+    if bypass_for_active_surface {
+        return false;
+    }
     if let Some(prev_t) = last_refresh {
         if now.saturating_duration_since(prev_t) < PASSTHROUGH_MOVE_THROTTLE {
             return true;
@@ -234,13 +245,23 @@ mod mac {
         window: Retained<NSWindow>,
         tracker: Retained<ZMemoStickyHoverTracker>,
         area: Retained<NSTrackingArea>,
+        detached: Cell<bool>,
     }
 
     impl NormalTracking {
         fn detach(&self) {
+            if self.detached.replace(true) {
+                return;
+            }
             if let Some(content_view) = self.window.contentView() {
                 content_view.removeTrackingArea(&self.area);
             }
+        }
+    }
+
+    impl Drop for NormalTracking {
+        fn drop(&mut self) {
+            self.detach();
         }
     }
 
@@ -377,8 +398,21 @@ mod mac {
                 if st.passthrough.is_empty() {
                     return;
                 }
+                let bypass = st.passthrough.values().any(|surface| {
+                    if surface.hovered.get() || surface.window.ignoresMouseEvents() {
+                        return true;
+                    }
+                    let f = surface.window.frame();
+                    point_in_frame(cursor, (f.origin.x, f.origin.y, f.size.width, f.size.height))
+                });
                 if is_mouse_move
-                    && should_skip_passthrough_move(now, st.last_refresh_at, cursor, st.last_cursor)
+                    && should_skip_passthrough_move(
+                        now,
+                        st.last_refresh_at,
+                        cursor,
+                        st.last_cursor,
+                        bypass,
+                    )
                 {
                     return;
                 }
@@ -454,6 +488,7 @@ mod mac {
                                 window,
                                 tracker,
                                 area,
+                                detached: Cell::new(false),
                             },
                         );
                     }
@@ -801,28 +836,50 @@ mod tests {
     fn passthrough_move_throttle_and_occlusion_recheck_gating_work() {
         let t0 = Instant::now();
         // First move never skipped
-        assert!(!should_skip_passthrough_move(t0, None, (100.0, 100.0), None));
-        // Too soon (< 33ms) -> skipped even if moved far
+        assert!(!should_skip_passthrough_move(
+            t0,
+            None,
+            (100.0, 100.0),
+            None,
+            false
+        ));
+        // Too soon (< 33ms) outside any active surface -> skipped even if moved far
         assert!(should_skip_passthrough_move(
             t0 + Duration::from_millis(16),
             Some(t0),
             (150.0, 100.0),
-            Some((100.0, 100.0))
+            Some((100.0, 100.0)),
+            false
         ));
-        // Past 33ms but moved < 3.0pt -> skipped
+        // Past 33ms but moved < 3.0pt outside any active surface -> skipped
         assert!(should_skip_passthrough_move(
             t0 + Duration::from_millis(40),
             Some(t0),
             (102.0, 100.5),
-            Some((100.0, 100.0))
+            Some((100.0, 100.0)),
+            false
         ));
         // Past 33ms and moved >= 3.0pt -> allowed
         assert!(!should_skip_passthrough_move(
             t0 + Duration::from_millis(33),
             Some(t0),
             (104.0, 100.0),
-            Some((100.0, 100.0))
+            Some((100.0, 100.0)),
+            false
         ));
+
+        // Bypass active when cursor is inside a passthrough window frame or surface is
+        // hovered/ignoring: NEVER drops the final cursor-rest or rapid flick-out event!
+        assert!(!should_skip_passthrough_move(
+            t0 + Duration::from_millis(5),
+            Some(t0),
+            (100.5, 100.5),
+            Some((100.0, 100.0)),
+            true
+        ));
+        assert!(point_in_frame((200.0, 150.0), (100.0, 100.0, 336.0, 128.0)));
+        assert!(!point_in_frame((99.9, 150.0), (100.0, 100.0, 336.0, 128.0)));
+        assert!(!point_in_frame((436.0, 150.0), (100.0, 100.0, 336.0, 128.0)));
 
         // Occlusion RPC runs on enter transition (!was_hovered), skips < 250ms while hovered,
         // and re-runs at >= 250ms

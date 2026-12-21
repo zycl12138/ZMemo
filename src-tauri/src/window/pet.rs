@@ -400,8 +400,8 @@ impl PetRuntime {
     fn next_autonomy_delay(&mut self) -> Duration {
         let secs = match self.activity_level {
             PetActivityLevel::Quiet => 60 + (self.next_rand() % 61), // 60..=120s
-            PetActivityLevel::Balanced => 20 + (self.next_rand() % 21), // 20..=40s
-            PetActivityLevel::Lively => 30 + (self.next_rand() % 31), // 30..=60s
+            PetActivityLevel::Balanced => 30 + (self.next_rand() % 26), // 30..=55s
+            PetActivityLevel::Lively => 16 + (self.next_rand() % 17), // 16..=32s
         };
         Duration::from_secs(secs)
     }
@@ -5794,7 +5794,8 @@ mod tests {
             Duration::from_secs(1800)
         );
 
-        // Lively mode never enters deep sleep even after 10 minutes idle
+        // Lively mode never enters deep sleep even after 10 minutes idle,
+        // and its awake autonomy cadence is shorter/livelier than Balanced & Quiet
         rt.record_user_activity(t_quiet);
         rt.activity_level = PetActivityLevel::Lively;
         assert_eq!(
@@ -5802,6 +5803,26 @@ mod tests {
             (false, false)
         );
         assert!(!rt.body.sleeping);
+        for _ in 0..20 {
+            rt.activity_level = PetActivityLevel::Lively;
+            let lively_d = rt.next_autonomy_delay();
+            assert!(
+                lively_d >= Duration::from_secs(16) && lively_d <= Duration::from_secs(32),
+                "lively delay {lively_d:?} out of 16..=32s"
+            );
+            rt.activity_level = PetActivityLevel::Balanced;
+            let balanced_d = rt.next_autonomy_delay();
+            assert!(
+                balanced_d >= Duration::from_secs(30) && balanced_d <= Duration::from_secs(55),
+                "balanced delay {balanced_d:?} out of 30..=55s"
+            );
+            rt.activity_level = PetActivityLevel::Quiet;
+            let quiet_d = rt.next_autonomy_delay();
+            assert!(
+                quiet_d >= Duration::from_secs(60) && quiet_d <= Duration::from_secs(120),
+                "quiet delay {quiet_d:?} out of 60..=120s"
+            );
+        }
     }
 
     #[test]

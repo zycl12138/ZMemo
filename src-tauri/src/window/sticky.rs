@@ -141,6 +141,11 @@ impl StickyBoundsDebouncer {
     fn take_one(&mut self, sticky_id: &str) -> Option<PendingStickyBounds> {
         self.pending.remove(sticky_id)
     }
+
+    fn take_all(&mut self) -> Vec<(String, PendingStickyBounds)> {
+        self.flusher_running = false;
+        self.pending.drain().collect()
+    }
 }
 
 struct StickyBoundsSync {
@@ -225,6 +230,26 @@ fn flush_pending_sticky_bounds(app: &AppHandle, sticky_id: &str) {
         let _ = state
             .repo
             .update_sticky_bounds(sticky_id, b.x, b.y, b.width, b.height);
+    }
+}
+
+/// Immediately persist all pending debounced sticky bounds (called on app quit / exit so
+/// moves or resizes within the final 500ms debounce window are never lost).
+pub fn flush_all_pending_sticky_bounds(app: &AppHandle) {
+    let all_pending = match bounds_sync().inner.lock() {
+        Ok(mut guard) => guard.take_all(),
+        Err(_) => return,
+    };
+    bounds_sync().wake.notify_all();
+    if all_pending.is_empty() {
+        return;
+    }
+    if let Some(state) = app.try_state::<AppState>() {
+        for (sticky_id, b) in all_pending {
+            let _ = state
+                .repo
+                .update_sticky_bounds(&sticky_id, b.x, b.y, b.width, b.height);
+        }
     }
 }
 
@@ -894,5 +919,14 @@ mod tests {
         assert_eq!(due_s1[0].0, "s1");
         assert_eq!(wait_s1, None);
         assert!(!debouncer.flusher_running);
+
+        // App quit flushes all pending stickies immediately via take_all
+        let t2 = t1 + Duration::from_secs(2);
+        assert!(debouncer.record("a", 1.0, 2.0, 280.0, 300.0, t2));
+        assert!(!debouncer.record("b", 3.0, 4.0, 320.0, 360.0, t2));
+        let drained = debouncer.take_all();
+        assert_eq!(drained.len(), 2);
+        assert!(!debouncer.flusher_running);
+        assert!(debouncer.take_all().is_empty());
     }
 }
