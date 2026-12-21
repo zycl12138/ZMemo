@@ -89,39 +89,37 @@
   .aurora-orb {
     position: absolute;
     border-radius: 50%;
-    filter: blur(34px);
-    opacity: 0.62;
-    will-change: transform;
+    opacity: 0.7;
   }
 
   .aurora-orb-a {
-    width: 260px;
-    height: 210px;
-    top: -42px;
-    left: -26px;
+    width: 340px;
+    height: 280px;
+    top: -76px;
+    left: -62px;
     background: radial-gradient(
-      ellipse at 45% 45%,
-      rgba(45, 212, 191, 0.85) 0%,
-      rgba(56, 189, 248, 0.48) 44%,
-      rgba(99, 102, 241, 0.22) 70%,
-      transparent 84%
+      ellipse at 46% 46%,
+      rgba(45, 212, 191, 0.56) 0%,
+      rgba(56, 189, 248, 0.3) 36%,
+      rgba(99, 102, 241, 0.12) 58%,
+      transparent 74%
     );
-    animation: zm-aurora-drift-a 16s ease-in-out infinite;
+    animation: zm-aurora-drift-a 1.1s cubic-bezier(0.22, 1, 0.36, 1) 1 both;
   }
 
   .aurora-orb-b {
-    width: 270px;
-    height: 230px;
-    top: 30%;
-    right: -54px;
+    width: 350px;
+    height: 300px;
+    top: 22%;
+    right: -90px;
     background: radial-gradient(
       ellipse at 50% 50%,
-      rgba(167, 139, 250, 0.78) 0%,
-      rgba(192, 132, 252, 0.42) 45%,
-      rgba(236, 72, 153, 0.2) 70%,
-      transparent 84%
+      rgba(167, 139, 250, 0.5) 0%,
+      rgba(192, 132, 252, 0.26) 38%,
+      rgba(236, 72, 153, 0.11) 58%,
+      transparent 74%
     );
-    animation: zm-aurora-drift-b 20s ease-in-out infinite;
+    animation: zm-aurora-drift-b 1.3s cubic-bezier(0.22, 1, 0.36, 1) 1 both;
   }
 
   .aurora-spotlight {
@@ -195,11 +193,11 @@
   }
 
   :global(.cloud-cat-zzz) {
-    animation: zm-cat-zzz 3.2s ease-in-out infinite;
+    animation: zm-cat-zzz 3.2s ease-in-out 3;
   }
 
   :global(.cloud-cat-zzz-sm) {
-    animation: zm-cat-zzz 3.2s ease-in-out 0.6s infinite;
+    animation: zm-cat-zzz 3.2s ease-in-out 0.6s 3;
   }
 
   @media (prefers-reduced-motion: reduce) {

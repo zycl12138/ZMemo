@@ -687,7 +687,8 @@
       skinId: resolvedSkin,
       dockSide: drawerState.dockSide,
       sleeping: isSleeping,
-      runtime: runtimeKind
+      runtime: runtimeKind,
+      platform: settings.resolvedPlatform
     });
     if (isSleeping) {
       if (spotlightRaf !== null) {
@@ -1562,15 +1563,15 @@
     }, delay);
   }
 
-  // Aurora Glass subtle mouse spotlight (immediately halted when sleeping)
+  // Aurora Glass subtle mouse spotlight (immediately halted when collapsed or sleeping)
   function handleShellMouseMove(event: MouseEvent): void {
-    if (resolvedSkin !== 'aurora-glass' || isSleeping || !shellEl) return;
+    if (resolvedSkin !== 'aurora-glass' || drawerState.collapsed || isSleeping || !shellEl) return;
     const x = event.clientX;
     const y = event.clientY;
     if (spotlightRaf !== null) return;
     spotlightRaf = requestAnimationFrame(() => {
       spotlightRaf = null;
-      if (isSleeping || !shellEl) return;
+      if (resolvedSkin !== 'aurora-glass' || drawerState.collapsed || isSleeping || !shellEl) return;
       const rect = shellEl.getBoundingClientRect();
       shellEl.style.setProperty('--mx', `${Math.round(x - rect.left)}px`);
       shellEl.style.setProperty('--my', `${Math.round(y - rect.top)}px`);

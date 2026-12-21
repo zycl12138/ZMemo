@@ -26,6 +26,8 @@
 
   const MAX_VISIBLE_ITEMS = 4;
   const SNOOZE_MINUTES = 10;
+  const IDLE_SLEEP_DELAY_MS = 6000;
+  const runtimeKind = isTauriRuntime() ? 'tauri' : 'browser';
 
   let settings = $state<AppSettingsDto>({
     skinId: 'auto',
@@ -61,6 +63,14 @@
   let cardEl = $state<HTMLElement | null>(null);
   let lastReportedHeight = 0;
 
+  // Sleep & focus state for 0% idle CPU/GPU when a reminder card sits unattended
+  let docHidden = $state(typeof document !== 'undefined' ? document.hidden : false);
+  let winBlurred = $state(typeof document !== 'undefined' ? !document.hasFocus() : false);
+  let cardHovered = $state(false);
+  let settleSleeping = $state(false);
+  let sleepTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const isSleeping = $derived(docHidden || (settleSleeping && winBlurred && !cardHovered));
   const resolvedSkin = $derived(resolveSkinId(settings.skinId, settings.resolvedPlatform));
   const isSingle = $derived(items.length === 1);
   const singleItem = $derived(items.length === 1 ? items[0] : null);
@@ -70,18 +80,51 @@
     items.length > 1 ? `有 ${items.length} 件事到点了` : '到点提醒'
   );
 
+  function wakeCard(): void {
+    settleSleeping = false;
+    if (sleepTimer) {
+      clearTimeout(sleepTimer);
+      sleepTimer = null;
+    }
+  }
+
   function applyIncomingState(next: ReminderCardStateDto): void {
     if (next.revision < lastRevision) return;
     lastRevision = next.revision;
     items = next.items;
     loaded = true;
+    wakeCard();
   }
 
   $effect(() => {
+    if (docHidden) {
+      if (sleepTimer) {
+        clearTimeout(sleepTimer);
+        sleepTimer = null;
+      }
+      settleSleeping = true;
+      return;
+    }
+    if (!winBlurred || cardHovered) {
+      wakeCard();
+      return;
+    }
+    if (settleSleeping || sleepTimer) return;
+    sleepTimer = setTimeout(() => {
+      sleepTimer = null;
+      if (winBlurred && !cardHovered) {
+        settleSleeping = true;
+      }
+    }, IDLE_SLEEP_DELAY_MS);
+  });
+
+  $effect(() => {
+    if (typeof document === 'undefined') return;
     applySkinAttributes(document.documentElement, {
       skinId: resolvedSkin,
-      sleeping: false,
-      runtime: isTauriRuntime() ? 'tauri' : 'browser'
+      sleeping: isSleeping,
+      runtime: runtimeKind,
+      platform: settings.resolvedPlatform
     });
   });
 
@@ -124,11 +167,32 @@
         void handleDismiss();
       }
     };
+    const onBlur = (): void => {
+      winBlurred = true;
+    };
+    const onFocus = (): void => {
+      winBlurred = false;
+      wakeCard();
+    };
+    const onVisibility = (): void => {
+      docHidden = document.hidden;
+    };
+
     window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('blur', onBlur);
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
 
     return () => {
       active = false;
       window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('blur', onBlur);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (sleepTimer) {
+        clearTimeout(sleepTimer);
+        sleepTimer = null;
+      }
       unlisteners.forEach((fn) => fn());
     };
   });
@@ -228,8 +292,15 @@
     class:is-single={isSingle}
     class:is-multi={items.length > 1}
     role="dialog"
+    tabindex="-1"
     aria-label="便签到点提醒"
     aria-live="polite"
+    onmouseenter={() => {
+      cardHovered = true;
+    }}
+    onmouseleave={() => {
+      cardHovered = false;
+    }}
   >
     <SkinDecorations skinId={resolvedSkin} compact={true} hideMascot={true} />
 
@@ -417,14 +488,21 @@
     display: flex;
     flex-direction: column;
     overflow: hidden;
+    outline: none;
     background-color: var(--bg-shell);
     background-image: var(--bg-shell-image);
     border: 1px solid var(--border-shell);
     border-radius: var(--radius-shell);
     box-shadow: var(--shadow-shell);
-    -webkit-backdrop-filter: blur(var(--shell-blur)) saturate(var(--shell-saturate));
-    backdrop-filter: blur(var(--shell-blur)) saturate(var(--shell-saturate));
     animation: zm-reminder-in 200ms cubic-bezier(0.22, 1, 0.36, 1) 1 both;
+  }
+
+  /* Crisp double-hairline framing so reminder cards remain clearly defined on bright
+     wallpapers even when macOS native NSWindow shadow is disabled (.shadow(false)). */
+  :global(html[data-runtime="tauri"]:not([data-skin="pixel-pet"]):not([data-skin="cyber-neon"]))
+    .reminder-card {
+    border-color: var(--border-outer, var(--border-shell));
+    box-shadow: var(--shadow-shell), inset 0 0 0 1px var(--border-shell);
   }
 
   :global(html[data-runtime="browser"]) .reminder-card {
