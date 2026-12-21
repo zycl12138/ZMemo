@@ -171,7 +171,7 @@
     bubbleKind: 'chat',
     anchoredZmemoType: null,
     spriteWidth: 68,
-    windowSize: 156,
+    windowSize: 180,
     dragTiltDeg: 0,
     landingImpact: 0,
     typingPace: 'normal',
@@ -364,6 +364,7 @@
       !showPomodoroCompletePrompt
   );
   const hasTopStatusPill = $derived(showPomodoroPill || showExpeditionPill);
+  const compactTopOverlay = $derived(hasTopStatusPill && stageSize <= 190);
   const effectiveActiveProps = $derived<string[]>(
     petState.activeProps !== undefined ? petState.activeProps : (rpgState?.activeProps ?? [])
   );
@@ -513,10 +514,19 @@
   const mysteryBoxOnLeft = $derived(
     wallOnRight || (!wallOnLeft && !facingLeft && effectiveBowlState !== 'none')
   );
+  // While climbing a wall, NEVER place the coin badge on the wall side (overflow: hidden clips it);
+  // stack both badges vertically on the open side instead.
   const microEventCoinOnLeft = $derived(
-    showMysteryBox
-      ? !mysteryBoxOnLeft
-      : wallOnRight || (!wallOnLeft && !facingLeft && effectiveBowlState !== 'none')
+    wallOnRight
+      ? true
+      : wallOnLeft
+        ? false
+        : showMysteryBox
+          ? !mysteryBoxOnLeft
+          : !facingLeft && effectiveBowlState !== 'none'
+  );
+  const microEventCoinStacked = $derived(
+    showMysteryBox && microEventCoinOnLeft === mysteryBoxOnLeft
   );
 
   const landImpactVars = $derived.by(() => {
@@ -535,8 +545,6 @@
     Math.max(10, Math.min(stageSize - 18, Math.round(petState.ballY)))
   );
   const bubbleMaxWidth = $derived(Math.max(142, stageSize - 12));
-  const menuBoxWidth = $derived(Math.min(192, Math.max(144, stageSize - 10)));
-  const menuBoxMaxHeight = $derived(Math.max(144, stageSize - 10));
 
   function clearTransientTimers(): void {
     if (dragRaf !== null) {
@@ -1496,7 +1504,11 @@
     triggerSnackBurst();
     triggerHearts();
     try {
-      if (!rpgState && rpgEnabled) {
+      if (!rpgEnabled) {
+        applyIncomingPetState(await petTriggerAction('feed'));
+        return;
+      }
+      if (!rpgState) {
         await refreshRpgState();
       }
       const snack = firstOwnedSnack;
@@ -1741,6 +1753,7 @@
         type="button"
         class="desktop-hook-badge"
         class:has-top-pill={hasTopStatusPill}
+        class:is-clamped={compactTopOverlay}
         class:is-hook-attention={hookBadgeTone === 'attention'}
         class:is-hook-error={hookBadgeTone === 'error'}
         class:is-hook-success={hookBadgeTone === 'success'}
@@ -1792,6 +1805,7 @@
             type="button"
             class="desktop-bubble is-interactive"
             class:has-pomo-pill={hasTopStatusPill}
+            class:is-clamped={compactTopOverlay}
             class:is-note={renderedBubbleKind === 'note'}
             class:is-mischief={renderedBubbleKind === 'mischief'}
             class:is-leaving={bubbleLeaving}
@@ -1813,6 +1827,7 @@
           <div
             class="desktop-bubble"
             class:has-pomo-pill={hasTopStatusPill}
+            class:is-clamped={compactTopOverlay}
             class:is-chat={renderedBubbleKind === 'chat'}
             class:is-care={renderedBubbleKind === 'care'}
             class:is-leaving={bubbleLeaving}
@@ -1932,6 +1947,7 @@
           type="button"
           class="desktop-mystery-box"
           class:is-left={mysteryBoxOnLeft}
+          class:has-props={showPropOverlay}
           title={`待开启惊喜盲盒 ×${pendingBoxesCount} · 点击拆开`}
           aria-label={`有 ${pendingBoxesCount} 个惊喜盲盒，点击开启`}
           onclick={handleMysteryBoxClick}
@@ -1955,6 +1971,8 @@
             type="button"
             class="desktop-coin-badge"
             class:is-left={microEventCoinOnLeft}
+            class:is-stacked={microEventCoinStacked}
+            class:has-props={showPropOverlay}
             title={activeCoinMicroEvent.coinReward > 0
               ? `${activeCoinMicroEvent.title}（+${activeCoinMicroEvent.coinReward} 小鱼干）· 点击拾取`
               : `${activeCoinMicroEvent.title} · 点击拾取`}
@@ -2023,7 +2041,6 @@
       <div
         bind:this={menuEl}
         class="pet-mini-menu"
-        style={`width:${menuBoxWidth}px;max-height:${menuBoxMaxHeight}px;`}
         role="menu"
         aria-label="桌面宠物快捷菜单"
       >
@@ -2071,51 +2088,62 @@
           </div>
         </div>
 
-        <!-- Top 5-Icon Quick Capsule Bar (additive above all 11 existing menu items) -->
-        <div class="pet-capsule-bar" role="group" aria-label="快捷操作胶囊">
+        <!-- Top Quick Capsule Bar (single unified feed entry + RPG shortcuts when enabled) -->
+        <div
+          class="pet-capsule-bar"
+          class:is-compact={!rpgEnabled}
+          role="group"
+          aria-label="快捷操作胶囊"
+        >
           <button
             type="button"
             class="pet-capsule-btn"
-            title={firstOwnedSnack
-              ? `喂食：${firstOwnedSnack.icon} ${firstOwnedSnack.name}（库存 ×${firstOwnedSnack.count}）`
-              : '喂食（免费小饼干）'}
+            title={rpgEnabled
+              ? firstOwnedSnack
+                ? `喂食：${firstOwnedSnack.icon} ${firstOwnedSnack.name}（库存 ×${firstOwnedSnack.count}）`
+                : '喂食（免费小饼干）'
+              : '喂小零食'}
             aria-label="喂食"
             onclick={() => void handleCapsuleFeed()}
           >
-            <span class="capsule-icon" aria-hidden="true">{firstOwnedSnack ? firstOwnedSnack.icon : '🍪'}</span>
+            <span class="capsule-icon" aria-hidden="true">
+              {rpgEnabled && firstOwnedSnack ? firstOwnedSnack.icon : '🍪'}
+            </span>
             <span class="capsule-text">喂食</span>
           </button>
-          <button
-            type="button"
-            class="pet-capsule-btn"
-            class:is-active={pomodoroActiveFlag}
-            title={pomodoroActiveFlag ? '专注进行中 · 点击查看养成中心' : '开启 25 分钟番茄专注'}
-            aria-label="专注"
-            onclick={() => void handleCapsuleFocus()}
-          >
-            <span class="capsule-icon" aria-hidden="true">🍅</span>
-            <span class="capsule-text">专注</span>
-          </button>
-          <button
-            type="button"
-            class="pet-capsule-btn"
-            title="打开探险明信片"
-            aria-label="探险"
-            onclick={() => void handleCapsuleExplore()}
-          >
-            <span class="capsule-icon" aria-hidden="true">📮</span>
-            <span class="capsule-text">探险</span>
-          </button>
-          <button
-            type="button"
-            class="pet-capsule-btn"
-            title="打开宠物养成中心"
-            aria-label="养成中心"
-            onclick={() => void handleCapsuleHub()}
-          >
-            <span class="capsule-icon" aria-hidden="true">🏠</span>
-            <span class="capsule-text">中心</span>
-          </button>
+          {#if rpgEnabled}
+            <button
+              type="button"
+              class="pet-capsule-btn"
+              class:is-active={pomodoroActiveFlag}
+              title={pomodoroActiveFlag ? '专注进行中 · 点击查看养成中心' : '开启 25 分钟番茄专注'}
+              aria-label="专注"
+              onclick={() => void handleCapsuleFocus()}
+            >
+              <span class="capsule-icon" aria-hidden="true">🍅</span>
+              <span class="capsule-text">专注</span>
+            </button>
+            <button
+              type="button"
+              class="pet-capsule-btn"
+              title="打开探险明信片"
+              aria-label="探险"
+              onclick={() => void handleCapsuleExplore()}
+            >
+              <span class="capsule-icon" aria-hidden="true">📮</span>
+              <span class="capsule-text">探险</span>
+            </button>
+            <button
+              type="button"
+              class="pet-capsule-btn"
+              title="打开宠物养成中心"
+              aria-label="养成中心"
+              onclick={() => void handleCapsuleHub()}
+            >
+              <span class="capsule-icon" aria-hidden="true">🏠</span>
+              <span class="capsule-text">中心</span>
+            </button>
+          {/if}
           <button
             type="button"
             class="pet-capsule-btn"
@@ -2130,16 +2158,6 @@
         </div>
 
         <div class="pet-menu-list">
-          <button
-            type="button"
-            role="menuitem"
-            class="pet-menu-btn"
-            onclick={() => void runMenuAction('feed')}
-          >
-            <span class="menu-dot is-feed" aria-hidden="true"></span>
-            <span class="menu-label">喂小零食 🍪</span>
-          </button>
-
           <button
             type="button"
             role="menuitem"
@@ -2278,8 +2296,8 @@
 <style>
   .desktop-pet-stage {
     position: relative;
-    width: 156px;
-    height: 156px;
+    width: 180px;
+    height: 180px;
     overflow: hidden;
     background: transparent;
     font-family: var(--font-sans);
@@ -2478,6 +2496,16 @@
 
   .hook-badge-text {
     display: inline-block;
+    min-width: 0;
+  }
+
+  .desktop-hook-badge.is-clamped .hook-badge-text,
+  .desktop-bubble.is-clamped .bubble-text {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    overflow: hidden;
     min-width: 0;
   }
 
@@ -2867,6 +2895,10 @@
     left: -24px;
   }
 
+  .desktop-mystery-box.has-props {
+    bottom: 36px;
+  }
+
   .desktop-mystery-box:hover {
     transform: translate3d(0, -2px, 0) scale(1.08);
   }
@@ -2899,8 +2931,8 @@
   /* P2 Clickable Micro-Event Coin Badge (strictly finite 1.6s pop entrance, 0 infinite, 0 backdrop-filter) */
   .desktop-coin-badge {
     position: absolute;
-    right: -36px;
-    bottom: 22px;
+    right: -22px;
+    bottom: 42px;
     max-width: 76px;
     padding: 3px 6px;
     margin: 0;
@@ -2928,7 +2960,15 @@
 
   .desktop-coin-badge.is-left {
     right: auto;
-    left: -36px;
+    left: -22px;
+  }
+
+  .desktop-coin-badge.is-stacked {
+    bottom: 44px;
+  }
+
+  .desktop-coin-badge.is-stacked.has-props {
+    bottom: 68px;
   }
 
   .desktop-coin-badge:hover {
@@ -2981,15 +3021,15 @@
   }
 
   /* ============================================================
-   * Upgraded Compact Right-Click Mini Menu (fits 156x156 cleanly)
+   * Upgraded Compact Right-Click Mini Menu (fits >=180x180 cleanly)
    * ============================================================ */
   .pet-mini-menu {
     position: absolute;
     top: 6px;
     left: 50%;
     transform: translateX(-50%);
-    width: 144px;
-    max-height: 144px;
+    width: min(168px, calc(100% - 12px));
+    max-height: calc(100% - 12px);
     overflow-y: auto;
     overflow-x: hidden;
     overscroll-behavior: contain;
@@ -3001,7 +3041,7 @@
     box-shadow: var(--shadow-popover);
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    gap: 2px;
     pointer-events: auto;
     animation: zm-dp-menu-in 140ms cubic-bezier(0.22, 1, 0.36, 1) 1 backwards;
   }
@@ -3020,13 +3060,13 @@
   }
 
   .pet-menu-header {
-    padding: 5px 6px;
+    padding: 3px 5px;
     border-radius: 8px;
     background: var(--bg-menu-header);
     border: 1px solid var(--border-subtle);
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    gap: 2px;
     flex-shrink: 0;
   }
 
@@ -3042,14 +3082,14 @@
     display: inline-flex;
     align-items: center;
     gap: 3px;
-    font-size: 10.5px;
+    font-size: 10px;
     font-weight: 600;
     color: var(--text-primary);
-    line-height: 1.2;
+    line-height: 1.15;
   }
 
   .pet-mood-emoji {
-    font-size: 11px;
+    font-size: 10.5px;
     line-height: 1;
   }
 
@@ -3058,32 +3098,37 @@
     border-radius: 999px;
     background: var(--accent-soft);
     color: var(--accent);
-    font-size: 9px;
+    font-size: 8.5px;
     font-weight: 600;
-    line-height: 1.3;
+    line-height: 1.25;
     flex-shrink: 0;
   }
 
   .pet-affection-score {
-    font-size: 9.5px;
+    font-size: 9px;
     font-weight: 500;
     color: var(--text-secondary);
-    line-height: 1.2;
+    line-height: 1.15;
   }
 
   .pet-menu-meta-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     gap: 4px;
+    min-width: 0;
   }
 
   .pet-companion-days {
-    font-size: 9.5px;
+    font-size: 9px;
     font-weight: 500;
     color: var(--text-muted);
-    line-height: 1.25;
+    line-height: 1.2;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
   }
 
   .pet-rpg-summary {
@@ -3096,7 +3141,7 @@
     color: var(--rpg-pill-text);
     font-size: 8.5px;
     font-weight: 700;
-    line-height: 1.3;
+    line-height: 1.2;
     flex-shrink: 0;
   }
 
@@ -3105,16 +3150,20 @@
     white-space: nowrap;
   }
 
-  /* Top 5-Icon Quick Capsule Bar */
+  /* Top Quick Capsule Bar */
   .pet-capsule-bar {
     display: grid;
     grid-template-columns: repeat(5, minmax(0, 1fr));
     gap: 2px;
-    padding: 3px;
+    padding: 2px;
     border-radius: 9px;
     background: var(--capsule-bg);
     border: 1px solid var(--border-subtle);
     flex-shrink: 0;
+  }
+
+  .pet-capsule-bar.is-compact {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .pet-capsule-btn {
@@ -3122,7 +3171,7 @@
     border-radius: 7px;
     background: transparent;
     color: var(--text-secondary);
-    padding: 3px 1px;
+    padding: 2px 1px;
     margin: 0;
     display: flex;
     flex-direction: column;
@@ -3150,13 +3199,13 @@
   }
 
   .capsule-icon {
-    font-size: 12px;
-    line-height: 1.1;
+    font-size: 11px;
+    line-height: 1.05;
   }
 
   .capsule-text {
     font-size: 8.5px;
-    line-height: 1.15;
+    line-height: 1.1;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -3199,8 +3248,8 @@
     color: var(--text-primary);
     font-size: 10.5px;
     font-weight: 500;
-    line-height: 1.25;
-    padding: 4.5px 6px;
+    line-height: 1.2;
+    padding: 3.5px 6px;
     display: flex;
     align-items: center;
     gap: 5px;
@@ -3211,7 +3260,7 @@
 
   .pet-menu-btn.is-half {
     width: 50%;
-    padding: 4.5px 5px;
+    padding: 3.5px 5px;
     justify-content: flex-start;
   }
 
@@ -3269,10 +3318,6 @@
     border-radius: 50%;
     flex-shrink: 0;
     background: var(--accent);
-  }
-
-  .menu-dot.is-feed {
-    background: #f59e0b;
   }
 
   .menu-dot.is-perch {

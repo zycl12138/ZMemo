@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import SkinDecorations from '../../lib/components/SkinDecorations.svelte';
   import {
     closeHubWindow,
@@ -25,6 +26,7 @@
     petFeedItem,
     petImportBackup,
     petOpenMysteryBox,
+    petSaveBackupFile,
     petSetFocusMode,
     petSettleExpedition,
     petStartExpedition,
@@ -63,6 +65,7 @@
     applySkinAttributes,
     resolveSkinId
   } from '../../lib/skins';
+  import { copyPlainText } from '../../lib/utils/clipboard';
 
   type HubTab = 'status' | 'shop' | 'postcards' | 'links';
 
@@ -156,33 +159,6 @@
     if (!token) return '未生成';
     if (token.length <= 8) return '••••••••';
     return `${token.slice(0, 4)}••••••••${token.slice(-4)}`;
-  }
-
-  async function copyPlainText(text: string): Promise<boolean> {
-    try {
-      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(text);
-        return true;
-      }
-    } catch {
-      // Fallback below
-    }
-    if (typeof document !== 'undefined') {
-      try {
-        const ta = document.createElement('textarea');
-        ta.value = text;
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
-        ta.select();
-        const ok = document.execCommand('copy');
-        ta.remove();
-        return ok;
-      } catch {
-        return false;
-      }
-    }
-    return false;
   }
 
   function readInitialTab(): HubTab {
@@ -281,6 +257,7 @@
     petDoubleClickAction: 'ball',
     petRpgEnabled: true,
     petHookEnabled: false,
+    petHookPort: 47891,
     petSystemMetricsEnabled: false,
     petEventFrequency: 'low',
     petSedentaryMinutes: 0,
@@ -300,11 +277,12 @@
   let activeNotes = $state<NoteDto[]>([]);
 
   let pomoPreset = $state<'25' | '45' | 'custom'>('25');
-  let customMinutes = $state(15);
+  let customMinutes = $state<number | string>(15);
   let selectedNoteId = $state('');
   let nowMs = $state(Date.now());
   let busyAction = $state(false);
   let hookBusy = $state(false);
+  let hookPortDraft = $state<number | string>(47891);
   let backupBusy = $state(false);
   let tokenRevealed = $state(false);
   let stripWidthDraft = $state(60);
@@ -399,7 +377,9 @@
     return Math.min(100, Math.round((elapsed / totalMs) * 100));
   });
 
-  const hookEndpointUrl = $derived(`http://127.0.0.1:${hookStatus.port || 47891}/pet-hook`);
+  const hookEndpointUrl = $derived(
+    `http://127.0.0.1:${hookStatus.port || settings.petHookPort || 47891}/pet-hook`
+  );
   const hookEnabled = $derived(Boolean(settings.petHookEnabled ?? hookStatus.enabled));
 
   const pomoRemainingMs = $derived.by(() => {
@@ -649,6 +629,14 @@
     }
   });
 
+  // Sync hook port draft when settings or hook status update externally
+  $effect(() => {
+    const raw = settings.petHookPort ?? hookStatus.port ?? 47891;
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 1024 && raw <= 65535) {
+      hookPortDraft = Math.round(raw);
+    }
+  });
+
   // Initial load + IPC subscriptions
   $effect(() => {
     let alive = true;
@@ -792,8 +780,7 @@
         current >= targetExpEndsAt &&
         expeditionSyncedEndsAt !== targetExpEndsAt
       ) {
-        expeditionSyncedEndsAt = targetExpEndsAt;
-        void settleExpeditionWithFeedback(true);
+        void settleExpeditionWithFeedback(true, targetExpEndsAt);
       }
       if (hookTtlOn && !hookExpirySyncInFlight) {
         const expiredKey = activeAgents
@@ -815,7 +802,7 @@
       }
     };
 
-    tick();
+    untrack(tick);
     const timer = setInterval(tick, 1000);
     return () => {
       effectAlive = false;
@@ -863,6 +850,13 @@
     }
   }
 
+  function resolveCustomPomodoroMinutes(raw: unknown): number {
+    if (raw === '' || raw === null || raw === undefined) return 25;
+    const parsed = typeof raw === 'number' ? raw : Number(raw);
+    if (!Number.isFinite(parsed)) return 25;
+    return Math.max(1, Math.min(180, Math.round(parsed)));
+  }
+
   async function handleStartPomodoro(): Promise<void> {
     if (busyAction) return;
     const minutes =
@@ -870,8 +864,10 @@
         ? 25
         : pomoPreset === '45'
           ? 45
-          : Math.max(1, Math.min(180, Math.round(Number(customMinutes) || 25)));
-    customMinutes = minutes;
+          : resolveCustomPomodoroMinutes(customMinutes);
+    if (pomoPreset === 'custom') {
+      customMinutes = minutes;
+    }
     const bound = selectedNoteId ? activeNotes.find((n) => n.id === selectedNoteId) : null;
     busyAction = true;
     try {
@@ -989,8 +985,14 @@
     }
   }
 
-  async function settleExpeditionWithFeedback(silentIfPending = false): Promise<void> {
+  async function settleExpeditionWithFeedback(
+    silentIfPending = false,
+    syncEndsAt?: number
+  ): Promise<void> {
     if (busyAction) return;
+    if (syncEndsAt) {
+      expeditionSyncedEndsAt = syncEndsAt;
+    }
     const prevCount = Array.isArray(rpg.postcards) ? rpg.postcards.length : 0;
     const prevTopId = sortedPostcards[0]?.id ?? null;
     busyAction = true;
@@ -1009,6 +1011,9 @@
         showToast(fresh.activeExpedition ? '宠物还在路上呢，再耐心等一会儿吧' : '当前没有待结算探险');
       }
     } catch (err) {
+      if (syncEndsAt && expeditionSyncedEndsAt === syncEndsAt) {
+        expeditionSyncedEndsAt = 0;
+      }
       if (!silentIfPending) {
         showToast(formatError(err, '检查探险返程失败'));
       }
@@ -1034,13 +1039,47 @@
         showToast(
           hookStatus.running
             ? `已开启本地 Hook 监听（127.0.0.1:${hookStatus.port}）`
-            : '端口均被占用，本地 Hook 启动失败，请在设置换个端口重试'
+            : '端口均被占用，本地 Hook 启动失败，请在下方修改监听端口后重试'
         );
       } else {
         showToast('已关闭本地 Hook 监听（0 线程 · 0 写盘）');
       }
     } catch (err) {
       showToast(formatError(err, '切换 Hook 状态失败'));
+    } finally {
+      hookBusy = false;
+    }
+  }
+
+  function normalizeHookPortDraft(raw: unknown): number {
+    if (raw === '' || raw === null || raw === undefined) return 47891;
+    const parsed = typeof raw === 'number' ? raw : Number(raw);
+    if (!Number.isFinite(parsed) || parsed <= 0) return 47891;
+    return Math.max(1024, Math.min(65535, Math.round(parsed)));
+  }
+
+  async function handleCommitHookPort(): Promise<void> {
+    const nextPort = normalizeHookPortDraft(hookPortDraft);
+    hookPortDraft = nextPort;
+    const currentPort = normalizeHookPortDraft(settings.petHookPort ?? hookStatus.port ?? 47891);
+    if (nextPort === currentPort) return;
+    if (hookBusy) return;
+    hookBusy = true;
+    try {
+      settings = await updateSettings({ petHookPort: nextPort });
+      hookStatus = await getPetHookStatus();
+      if (hookEnabled) {
+        showToast(
+          hookStatus.running
+            ? `监听端口已更新并重绑（127.0.0.1:${hookStatus.port}）`
+            : `端口 ${nextPort} 绑定失败，请换一个空闲端口重试`
+        );
+      } else {
+        showToast(`监听端口已设为 ${nextPort}（开启本地 Hook 后生效）`);
+      }
+    } catch (err) {
+      showToast(formatError(err, '更新监听端口失败'));
+      hookPortDraft = currentPort;
     } finally {
       hookBusy = false;
     }
@@ -1053,7 +1092,7 @@
 
   async function handleCopyHookToken(): Promise<void> {
     if (!hookStatus.token) {
-      showToast('Token 尚未生成，请先开启 Hook');
+      showToast('请先开启本地 Hook 以生成 Token');
       return;
     }
     const ok = await copyPlainText(hookStatus.token);
@@ -1061,18 +1100,24 @@
   }
 
   async function handleCopyCurlCommand(): Promise<void> {
-    const token = hookStatus.token || '<YOUR_TOKEN>';
-    const cmd = `curl -X POST ${hookEndpointUrl} -H "X-ZMemo-Token: ${token}" -H "Content-Type: application/json" -d '{"agentId":"demo-agent","label":"测试Agent","state":"coding","note":"正在运行构建"}'`;
+    if (!hookStatus.token) {
+      showToast('请先开启本地 Hook 以生成 Token');
+      return;
+    }
+    const cmd = `curl -X POST ${hookEndpointUrl} -H "X-ZMemo-Token: ${hookStatus.token}" -H "Content-Type: application/json" -d '{"agentId":"demo-agent","label":"测试Agent","state":"coding","note":"正在运行构建"}'`;
     const ok = await copyPlainText(cmd);
     showToast(ok ? '已复制 curl 测试命令到剪贴板' : '复制失败，请检查剪贴板权限');
   }
 
   async function handleCopyAgentPrompt(): Promise<void> {
-    const token = hookStatus.token || '<YOUR_TOKEN>';
+    if (!hookStatus.token) {
+      showToast('请先开启本地 Hook 以生成 Token');
+      return;
+    }
     const prompt = [
       '【ZMemo 桌面宠物状态联动协议（本机回环 · 纯内存 0 写盘）】',
       `请你在关键节点向本机接口发送 HTTP POST：${hookEndpointUrl}`,
-      `请求头：Content-Type: application/json 且 X-ZMemo-Token: ${token}`,
+      `请求头：Content-Type: application/json 且 X-ZMemo-Token: ${hookStatus.token}`,
       '请求体 JSON：{"agentId":"<唯一英文ID>","label":"<4~8字中文简称>","state":"<状态>","note":"<不超过20字简述>","eventId":"<可选幂等ID>"}',
       '请为当前会话固定一个唯一的 agentId 与简短 label（避免与并发的其他 Agent 互相覆盖），状态枚举如下：',
       '- coding / running / thinking：开始编码、执行命令或深度思考时上报',
@@ -1159,10 +1204,15 @@
     backupBusy = true;
     backupError = null;
     try {
-      const exported = await petExportBackup();
-      triggerJsonDownload(exported.json, exported.fileName);
-      const { level, coins, postcardsCount } = exported.summary;
-      showToast(`已导出存档：Lv.${level} · ${coins} 小鱼干 · ${postcardsCount} 张明信片`);
+      if (isTauriRuntime()) {
+        const res = await petSaveBackupFile();
+        showToast(`已导出到下载目录：${res.fileName}`);
+      } else {
+        const exported = await petExportBackup();
+        triggerJsonDownload(exported.json, exported.fileName);
+        const { level, coins, postcardsCount } = exported.summary;
+        showToast(`已导出存档：Lv.${level} · ${coins} 小鱼干 · ${postcardsCount} 张明信片`);
+      }
     } catch (err) {
       const msg = formatError(err, '导出宠物存档失败');
       backupError = msg;
@@ -1606,6 +1656,12 @@
                     min="1"
                     max="180"
                     bind:value={customMinutes}
+                    onkeydown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void handleStartPomodoro();
+                      }
+                    }}
                   />
                   <span>分钟</span>
                 </label>
@@ -1935,6 +1991,27 @@
           </div>
 
           <div class="hub-hook-endpoint-box">
+            <div class="hub-hook-kv-row">
+              <label class="hub-hook-kv-label" for="hub-hook-port-input">监听端口</label>
+              <input
+                id="hub-hook-port-input"
+                type="number"
+                class="hub-hook-port-input"
+                min="1024"
+                max="65535"
+                step="1"
+                disabled={hookBusy}
+                bind:value={hookPortDraft}
+                onblur={() => void handleCommitHookPort()}
+                onkeydown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void handleCommitHookPort();
+                  }
+                }}
+              />
+              <span class="hub-hook-port-hint">1024–65535 · 默认 47891</span>
+            </div>
             <div class="hub-hook-kv-row">
               <span class="hub-hook-kv-label">本机接口</span>
               <code class="hub-hook-code" title={hookEndpointUrl}>{hookEndpointUrl}</code>

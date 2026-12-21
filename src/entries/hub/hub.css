@@ -1193,6 +1193,33 @@ html[data-skin="cyber-neon"] .hub-energized-badge {
   white-space: nowrap;
 }
 
+.hub-hook-port-input {
+  width: 78px;
+  padding: 3px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-chip);
+  color: var(--text-primary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  outline: none;
+}
+
+.hub-hook-port-input:focus {
+  border-color: var(--accent);
+}
+
+.hub-hook-port-hint {
+  font-size: 10px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
 .hub-hook-mini-actions {
   display: inline-flex;
   align-items: center;

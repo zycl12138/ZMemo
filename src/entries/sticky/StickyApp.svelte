@@ -19,6 +19,7 @@
     listNotes,
     onInWindowPetHost,
     onNotesChanged,
+    onPetSignal,
     onSettingsChanged,
     onStickyHover,
     onStickySleep,
@@ -148,6 +149,7 @@
   let noteEditing = $state(false);
   // Note id whose inline remind-time editor is open (single note, list & group rows)
   let remindEditingId = $state<string | null>(null);
+  let nowTick = $state(Date.now());
 
   // Sleep & focus state for 0% idle CPU
   let remoteSleeping = $state(false);
@@ -326,6 +328,37 @@
     });
   });
 
+  // Schedule at most one one-shot timer for the earliest upcoming active reminder in displayed
+  // notes so overdue chips turn red live with 0 idle timers when no future reminders exist.
+  $effect(() => {
+    const baseNow = nowTick;
+    const displayed: NoteDto[] =
+      sticky?.targetType === 'note'
+        ? noteItem
+          ? [noteItem]
+          : []
+        : sticky?.targetType === 'list'
+          ? activeListNotes
+          : sticky?.targetType === 'group'
+            ? listItems
+            : [];
+    let earliest: number | null = null;
+    for (const n of displayed) {
+      if (n.isArchived || n.isDone || n.remindAt === null) continue;
+      if (n.remindAt >= baseNow && (earliest === null || n.remindAt < earliest)) {
+        earliest = n.remindAt;
+      }
+    }
+    if (earliest === null) return;
+    const delayMs = Math.min(86_400_000, Math.max(50, earliest - Date.now() + 250));
+    const timer = setTimeout(() => {
+      nowTick = Date.now();
+    }, delayMs);
+    return () => {
+      clearTimeout(timer);
+    };
+  });
+
   // Follow defaultStickyOpacity when this sticky has no custom saved opacity yet
   $effect(() => {
     if (hasCustomOpacity) return;
@@ -408,9 +441,13 @@
     };
     const onFocus = (): void => {
       windowBlurred = false;
+      nowTick = Date.now();
     };
     const onVisibility = (): void => {
       docHidden = document.hidden;
+      if (!document.hidden) {
+        nowTick = Date.now();
+      }
     };
     const onBeforeUnload = (): void => {
       if (singleDirty || saveTimer) {
@@ -482,14 +519,21 @@
           }
         });
 
+        const u6 = await onPetSignal((evt) => {
+          if (evt.signal === 'reminder') {
+            nowTick = Date.now();
+          }
+        });
+
         if (!active) {
           u1();
           u2();
           u3();
           u4();
           u5();
+          u6();
         } else {
-          unlisteners.push(u1, u2, u3, u4, u5);
+          unlisteners.push(u1, u2, u3, u4, u5, u6);
         }
       } finally {
         if (active) loading = false;
@@ -672,7 +716,7 @@
   }
 
   function isRemindOverdue(note: NoteDto): boolean {
-    return note.remindAt !== null && !note.isDone && note.remindAt < Date.now();
+    return note.remindAt !== null && !note.isDone && note.remindAt < nowTick;
   }
 
   function toggleRemindEditor(noteId: string): void {
@@ -694,6 +738,7 @@
     if (noteItem && noteItem.id === updated.id) {
       noteItem = updated;
     }
+    nowTick = Date.now();
     await refreshContent();
   }
 
@@ -1925,7 +1970,7 @@
     border: 0;
     background: transparent;
     color: var(--text-primary);
-    font-size: var(--zm-font-input, 13px);
+    font-size: min(var(--zm-font-input, 13px), 17px);
     line-height: 1.35;
     outline: none;
   }
@@ -2308,7 +2353,7 @@
   }
 
   .row-remind-editor {
-    padding: 2px 0 6px 26px;
+    padding: 2px 0 6px 4px;
   }
 
   /* Group & Independent List Checklist Mode */
