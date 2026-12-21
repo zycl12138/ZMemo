@@ -301,6 +301,7 @@
   let expeditionSyncedEndsAt = 0;
   let hookExpirySyncedKey = '';
   let hookExpirySyncInFlight = false;
+  let prevHookPort = 47891;
 
   const resolvedSkin = $derived(resolveSkinId(settings.skinId, settings.resolvedPlatform));
   const activePetSpecies = $derived<PetSpecies>(
@@ -629,11 +630,16 @@
     }
   });
 
-  // Sync hook port draft when settings or hook status update externally
+  // Sync hook port draft only when the external port actually changes so unrelated
+  // settings/hookStatus refreshes never clobber an in-progress port edit mid-keystroke.
   $effect(() => {
     const raw = settings.petHookPort ?? hookStatus.port ?? 47891;
     if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 1024 && raw <= 65535) {
-      hookPortDraft = Math.round(raw);
+      const normalized = Math.round(raw);
+      if (normalized !== prevHookPort) {
+        prevHookPort = normalized;
+        hookPortDraft = normalized;
+      }
     }
   });
 

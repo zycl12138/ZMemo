@@ -113,12 +113,17 @@
     dateInputEl?.focus();
   }
 
-  function defaultHourMinute(): { hour: string; minute: string } {
+  function defaultHourMinute(selectedDate?: string): { hour: string; minute: string } {
     if (autoDefaultTime) {
-      const target = new Date(roundUpToMinute(Date.now() + 60 * 60_000));
+      const nowMs = Date.now();
+      const todayStr = formatLocalDateInput(nowMs);
+      const target = new Date(roundUpToMinute(nowMs + 60 * 60_000));
+      if (selectedDate === todayStr && formatLocalDateInput(target.getTime()) !== todayStr) {
+        return { hour: '23', minute: '59' };
+      }
       return {
-        hour: String(target.getHours()).padStart(2, '0'),
-        minute: String(target.getMinutes()).padStart(2, '0')
+        hour: pad2(target.getHours()),
+        minute: pad2(target.getMinutes())
       };
     }
     return { hour: '09', minute: '00' };
@@ -139,7 +144,7 @@
       commit(`${nextDate}T${parts.hour}:${parts.minute}`);
       return;
     }
-    const def = defaultHourMinute();
+    const def = defaultHourMinute(nextDate);
     commit(`${nextDate}T${def.hour}:${def.minute}`);
   }
 

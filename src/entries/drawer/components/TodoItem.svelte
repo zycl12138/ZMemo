@@ -146,16 +146,18 @@
     wasExpanded = isOpen;
   });
 
+  const initialDraftRemind = $derived(toDatetimeLocalValue(note.remindAt));
+  const remindChanged = $derived(draftRemind !== initialDraftRemind);
+
   const hasUnsavedChanges = $derived.by(() => {
     if (!expanded) return false;
     const cleanTitle = draftTitle.trim() || note.title;
     const nextGroupId = draftGroupId || null;
-    const nextRemindAt = fromDatetimeLocalValue(draftRemind);
     return (
       cleanTitle !== note.title ||
       draftContent !== note.content ||
       nextGroupId !== note.groupId ||
-      nextRemindAt !== note.remindAt
+      remindChanged
     );
   });
 
@@ -175,8 +177,8 @@
   const minRemindDate = $derived(formatLocalDateInput(remindCheckNow));
   const draftRemindMs = $derived(fromDatetimeLocalValue(draftRemind));
   const isDraftRemindPast = $derived(
-    draftRemindMs !== null &&
-      draftRemindMs !== note.remindAt &&
+    remindChanged &&
+      draftRemindMs !== null &&
       draftRemindMs <= Math.max(remindCheckNow, nowTick ?? 0)
   );
   const contentPreview = $derived(
@@ -195,7 +197,7 @@
     const freshNow = Date.now();
     remindCheckNow = freshNow;
 
-    if (nextRemindAt !== null && nextRemindAt !== note.remindAt && nextRemindAt <= freshNow) {
+    if (remindChanged && nextRemindAt !== null && nextRemindAt <= freshNow) {
       return;
     }
 
@@ -203,7 +205,7 @@
       cleanTitle !== note.title ||
       draftContent !== note.content ||
       nextGroupId !== note.groupId ||
-      nextRemindAt !== note.remindAt;
+      remindChanged;
 
     if (!changed) {
       onexpand(null);
@@ -224,7 +226,7 @@
           payload.groupId = nextGroupId;
         }
       }
-      if (nextRemindAt !== note.remindAt) {
+      if (remindChanged) {
         if (nextRemindAt === null) {
           payload.clearRemind = true;
         } else {
