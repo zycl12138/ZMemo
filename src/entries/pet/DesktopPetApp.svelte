@@ -379,6 +379,8 @@
       !isGhostFocus &&
       focusMode !== 'hidden' &&
       !showPomodoroCompletePrompt &&
+      !petState.bubbleText &&
+      !renderedBubbleText &&
       !localBubbleText
   );
   const hookBadgeTone = $derived.by(() => {
@@ -762,7 +764,7 @@
 
   // Smooth bubble appear, in-place text swap, and fade-out exit
   $effect(() => {
-    const rawText = localBubbleText ?? (showHookBadge ? null : petState.bubbleText);
+    const rawText = localBubbleText ?? petState.bubbleText;
     const nextKind = localBubbleText ? localBubbleKind : safeBubbleKind;
     const nextText =
       !menuOpen && !isSleeping && !isMutedFocus && !showPomodoroCompletePrompt ? rawText : null;

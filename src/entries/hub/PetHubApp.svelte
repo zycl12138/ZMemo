@@ -289,6 +289,8 @@
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   let completionSyncedEndsAt = 0;
   let expeditionSyncedEndsAt = 0;
+  let hookExpirySyncedKey = '';
+  let hookExpirySyncInFlight = false;
 
   const resolvedSkin = $derived(resolveSkinId(settings.skinId, settings.resolvedPlatform));
   const activePetSpecies = $derived<PetSpecies>(
@@ -553,16 +555,21 @@
   $effect(() => {
     const pomoOn = rpg.pomodoro.active;
     const expOn = activeExpedition !== null;
-    const hookTtlOn = activeTab === 'links' && hookStatus.activeAgents.length > 0;
+    const activeAgents = hookStatus.activeAgents;
+    const hookTtlOn = activeTab === 'links' && activeAgents.length > 0;
     if (!pomoOn) {
       completionSyncedEndsAt = 0;
     }
     if (!expOn) {
       expeditionSyncedEndsAt = 0;
     }
+    if (!hookTtlOn) {
+      hookExpirySyncedKey = '';
+    }
     if (!pomoOn && !expOn && !hookTtlOn) {
       return;
     }
+    let effectAlive = true;
     const targetPomoEndsAt = rpg.pomodoro.endsAtMs;
     const targetExpEndsAt = activeExpedition?.endsAtMs ?? 0;
 
@@ -578,7 +585,7 @@
         completionSyncedEndsAt = targetPomoEndsAt;
         void getPetRpgState()
           .then((fresh) => {
-            rpg = fresh;
+            if (effectAlive) rpg = fresh;
           })
           .catch(() => {});
       }
@@ -591,11 +598,30 @@
         expeditionSyncedEndsAt = targetExpEndsAt;
         void settleExpeditionWithFeedback(true);
       }
+      if (hookTtlOn && !hookExpirySyncInFlight) {
+        const expiredKey = activeAgents
+          .filter((agent) => agent.expiresAtMs > 0 && agent.expiresAtMs <= current)
+          .map((agent) => `${agent.agentId}@${agent.expiresAtMs}`)
+          .join(',');
+        if (expiredKey && hookExpirySyncedKey !== expiredKey) {
+          hookExpirySyncedKey = expiredKey;
+          hookExpirySyncInFlight = true;
+          void getPetHookStatus()
+            .then((fresh) => {
+              if (effectAlive) hookStatus = fresh;
+            })
+            .catch(() => {})
+            .finally(() => {
+              hookExpirySyncInFlight = false;
+            });
+        }
+      }
     };
 
     tick();
     const timer = setInterval(tick, 1000);
     return () => {
+      effectAlive = false;
       clearInterval(timer);
     };
   });
@@ -807,11 +833,15 @@
     try {
       settings = await updateSettings({ petHookEnabled: nextEnabled });
       hookStatus = await getPetHookStatus();
-      showToast(
-        hookStatus.running
-          ? `已开启本地 Hook 监听（127.0.0.1:${hookStatus.port}）`
-          : '已关闭本地 Hook 监听（0 线程 · 0 写盘）'
-      );
+      if (nextEnabled) {
+        showToast(
+          hookStatus.running
+            ? `已开启本地 Hook 监听（127.0.0.1:${hookStatus.port}）`
+            : '端口均被占用，本地 Hook 启动失败，请在设置换个端口重试'
+        );
+      } else {
+        showToast('已关闭本地 Hook 监听（0 线程 · 0 写盘）');
+      }
     } catch (err) {
       showToast(formatError(err, '切换 Hook 状态失败'));
     } finally {
