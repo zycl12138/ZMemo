@@ -45,12 +45,26 @@ html[data-runtime="browser"] body {
   background: radial-gradient(circle at 20% 20%, #dbeafe 0%, #f1f5f9 50%, #e2e8f0 100%);
 }
 
-/* Zero-CPU Sleep Freeze */
+/* Zero-CPU / Zero-GPU Sleep Freeze */
 html[data-sleeping="true"] *,
 html[data-sleeping="true"] *::before,
 html[data-sleeping="true"] *::after {
   animation-play-state: paused !important;
-  transition-duration: 0ms !important;
+  transition: none !important;
+  will-change: auto !important;
+}
+
+/* Release compositor backdrop surfaces cleanly while unfocused or collapsed */
+html[data-sleeping="true"] .skin-surface,
+html[data-sleeping="true"] .compose-input-row,
+html[data-sleeping="true"] .compose-skin-strip,
+html[data-sleeping="true"] .skin-mini-popover,
+html[data-sleeping="true"] .more-menu,
+html[data-sleeping="true"] .popover-panel,
+html[data-sleeping="true"] .update-modal-card,
+html[data-sleeping="true"] .onboarding-card {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
 }
 
 /* Completed items synced while window is unfocused must still render full strikethrough */
@@ -1488,6 +1502,37 @@ html[data-skin="cyber-neon"] .quick-compose:focus-within,
   overflow: hidden;
 }
 
+/* Opaque skins & mini previews: explicitly disable backdrop-filter so WebKit never
+   allocates a CABackdropLayer for blur(0px) saturate(100%). */
+html[data-skin="creamy-puppy"] .skin-surface,
+html[data-skin="strawberry-journal"] .skin-surface,
+html[data-skin="pixel-pet"] .skin-surface,
+html[data-skin="cloud-cat"] .skin-surface,
+html[data-skin="craft-paper"] .skin-surface,
+[data-skin-preview="creamy-puppy"].skin-surface,
+[data-skin-preview="creamy-puppy"] .skin-surface,
+[data-skin-preview="strawberry-journal"].skin-surface,
+[data-skin-preview="strawberry-journal"] .skin-surface,
+[data-skin-preview="pixel-pet"].skin-surface,
+[data-skin-preview="pixel-pet"] .skin-surface,
+[data-skin-preview="cloud-cat"].skin-surface,
+[data-skin-preview="cloud-cat"] .skin-surface,
+[data-skin-preview="craft-paper"].skin-surface,
+[data-skin-preview="craft-paper"] .skin-surface,
+.skin-surface.skin-preview-surface {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+/* Native macOS (NSVisualEffectView) & Windows (Mica/Acrylic) already provide
+   single-pass OS vibrancy on translucent skins in Tauri desktop runtime.
+   Skip redundant WebKit/WebView2 CSS backdrop-filter to eliminate double blur
+   while preserving CSS blur for browser preview and Linux fallback. */
+html[data-runtime="tauri"]:not([data-platform="linux"]) .skin-surface {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
 /* Custom thin scrollbars */
 .zm-scroll {
   overflow-y: auto;
@@ -1604,25 +1649,23 @@ html[data-skin="cyber-neon"] .todo-title-text.is-done,
 
 @keyframes zm-aurora-drift-a {
   0% {
-    transform: translate3d(-12%, -10%, 0) scale(1);
-  }
-  50% {
-    transform: translate3d(14%, 10%, 0) scale(1.12);
+    opacity: 0.45;
+    transform: translate3d(-5%, -4%, 0) scale(0.96);
   }
   100% {
-    transform: translate3d(-12%, -10%, 0) scale(1);
+    opacity: 0.72;
+    transform: translate3d(0, 0, 0) scale(1);
   }
 }
 
 @keyframes zm-aurora-drift-b {
   0% {
-    transform: translate3d(12%, 12%, 0) scale(1.06);
-  }
-  50% {
-    transform: translate3d(-10%, -8%, 0) scale(0.95);
+    opacity: 0.42;
+    transform: translate3d(5%, 4%, 0) scale(0.96);
   }
   100% {
-    transform: translate3d(12%, 12%, 0) scale(1.06);
+    opacity: 0.68;
+    transform: translate3d(0, 0, 0) scale(1);
   }
 }
 

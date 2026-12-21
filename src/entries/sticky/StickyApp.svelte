@@ -300,7 +300,8 @@
     applySkinAttributes(document.documentElement, {
       skinId: resolvedSkin,
       sleeping: isSleeping,
-      runtime: runtimeKind
+      runtime: runtimeKind,
+      platform: settings.resolvedPlatform
     });
     if (isSleeping && spotlightRaf !== null) {
       cancelAnimationFrame(spotlightRaf);
@@ -557,7 +558,7 @@
     if (spotlightRaf !== null) return;
     spotlightRaf = requestAnimationFrame(() => {
       spotlightRaf = null;
-      if (isSleeping || !cardEl) return;
+      if (resolvedSkin !== 'aurora-glass' || isSleeping || !cardEl) return;
       const rect = cardEl.getBoundingClientRect();
       cardEl.style.setProperty('--mx', `${Math.round(x - rect.left)}px`);
       cardEl.style.setProperty('--my', `${Math.round(y - rect.top)}px`);
@@ -1673,6 +1674,14 @@
     position: relative;
   }
 
+  /* Crisp double-hairline framing so standard stickies remain cleanly defined
+     even when macOS native NSWindow shadow is disabled (.shadow(false)). */
+  :global(html[data-runtime="tauri"]:not([data-skin="pixel-pet"]):not([data-skin="cyber-neon"]))
+    .sticky-card:not(.is-compose-card) {
+    border-color: var(--border-outer, var(--border-shell));
+    box-shadow: var(--shadow-shell), inset 0 0 0 1px var(--border-shell);
+  }
+
   .sticky-card.is-compose-card {
     justify-content: space-between;
     padding-bottom: 2px;
@@ -1848,9 +1857,10 @@
   .sticky-card.is-compose-card.is-frameless .compose-input-row {
     background: var(--bg-popover);
     border: 1px solid var(--border-shell);
-    -webkit-backdrop-filter: blur(22px) saturate(160%);
-    backdrop-filter: blur(22px) saturate(160%);
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22), inset 0 1px 0 var(--border-shell);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.18), 0 1px 3px rgba(0, 0, 0, 0.08),
+      inset 0 1px 0 var(--border-shell);
   }
 
   .compose-input-row:focus-within {

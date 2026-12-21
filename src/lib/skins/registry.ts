@@ -150,6 +150,7 @@ export function applySkinAttributes(
     dockSide?: DockSide;
     sleeping: boolean;
     runtime?: 'tauri' | 'browser';
+    platform?: PlatformKind;
   }
 ): void {
   root.setAttribute('data-skin', opts.skinId);
@@ -159,5 +160,8 @@ export function applySkinAttributes(
   root.setAttribute('data-sleeping', opts.sleeping ? 'true' : 'false');
   if (opts.runtime) {
     root.setAttribute('data-runtime', opts.runtime);
+  }
+  if (opts.platform) {
+    root.setAttribute('data-platform', opts.platform);
   }
 }

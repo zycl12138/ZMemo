@@ -193,7 +193,7 @@
     position: absolute;
     top: 4px;
     left: 6px;
-    animation: zm-cloud-drift 10s ease-in-out infinite;
+    animation: zm-cloud-drift 10s ease-in-out 2;
   }
 
   .pixel-cloud-b {
@@ -201,7 +201,7 @@
     left: 56%;
     transform: scale(0.76);
     transform-origin: left top;
-    animation: zm-cloud-drift 14s ease-in-out 1.5s infinite;
+    animation: zm-cloud-drift 14s ease-in-out 1.5s 2;
   }
 
   .pixel-stage.is-compact .pixel-cloud-b {
@@ -234,7 +234,7 @@
   }
 
   .pixel-pet-avatar.is-happy {
-    animation: zm-pet-bounce 620ms ease-in-out infinite;
+    animation: zm-pet-bounce 620ms ease-in-out 4;
   }
 
   .pixel-hearts {
