@@ -39,13 +39,14 @@ function normalizeVersion(raw) {
 function extractFromChangelog(version) {
   let text = '';
   try {
-    text = readFileSync(resolve('CHANGELOG.md'), 'utf8');
+    const changelogPath = resolve(process.env.CHANGELOG_PATH || 'CHANGELOG.md');
+    text = readFileSync(changelogPath, 'utf8').replace(/\r\n?/g, '\n');
   } catch {
     return null;
   }
 
   const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const headerRe = new RegExp(`^##\\s+\\[${escaped}\\](?:\\s+-\\s+.*)?\\s*$`, 'm');
+  const headerRe = new RegExp(`^##\\s+\\[${escaped}\\](?:\\s+-\\s+.*)?[ \\t]*$`, 'm');
   const match = headerRe.exec(text);
   if (!match) return null;
 
@@ -63,11 +64,36 @@ function runGit(args) {
   }
 }
 
+function resolvePrevTag(currentTag) {
+  const described = runGit(['describe', '--tags', '--abbrev=0', '--match', 'v*', 'HEAD^']);
+  if (described && described !== currentTag) {
+    return described;
+  }
+
+  const headTagsRaw = runGit(['tag', '--points-at', 'HEAD', '--list', 'v*']);
+  const excluded = new Set(
+    headTagsRaw
+      ? headTagsRaw
+          .split(/\r?\n/)
+          .map((t) => t.trim())
+          .filter(Boolean)
+      : [],
+  );
+  excluded.add(currentTag);
+
+  const tagsRaw = runGit(['tag', '--merged', 'HEAD', '--list', 'v*', '--sort=-version:refname']);
+  const tags = tagsRaw
+    ? tagsRaw
+        .split(/\r?\n/)
+        .map((t) => t.trim())
+        .filter(Boolean)
+    : [];
+  return tags.find((t) => !excluded.has(t)) || '';
+}
+
 function buildFallbackNotes(version) {
   const currentTag = `v${version}`;
-  const tagsRaw = runGit(['tag', '--list', 'v*', '--sort=-version:refname']);
-  const tags = tagsRaw ? tagsRaw.split(/\r?\n/).map((t) => t.trim()).filter(Boolean) : [];
-  const prevTag = tags.find((t) => t !== currentTag) || '';
+  const prevTag = resolvePrevTag(currentTag);
 
   const range = prevTag ? `${prevTag}..HEAD` : 'HEAD';
   const subjectsRaw = runGit(['log', '--no-merges', '--pretty=format:%s', range]);

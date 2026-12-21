@@ -10,7 +10,8 @@ use crate::window::pet_memory::{
     self, PetLifePollResultDto, PetMealFeedResultDto, PetMemorySummaryDto, UpdatePetDatesInput,
 };
 use crate::window::pet_rpg::{
-    self, MysteryBoxRewardDto, PetBackupExportDto, PetCatalogDto, PetRpgStateDto,
+    self, MysteryBoxRewardDto, PetBackupExportDto, PetBackupFileExportDto, PetCatalogDto,
+    PetRpgStateDto,
 };
 
 #[tauri::command]
@@ -226,6 +227,11 @@ pub fn pet_claim_micro_event(
 #[tauri::command]
 pub fn pet_export_backup(app: AppHandle) -> Result<PetBackupExportDto, String> {
     pet_rpg::pet_export_backup(&app)
+}
+
+#[tauri::command]
+pub fn pet_save_backup_file(app: AppHandle) -> Result<PetBackupFileExportDto, String> {
+    pet_rpg::pet_save_backup_file(&app)
 }
 
 #[tauri::command]

@@ -306,27 +306,36 @@ pub fn is_windows_translucent_skin(skin_id: &str) -> bool {
     )
 }
 
-pub fn apply_window_effects(
+pub fn apply_window_effects_optional_vibrancy(
     window: &WebviewWindow,
     always_on_top: bool,
     is_sticky: bool,
-    skin_id: &str,
+    skin_id: Option<&str>,
 ) {
     #[cfg(target_os = "macos")]
     {
-        macos::apply_window_effects(window, always_on_top, is_sticky, skin_id);
+        macos::apply_window_effects_optional_vibrancy(window, always_on_top, is_sticky, skin_id);
     }
 
     #[cfg(target_os = "windows")]
     {
         let _ = always_on_top;
-        windows::apply_window_effects(window, is_sticky, skin_id);
+        windows::apply_window_effects_optional_vibrancy(window, is_sticky, skin_id);
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = (window, always_on_top, is_sticky, skin_id);
     }
+}
+
+pub fn apply_window_effects(
+    window: &WebviewWindow,
+    always_on_top: bool,
+    is_sticky: bool,
+    skin_id: &str,
+) {
+    apply_window_effects_optional_vibrancy(window, always_on_top, is_sticky, Some(skin_id));
 }
 
 pub fn configure_transparent_floating_window(window: &WebviewWindow, always_on_top: bool) {
@@ -622,14 +631,20 @@ pub fn is_screen_locked() -> bool {
     }
 }
 
-/// Install background-capable native hover tracking on the drawer window (`NSTrackingArea` on macOS).
+/// Install background-capable native hover tracking on the drawer window
+/// (`NSTrackingArea` on macOS, `SetWindowSubclass` + `WM_SETCURSOR` on Windows).
 pub fn install_drawer_hover_tracking(app: &AppHandle, window: &WebviewWindow) {
     #[cfg(target_os = "macos")]
     {
         macos::install_drawer_hover_tracking(app, window);
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::install_drawer_hover_tracking(app, window);
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = (app, window);
     }

@@ -171,6 +171,7 @@ fn update_settings_inner(
     }
 
     if updated.pet_focus_mode != previous.pet_focus_mode {
+        platform::tray::refresh_tray_focus_mode(&updated.pet_focus_mode);
         let _ = app.emit(
             pet::EVENT_PET_FOCUS_CHANGED,
             pet::PetFocusChangedPayload {

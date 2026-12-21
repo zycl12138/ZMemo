@@ -1154,15 +1154,15 @@ fn set_vibrancy_alpha(window: &WebviewWindow, alpha: f64, fade_secs: Option<f64>
     });
 }
 
-/// Apply native macOS frosted vibrancy (matched to active skin) and configure Spaces/Fullscreen floating overlay.
+/// Apply native macOS frosted vibrancy (when `skin_id` is `Some`) and configure Spaces/Fullscreen floating overlay.
 /// Dispatched onto the macOS main thread to keep AppKit calls safe from any command thread.
-pub fn apply_window_effects(
+pub fn apply_window_effects_optional_vibrancy(
     window: &WebviewWindow,
     always_on_top: bool,
     _is_sticky: bool,
-    skin_id: &str,
+    skin_id: Option<&str>,
 ) {
-    let radius = vibrancy_corner_radius_for_skin(skin_id);
+    let radius = skin_id.and_then(vibrancy_corner_radius_for_skin);
     let win = window.clone();
     let _ = window.run_on_main_thread(move || {
         let _ = clear_vibrancy(&win);
@@ -1179,6 +1179,17 @@ pub fn apply_window_effects(
         }
         configure_ns_window(&win, always_on_top);
     });
+}
+
+/// Apply native macOS frosted vibrancy (matched to active skin) and configure Spaces/Fullscreen floating overlay.
+/// Dispatched onto the macOS main thread to keep AppKit calls safe from any command thread.
+pub fn apply_window_effects(
+    window: &WebviewWindow,
+    always_on_top: bool,
+    is_sticky: bool,
+    skin_id: &str,
+) {
+    apply_window_effects_optional_vibrancy(window, always_on_top, is_sticky, Some(skin_id));
 }
 
 /// Configure a transparent, shadowless floating window across all Spaces and fullscreen apps

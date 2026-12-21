@@ -87,15 +87,19 @@ pub fn run() {
 
             if let Some(drawer_win) = app.get_webview_window(DRAWER_LABEL) {
                 let initial_always_on_top = start_collapsed || settings.drawer_always_on_top;
-                platform::apply_window_effects(
+                let suppress_opacity_vibrancy = settings.drawer_opacity < 100;
+                drawer::seed_initial_vibrancy_suppression(suppress_opacity_vibrancy);
+                let initial_vibrancy_skin = if start_collapsed || suppress_opacity_vibrancy {
+                    None
+                } else {
+                    Some(settings.skin_id.as_str())
+                };
+                platform::apply_window_effects_optional_vibrancy(
                     &drawer_win,
                     initial_always_on_top,
                     false,
-                    &settings.skin_id,
+                    initial_vibrancy_skin,
                 );
-                if start_collapsed {
-                    platform::apply_skin_vibrancy(&drawer_win, None);
-                }
                 platform::install_drawer_hover_tracking(&handle, &drawer_win);
                 #[cfg(target_os = "windows")]
                 platform::windows::install_display_tracking(&handle, &drawer_win);
@@ -157,6 +161,7 @@ pub fn run() {
             commands::notes::restore_note,
             commands::notes::run_auto_archive,
             commands::notes::export_notes,
+            commands::notes::export_notes_to_file,
             // Drawer docking & control
             commands::drawer::get_drawer_state,
             commands::drawer::drawer_expand,
@@ -218,6 +223,7 @@ pub fn run() {
             commands::pet::pet_test_hook_event,
             commands::pet::pet_claim_micro_event,
             commands::pet::pet_export_backup,
+            commands::pet::pet_save_backup_file,
             commands::pet::pet_import_backup,
             // Note reminder card & background scheduler
             commands::reminder::get_reminder_state,

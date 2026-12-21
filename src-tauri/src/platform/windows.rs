@@ -2,8 +2,9 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-use tauri::WebviewWindow;
+use tauri::{Emitter, WebviewWindow};
 use window_vibrancy::{apply_acrylic, apply_mica, clear_acrylic, clear_mica};
 use windows_sys::Win32::Foundation::{BOOL, FILETIME, HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Dwm::{
@@ -23,11 +24,19 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
+use crate::db::NativeHoverPayload;
 use crate::platform::{
     is_ignored_windows_overlay_class, is_windows_translucent_skin,
     rect_covers_any_monitor_fullscreen, ExternalWindowRect, SystemMetricsSnapshot,
 };
 use crate::window::geometry::MonitorRect;
+
+const EVENT_NATIVE_HOVER: &str = "zmemo://native-hover";
+const DRAWER_HOVER_SUBCLASS_ID: usize = 3;
+const DRAWER_HOVER_LEAVE_TIMER_ID: usize = 0x5A4E;
+const DRAWER_HOVER_LEAVE_POLL_MS: u32 = 120;
+const HOVER_MOVE_THROTTLE: Duration = Duration::from_millis(16);
+const HOVER_MOVE_MIN_DELTA: f64 = 1.5;
 
 const WIN10_ACRYLIC_TINT: (u8, u8, u8, u8) = (24, 24, 28, 180);
 // Windows 11 DWM attributes (harmlessly ignored on Windows 10).
@@ -85,6 +94,207 @@ pub fn install_display_tracking(app: &tauri::AppHandle, window: &WebviewWindow) 
     }
 }
 
+/// Install background-capable native hover tracking on the drawer HWND using a Win32 window
+/// subclass (`WM_SETCURSOR` + 120ms leave-poll `WM_TIMER` killed immediately on leave and
+/// `WM_NCDESTROY`, guaranteeing 0% idle CPU when cursor is away from the drawer).
+pub fn install_drawer_hover_tracking(app: &tauri::AppHandle, window: &WebviewWindow) {
+    use std::cell::RefCell;
+    use windows_sys::Win32::Foundation::{LRESULT, WPARAM};
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, KillTimer, SetTimer, WindowFromPoint, GA_ROOT, WM_NCDESTROY, WM_SETCURSOR,
+        WM_TIMER,
+    };
+
+    struct DrawerHoverEntry {
+        app: tauri::AppHandle,
+        window: WebviewWindow,
+        inside: bool,
+        last_local_y: f64,
+        last_emit: Option<Instant>,
+        timer_active: bool,
+    }
+
+    thread_local! {
+        static DRAWER_HOVER: RefCell<Option<DrawerHoverEntry>> = const { RefCell::new(None) };
+    }
+
+    unsafe fn cursor_over_drawer(hwnd: HWND) -> Option<POINT> {
+        if IsWindowVisible(hwnd) == 0 {
+            return None;
+        }
+        let mut pt = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut pt) == 0 {
+            return None;
+        }
+        let hit = WindowFromPoint(pt);
+        if hit.is_null() {
+            return None;
+        }
+        if hit == hwnd || GetAncestor(hit, GA_ROOT) == hwnd {
+            Some(pt)
+        } else {
+            None
+        }
+    }
+
+    unsafe fn compute_logical_y(hwnd: HWND, window: &WebviewWindow, pt: POINT) -> Option<(f64, f64)> {
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return None;
+        }
+        let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+        let window_height = ((rect.bottom - rect.top).max(1) as f64) / scale;
+        let local_y = (((pt.y - rect.top) as f64) / scale).clamp(0.0, window_height);
+        Some((local_y, window_height))
+    }
+
+    unsafe extern "system" fn on_drawer_hover_message(
+        hwnd: HWND,
+        msg: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+        id: usize,
+        _: usize,
+    ) -> LRESULT {
+        match msg {
+            WM_SETCURSOR => {
+                if !crate::window::drawer::is_drawer_dragging()
+                    && !crate::window::drawer::is_drawer_resizing()
+                {
+                    if let Some(pt) = cursor_over_drawer(hwnd) {
+                        let emit = DRAWER_HOVER.with(|slot| {
+                            let mut guard = slot.borrow_mut();
+                            let entry = guard.as_mut()?;
+                            if !entry.timer_active
+                                && SetTimer(
+                                    hwnd,
+                                    DRAWER_HOVER_LEAVE_TIMER_ID,
+                                    DRAWER_HOVER_LEAVE_POLL_MS,
+                                    None,
+                                ) != 0
+                            {
+                                entry.timer_active = true;
+                            }
+                            let (local_y, window_height) =
+                                compute_logical_y(hwnd, &entry.window, pt)?;
+                            let now = Instant::now();
+                            let was_inside = entry.inside;
+                            let moved_enough =
+                                (local_y - entry.last_local_y).abs() >= HOVER_MOVE_MIN_DELTA;
+                            let throttled_ok = entry
+                                .last_emit
+                                .map(|t| now.duration_since(t) >= HOVER_MOVE_THROTTLE)
+                                .unwrap_or(true);
+                            if !was_inside || (moved_enough && throttled_ok) {
+                                entry.inside = true;
+                                entry.last_local_y = local_y;
+                                entry.last_emit = Some(now);
+                                return Some((entry.app.clone(), local_y, window_height));
+                            }
+                            None
+                        });
+                        if let Some((app, local_y, window_height)) = emit {
+                            let _ = app.emit_to(
+                                "drawer",
+                                EVENT_NATIVE_HOVER,
+                                NativeHoverPayload {
+                                    inside: true,
+                                    local_y: Some(local_y),
+                                    window_height: Some(window_height),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            WM_TIMER if wp == DRAWER_HOVER_LEAVE_TIMER_ID => {
+                if !crate::window::drawer::is_drawer_dragging()
+                    && !crate::window::drawer::is_drawer_resizing()
+                    && cursor_over_drawer(hwnd).is_none()
+                {
+                    let emit = DRAWER_HOVER.with(|slot| {
+                        let mut guard = slot.borrow_mut();
+                        let entry = guard.as_mut()?;
+                        if entry.timer_active {
+                            let _ = KillTimer(hwnd, DRAWER_HOVER_LEAVE_TIMER_ID);
+                            entry.timer_active = false;
+                        }
+                        if entry.inside {
+                            entry.inside = false;
+                            entry.last_local_y = -1.0;
+                            entry.last_emit = Some(Instant::now());
+                            return Some(entry.app.clone());
+                        }
+                        None
+                    });
+                    if let Some(app) = emit {
+                        let _ = app.emit_to(
+                            "drawer",
+                            EVENT_NATIVE_HOVER,
+                            NativeHoverPayload {
+                                inside: false,
+                                local_y: None,
+                                window_height: None,
+                            },
+                        );
+                    }
+                }
+            }
+            WM_NCDESTROY => {
+                DRAWER_HOVER.with(|slot| {
+                    if let Some(entry) = slot.borrow_mut().take() {
+                        if entry.timer_active {
+                            let _ = KillTimer(hwnd, DRAWER_HOVER_LEAVE_TIMER_ID);
+                        }
+                    }
+                });
+                let _ = RemoveWindowSubclass(hwnd, Some(on_drawer_hover_message), id);
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
+
+    let Ok(raw_hwnd) = window.hwnd() else {
+        return;
+    };
+    let hwnd = raw_hwnd.0 as HWND;
+    if hwnd.is_null() {
+        return;
+    }
+
+    // SAFETY: setup and the subclass procedure both run on the owner UI thread;
+    // the callback forwards every message and removes itself on `WM_NCDESTROY`.
+    if unsafe {
+        SetWindowSubclass(
+            hwnd,
+            Some(on_drawer_hover_message),
+            DRAWER_HOVER_SUBCLASS_ID,
+            0,
+        )
+    } != 0
+    {
+        DRAWER_HOVER.with(|slot| {
+            slot.replace(Some(DrawerHoverEntry {
+                app: app.clone(),
+                window: window.clone(),
+                inside: false,
+                last_local_y: -1.0,
+                last_emit: None,
+                timer_active: false,
+            }));
+        });
+    } else {
+        crate::diagnostics::record_log("WARN", "drawer", "failed to install Windows hover subclass");
+    }
+}
+
 /// Apply or clear Win11 Mica / Win10 Acrylic based on whether the active skin is translucent.
 /// Opaque rounded skins and collapsed/peek transparent states clear vibrancy and disable Win11
 /// rectangular DWM border/corner artifacts.
@@ -125,13 +335,22 @@ pub fn apply_vibrancy_for_skin(window: &WebviewWindow, skin_id: Option<&str>) {
     }
 }
 
-/// Apply skin-aware Mica/Acrylic vibrancy and anti-Win+D sticky styling.
-pub fn apply_window_effects(window: &WebviewWindow, is_sticky: bool, skin_id: &str) {
-    apply_vibrancy_for_skin(window, Some(skin_id));
+/// Apply skin-aware Mica/Acrylic vibrancy (when `skin_id` is `Some`) and anti-Win+D sticky styling.
+pub fn apply_window_effects_optional_vibrancy(
+    window: &WebviewWindow,
+    is_sticky: bool,
+    skin_id: Option<&str>,
+) {
+    apply_vibrancy_for_skin(window, skin_id);
 
     if is_sticky {
         configure_anti_win_d(window);
     }
+}
+
+/// Apply skin-aware Mica/Acrylic vibrancy and anti-Win+D sticky styling.
+pub fn apply_window_effects(window: &WebviewWindow, is_sticky: bool, skin_id: &str) {
+    apply_window_effects_optional_vibrancy(window, is_sticky, Some(skin_id));
 }
 
 pub fn configure_transparent_floating_window(window: &WebviewWindow) {

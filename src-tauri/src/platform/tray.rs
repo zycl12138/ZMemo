@@ -1,7 +1,9 @@
+use std::sync::{Mutex, OnceLock};
+
 use tauri::image::Image;
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Manager, Wry};
 
 use crate::state::AppState;
 use crate::window::{drawer, hub, pet, pet_hook, pet_memory, pet_rpg};
@@ -18,30 +20,90 @@ const MAX_MENUBAR_TITLE_CHARS: usize = 18;
 // Win32 NOTIFYICONDATAW.szTip holds at most 128 UTF-16 code units (including NUL).
 const MAX_TRAY_TOOLTIP_CHARS: usize = 100;
 
+struct TrayFocusMenuItems {
+    normal: CheckMenuItem<Wry>,
+    ghost: CheckMenuItem<Wry>,
+    hidden: CheckMenuItem<Wry>,
+    muted: CheckMenuItem<Wry>,
+}
+
+fn focus_menu_items() -> &'static Mutex<Option<TrayFocusMenuItems>> {
+    static ITEMS: OnceLock<Mutex<Option<TrayFocusMenuItems>>> = OnceLock::new();
+    ITEMS.get_or_init(|| Mutex::new(None))
+}
+
+fn normalize_focus_mode_for_tray(mode: &str) -> &'static str {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "ghost" => "ghost",
+        "hidden" => "hidden",
+        "muted" => "muted",
+        _ => "normal",
+    }
+}
+
+/// Synchronize the 4 mutually-exclusive `CheckMenuItem` checkmarks in the system tray menu.
+pub fn refresh_tray_focus_mode(mode: &str) {
+    let active = normalize_focus_mode_for_tray(mode);
+    if let Ok(guard) = focus_menu_items().lock() {
+        if let Some(items) = guard.as_ref() {
+            let _ = items.normal.set_checked(active == "normal");
+            let _ = items.ghost.set_checked(active == "ghost");
+            let _ = items.hidden.set_checked(active == "hidden");
+            let _ = items.muted.set_checked(active == "muted");
+        }
+    }
+}
+
 pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
+    let initial_focus_raw = app
+        .try_state::<AppState>()
+        .and_then(|s| s.repo.get_settings().ok())
+        .map(|cfg| cfg.pet_focus_mode)
+        .unwrap_or_else(|| "normal".to_string());
+    let initial_focus = normalize_focus_mode_for_tray(&initial_focus_raw);
+
     let toggle_item = MenuItem::with_id(app, MENU_TOGGLE_ID, "展开/收起 ZMemo", true, None::<&str>)
         .map_err(|e| format!("failed to build tray toggle menu item: {e}"))?;
     let sep_top = PredefinedMenuItem::separator(app)
         .map_err(|e| format!("failed to build tray separator: {e}"))?;
     let open_hub_item = MenuItem::with_id(app, MENU_OPEN_HUB_ID, "打开养成中心", true, None::<&str>)
         .map_err(|e| format!("failed to build tray open-hub item: {e}"))?;
-    let focus_normal_item =
-        MenuItem::with_id(app, MENU_FOCUS_NORMAL_ID, "桌宠：正常", true, None::<&str>)
-            .map_err(|e| format!("failed to build tray focus-normal item: {e}"))?;
-    let focus_ghost_item = MenuItem::with_id(
+    let focus_normal_item = CheckMenuItem::with_id(
+        app,
+        MENU_FOCUS_NORMAL_ID,
+        "桌宠：正常",
+        true,
+        initial_focus == "normal",
+        None::<&str>,
+    )
+    .map_err(|e| format!("failed to build tray focus-normal item: {e}"))?;
+    let focus_ghost_item = CheckMenuItem::with_id(
         app,
         MENU_FOCUS_GHOST_ID,
         "桌宠：半透明防误触",
         true,
+        initial_focus == "ghost",
         None::<&str>,
     )
     .map_err(|e| format!("failed to build tray focus-ghost item: {e}"))?;
-    let focus_hidden_item =
-        MenuItem::with_id(app, MENU_FOCUS_HIDDEN_ID, "桌宠：专注隐身", true, None::<&str>)
-            .map_err(|e| format!("failed to build tray focus-hidden item: {e}"))?;
-    let focus_muted_item =
-        MenuItem::with_id(app, MENU_FOCUS_MUTED_ID, "桌宠：静音", true, None::<&str>)
-            .map_err(|e| format!("failed to build tray focus-muted item: {e}"))?;
+    let focus_hidden_item = CheckMenuItem::with_id(
+        app,
+        MENU_FOCUS_HIDDEN_ID,
+        "桌宠：专注隐身",
+        true,
+        initial_focus == "hidden",
+        None::<&str>,
+    )
+    .map_err(|e| format!("failed to build tray focus-hidden item: {e}"))?;
+    let focus_muted_item = CheckMenuItem::with_id(
+        app,
+        MENU_FOCUS_MUTED_ID,
+        "桌宠：静音",
+        true,
+        initial_focus == "muted",
+        None::<&str>,
+    )
+    .map_err(|e| format!("failed to build tray focus-muted item: {e}"))?;
     let sep_bottom = PredefinedMenuItem::separator(app)
         .map_err(|e| format!("failed to build tray bottom separator: {e}"))?;
     let quit_item = MenuItem::with_id(app, MENU_QUIT_ID, "退出", true, None::<&str>)
@@ -62,6 +124,15 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
         ],
     )
     .map_err(|e| format!("failed to build tray menu: {e}"))?;
+
+    if let Ok(mut guard) = focus_menu_items().lock() {
+        *guard = Some(TrayFocusMenuItems {
+            normal: focus_normal_item,
+            ghost: focus_ghost_item,
+            hidden: focus_hidden_item,
+            muted: focus_muted_item,
+        });
+    }
 
     #[cfg(target_os = "macos")]
     let icon = Image::from_bytes(include_bytes!("../../icons/tray-template.png"))
@@ -209,5 +280,14 @@ mod tests {
         let (_, capped_tip) = format_tray_badge(&huge_title, 1);
         assert!(capped_tip.chars().count() <= MAX_TRAY_TOOLTIP_CHARS + 1);
         assert!(capped_tip.ends_with('…'));
+    }
+
+    #[test]
+    fn tray_focus_mode_normalization_maps_unknown_to_normal() {
+        assert_eq!(normalize_focus_mode_for_tray("normal"), "normal");
+        assert_eq!(normalize_focus_mode_for_tray("GHOST"), "ghost");
+        assert_eq!(normalize_focus_mode_for_tray(" hidden "), "hidden");
+        assert_eq!(normalize_focus_mode_for_tray("muted"), "muted");
+        assert_eq!(normalize_focus_mode_for_tray("invalid"), "normal");
     }
 }

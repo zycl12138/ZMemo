@@ -184,6 +184,14 @@ pub struct PetBackupExportDto {
     pub summary: PetBackupSummaryDto,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PetBackupFileExportDto {
+    pub file_path: String,
+    pub file_name: String,
+    pub summary: PetBackupSummaryDto,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PetBackupEnvelope {
@@ -1704,6 +1712,23 @@ pub fn pet_export_backup(app: &AppHandle) -> Result<PetBackupExportDto, String> 
         core.settle_lazy_timers(ts);
         let memory = pet_memory::snapshot_pet_memory_for_backup(repo);
         export_pet_backup_from_store(&core.store, &memory, ts)
+    })
+}
+
+/// Export pet-only progression & memory JSON directly to Downloads (fallback app log/data dir)
+/// and reveal it in Finder / Explorer (strictly pet-only JSON, zero notes/groups/tokens).
+pub fn pet_save_backup_file(app: &AppHandle) -> Result<PetBackupFileExportDto, String> {
+    let export = pet_export_backup(app)?;
+    let (file_path, file_name) = crate::diagnostics::write_unique_export_file(
+        app,
+        "zmemo-pet-backup",
+        "json",
+        &export.json,
+    )?;
+    Ok(PetBackupFileExportDto {
+        file_path,
+        file_name,
+        summary: export.summary,
     })
 }
 
