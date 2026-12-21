@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
@@ -36,6 +37,44 @@ use crate::platform::{is_ignored_macos_window_process, ExternalWindowRect};
 const EVENT_NATIVE_HOVER: &str = "zmemo://native-hover";
 const HOVER_MOVE_THROTTLE: Duration = Duration::from_millis(16);
 const HOVER_MOVE_MIN_DELTA: f64 = 1.5;
+const PID_IGNORED_CACHE_TTL: Duration = Duration::from_secs(60);
+const PID_IGNORED_CACHE_MAX_ENTRIES: usize = 256;
+
+fn pid_ignored_cache() -> &'static Mutex<HashMap<i32, (bool, Instant)>> {
+    static CACHE: OnceLock<Mutex<HashMap<i32, (bool, Instant)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lookup_or_insert_pid_ignored<F>(
+    cache: &mut HashMap<i32, (bool, Instant)>,
+    pid: i32,
+    now: Instant,
+    compute: F,
+) -> bool
+where
+    F: FnOnce() -> bool,
+{
+    if let Some(&(ignored, cached_at)) = cache.get(&pid) {
+        if now.saturating_duration_since(cached_at) < PID_IGNORED_CACHE_TTL {
+            return ignored;
+        }
+    }
+    let ignored = compute();
+    if cache.len() >= PID_IGNORED_CACHE_MAX_ENTRIES {
+        cache.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < PID_IGNORED_CACHE_TTL);
+        if cache.len() >= PID_IGNORED_CACHE_MAX_ENTRIES {
+            if let Some(&oldest_pid) = cache
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k)
+            {
+                cache.remove(&oldest_pid);
+            }
+        }
+    }
+    cache.insert(pid, (ignored, now));
+    ignored
+}
 
 /// Resolve the macOS NSVisualEffectView corner radius for a skin.
 /// Returns `None` for opaque skins (whose CSS paints the full rounded card with 6px–20px radius),
@@ -242,6 +281,7 @@ pub fn trigger_alignment_haptic() {
 /// Discover all visible third-party top-level application windows using public CoreGraphics
 /// `CGWindowListCopyWindowInfo` (`kCGWindowBounds` requires zero Screen Recording or Accessibility permissions).
 pub fn list_visible_external_windows() -> Vec<ExternalWindowRect> {
+    crate::diagnostics::record_window_enum();
     let options =
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
     let Some(array) = CGWindowListCopyWindowInfo(options, kCGNullWindowID) else {
@@ -251,7 +291,8 @@ pub fn list_visible_external_windows() -> Vec<ExternalWindowRect> {
     let self_pid = std::process::id() as i64;
     let count = array.count();
     let mut windows = Vec::new();
-    let mut pid_ignored_cache: HashMap<i32, bool> = HashMap::new();
+    let now = Instant::now();
+    let mut local_pid_cache: HashMap<i32, bool> = HashMap::new();
 
     for idx in 0..count {
         // SAFETY: `array` came from `CGWindowListCopyWindowInfo`, whose elements are `CFDictionary`
@@ -293,23 +334,32 @@ pub fn list_visible_external_windows() -> Vec<ExternalWindowRect> {
             }
 
             let pid = owner_pid as i32;
-            let owner_ignored = *pid_ignored_cache.entry(pid).or_insert_with(|| {
-                let owner_name = cf_dict_string(dict, kCGWindowOwnerName);
-                let running_app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid);
-                let (bundle_id, is_regular) = match running_app {
-                    Some(app) => {
-                        let bid = app.bundleIdentifier().map(|s| s.to_string());
-                        let regular =
-                            app.activationPolicy() == NSApplicationActivationPolicy::Regular;
-                        (bid, Some(regular))
-                    }
-                    None => (None, None),
+            let owner_ignored = *local_pid_cache.entry(pid).or_insert_with(|| {
+                let compute = || {
+                    let owner_name = cf_dict_string(dict, kCGWindowOwnerName);
+                    let running_app =
+                        NSRunningApplication::runningApplicationWithProcessIdentifier(pid);
+                    let (bundle_id, is_regular) = match running_app {
+                        Some(app) => {
+                            let bid = app.bundleIdentifier().map(|s| s.to_string());
+                            let regular =
+                                app.activationPolicy() == NSApplicationActivationPolicy::Regular;
+                            (bid, Some(regular))
+                        }
+                        None => (None, None),
+                    };
+                    is_ignored_macos_window_process(
+                        bundle_id.as_deref(),
+                        is_regular,
+                        owner_name.as_deref(),
+                    )
                 };
-                is_ignored_macos_window_process(
-                    bundle_id.as_deref(),
-                    is_regular,
-                    owner_name.as_deref(),
-                )
+                match pid_ignored_cache().lock() {
+                    Ok(mut global_cache) => {
+                        lookup_or_insert_pid_ignored(&mut global_cache, pid, now, compute)
+                    }
+                    Err(_) => compute(),
+                }
             });
             if owner_ignored {
                 continue;
@@ -529,7 +579,8 @@ impl ZMemoDrawerHoverTracker {
         };
 
         if should_emit {
-            let _ = ivars.app.emit(
+            let _ = ivars.app.emit_to(
+                "drawer",
                 EVENT_NATIVE_HOVER,
                 NativeHoverPayload {
                     inside: true,
@@ -551,7 +602,8 @@ impl ZMemoDrawerHoverTracker {
             st.last_local_y = -1.0;
             st.last_emit = Some(Instant::now());
         }
-        let _ = ivars.app.emit(
+        let _ = ivars.app.emit_to(
+            "drawer",
             EVENT_NATIVE_HOVER,
             NativeHoverPayload {
                 inside: false,
@@ -925,5 +977,47 @@ mod tests {
 
         let (x, y, w, h) = appkit_rect_to_top_left(ns_rect, primary_h);
         assert_eq!((x, y, w, h), (-2560.0, 200.0, 348.0, 580.0));
+    }
+
+    #[test]
+    fn pid_ignored_cache_reuses_within_ttl_and_bounds_capacity() {
+        let mut cache = HashMap::new();
+        let t0 = Instant::now();
+        let mut calls = 0;
+
+        assert!(lookup_or_insert_pid_ignored(&mut cache, 42, t0, || {
+            calls += 1;
+            true
+        }));
+        assert!(lookup_or_insert_pid_ignored(
+            &mut cache,
+            42,
+            t0 + Duration::from_secs(30),
+            || {
+                calls += 1;
+                false
+            }
+        ));
+        assert_eq!(calls, 1, "cache hit within 60s TTL must skip NSRunningApplication lookup");
+
+        // After 60s TTL -> recomputes
+        assert!(!lookup_or_insert_pid_ignored(
+            &mut cache,
+            42,
+            t0 + PID_IGNORED_CACHE_TTL,
+            || {
+                calls += 1;
+                false
+            }
+        ));
+        assert_eq!(calls, 2);
+
+        // Bounded at <= 256 entries
+        for pid in 1..=300_i32 {
+            lookup_or_insert_pid_ignored(&mut cache, pid, t0 + Duration::from_millis(pid as u64), || {
+                false
+            });
+        }
+        assert!(cache.len() <= PID_IGNORED_CACHE_MAX_ENTRIES);
     }
 }

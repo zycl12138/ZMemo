@@ -1,3 +1,7 @@
+use std::collections::HashMap;
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
 use tauri::{
     AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
@@ -55,6 +59,174 @@ fn ensure_legacy_sticky_coords_migrated(app: &AppHandle, monitors: &[MonitorRect
 
 pub const EVENT_STICKY_SLEEP: &str = "zmemo://sticky-sleep";
 const EVENT_NOTES_CHANGED: &str = "zmemo://notes-changed";
+const STICKY_BOUNDS_DEBOUNCE: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PendingStickyBounds {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    due_at: Instant,
+}
+
+#[derive(Default)]
+struct StickyBoundsDebouncer {
+    pending: HashMap<String, PendingStickyBounds>,
+    flusher_running: bool,
+}
+
+impl StickyBoundsDebouncer {
+    fn record(
+        &mut self,
+        sticky_id: &str,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        now: Instant,
+    ) -> bool {
+        self.pending.insert(
+            sticky_id.to_string(),
+            PendingStickyBounds {
+                x,
+                y,
+                width,
+                height,
+                due_at: now + STICKY_BOUNDS_DEBOUNCE,
+            },
+        );
+        if self.flusher_running {
+            false
+        } else {
+            self.flusher_running = true;
+            true
+        }
+    }
+
+    fn take_due(&mut self, now: Instant) -> (Vec<(String, PendingStickyBounds)>, Option<Duration>) {
+        let mut due = Vec::new();
+        let mut earliest_future: Option<Instant> = None;
+
+        let due_keys: Vec<String> = self
+            .pending
+            .iter()
+            .filter_map(|(k, v)| {
+                if v.due_at <= now {
+                    Some(k.clone())
+                } else {
+                    earliest_future = Some(match earliest_future {
+                        Some(cur) => cur.min(v.due_at),
+                        None => v.due_at,
+                    });
+                    None
+                }
+            })
+            .collect();
+
+        for key in due_keys {
+            if let Some(entry) = self.pending.remove(&key) {
+                due.push((key, entry));
+            }
+        }
+
+        if let Some(next_at) = earliest_future {
+            (due, Some(next_at.saturating_duration_since(now)))
+        } else {
+            self.flusher_running = false;
+            (due, None)
+        }
+    }
+
+    fn take_one(&mut self, sticky_id: &str) -> Option<PendingStickyBounds> {
+        self.pending.remove(sticky_id)
+    }
+}
+
+struct StickyBoundsSync {
+    inner: Mutex<StickyBoundsDebouncer>,
+    wake: Condvar,
+}
+
+fn bounds_sync() -> &'static StickyBoundsSync {
+    static SYNC: OnceLock<StickyBoundsSync> = OnceLock::new();
+    SYNC.get_or_init(|| StickyBoundsSync {
+        inner: Mutex::new(StickyBoundsDebouncer::default()),
+        wake: Condvar::new(),
+    })
+}
+
+fn schedule_sticky_bounds_persist(
+    app: &AppHandle,
+    sticky_id: &str,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) {
+    let should_spawn = match bounds_sync().inner.lock() {
+        Ok(mut guard) => guard.record(sticky_id, x, y, width, height, Instant::now()),
+        Err(_) => return,
+    };
+    bounds_sync().wake.notify_all();
+
+    if should_spawn {
+        let app_handle = app.clone();
+        let spawn_res = std::thread::Builder::new()
+            .name("zmemo-sticky-bounds-flush".to_string())
+            .spawn(move || {
+                loop {
+                    let (due, next_wait) = {
+                        let mut guard = match bounds_sync().inner.lock() {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                        let (due, next_wait) = guard.take_due(Instant::now());
+                        if due.is_empty() {
+                            if let Some(wait) = next_wait {
+                                let _ = bounds_sync().wake.wait_timeout(guard, wait);
+                                continue;
+                            }
+                            return;
+                        }
+                        (due, next_wait)
+                    };
+
+                    if let Some(state) = app_handle.try_state::<AppState>() {
+                        for (id, b) in due {
+                            let _ = state
+                                .repo
+                                .update_sticky_bounds(&id, b.x, b.y, b.width, b.height);
+                        }
+                    }
+
+                    if next_wait.is_none() {
+                        return;
+                    }
+                }
+            });
+        if spawn_res.is_err() {
+            if let Ok(mut guard) = bounds_sync().inner.lock() {
+                guard.flusher_running = false;
+            }
+            flush_pending_sticky_bounds(app, sticky_id);
+        }
+    }
+}
+
+fn flush_pending_sticky_bounds(app: &AppHandle, sticky_id: &str) {
+    let pending = bounds_sync()
+        .inner
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take_one(sticky_id));
+    bounds_sync().wake.notify_all();
+    if let (Some(b), Some(state)) = (pending, app.try_state::<AppState>()) {
+        let _ = state
+            .repo
+            .update_sticky_bounds(sticky_id, b.x, b.y, b.width, b.height);
+    }
+}
 
 pub fn sticky_label(id: &str) -> String {
     format!("sticky-{id}")
@@ -326,6 +498,7 @@ pub fn restore_open_stickies(app: &AppHandle) {
 }
 
 pub fn close_sticky_window(app: &AppHandle, id: &str) -> Result<(), String> {
+    flush_pending_sticky_bounds(app, id);
     let state = app.state::<AppState>();
     state.repo.set_sticky_open(id, false)?;
 
@@ -414,6 +587,13 @@ fn spawn_sticky_webview(app: &AppHandle, dto: &StickyWindowDto) -> Result<Webvie
         // monitors never flash at wrong primary-DPI coordinates.
         builder = builder.visible(false);
     }
+    #[cfg(target_os = "macos")]
+    {
+        // CSS renders crisp lightweight shadows; disable NSWindow alpha-shadow rasterization on
+        // all transparent WKWebView stickies to eliminate WindowServer shadow recalculation load.
+        builder = builder.shadow(false);
+    }
+    #[cfg(not(target_os = "macos"))]
     if is_compose {
         builder = builder.shadow(false);
     }
@@ -473,7 +653,7 @@ fn spawn_sticky_webview(app: &AppHandle, dto: &StickyWindowDto) -> Result<Webvie
     win.on_window_event(move |event| match event {
         WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
             persist_window_bounds(&app_handle, &win_for_events, &sticky_id, min_w, min_h);
-            crate::window::pet::notify_zmemo_window_changed();
+            crate::window::pet::notify_zmemo_window_moved();
         }
         WindowEvent::Focused(focused) => {
             let _ = app_handle.emit(
@@ -485,7 +665,11 @@ fn spawn_sticky_webview(app: &AppHandle, dto: &StickyWindowDto) -> Result<Webvie
             );
             crate::window::pet::notify_zmemo_window_changed();
         }
+        WindowEvent::CloseRequested { .. } => {
+            flush_pending_sticky_bounds(&app_handle, &sticky_id);
+        }
         WindowEvent::Destroyed => {
+            flush_pending_sticky_bounds(&app_handle, &sticky_id);
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             super::sticky_input::remove(&label_clone);
             super::sticky_input::forget_perch(&label_clone);
@@ -557,11 +741,7 @@ fn persist_window_bounds(
         )
     };
 
-    if let Some(state) = app.try_state::<AppState>() {
-        let _ = state
-            .repo
-            .update_sticky_bounds(sticky_id, saved_x, saved_y, logical_w, logical_h);
-    }
+    schedule_sticky_bounds_persist(app, sticky_id, saved_x, saved_y, logical_w, logical_h);
 }
 
 #[cfg(test)]
@@ -665,5 +845,54 @@ mod tests {
         })
         .unwrap();
         assert_eq!(saved.x, -300.0);
+    }
+
+    #[test]
+    fn sticky_bounds_debouncer_coalesces_drag_storm_and_flushes_immediately_on_close() {
+        let mut debouncer = StickyBoundsDebouncer::default();
+        let t0 = Instant::now();
+
+        // 100 rapid move events coalesce into 1 pending record and spawn only 1 flusher
+        for i in 0..100_u64 {
+            let t = t0 + Duration::from_millis(i * 10);
+            let spawn = debouncer.record("s1", 100.0 + i as f64, 200.0, 280.0, 300.0, t);
+            assert_eq!(spawn, i == 0, "flusher must spawn only on first pending write");
+        }
+        let last_drag_t = t0 + Duration::from_millis(990);
+
+        // Before 500ms quiet period -> nothing due yet, returns remaining wait
+        let (due_early, wait_early) = debouncer.take_due(last_drag_t + Duration::from_millis(300));
+        assert!(due_early.is_empty());
+        assert_eq!(wait_early, Some(Duration::from_millis(200)));
+        assert!(debouncer.flusher_running);
+
+        // At 500ms quiet -> flushes single final bounds and marks flusher idle
+        let (due_final, wait_after) = debouncer.take_due(last_drag_t + STICKY_BOUNDS_DEBOUNCE);
+        assert_eq!(due_final.len(), 1);
+        assert_eq!(due_final[0].0, "s1");
+        assert_eq!(due_final[0].1.x, 199.0);
+        assert_eq!(wait_after, None);
+        assert!(!debouncer.flusher_running);
+
+        // Staggered two stickies: s2 flushed immediately on close via take_one while s1 waits
+        let t1 = last_drag_t + Duration::from_secs(2);
+        assert!(debouncer.record("s1", 10.0, 20.0, 280.0, 300.0, t1));
+        assert!(!debouncer.record(
+            "s2",
+            30.0,
+            40.0,
+            320.0,
+            360.0,
+            t1 + Duration::from_millis(200)
+        ));
+        let closed_s2 = debouncer.take_one("s2").expect("immediate flush on close");
+        assert_eq!((closed_s2.x, closed_s2.y), (30.0, 40.0));
+        assert!(debouncer.take_one("s2").is_none());
+
+        let (due_s1, wait_s1) = debouncer.take_due(t1 + STICKY_BOUNDS_DEBOUNCE);
+        assert_eq!(due_s1.len(), 1);
+        assert_eq!(due_s1[0].0, "s1");
+        assert_eq!(wait_s1, None);
+        assert!(!debouncer.flusher_running);
     }
 }

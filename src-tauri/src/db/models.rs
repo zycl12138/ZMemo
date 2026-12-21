@@ -39,6 +39,7 @@ pub fn now_ms() -> i64 {
 pub const VALID_PET_IDS: &[&str] = &["auto", "none", "puppy", "cat", "pixel", "xiaoman"];
 pub const VALID_PET_MODES: &[&str] = &["in-window", "desktop"];
 pub const VALID_PET_SIZES: &[&str] = &["auto", "small", "medium", "large", "xlarge"];
+pub const VALID_PET_ACTIVITY_LEVELS: &[&str] = &["quiet", "balanced", "lively"];
 pub const VALID_STICKY_TARGET_TYPES: &[&str] = &["note", "group", "list", "compose"];
 
 pub fn is_valid_skin_id(skin_id: &str) -> bool {
@@ -55,6 +56,10 @@ pub fn is_valid_pet_mode(pet_mode: &str) -> bool {
 
 pub fn is_valid_pet_size(pet_size: &str) -> bool {
     VALID_PET_SIZES.contains(&pet_size)
+}
+
+pub fn is_valid_pet_activity_level(level: &str) -> bool {
+    VALID_PET_ACTIVITY_LEVELS.contains(&level)
 }
 
 /// Default logical sprite width (px) when `petSize == "auto"`, resolved by pet ID.
@@ -184,6 +189,8 @@ pub struct AppSettingsDto {
     pub pet_mischief_enabled: bool,
     #[serde(default = "default_true")]
     pub pet_routine_enabled: bool,
+    #[serde(default = "default_pet_activity_level")]
+    pub pet_activity_level: String,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
     #[serde(default = "default_update_check_interval_minutes")]
@@ -238,6 +245,10 @@ fn default_pet_size() -> String {
     "auto".to_string()
 }
 
+fn default_pet_activity_level() -> String {
+    "balanced".to_string()
+}
+
 fn default_update_check_interval_minutes() -> u64 {
     10
 }
@@ -271,6 +282,7 @@ impl Default for AppSettingsDto {
             pet_size: default_pet_size(),
             pet_mischief_enabled: true,
             pet_routine_enabled: true,
+            pet_activity_level: default_pet_activity_level(),
             auto_check_updates: true,
             update_check_interval_minutes: default_update_check_interval_minutes(),
             auto_install_updates: false,
@@ -401,6 +413,8 @@ pub struct UpdateSettingsInput {
     pub pet_mischief_enabled: Option<bool>,
     #[serde(default)]
     pub pet_routine_enabled: Option<bool>,
+    #[serde(default)]
+    pub pet_activity_level: Option<String>,
     #[serde(default)]
     pub auto_check_updates: Option<bool>,
     #[serde(default)]

@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -108,6 +109,211 @@ pub fn record_log(level: &str, source: &str, message: impl AsRef<str>) {
     }
 }
 
+// ============================================================================
+// Zero-SSD-Wear In-Memory Performance Telemetry (AtomicU64, Zero Disk I/O)
+// ============================================================================
+
+const ANOMALY_WINDOW_MS: u64 = 60_000;
+const ANOMALY_WARN_COOLDOWN_MS: u64 = 300_000;
+const ANOMALY_DB_WRITE_THRESHOLD_PER_MIN: u64 = 20;
+const ANOMALY_WINDOW_ENUM_THRESHOLD_PER_MIN: u64 = 40;
+
+#[derive(Debug, Default, Clone, Copy)]
+struct SlidingWindowLimiter {
+    window_start_ms: u64,
+    count_in_window: u64,
+    last_warn_ms: Option<u64>,
+}
+
+impl SlidingWindowLimiter {
+    fn record(&mut self, now_ms: u64, threshold: u64) -> Option<u64> {
+        if self.window_start_ms == 0
+            || now_ms.saturating_sub(self.window_start_ms) >= ANOMALY_WINDOW_MS
+        {
+            self.window_start_ms = now_ms;
+            self.count_in_window = 1;
+        } else {
+            self.count_in_window = self.count_in_window.saturating_add(1);
+        }
+
+        if self.count_in_window > threshold {
+            let cooldown_ok = self
+                .last_warn_ms
+                .map(|last| now_ms.saturating_sub(last) >= ANOMALY_WARN_COOLDOWN_MS)
+                .unwrap_or(true);
+            if cooldown_ok {
+                self.last_warn_ms = Some(now_ms);
+                return Some(self.count_in_window);
+            }
+        }
+        None
+    }
+}
+
+#[derive(Debug, Default)]
+struct AnomalyState {
+    db_writes: SlidingWindowLimiter,
+    window_enums: SlidingWindowLimiter,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PerfTelemetrySnapshot {
+    pub uptime_ms: u64,
+    pub db_writes_notes: u64,
+    pub db_writes_sticky: u64,
+    pub db_writes_pet: u64,
+    pub db_writes_settings: u64,
+    pub db_writes_other: u64,
+    pub window_enum_calls: u64,
+    pub pet_window_moves: u64,
+    pub pet_state_emits: u64,
+    pub pet_deep_sleep_entries: u64,
+    pub sticky_hover_rpcs: u64,
+}
+
+impl PerfTelemetrySnapshot {
+    pub fn total_db_writes(&self) -> u64 {
+        self.db_writes_notes
+            .saturating_add(self.db_writes_sticky)
+            .saturating_add(self.db_writes_pet)
+            .saturating_add(self.db_writes_settings)
+            .saturating_add(self.db_writes_other)
+    }
+}
+
+pub struct PerfTelemetry {
+    started_at_ms: AtomicU64,
+    db_writes_notes: AtomicU64,
+    db_writes_sticky: AtomicU64,
+    db_writes_pet: AtomicU64,
+    db_writes_settings: AtomicU64,
+    db_writes_other: AtomicU64,
+    window_enum_calls: AtomicU64,
+    pet_window_moves: AtomicU64,
+    pet_state_emits: AtomicU64,
+    pet_deep_sleep_entries: AtomicU64,
+    sticky_hover_rpcs: AtomicU64,
+    anomaly: Mutex<AnomalyState>,
+}
+
+impl PerfTelemetry {
+    fn new_at(started_at_ms: u64) -> Self {
+        Self {
+            started_at_ms: AtomicU64::new(started_at_ms),
+            db_writes_notes: AtomicU64::new(0),
+            db_writes_sticky: AtomicU64::new(0),
+            db_writes_pet: AtomicU64::new(0),
+            db_writes_settings: AtomicU64::new(0),
+            db_writes_other: AtomicU64::new(0),
+            window_enum_calls: AtomicU64::new(0),
+            pet_window_moves: AtomicU64::new(0),
+            pet_state_emits: AtomicU64::new(0),
+            pet_deep_sleep_entries: AtomicU64::new(0),
+            sticky_hover_rpcs: AtomicU64::new(0),
+            anomaly: Mutex::new(AnomalyState::default()),
+        }
+    }
+
+    fn record_db_write_at(&self, category: &str, now_ms: u64) -> Option<String> {
+        match category {
+            "notes" => self.db_writes_notes.fetch_add(1, Ordering::Relaxed),
+            "sticky" => self.db_writes_sticky.fetch_add(1, Ordering::Relaxed),
+            "pet" => self.db_writes_pet.fetch_add(1, Ordering::Relaxed),
+            "settings" => self.db_writes_settings.fetch_add(1, Ordering::Relaxed),
+            _ => self.db_writes_other.fetch_add(1, Ordering::Relaxed),
+        };
+        let count = self
+            .anomaly
+            .lock()
+            .ok()
+            .and_then(|mut st| st.db_writes.record(now_ms, ANOMALY_DB_WRITE_THRESHOLD_PER_MIN));
+        count.map(|c| {
+            format!(
+                "high SQLite write rate detected: {c} writes in 60s window (latest category={category})"
+            )
+        })
+    }
+
+    fn record_window_enum_at(&self, now_ms: u64) -> Option<String> {
+        self.window_enum_calls.fetch_add(1, Ordering::Relaxed);
+        let count = self.anomaly.lock().ok().and_then(|mut st| {
+            st.window_enums
+                .record(now_ms, ANOMALY_WINDOW_ENUM_THRESHOLD_PER_MIN)
+        });
+        count.map(|c| format!("high OS window enumeration rate detected: {c} calls in 60s window"))
+    }
+
+    fn record_pet_move(&self) {
+        self.pet_window_moves.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_pet_emit(&self) {
+        self.pet_state_emits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_pet_deep_sleep(&self) {
+        self.pet_deep_sleep_entries.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_sticky_hover_rpc(&self) {
+        self.sticky_hover_rpcs.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot_at(&self, now_ms: u64) -> PerfTelemetrySnapshot {
+        let started = self.started_at_ms.load(Ordering::Relaxed);
+        PerfTelemetrySnapshot {
+            uptime_ms: now_ms.saturating_sub(started),
+            db_writes_notes: self.db_writes_notes.load(Ordering::Relaxed),
+            db_writes_sticky: self.db_writes_sticky.load(Ordering::Relaxed),
+            db_writes_pet: self.db_writes_pet.load(Ordering::Relaxed),
+            db_writes_settings: self.db_writes_settings.load(Ordering::Relaxed),
+            db_writes_other: self.db_writes_other.load(Ordering::Relaxed),
+            window_enum_calls: self.window_enum_calls.load(Ordering::Relaxed),
+            pet_window_moves: self.pet_window_moves.load(Ordering::Relaxed),
+            pet_state_emits: self.pet_state_emits.load(Ordering::Relaxed),
+            pet_deep_sleep_entries: self.pet_deep_sleep_entries.load(Ordering::Relaxed),
+            sticky_hover_rpcs: self.sticky_hover_rpcs.load(Ordering::Relaxed),
+        }
+    }
+}
+
+fn perf_telemetry() -> &'static PerfTelemetry {
+    static TELEMETRY: OnceLock<PerfTelemetry> = OnceLock::new();
+    TELEMETRY.get_or_init(|| PerfTelemetry::new_at(unix_now_ms() as u64))
+}
+
+pub fn record_db_write(category: &str) {
+    if let Some(warning) = perf_telemetry().record_db_write_at(category, unix_now_ms() as u64) {
+        record_log("WARN", "perf-telemetry", warning);
+    }
+}
+
+pub fn record_window_enum() {
+    if let Some(warning) = perf_telemetry().record_window_enum_at(unix_now_ms() as u64) {
+        record_log("WARN", "perf-telemetry", warning);
+    }
+}
+
+pub fn record_pet_move() {
+    perf_telemetry().record_pet_move();
+}
+
+pub fn record_pet_emit() {
+    perf_telemetry().record_pet_emit();
+}
+
+pub fn record_pet_deep_sleep() {
+    perf_telemetry().record_pet_deep_sleep();
+}
+
+pub fn record_sticky_hover_rpc() {
+    perf_telemetry().record_sticky_hover_rpc();
+}
+
+pub fn perf_telemetry_snapshot() -> PerfTelemetrySnapshot {
+    perf_telemetry().snapshot_at(unix_now_ms() as u64)
+}
+
 /// Install a chained panic hook that writes a single `crash-latest.log` file ONLY if Rust panics.
 /// During normal operation, zero bytes are ever written to disk.
 pub fn install_panic_hook(crash_dir: PathBuf) {
@@ -189,6 +395,7 @@ pub struct DiagnosticsSnapshot {
     pub open_stickies: Vec<StickySummary>,
     pub settings: Option<AppSettingsDto>,
     pub pet_state: Option<DesktopPetStateDto>,
+    pub perf: PerfTelemetrySnapshot,
     pub crash_log: Option<String>,
     pub logs: Vec<LogEntry>,
 }
@@ -276,8 +483,12 @@ pub fn format_diagnostics_report(snap: &DiagnosticsSnapshot) -> String {
             cfg.show_in_dock_or_taskbar
         ));
         out.push_str(&format!(
-            "  petId={} petMode={} petInteractive={} petMischiefEnabled={}\n",
-            cfg.pet_id, cfg.pet_mode, cfg.pet_interactive, cfg.pet_mischief_enabled
+            "  petId={} petMode={} petInteractive={} petMischiefEnabled={} petActivityLevel={}\n",
+            cfg.pet_id,
+            cfg.pet_mode,
+            cfg.pet_interactive,
+            cfg.pet_mischief_enabled,
+            cfg.pet_activity_level
         ));
         out.push_str(&format!(
             "  autoCheckUpdates={} updateCheckIntervalMinutes={} autoInstallUpdates={} launchAtLogin={} hasCustomSticker={}\n",
@@ -302,6 +513,35 @@ pub fn format_diagnostics_report(snap: &DiagnosticsSnapshot) -> String {
         out.push_str("  (inactive)\n");
     }
     out.push('\n');
+
+    out.push_str("--- Resource & Disk Health Summary (Zero-SSD-Wear) ---\n");
+    let uptime_secs = snap.perf.uptime_ms as f64 / 1000.0;
+    let uptime_mins = (uptime_secs / 60.0).max(1.0 / 60.0);
+    let total_writes = snap.perf.total_db_writes();
+    let writes_per_min = total_writes as f64 / uptime_mins;
+    out.push_str(&format!(
+        "  uptime={:.1}s ({:.2} min) dbWritesTotal={} ({:.2}/min)\n",
+        uptime_secs,
+        uptime_secs / 60.0,
+        total_writes,
+        writes_per_min
+    ));
+    out.push_str(&format!(
+        "  dbWritesByCategory: notes={} sticky={} pet={} settings={} other={}\n",
+        snap.perf.db_writes_notes,
+        snap.perf.db_writes_sticky,
+        snap.perf.db_writes_pet,
+        snap.perf.db_writes_settings,
+        snap.perf.db_writes_other
+    ));
+    out.push_str(&format!(
+        "  windowEnumCalls={} petWindowMoves={} petStateEmits={} petDeepSleepEntries={} stickyHoverRpcs={}\n\n",
+        snap.perf.window_enum_calls,
+        snap.perf.pet_window_moves,
+        snap.perf.pet_state_emits,
+        snap.perf.pet_deep_sleep_entries,
+        snap.perf.sticky_hover_rpcs
+    ));
 
     if let Some(ref crash) = snap.crash_log {
         out.push_str("--- Previous Crash Report (crash-latest.log) ---\n");
@@ -386,6 +626,7 @@ pub fn export_diagnostics_report(app: &AppHandle) -> Result<DiagnosticsExportDto
         open_stickies,
         settings,
         pet_state,
+        perf: perf_telemetry_snapshot(),
         crash_log,
         logs,
     };
@@ -568,6 +809,7 @@ mod tests {
             }],
             settings: Some(settings),
             pet_state: None,
+            perf: PerfTelemetrySnapshot::default(),
             crash_log: Some("simulated previous panic".to_string()),
             logs: vec![LogEntry {
                 timestamp_utc: "2026-06-01 11:59:59.000Z".to_string(),
@@ -590,5 +832,103 @@ mod tests {
         // 2026-01-01 00:00:00.123 UTC == 1767225600123 ms
         let (y, m, d, hh, mm, ss, ms) = utc_parts_from_unix_ms(1_767_225_600_123);
         assert_eq!((y, m, d, hh, mm, ss, ms), (2026, 1, 1, 0, 0, 0, 123));
+    }
+
+    #[test]
+    fn perf_telemetry_counts_rate_limits_anomalies_and_formats_report() {
+        let t0 = 1_000_000_u64;
+        let telemetry = PerfTelemetry::new_at(t0);
+
+        // First 20 DB writes inside 60s window should not warn
+        for i in 0..20 {
+            let cat = match i % 5 {
+                0 => "notes",
+                1 => "sticky",
+                2 => "pet",
+                3 => "settings",
+                _ => "other",
+            };
+            assert!(
+                telemetry.record_db_write_at(cat, t0 + i * 100).is_none(),
+                "write #{i} should not exceed threshold"
+            );
+        }
+
+        // 21st write in same 60s window triggers a single anomaly warning
+        let warn1 = telemetry.record_db_write_at("sticky", t0 + 2_500);
+        assert!(warn1.is_some(), "21st write in 60s should trigger anomaly warning");
+        assert!(warn1.unwrap().contains("21 writes"));
+
+        // Further writes inside the 5-minute cooldown must be suppressed (at most 1 WARN per 5 min)
+        for i in 0..30 {
+            assert!(
+                telemetry
+                    .record_db_write_at("sticky", t0 + 3_000 + i * 100)
+                    .is_none(),
+                "cooldown must suppress duplicate DB write warning"
+            );
+        }
+
+        // After 5-minute cooldown + fresh 60s window, a new burst > 20 triggers again
+        let t_after_cooldown = t0 + ANOMALY_WARN_COOLDOWN_MS + 5_000;
+        for i in 0..20 {
+            assert!(telemetry
+                .record_db_write_at("notes", t_after_cooldown + i * 50)
+                .is_none());
+        }
+        assert!(telemetry
+            .record_db_write_at("notes", t_after_cooldown + 1_500)
+            .is_some());
+
+        // Window enum rate limit (> 40 in 60s window, 5-min cooldown)
+        for i in 0..40 {
+            assert!(telemetry.record_window_enum_at(t0 + i * 50).is_none());
+        }
+        assert!(telemetry.record_window_enum_at(t0 + 2_500).is_some());
+        assert!(telemetry.record_window_enum_at(t0 + 2_600).is_none());
+
+        telemetry.record_pet_move();
+        telemetry.record_pet_move();
+        telemetry.record_pet_emit();
+        telemetry.record_pet_deep_sleep();
+        telemetry.record_sticky_hover_rpc();
+
+        let snap = telemetry.snapshot_at(t0 + 120_000);
+        assert_eq!(snap.uptime_ms, 120_000);
+        assert_eq!(snap.db_writes_notes, 25);
+        assert_eq!(snap.db_writes_sticky, 35);
+        assert_eq!(snap.db_writes_pet, 4);
+        assert_eq!(snap.db_writes_settings, 4);
+        assert_eq!(snap.db_writes_other, 4);
+        assert_eq!(snap.total_db_writes(), 72);
+        assert_eq!(snap.window_enum_calls, 42);
+        assert_eq!(snap.pet_window_moves, 2);
+        assert_eq!(snap.pet_state_emits, 1);
+        assert_eq!(snap.pet_deep_sleep_entries, 1);
+        assert_eq!(snap.sticky_hover_rpcs, 1);
+
+        let report_snap = DiagnosticsSnapshot {
+            app_version: "0.1.2".to_string(),
+            os: "macos".to_string(),
+            arch: "aarch64".to_string(),
+            exported_utc: "2026-06-01 12:00:00.000Z".to_string(),
+            monitors: Vec::new(),
+            drawer_state: None,
+            drawer_rect: None,
+            open_stickies: Vec::new(),
+            settings: Some(AppSettingsDto::default()),
+            pet_state: None,
+            perf: snap,
+            crash_log: None,
+            logs: Vec::new(),
+        };
+        let report = format_diagnostics_report(&report_snap);
+        assert!(report.contains("--- Resource & Disk Health Summary (Zero-SSD-Wear) ---"));
+        assert!(report.contains("dbWritesTotal=72"));
+        assert!(report.contains("notes=25 sticky=35 pet=4 settings=4 other=4"));
+        assert!(report.contains(
+            "windowEnumCalls=42 petWindowMoves=2 petStateEmits=1 petDeepSleepEntries=1 stickyHoverRpcs=1"
+        ));
+        assert!(report.contains("petActivityLevel=balanced"));
     }
 }

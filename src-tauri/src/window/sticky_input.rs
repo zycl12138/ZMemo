@@ -3,11 +3,21 @@ use std::collections::HashMap as PerchMap;
 use std::sync::{Mutex, OnceLock};
 use tauri::WebviewWindow;
 
+#[cfg(any(target_os = "macos", test))]
+use std::time::{Duration, Instant};
+
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use tauri::{Emitter, Manager};
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub const EVENT_STICKY_HOVER: &str = "zmemo://sticky-hover";
+
+#[cfg(any(target_os = "macos", test))]
+const PASSTHROUGH_MOVE_THROTTLE: Duration = Duration::from_millis(33);
+#[cfg(any(target_os = "macos", test))]
+const PASSTHROUGH_MIN_CURSOR_DELTA: f64 = 3.0;
+#[cfg(any(target_os = "macos", test))]
+const OCCLUSION_RECHECK_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Debug, serde::Deserialize)]
 pub struct Region {
@@ -97,14 +107,61 @@ pub fn forget_perch(label: &str) {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn regions_need_passthrough(regions: &[Region], frame_width: f64, frame_height: f64) -> bool {
+    if frame_width <= 0.0 || frame_height <= 0.0 || regions.is_empty() {
+        return true;
+    }
+    let frame_area = frame_width * frame_height;
+    let covers_whole_frame = regions.iter().any(|r| {
+        let region_area = r.width.max(0.0) * r.height.max(0.0);
+        r.x <= 4.0 && r.y <= 4.0 && (region_area / frame_area) >= 0.95
+    });
+    !covers_whole_frame
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn should_skip_passthrough_move(
+    now: Instant,
+    last_refresh: Option<Instant>,
+    cursor: (f64, f64),
+    last_cursor: Option<(f64, f64)>,
+) -> bool {
+    if let Some(prev_t) = last_refresh {
+        if now.saturating_duration_since(prev_t) < PASSTHROUGH_MOVE_THROTTLE {
+            return true;
+        }
+    }
+    if let Some((lx, ly)) = last_cursor {
+        if (cursor.0 - lx).hypot(cursor.1 - ly) < PASSTHROUGH_MIN_CURSOR_DELTA {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn should_query_occlusion(now: Instant, was_hovered: bool, last_check: Option<Instant>) -> bool {
+    if !was_hovered {
+        return true;
+    }
+    match last_check {
+        None => true,
+        Some(prev) => now.saturating_duration_since(prev) >= OCCLUSION_RECHECK_INTERVAL,
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod mac {
     use super::*;
     use block2::RcBlock;
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
-    use objc2_app_kit::{NSEvent, NSEventMask, NSWindow};
-    use objc2_foundation::MainThreadMarker;
+    use objc2::{define_class, msg_send, AnyThread, DefinedClass, MainThreadOnly};
+    use objc2_app_kit::{
+        NSEvent, NSEventMask, NSEventType, NSTrackingArea, NSTrackingAreaOptions, NSWindow,
+    };
+    use objc2_foundation::{MainThreadMarker, NSObject, NSPoint};
     use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
     use std::ptr::NonNull;
@@ -112,40 +169,133 @@ mod mac {
 
     use crate::db::StickyHoverPayload;
 
-    struct Surface {
+    struct StickyHoverTrackerIvars {
+        label: String,
+        app: AppHandle,
+        hovered: Cell<bool>,
+    }
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[ivars = StickyHoverTrackerIvars]
+        struct ZMemoStickyHoverTracker;
+
+        impl ZMemoStickyHoverTracker {
+            #[unsafe(method(mouseEntered:))]
+            fn mouse_entered(&self, _event: Option<&NSEvent>) {
+                self.set_hovered(true);
+            }
+
+            #[unsafe(method(mouseExited:))]
+            fn mouse_exited(&self, _event: Option<&NSEvent>) {
+                self.set_hovered(false);
+            }
+        }
+    );
+
+    impl ZMemoStickyHoverTracker {
+        fn new(
+            mtm: MainThreadMarker,
+            label: String,
+            app: AppHandle,
+            initial_hovered: bool,
+        ) -> Retained<Self> {
+            let this = mtm.alloc::<Self>().set_ivars(StickyHoverTrackerIvars {
+                label,
+                app,
+                hovered: Cell::new(initial_hovered),
+            });
+            // SAFETY: Standard designated `init` on `NSObject` superclass after ivar initialization.
+            unsafe { msg_send![super(this), init] }
+        }
+
+        fn set_hovered(&self, hovered: bool) {
+            let ivars = self.ivars();
+            if ivars.hovered.get() != hovered {
+                ivars.hovered.set(hovered);
+                let _ = ivars.app.emit_to(
+                    &ivars.label,
+                    EVENT_STICKY_HOVER,
+                    StickyHoverPayload {
+                        label: ivars.label.clone(),
+                        hovered,
+                    },
+                );
+            }
+        }
+
+        fn is_hovered(&self) -> bool {
+            self.ivars().hovered.get()
+        }
+    }
+
+    struct NormalTracking {
+        window: Retained<NSWindow>,
+        tracker: Retained<ZMemoStickyHoverTracker>,
+        area: Retained<NSTrackingArea>,
+    }
+
+    impl NormalTracking {
+        fn detach(&self) {
+            if let Some(content_view) = self.window.contentView() {
+                content_view.removeTrackingArea(&self.area);
+            }
+        }
+    }
+
+    struct PassthroughSurface {
         label: String,
         app: AppHandle,
         window: Retained<NSWindow>,
         regions: Vec<Region>,
         hovered: Cell<bool>,
+        last_occluded: Cell<bool>,
+        last_occlusion_check_at: Cell<Option<Instant>>,
     }
 
-    impl Surface {
-        fn refresh(&self) {
-            let p = self.window.mouseLocationOutsideOfEventStream();
-            let size = self.window.frame().size;
-            let y = size.height - p.y;
-            let in_bounds = p.x >= 0.0 && p.x < size.width && y >= 0.0 && y < size.height;
-            let hit_surface = in_bounds && self.regions.iter().any(|r| r.contains(p.x, y));
+    impl PassthroughSurface {
+        fn refresh(&self, mouse_loc: NSPoint, now: Instant, mtm: Option<MainThreadMarker>) {
+            let frame = self.window.frame();
+            let px = mouse_loc.x - frame.origin.x;
+            let py_bottom = mouse_loc.y - frame.origin.y;
+            let y = frame.size.height - py_bottom;
+            let in_bounds =
+                px >= 0.0 && px < frame.size.width && y >= 0.0 && y < frame.size.height;
+            let hit_surface = in_bounds && self.regions.iter().any(|r| r.contains(px, y));
             let ignore = in_bounds && !hit_surface;
             let was_ignoring = self.window.ignoresMouseEvents();
             if was_ignoring != ignore {
                 self.window.setIgnoresMouseEvents(ignore);
             }
 
-            let mut hovered = hit_surface && self.window.isVisible();
-            if hovered && !was_ignoring {
-                if let Some(mtm) = MainThreadMarker::new() {
-                    let top_num = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(
-                        NSEvent::mouseLocation(),
-                        0,
-                        mtm,
-                    );
-                    if top_num != self.window.windowNumber() {
-                        hovered = false;
-                    }
+            let visible_hit = hit_surface && self.window.isVisible();
+            let hovered = if !visible_hit {
+                self.last_occlusion_check_at.set(None);
+                self.last_occluded.set(false);
+                false
+            } else if was_ignoring {
+                // Window just flipped ignoresMouseEvents true -> false; verify occlusion on next tick.
+                self.last_occlusion_check_at.set(None);
+                self.last_occluded.set(false);
+                true
+            } else {
+                let was_hovered = self.hovered.get();
+                if should_query_occlusion(now, was_hovered, self.last_occlusion_check_at.get()) {
+                    let occluded = if let Some(mtm) = mtm {
+                        crate::diagnostics::record_sticky_hover_rpc();
+                        let top_num = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(
+                            mouse_loc, 0, mtm,
+                        );
+                        top_num != self.window.windowNumber()
+                    } else {
+                        false
+                    };
+                    self.last_occluded.set(occluded);
+                    self.last_occlusion_check_at.set(Some(now));
                 }
-            }
+                !self.last_occluded.get()
+            };
 
             if self.hovered.get() != hovered {
                 self.hovered.set(hovered);
@@ -161,19 +311,82 @@ mod mac {
         }
     }
 
-    // AppKit delivers both monitors on the main thread. A local monitor alone
-    // cannot re-enable input after events start going to the app underneath.
+    // AppKit delivers both monitors on the main thread. Monitors are installed ONLY while at least
+    // one sticky actually requires transparent click-through padding (e.g. compose capsule); normal
+    // rectangular stickies use zero-overhead per-window `NSTrackingArea` enter/exit notifications.
     #[derive(Default)]
     struct Tracking {
-        surfaces: HashMap<String, Surface>,
+        normal: HashMap<String, NormalTracking>,
+        passthrough: HashMap<String, PassthroughSurface>,
         monitors: Vec<Retained<AnyObject>>,
+        last_refresh_at: Option<Instant>,
+        last_cursor: Option<(f64, f64)>,
     }
+
+    impl Tracking {
+        fn teardown_monitors_if_unused(&mut self) {
+            if self.passthrough.is_empty() && !self.monitors.is_empty() {
+                for monitor in self.monitors.drain(..) {
+                    // SAFETY: each token came from AppKit and is removed once.
+                    unsafe { NSEvent::removeMonitor(&monitor) };
+                }
+                self.last_refresh_at = None;
+                self.last_cursor = None;
+            }
+        }
+
+        fn ensure_passthrough_monitors(&mut self) -> Result<(), String> {
+            if !self.monitors.is_empty() {
+                return Ok(());
+            }
+            let mask =
+                NSEventMask::MouseMoved | NSEventMask::LeftMouseUp | NSEventMask::RightMouseUp;
+            let global = RcBlock::new(|event: NonNull<NSEvent>| {
+                let is_move = unsafe { event.as_ref().r#type() == NSEventType::MouseMoved };
+                refresh_passthrough(is_move);
+            });
+            let global = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &global)
+                .ok_or("failed to track pointer outside ZMemo")?;
+            let local = RcBlock::new(|event: NonNull<NSEvent>| {
+                let is_move = unsafe { event.as_ref().r#type() == NSEventType::MouseMoved };
+                refresh_passthrough(is_move);
+                event.as_ptr()
+            });
+            // SAFETY: the block forwards the original event unchanged.
+            let Some(local) = (unsafe {
+                NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &local)
+            }) else {
+                unsafe { NSEvent::removeMonitor(&global) };
+                return Err("failed to track pointer inside ZMemo".into());
+            };
+            self.monitors.extend([global, local]);
+            Ok(())
+        }
+    }
+
     thread_local! { static TRACKING: RefCell<Tracking> = RefCell::default(); }
 
-    fn refresh_all() {
+    fn refresh_passthrough(is_mouse_move: bool) {
+        let now = Instant::now();
+        let mouse_loc = NSEvent::mouseLocation();
+        let cursor = (mouse_loc.x, mouse_loc.y);
+        let mtm = MainThreadMarker::new();
         TRACKING.with(|state| {
-            for surface in state.borrow().surfaces.values() {
-                surface.refresh();
+            {
+                let mut st = state.borrow_mut();
+                if st.passthrough.is_empty() {
+                    return;
+                }
+                if is_mouse_move
+                    && should_skip_passthrough_move(now, st.last_refresh_at, cursor, st.last_cursor)
+                {
+                    return;
+                }
+                st.last_refresh_at = Some(now);
+                st.last_cursor = Some(cursor);
+            }
+            for surface in state.borrow().passthrough.values() {
+                surface.refresh(mouse_loc, now, mtm);
             }
         });
     }
@@ -183,44 +396,100 @@ mod mac {
         // SAFETY: synchronous window commands run on the AppKit main thread.
         // Keep the NSWindow alive only until its Tauri Destroyed event.
         let window = unsafe { Retained::retain(raw.cast::<NSWindow>()) }.ok_or("missing window")?;
-        window.setAcceptsMouseMovedEvents(true);
+        let frame = window.frame();
+        let needs_passthrough =
+            regions_need_passthrough(&regions, frame.size.width, frame.size.height);
         let label = win.label().to_owned();
         let app = win.app_handle().clone();
+        let mtm = MainThreadMarker::new();
+
         TRACKING.with(|state| {
             let mut state = state.borrow_mut();
-            if state.monitors.is_empty() {
-                let mask =
-                    NSEventMask::MouseMoved | NSEventMask::LeftMouseUp | NSEventMask::RightMouseUp;
-                let global = RcBlock::new(|_: NonNull<NSEvent>| refresh_all());
-                let global = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &global)
-                    .ok_or("failed to track pointer outside ZMemo")?;
-                let local = RcBlock::new(|event: NonNull<NSEvent>| {
-                    refresh_all();
-                    event.as_ptr()
-                });
-                // SAFETY: the block forwards the original event unchanged.
-                let Some(local) = (unsafe {
-                    NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &local)
-                }) else {
-                    unsafe { NSEvent::removeMonitor(&global) };
-                    return Err("failed to track pointer inside ZMemo".into());
-                };
-                state.monitors.extend([global, local]);
+            if !needs_passthrough {
+                // Normal rectangular sticky card: never ignore mouse events, never install global
+                // MouseMoved monitor; use a zero-overhead per-window NSTrackingArea (enter/exit only).
+                let prev_hovered = state
+                    .passthrough
+                    .remove(&label)
+                    .map(|s| s.hovered.get())
+                    .or_else(|| state.normal.get(&label).map(|n| n.tracker.is_hovered()))
+                    .unwrap_or(false);
+                if window.ignoresMouseEvents() {
+                    window.setIgnoresMouseEvents(false);
+                }
+
+                if !state.normal.contains_key(&label) {
+                    if let (Some(mtm), Some(content_view)) = (mtm, window.contentView()) {
+                        let tracker =
+                            ZMemoStickyHoverTracker::new(mtm, label.clone(), app, prev_hovered);
+                        let options = NSTrackingAreaOptions::ActiveAlways
+                            | NSTrackingAreaOptions::MouseEnteredAndExited
+                            | NSTrackingAreaOptions::InVisibleRect;
+                        let owner_ref: &AnyObject = &tracker;
+                        // SAFETY: Main thread AppKit call; `NormalTracking` retains both `tracker`
+                        // and `area` and removes the tracking area before dropping.
+                        let area = unsafe {
+                            NSTrackingArea::initWithRect_options_owner_userInfo(
+                                NSTrackingArea::alloc(),
+                                content_view.bounds(),
+                                options,
+                                Some(owner_ref),
+                                None,
+                            )
+                        };
+                        content_view.addTrackingArea(&area);
+
+                        // Sync initial hover state once in case cursor is already over the card.
+                        let mouse_loc = NSEvent::mouseLocation();
+                        let inside_now = window.isVisible()
+                            && mouse_loc.x >= frame.origin.x
+                            && mouse_loc.x < frame.origin.x + frame.size.width
+                            && mouse_loc.y >= frame.origin.y
+                            && mouse_loc.y < frame.origin.y + frame.size.height;
+                        tracker.set_hovered(inside_now);
+
+                        state.normal.insert(
+                            label,
+                            NormalTracking {
+                                window,
+                                tracker,
+                                area,
+                            },
+                        );
+                    }
+                }
+                state.teardown_monitors_if_unused();
+                return Ok(());
             }
-            let prev_hovered = state
-                .surfaces
-                .get(&label)
-                .map(|s| s.hovered.get())
-                .unwrap_or(false);
-            let surface = Surface {
+
+            // Pass-through sticky (e.g. compose capsule with transparent top pet perch padding).
+            let prev_hovered = if let Some(old_normal) = state.normal.remove(&label) {
+                old_normal.detach();
+                old_normal.tracker.is_hovered()
+            } else {
+                state
+                    .passthrough
+                    .get(&label)
+                    .map(|s| s.hovered.get())
+                    .unwrap_or(false)
+            };
+
+            window.setAcceptsMouseMovedEvents(true);
+            state.ensure_passthrough_monitors()?;
+
+            let surface = PassthroughSurface {
                 label: label.clone(),
                 app,
                 window,
                 regions,
                 hovered: Cell::new(prev_hovered),
+                last_occluded: Cell::new(false),
+                last_occlusion_check_at: Cell::new(None),
             };
-            surface.refresh();
-            state.surfaces.insert(label, surface);
+            let now = Instant::now();
+            let mouse_loc = NSEvent::mouseLocation();
+            surface.refresh(mouse_loc, now, mtm);
+            state.passthrough.insert(label, surface);
             Ok(())
         })
     }
@@ -228,13 +497,11 @@ mod mac {
     pub fn remove(label: &str) {
         TRACKING.with(|state| {
             let mut state = state.borrow_mut();
-            state.surfaces.remove(label);
-            if state.surfaces.is_empty() {
-                for monitor in state.monitors.drain(..) {
-                    // SAFETY: each token came from AppKit and is removed once.
-                    unsafe { NSEvent::removeMonitor(&monitor) };
-                }
+            if let Some(old_normal) = state.normal.remove(label) {
+                old_normal.detach();
             }
+            state.passthrough.remove(label);
+            state.teardown_monitors_if_unused();
         });
     }
 }
@@ -437,7 +704,20 @@ mod windows {
 
     pub fn remove(label: &str) {
         STICKY_HOVERS.with(|map| {
-            map.borrow_mut().retain(|_, entry| entry.label != label);
+            map.borrow_mut().retain(|&raw_hwnd, entry| {
+                if entry.label == label {
+                    if entry.timer_active {
+                        // SAFETY: `raw_hwnd` was registered by this thread's subclass and may
+                        // still own the leave-poll timer if `remove()` runs before `WM_NCDESTROY`.
+                        unsafe {
+                            let _ = KillTimer(raw_hwnd as HWND, HOVER_LEAVE_TIMER_ID);
+                        }
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
         });
     }
 }
@@ -484,5 +764,78 @@ mod tests {
         assert!(card.contains(279.0, 70.0));
         assert!(!card.contains(279.0, 299.0));
         assert!(!card.contains(-1.0, 100.0));
+    }
+
+    #[test]
+    fn passthrough_detection_separates_normal_cards_from_compose_capsules() {
+        let normal_card = vec![Region {
+            x: 0.0,
+            y: 0.0,
+            width: 280.0,
+            height: 300.0,
+            radius: 14.0,
+        }];
+        assert!(!regions_need_passthrough(&normal_card, 280.0, 300.0));
+
+        // Compose capsule leaves 48px+ top transparent perch padding -> needs passthrough
+        let compose = vec![
+            Region {
+                x: 15.0,
+                y: 79.0,
+                width: 306.0,
+                height: 36.0,
+                radius: 10.0,
+            },
+            Region {
+                x: 190.0,
+                y: 42.0,
+                width: 40.0,
+                height: 37.0,
+                radius: 0.0,
+            },
+        ];
+        assert!(regions_need_passthrough(&compose, 336.0, 128.0));
+    }
+
+    #[test]
+    fn passthrough_move_throttle_and_occlusion_recheck_gating_work() {
+        let t0 = Instant::now();
+        // First move never skipped
+        assert!(!should_skip_passthrough_move(t0, None, (100.0, 100.0), None));
+        // Too soon (< 33ms) -> skipped even if moved far
+        assert!(should_skip_passthrough_move(
+            t0 + Duration::from_millis(16),
+            Some(t0),
+            (150.0, 100.0),
+            Some((100.0, 100.0))
+        ));
+        // Past 33ms but moved < 3.0pt -> skipped
+        assert!(should_skip_passthrough_move(
+            t0 + Duration::from_millis(40),
+            Some(t0),
+            (102.0, 100.5),
+            Some((100.0, 100.0))
+        ));
+        // Past 33ms and moved >= 3.0pt -> allowed
+        assert!(!should_skip_passthrough_move(
+            t0 + Duration::from_millis(33),
+            Some(t0),
+            (104.0, 100.0),
+            Some((100.0, 100.0))
+        ));
+
+        // Occlusion RPC runs on enter transition (!was_hovered), skips < 250ms while hovered,
+        // and re-runs at >= 250ms
+        assert!(should_query_occlusion(t0, false, Some(t0)));
+        assert!(!should_query_occlusion(
+            t0 + Duration::from_millis(100),
+            true,
+            Some(t0)
+        ));
+        assert!(should_query_occlusion(
+            t0 + Duration::from_millis(250),
+            true,
+            Some(t0)
+        ));
     }
 }
