@@ -19,6 +19,8 @@ fn init_schema_sets_wal_device_id_and_seeds_default_groups_once() {
             repo.query_journal_mode().expect("journal mode").to_lowercase(),
             "wal"
         );
+        // PRAGMA synchronous = NORMAL (1) pairs with WAL for crash safety + low SSD wear
+        assert_eq!(repo.query_synchronous_mode().expect("synchronous mode"), 1);
 
         let device_id = repo.get_device_id().expect("device id");
         assert!(Ulid::from_string(&device_id).is_ok(), "device_id must be valid ULID");
@@ -1243,4 +1245,41 @@ fn pet_routine_enabled_defaults_true_and_persists_independently() {
         })
         .expect("reenable pet routine");
     assert!(reenabled.pet_routine_enabled);
+}
+
+#[test]
+fn pet_activity_level_defaults_balanced_validates_and_deserializes_legacy_json() {
+    let repo = NoteRepository::open_in_memory().expect("open mem db");
+    let defaults = repo.get_settings().expect("default settings");
+    assert_eq!(defaults.pet_activity_level, "balanced");
+
+    // Partial camelCase JSON updates work for quiet, lively, balanced
+    for level in ["quiet", "lively", "balanced"] {
+        let patch: UpdateSettingsInput =
+            serde_json::from_str(&format!(r#"{{"petActivityLevel": "{level}"}}"#))
+                .expect("deserialize petActivityLevel");
+        let updated = repo.update_settings(patch).expect("update pet_activity_level");
+        assert_eq!(updated.pet_activity_level, level);
+        assert_eq!(repo.get_settings().expect("reload").pet_activity_level, level);
+    }
+
+    // Invalid value rejected on write
+    assert!(repo
+        .update_settings(UpdateSettingsInput {
+            pet_activity_level: Some("hyperactive".to_string()),
+            ..Default::default()
+        })
+        .is_err());
+
+    // Legacy settings JSON missing petActivityLevel deserializes cleanly to "balanced"
+    repo.set_meta(META_APP_SETTINGS_JSON, r#"{"skinId":"craft-paper","petMode":"desktop"}"#)
+        .expect("seed legacy json");
+    let legacy = repo.get_settings().expect("read legacy settings");
+    assert_eq!(legacy.pet_activity_level, "balanced");
+    assert_eq!(legacy.pet_mode, "desktop");
+
+    // Corrupted persisted value falls back to "balanced" on read
+    repo.set_meta(META_APP_SETTINGS_JSON, r#"{"petActivityLevel":"unknown"}"#)
+        .expect("seed invalid level");
+    assert_eq!(repo.get_settings().expect("fallback").pet_activity_level, "balanced");
 }

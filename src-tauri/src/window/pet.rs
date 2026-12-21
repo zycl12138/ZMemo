@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -60,6 +61,29 @@ const RETURN_ABSENCE_THRESHOLD: Duration = Duration::from_secs(90);
 const REMINDER_APPROACH_MAX_DURATION: Duration = Duration::from_millis(4500);
 const REMINDER_PENDING_TTL: Duration = Duration::from_secs(30);
 const REMINDER_OVERDUE_SUPPRESS_WINDOW: Duration = Duration::from_secs(90);
+const DEEP_IDLE_SLEEP_THRESHOLD: Duration = Duration::from_secs(180);
+const WINDOW_TOP_CHECK_INTERVAL: Duration = Duration::from_millis(2500);
+const ZMEMO_MOVE_NOTIFY_DEBOUNCE: Duration = Duration::from_millis(200);
+const CHASING_SLEEP_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+static PET_CLICK_THROUGH_CACHE: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PetActivityLevel {
+    Quiet,
+    Balanced,
+    Lively,
+}
+
+impl PetActivityLevel {
+    fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "quiet" => Self::Quiet,
+            "lively" => Self::Lively,
+            _ => Self::Balanced,
+        }
+    }
+}
 
 const WARM_LINES_TIER_0: &[&str] = &[
     "摸摸头，今天也很棒呀",
@@ -236,7 +260,10 @@ struct PetRuntime {
     next_window_check_at: Instant,
     next_monitor_check_at: Instant,
     last_interaction_at: Instant,
+    last_user_interaction_at: Instant,
     last_explicit_interaction_at: Option<Instant>,
+    activity_level: PetActivityLevel,
+    deep_sleep_active: bool,
     last_typing_at: Option<Instant>,
     typing_timestamps: VecDeque<Instant>,
     last_petted_at: Option<Instant>,
@@ -306,10 +333,13 @@ impl PetRuntime {
             pending_sit_after_move: false,
             next_rest_pose_at: None,
             next_autonomy_at: now + Duration::from_secs(18),
-            next_window_check_at: now + Duration::from_millis(1200),
+            next_window_check_at: now + WINDOW_TOP_CHECK_INTERVAL,
             next_monitor_check_at: now + Duration::from_secs(8),
             last_interaction_at: now,
+            last_user_interaction_at: now,
             last_explicit_interaction_at: None,
+            activity_level: PetActivityLevel::Balanced,
+            deep_sleep_active: false,
             last_typing_at: None,
             typing_timestamps: VecDeque::with_capacity(12),
             last_petted_at: None,
@@ -368,8 +398,68 @@ impl PetRuntime {
     }
 
     fn next_autonomy_delay(&mut self) -> Duration {
-        let secs = 16 + (self.next_rand() % 18); // 16..=33s
+        let secs = match self.activity_level {
+            PetActivityLevel::Quiet => 60 + (self.next_rand() % 61), // 60..=120s
+            PetActivityLevel::Balanced => 30 + (self.next_rand() % 26), // 30..=55s
+            PetActivityLevel::Lively => 16 + (self.next_rand() % 17), // 16..=32s
+        };
         Duration::from_secs(secs)
+    }
+
+    fn deep_sleep_backoff(&mut self) -> Duration {
+        match self.activity_level {
+            PetActivityLevel::Quiet => Duration::from_secs(1800),
+            PetActivityLevel::Balanced => Duration::from_secs(600 + (self.next_rand() % 301)), // 600..=900s
+            PetActivityLevel::Lively => self.next_autonomy_delay(),
+        }
+    }
+
+    fn record_user_activity(&mut self, now: Instant) {
+        self.last_user_interaction_at = now;
+        self.deep_sleep_active = false;
+        self.body.sleeping = false;
+    }
+
+    /// Evaluate smart idle deep-sleep backoff when idle on floor without user interaction for >= 180s.
+    /// Returns `(in_deep_sleep, state_changed)`.
+    fn evaluate_deep_idle_sleep(
+        &mut self,
+        now: Instant,
+        has_active_reminder: bool,
+    ) -> (bool, bool) {
+        if !self.interactive_enabled
+            || self.dragging
+            || self.activity != PetActivity::Idle
+            || self.body.surface != PetSurface::Floor
+            || self.body.chasing_cursor
+            || has_active_reminder
+            || self.pending_reminder.is_some()
+            || self.is_meal_active()
+            || self.is_user_typing(now)
+            || self.activity_level == PetActivityLevel::Lively
+        {
+            return (false, false);
+        }
+
+        if now.saturating_duration_since(self.last_user_interaction_at) < DEEP_IDLE_SLEEP_THRESHOLD {
+            return (false, false);
+        }
+
+        let backoff = self.deep_sleep_backoff();
+        self.next_autonomy_at = now + backoff;
+
+        if !self.deep_sleep_active || !self.body.sleeping {
+            self.body.sleeping = true;
+            self.deep_sleep_active = true;
+            self.body.mood = "sleepy".to_string();
+            self.body.pose = "sleep".to_string();
+            self.body.anim = "none".to_string();
+            self.next_rest_pose_at = None;
+            crate::diagnostics::record_pet_deep_sleep();
+            (true, true)
+        } else {
+            (true, false)
+        }
     }
 
     fn rest_pose_context(&self, now: Instant, local_hour: u32) -> RestPoseContext {
@@ -597,8 +687,10 @@ impl PetRuntime {
         {
             return false;
         }
-        // Stay peacefully asleep during late-night hours; allow waking for morning/daytime life events.
-        if self.body.sleeping && pet_memory::is_late_night_hour(local_hour as u8) {
+        // Stay peacefully asleep during deep idle or late-night hours; allow waking for daytime life events.
+        if self.deep_sleep_active
+            || (self.body.sleeping && pet_memory::is_late_night_hour(local_hour as u8))
+        {
             return false;
         }
         true
@@ -743,6 +835,8 @@ impl PetRuntime {
     /// Instant forgiveness: any warm interaction calms needy/mischief state immediately.
     fn forgive_and_calm(&mut self, now: Instant) {
         self.last_interaction_at = now;
+        self.last_user_interaction_at = now;
+        self.deep_sleep_active = false;
         self.mischief_stage = 0;
         self.stage1_entered_at = None;
         self.next_mischief_cooldown_at = None;
@@ -799,6 +893,8 @@ impl PetRuntime {
         if enabled {
             // Same as in-window re-enable: fresh idle clock, then the normal idle/life schedule.
             self.last_interaction_at = now;
+            self.last_user_interaction_at = now;
+            self.deep_sleep_active = false;
             let delay = self.next_autonomy_delay();
             self.next_autonomy_at = now + delay;
             self.next_life_check_at = now + Duration::from_millis(2400);
@@ -832,6 +928,7 @@ impl PetRuntime {
         self.next_rest_pose_at = None;
         self.pending_sit_after_move = false;
         self.body.sleeping = false;
+        self.deep_sleep_active = false;
         self.body.chasing_cursor = false;
         self.body.ball_active = false;
         self.body.typing_pace = "normal".to_string();
@@ -890,9 +987,15 @@ impl PetRuntime {
             || self.is_meal_active()
             || self.is_user_typing(now)
             || self.is_night_asleep(local_hour)
+            || self.deep_sleep_active
             || crate::reminder::has_active_reminders();
         if blocked && self.next_mischief_deadline().map(|t| now >= t).unwrap_or(false) {
-            self.mischief_hold_until = Some(now + Duration::from_secs(30));
+            let hold_secs = if self.deep_sleep_active || self.is_night_asleep(local_hour) {
+                300
+            } else {
+                30
+            };
+            self.mischief_hold_until = Some(now + Duration::from_secs(hold_secs));
         }
         blocked
     }
@@ -1101,7 +1204,7 @@ impl PetRuntime {
 
     fn present_reminder_bubble(&mut self, now: Instant, count: i64, reset_kind: RestSettleKind) {
         self.activity = PetActivity::Idle;
-        self.body.sleeping = false;
+        self.record_user_activity(now);
         self.body.chasing_cursor = false;
         self.body.ball_active = false;
         self.body.mood = "cozy".to_string();
@@ -1124,7 +1227,7 @@ impl PetRuntime {
     ) {
         self.pending_reminder = None;
         self.clear_meal_bowl();
-        self.body.sleeping = false;
+        self.record_user_activity(now);
         self.body.chasing_cursor = false;
         self.body.ball_active = false;
         self.body.typing_pace = "normal".to_string();
@@ -1164,6 +1267,7 @@ impl PetRuntime {
 
     fn handle_species_click(&mut self, now: Instant) -> i64 {
         self.last_interaction_at = now;
+        self.record_user_activity(now);
         self.last_explicit_interaction_at = Some(now);
 
         // 1. Big action in flight -> NEVER interrupt! Give lightweight feedback (bubble/affection) only.
@@ -1662,8 +1766,14 @@ impl PetRuntime {
                 }
                 self.pose_reset_at = None;
                 self.next_rest_pose_at = None;
-                let delay = self.next_autonomy_delay() + Duration::from_secs(12);
-                self.next_autonomy_at = now + delay;
+                let nap_delay = match self.activity_level {
+                    PetActivityLevel::Quiet => Duration::from_secs(1800),
+                    PetActivityLevel::Balanced => {
+                        Duration::from_secs(180 + (self.next_rand() % 121))
+                    }
+                    PetActivityLevel::Lively => Duration::from_secs(45 + (self.next_rand() % 31)),
+                };
+                self.next_autonomy_at = now + nap_delay;
                 true
             }
         }
@@ -1895,6 +2005,8 @@ impl PetRuntime {
         self.bubble_clear_at = Some(now + Duration::from_millis(2400));
         self.pose_reset_at = Some(now + Duration::from_millis(1400));
         self.pending_reset_kind = RestSettleKind::Preserve;
+        let delay = self.next_autonomy_delay();
+        self.next_autonomy_at = now + delay;
         None
     }
 }
@@ -2188,6 +2300,7 @@ fn move_pet_window(
     y: f64,
     logical_window_size: f64,
 ) {
+    crate::diagnostics::record_pet_move();
     let base_size = logical_window_size.max(PET_WINDOW_SIZE);
     #[cfg(target_os = "macos")]
     {
@@ -2431,7 +2544,8 @@ pub fn sync_inwindow_pet_host(app: &AppHandle, reason: &str) {
 }
 
 fn emit_state(app: &AppHandle, dto: &DesktopPetStateDto) {
-    let _ = app.emit(EVENT_DESKTOP_PET_STATE, dto);
+    crate::diagnostics::record_pet_emit();
+    let _ = app.emit_to(DESKTOP_PET_LABEL, EVENT_DESKTOP_PET_STATE, dto);
 }
 
 /// Wake the pet controller immediately when an anchored ZMemo window moves, focuses, collapses, or closes.
@@ -2448,6 +2562,27 @@ pub fn notify_zmemo_window_changed() {
     };
     if should_wake {
         engine().wake.notify_all();
+    }
+}
+
+/// Rate-limited variant for high-frequency sticky/drawer drag events (at most once every 200ms).
+pub fn notify_zmemo_window_moved() {
+    static LAST_NOTIFY: Mutex<Option<Instant>> = Mutex::new(None);
+    let now = Instant::now();
+    let allowed = match LAST_NOTIFY.lock() {
+        Ok(mut guard) => {
+            let ok = guard
+                .map(|prev| now.saturating_duration_since(prev) >= ZMEMO_MOVE_NOTIFY_DEBOUNCE)
+                .unwrap_or(true);
+            if ok {
+                *guard = Some(now);
+            }
+            ok
+        }
+        Err(_) => true,
+    };
+    if allowed {
+        notify_zmemo_window_changed();
     }
 }
 
@@ -2497,8 +2632,22 @@ pub fn sync_pet_settings(app: &AppHandle, settings: &AppSettingsDto) {
         rt.habit_profile = resolve_habit_profile(&settings.pet_id, &settings.skin_id);
         rt.mischief_enabled = settings.pet_mischief_enabled;
         rt.routine_enabled = settings.pet_routine_enabled;
+        let next_activity_level = PetActivityLevel::parse(&settings.pet_activity_level);
+        let activity_level_changed = rt.activity_level != next_activity_level;
+        rt.activity_level = next_activity_level;
 
         let mut changed = rt.apply_interactive_setting(settings.pet_interactive, now);
+        if activity_level_changed {
+            if rt.activity_level == PetActivityLevel::Lively && rt.deep_sleep_active {
+                rt.record_user_activity(now);
+                if rt.activity == PetActivity::Idle && !rt.dragging {
+                    rt.settle_to_rest(now, current_local_hour(), RestSettleKind::Natural);
+                }
+                changed = true;
+            }
+            let delay = rt.next_autonomy_delay();
+            rt.next_autonomy_at = now + delay;
+        }
         if rt.body.companion_days != companion_days {
             rt.body.companion_days = companion_days.max(1);
             changed = true;
@@ -2627,6 +2776,7 @@ fn destroy_desktop_pet(app: &AppHandle) {
         rt.body.drag_tilt_vel = 0.0;
         rt.clear_meal_bowl();
     }
+    PET_CLICK_THROUGH_CACHE.store(false, Ordering::Relaxed);
     engine().wake.notify_all();
 
     if let Some(win) = app.get_webview_window(DESKTOP_PET_LABEL) {
@@ -2668,6 +2818,7 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
         let was_active = rt.active;
         rt.mischief_enabled = settings.pet_mischief_enabled;
         rt.routine_enabled = settings.pet_routine_enabled;
+        rt.activity_level = PetActivityLevel::parse(&settings.pet_activity_level);
         rt.pet_id = settings.pet_id.clone();
         rt.skin_id = settings.skin_id.clone();
         rt.pet_size = settings.pet_size.clone();
@@ -2681,6 +2832,8 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
             rt.dragging = false;
             rt.activity = PetActivity::Idle;
             rt.last_interaction_at = now;
+            rt.last_user_interaction_at = now;
+            rt.deep_sleep_active = false;
             rt.last_cursor_active_at = now;
             rt.last_cursor_pos = cursor;
             rt.pending_return_greeting = false;
@@ -2755,6 +2908,7 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
             .build()
         {
             Ok(win) => {
+                PET_CLICK_THROUGH_CACHE.store(false, Ordering::Relaxed);
                 platform::configure_desktop_pet_window(&win);
                 move_pet_window(&win, &monitors, dto.x, dto.y, dto.window_size);
                 let destroyed_gen = generation;
@@ -2980,6 +3134,7 @@ fn finish_drag_inner(
     rt.drag_started_at = None;
     rt.drag_prev_cursor = None;
     rt.last_interaction_at = now;
+    rt.record_user_activity(now);
     rt.last_explicit_interaction_at = Some(now);
 
     let release_scale = find_nearest_monitor_index(monitors, rt.body.center_x(), rt.body.center_y())
@@ -3162,7 +3317,7 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
             .lock()
             .map_err(|e| format!("pet engine lock poisoned: {e}"))?;
         let now = Instant::now();
-        rt.body.sleeping = false;
+        rt.record_user_activity(now);
         let mut move_to: Option<(f64, f64, f64)> = None;
         let mut new_affection: Option<i64> = None;
 
@@ -3321,9 +3476,13 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
 }
 
 pub fn pet_set_click_through(app: &AppHandle, enabled: bool) -> Result<(), String> {
+    if PET_CLICK_THROUGH_CACHE.load(Ordering::Relaxed) == enabled {
+        return Ok(());
+    }
     if let Some(win) = app.get_webview_window(DESKTOP_PET_LABEL) {
         win.set_ignore_cursor_events(enabled)
             .map_err(|e| format!("failed to toggle desktop-pet click-through: {e}"))?;
+        PET_CLICK_THROUGH_CACHE.store(enabled, Ordering::Relaxed);
     }
     Ok(())
 }
@@ -3390,7 +3549,15 @@ pub fn emit_pet_signal(app: &AppHandle, signal: &str, count: Option<i64>) -> Res
             let now = Instant::now();
             let perched_zmemo = rt.body.anchored_zmemo_type();
             let mut new_affection = None;
-            rt.body.sleeping = false;
+            if matches!(
+                trimmed.as_str(),
+                "note-added" | "typing" | "note-completed" | "all-done" | "celebrate"
+            ) {
+                rt.record_user_activity(now);
+            } else {
+                rt.body.sleeping = false;
+                rt.deep_sleep_active = false;
+            }
             match trimmed.as_str() {
                 "note-added" => {
                     rt.body.mood = "happy".to_string();
@@ -3505,8 +3672,66 @@ pub fn emit_pet_signal(app: &AppHandle, signal: &str, count: Option<i64>) -> Res
 }
 
 // ============================================================================
-// Single 60fps Decoupled Event-Driven Controller Thread (0% Idle CPU via Condvar)
+// Single Decoupled Event-Driven Controller Thread (0% Idle CPU via Condvar)
 // ============================================================================
+
+fn motion_frame_interval(
+    activity: PetActivity,
+    dragging: bool,
+    sleeping: bool,
+) -> Option<Duration> {
+    if dragging {
+        return Some(Duration::from_millis(16));
+    }
+    match activity {
+        PetActivity::Airborne { .. } | PetActivity::PlayingBall { .. } => {
+            Some(Duration::from_millis(16))
+        }
+        PetActivity::Chasing { .. } => {
+            if sleeping {
+                Some(CHASING_SLEEP_POLL_INTERVAL)
+            } else {
+                Some(Duration::from_millis(16))
+            }
+        }
+        PetActivity::Strolling { .. }
+        | PetActivity::WalkToClimb { .. }
+        | PetActivity::Climbing
+        | PetActivity::Mantling
+        | PetActivity::DodgeCorner { .. }
+        | PetActivity::ApproachCursor { .. }
+        | PetActivity::ApproachReminder { .. } => Some(Duration::from_millis(33)),
+        PetActivity::Idle
+        | PetActivity::ScreenEdgePause { .. }
+        | PetActivity::AlertThen { .. } => None,
+    }
+}
+
+/// Decide whether the controller tick should enumerate OS external windows upfront.
+/// Strictly returns `false` when `Idle` on `Floor` (zero `CGWindowListCopyWindowInfo`/`EnumWindows`
+/// while resting/sleeping/non-interactive); intentional climb autonomy enumerates on-demand.
+fn should_enumerate_perch_windows(
+    activity: PetActivity,
+    surface: PetSurface,
+    sleeping: bool,
+    interactive_enabled: bool,
+    force_perch_refresh: bool,
+) -> bool {
+    if matches!(
+        activity,
+        PetActivity::Airborne { .. }
+            | PetActivity::Climbing
+            | PetActivity::Mantling
+            | PetActivity::WalkToClimb { .. }
+    ) {
+        return true;
+    }
+    if surface == PetSurface::WindowTop {
+        return !matches!(activity, PetActivity::Idle) || force_perch_refresh;
+    }
+    let _ = (sleeping, interactive_enabled);
+    false
+}
 
 fn controller_loop(app: AppHandle, my_gen: u64) {
     let mut last_tick = Instant::now();
@@ -3521,7 +3746,16 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
         .unwrap_or_else(Instant::now);
 
     loop {
-        let (activity, dragging, surface, wait_duration, need_cursor_for_idle, force_perch_refresh) = {
+        let (
+            activity,
+            dragging,
+            surface,
+            is_sleeping,
+            interactive_enabled,
+            wait_duration,
+            need_cursor_for_idle,
+            force_perch_refresh,
+        ) = {
             let mut rt = match engine().inner.lock() {
                 Ok(g) => g,
                 Err(_) => return,
@@ -3594,7 +3828,9 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     rt.activity,
                     true,
                     rt.body.surface,
-                    Some(Duration::from_millis(16)),
+                    rt.body.sleeping,
+                    rt.interactive_enabled,
+                    motion_frame_interval(rt.activity, true, rt.body.sleeping),
                     false,
                     false,
                 )
@@ -3611,7 +3847,9 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     | PetActivity::DodgeCorner { .. }
                     | PetActivity::Chasing { .. }
                     | PetActivity::ApproachCursor { .. }
-                    | PetActivity::ApproachReminder { .. } => Some(Duration::from_millis(16)),
+                    | PetActivity::ApproachReminder { .. } => {
+                        motion_frame_interval(rt.activity, false, rt.body.sleeping)
+                    }
                     PetActivity::ScreenEdgePause { until } | PetActivity::AlertThen { until, .. } => {
                         if until > now {
                             let dur = until.saturating_duration_since(now);
@@ -3634,10 +3872,11 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             rt.next_monitor_check_at
                         };
                         if behaviors_on
+                            && !rt.deep_sleep_active
+                            && !rt.body.sleeping
                             && (now >= rt.next_autonomy_at || now >= rt.next_life_check_at)
                         {
                             need_cursor_for_idle = true;
-                            force_perch_refresh = true;
                         }
                         if let Some(t) = rt.bubble_clear_at {
                             next_wake = next_wake.min(t);
@@ -3665,9 +3904,8 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             }
                         }
                         if let Some(t) = rt.next_mischief_deadline() {
-                            if now >= t {
+                            if now >= t && !rt.deep_sleep_active {
                                 need_cursor_for_idle = true;
-                                force_perch_refresh = true;
                             }
                             next_wake = next_wake.min(t);
                         }
@@ -3691,6 +3929,8 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     rt.activity,
                     false,
                     rt.body.surface,
+                    rt.body.sleeping,
+                    rt.interactive_enabled,
                     wait,
                     need_cursor_for_idle,
                     force_perch_refresh,
@@ -3714,9 +3954,11 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
         let dt = now.duration_since(last_tick).as_secs_f64().clamp(0.008, 0.05);
         last_tick = now;
 
-        // Cached monitor refresh (prevents per-frame main-thread blocking RPCs!)
-        if cached_monitors.is_empty()
-            || now.duration_since(monitors_refreshed_at) >= Duration::from_millis(450)
+        // Skip monitor enumeration while sleeping next to a stationary cursor in chasing mode.
+        let chasing_asleep = matches!(activity, PetActivity::Chasing { .. }) && is_sleeping;
+        if !chasing_asleep
+            && (cached_monitors.is_empty()
+                || now.duration_since(monitors_refreshed_at) >= Duration::from_millis(450))
         {
             let fresh = collect_desktop_monitors(&app);
             if !fresh.is_empty() {
@@ -3802,15 +4044,14 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             continue;
         }
 
-        // Cached external/ZMemo window enumeration (avoids calling CGWindowListCopyWindowInfo 60x/s)
-        let need_perch_windows = matches!(
+        // Cached external/ZMemo window enumeration — ZERO calls when Idle on Floor!
+        let need_perch_windows = should_enumerate_perch_windows(
             activity,
-            PetActivity::Airborne { .. }
-                | PetActivity::Climbing
-                | PetActivity::Mantling
-                | PetActivity::WalkToClimb { .. }
-                | PetActivity::Idle
-        ) || surface == PetSurface::WindowTop;
+            surface,
+            is_sleeping,
+            interactive_enabled,
+            force_perch_refresh,
+        );
         if need_perch_windows
             && (force_perch_refresh
                 || now.duration_since(perches_refreshed_at) >= Duration::from_millis(220))
@@ -3837,8 +4078,15 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
         let mut extra_chase_sleep = false;
         let mut cursor_moved_for_memory = false;
         let mut life_poll_request: Option<(String, bool, bool)> = None;
-        let is_fullscreen_now =
-            pet_memory::is_external_fullscreen_active(&cached_monitors, &cached_all_windows);
+        let mut deferred_zmemo_jump = false;
+        let mut deferred_climb_autonomy = false;
+        let perches_fresh =
+            now.saturating_duration_since(perches_refreshed_at) <= Duration::from_secs(5);
+        let is_fullscreen_now = if perches_fresh {
+            pet_memory::is_external_fullscreen_active(&cached_monitors, &cached_all_windows)
+        } else {
+            false
+        };
 
         {
             let mut rt = match engine().inner.lock() {
@@ -3860,7 +4108,13 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     emit_dto = Some(rt.dto());
                 }
                 if now >= rt.next_monitor_check_at {
-                    rt.next_monitor_check_at = now + Duration::from_secs(10);
+                    let check_secs =
+                        if rt.deep_sleep_active || rt.body.sleeping || !rt.interactive_enabled {
+                            60
+                        } else {
+                            10
+                        };
+                    rt.next_monitor_check_at = now + Duration::from_secs(check_secs);
                 }
             }
 
@@ -3888,7 +4142,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         rt.activity = PetActivity::Idle;
                         let delay = rt.next_autonomy_delay();
                         rt.next_autonomy_at = now + delay;
-                        rt.next_window_check_at = now + Duration::from_millis(1200);
+                        rt.next_window_check_at = now + WINDOW_TOP_CHECK_INTERVAL;
                         if rt.mischief_stage == 1 {
                             rt.body.pose = "worried".to_string();
                             rt.body.anim = "pout".to_string();
@@ -3939,7 +4193,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         rt.settle_to_rest(now, current_local_hour(), RestSettleKind::AfterMove);
                         let delay = rt.next_autonomy_delay();
                         rt.next_autonomy_at = now + delay;
-                        rt.next_window_check_at = now + Duration::from_millis(1200);
+                        rt.next_window_check_at = now + WINDOW_TOP_CHECK_INTERVAL;
                         emit_dto = Some(rt.dto());
                     } else if hit && rt.body.surface == PetSurface::WindowTop {
                         // Reached corner of a perched window -> sometimes climb smoothly DOWN!
@@ -4062,7 +4316,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             rt.activity = PetActivity::Idle;
                             let delay = rt.next_autonomy_delay();
                             rt.next_autonomy_at = now + delay;
-                            rt.next_window_check_at = now + Duration::from_millis(1200);
+                            rt.next_window_check_at = now + WINDOW_TOP_CHECK_INTERVAL;
                             let reset_ms = if rt.body.anim == "hop" { 1050 } else { 560 };
                             rt.pose_reset_at = Some(now + Duration::from_millis(reset_ms));
                             rt.pending_reset_kind = RestSettleKind::Natural;
@@ -4087,7 +4341,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             rt.activity = PetActivity::Idle;
                             let delay = rt.next_autonomy_delay();
                             rt.next_autonomy_at = now + delay;
-                            rt.next_window_check_at = now + Duration::from_millis(1200);
+                            rt.next_window_check_at = now + WINDOW_TOP_CHECK_INTERVAL;
                             rt.pose_reset_at = Some(now + Duration::from_millis(1050));
                             rt.pending_reset_kind = RestSettleKind::Natural;
                         }
@@ -4227,14 +4481,17 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                                 rt.body.pose = "sleep".to_string();
                                 rt.body.anim = "yawn".to_string();
                                 rt.body.mood = "sleepy".to_string();
+                                extra_chase_sleep = true;
                             } else if rested >= 2.2 {
                                 rt.body.pose = "sit".to_string();
                                 rt.body.anim = "scratch".to_string();
                                 rt.body.mood = "cozy".to_string();
+                                extra_chase_sleep = true;
+                            } else {
+                                extra_chase_sleep = true;
                             }
-                            extra_chase_sleep = true;
                         }
-                    } else {
+                    } else if !rt.body.sleeping {
                         extra_chase_sleep = true;
                     }
                 }
@@ -4386,8 +4643,13 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         }
                         let delay = rt.next_autonomy_delay();
                         rt.next_autonomy_at = now + delay;
+                        emit_dto = Some(rt.dto());
+                    } else if rt.body.pose != prev_pose
+                        || rt.body.anim != prev_anim
+                        || now.duration_since(last_emit) >= Duration::from_millis(33)
+                    {
+                        emit_dto = Some(rt.dto());
                     }
-                    emit_dto = Some(rt.dto());
                 }
                 PetActivity::Idle => {
                     // 0. Deliver any deferred due reminder once drag/climb/big-action finishes
@@ -4406,7 +4668,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         && rt.body.surface == PetSurface::WindowTop
                         && now >= rt.next_window_check_at
                     {
-                        rt.next_window_check_at = now + Duration::from_millis(1200);
+                        rt.next_window_check_at = now + WINDOW_TOP_CHECK_INTERVAL;
                         if validate_supporting_surface(
                             &mut rt.body,
                             &cached_monitors,
@@ -4438,7 +4700,11 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             ));
                         } else {
                             // Recheck shortly once busy/fullscreen/bubble clears without tight spinning.
-                            let retry = if rt.is_night_asleep(local_hour) { 300 } else { 15 };
+                            let retry = if rt.deep_sleep_active || rt.is_night_asleep(local_hour) {
+                                300
+                            } else {
+                                15
+                            };
                             rt.next_life_check_at = now + Duration::from_secs(retry);
                         }
                     }
@@ -4452,7 +4718,9 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         let user_away = now.saturating_duration_since(rt.last_cursor_active_at)
                             >= Duration::from_secs(300);
                         if is_fullscreen_now
-                            || (user_away && rt.is_night_asleep(current_local_hour()))
+                            || (user_away
+                                && (rt.deep_sleep_active
+                                    || rt.is_night_asleep(current_local_hour())))
                             || rt.is_meal_active()
                             || rt.body.bubble_text.is_some()
                             || crate::reminder::has_active_reminders()
@@ -4464,7 +4732,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         }
                     }
 
-                    // 3. 2-Stage Idle Mischief (skipped while typing, fullscreen, meal wait, or mischief disabled)
+                    // 3. 2-Stage Idle Mischief (skipped while typing, fullscreen, meal wait, deep sleep, or mischief disabled)
                     if rt.activity == PetActivity::Idle
                         && !rt.hold_mischief_if_blocked(now, current_local_hour(), is_fullscreen_now)
                         && life_poll_request.is_none()
@@ -4485,14 +4753,20 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         emit_dto = Some(rt.dto());
                     }
 
-                    // 4. Low-frequency autonomy wake: late-night drowsiness, species habits, exploration, climbing
+                    // 4. Low-frequency autonomy wake: smart deep idle sleep, late-night drowsiness, habits, exploration, climbing
                     if rt.activity == PetActivity::Idle
                         && rt.interactive_enabled
                         && now >= rt.next_autonomy_at
                         && life_poll_request.is_none()
                     {
                         let local_hour = current_local_hour();
-                        if rt.is_meal_active() {
+                        let (in_deep_sleep, entered_deep_sleep) = rt
+                            .evaluate_deep_idle_sleep(now, crate::reminder::has_active_reminders());
+                        if in_deep_sleep {
+                            if entered_deep_sleep {
+                                emit_dto = Some(rt.dto());
+                            }
+                        } else if rt.is_meal_active() {
                             // Guarding the bowl calmly: do not stroll or climb away until fed or 20 min expires.
                             let delay = rt.next_autonomy_delay();
                             rt.next_autonomy_at = now + delay;
@@ -4520,37 +4794,27 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         } else if !is_fullscreen_now {
                             let choice = rt.next_rand() % 10;
 
-                            let triggered_habit_or_jump = ((rt.pending_return_greeting
-                                || choice < 5)
+                            let triggered_habit = (rt.pending_return_greeting || choice < 5)
                                 && rt.trigger_species_habit(
                                     now,
                                     &cached_monitors,
                                     &cached_zmemo,
                                     cursor.is_some(),
                                     local_hour,
-                                ))
-                                || (choice == 5
-                                    && !cached_zmemo.is_empty()
-                                    && !rt.is_user_typing(now)
-                                    && rt.launch_jump_to_zmemo(
-                                        now,
-                                        &cached_monitors,
-                                        &cached_zmemo,
-                                    ));
+                                );
 
-                            if triggered_habit_or_jump {
+                            if triggered_habit {
                                 emit_dto = Some(rt.dto());
+                            } else if choice == 5 && !rt.is_user_typing(now) {
+                                // Enumerate ZMemo perches on-demand right before jumping (zero floor idle polling).
+                                deferred_zmemo_jump = true;
+                                let delay = rt.next_autonomy_delay();
+                                rt.next_autonomy_at = now + delay;
                             } else if choice == 6 {
-                                // Climb down from WindowTop OR walk smoothly to a visible window/outer edge
-                                if let Some((cx, cy)) = rt.start_climb_request(
-                                    now,
-                                    &cached_monitors,
-                                    &cached_all_windows,
-                                    false,
-                                ) {
-                                    moved_to = Some((cx, cy, rt.body.window_size));
-                                }
-                                emit_dto = Some(rt.dto());
+                                // Enumerate OS windows on-demand right before an intentional climb decision.
+                                deferred_climb_autonomy = true;
+                                let delay = rt.next_autonomy_delay();
+                                rt.next_autonomy_at = now + delay;
                             } else {
                                 // Natural stroll (long enough to cross screens smoothly!)
                                 if (rt.next_rand() & 1) == 0 {
@@ -4597,6 +4861,65 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
 
         if cursor_moved_for_memory {
             pet_memory::record_reliable_activity(&app);
+        }
+        if deferred_zmemo_jump {
+            let zm = collect_zmemo_perch_windows(&app);
+            cached_zmemo = zm;
+            if let Ok(mut rt) = engine().inner.lock() {
+                if rt.active
+                    && rt.generation == my_gen
+                    && !rt.dragging
+                    && rt.activity == PetActivity::Idle
+                {
+                    let jump_now = Instant::now();
+                    if !cached_zmemo.is_empty()
+                        && rt.launch_jump_to_zmemo(jump_now, &cached_monitors, &cached_zmemo)
+                    {
+                        emit_dto = Some(rt.dto());
+                    } else {
+                        // Fall back to a gentle stroll when no ZMemo perch is open.
+                        if (rt.next_rand() & 1) == 0 {
+                            rt.body.facing = rt.body.facing.flipped();
+                        }
+                        let walk_ms = 3200 + (rt.next_rand() % 3400);
+                        rt.activity = PetActivity::Strolling {
+                            until: jump_now + Duration::from_millis(walk_ms),
+                        };
+                        rt.body.sleeping = false;
+                        rt.body.pose = "walk".to_string();
+                        rt.body.anim = "walk".to_string();
+                        emit_dto = Some(rt.dto());
+                    }
+                }
+            }
+        }
+        if deferred_climb_autonomy {
+            let (zm, all) = collect_all_perch_windows(&app);
+            cached_zmemo = zm;
+            cached_all_windows = all;
+            perches_refreshed_at = Instant::now();
+            let fullscreen_check =
+                pet_memory::is_external_fullscreen_active(&cached_monitors, &cached_all_windows);
+            if !fullscreen_check {
+                if let Ok(mut rt) = engine().inner.lock() {
+                    if rt.active
+                        && rt.generation == my_gen
+                        && !rt.dragging
+                        && rt.activity == PetActivity::Idle
+                    {
+                        let climb_now = Instant::now();
+                        if let Some((cx, cy)) = rt.start_climb_request(
+                            climb_now,
+                            &cached_monitors,
+                            &cached_all_windows,
+                            false,
+                        ) {
+                            moved_to = Some((cx, cy, rt.body.window_size));
+                        }
+                        emit_dto = Some(rt.dto());
+                    }
+                }
+            }
         }
         if let Some((sp, routine_enabled, is_typing)) = life_poll_request {
             let (maybe_event, companion_days, next_check_ms) =
@@ -5408,5 +5731,203 @@ mod tests {
         assert!(rt.apply_interactive_setting(false, t0));
         assert_eq!(rt.body.surface, PetSurface::Air);
         assert!(matches!(rt.activity, PetActivity::Airborne { allow_wall_catch: false }));
+    }
+
+    #[test]
+    fn deep_sleep_idle_backoff_respects_activity_level_and_wakes_on_interaction() {
+        let t0 = Instant::now();
+        let mut rt = PetRuntime::new_at(t0);
+        rt.active = true;
+        rt.body.surface = PetSurface::Floor;
+        rt.activity = PetActivity::Idle;
+        rt.activity_level = PetActivityLevel::Balanced;
+
+        // Before 180s idle -> does NOT enter deep sleep
+        assert_eq!(
+            rt.evaluate_deep_idle_sleep(t0 + Duration::from_secs(179), false),
+            (false, false)
+        );
+        assert!(!rt.body.sleeping);
+        assert!(!rt.deep_sleep_active);
+
+        // Active reminder blocks deep sleep even past 180s
+        let t_idle = t0 + Duration::from_secs(180);
+        assert_eq!(rt.evaluate_deep_idle_sleep(t_idle, true), (false, false));
+
+        // WindowTop perch does NOT enter floor deep sleep
+        rt.body.surface = PetSurface::WindowTop;
+        assert_eq!(rt.evaluate_deep_idle_sleep(t_idle, false), (false, false));
+        rt.body.surface = PetSurface::Floor;
+
+        // Balanced mode at >= 180s enters deep sleep with 600..=900s backoff
+        assert_eq!(rt.evaluate_deep_idle_sleep(t_idle, false), (true, true));
+        assert!(rt.body.sleeping);
+        assert!(rt.deep_sleep_active);
+        assert_eq!(rt.body.pose, "sleep");
+        assert_eq!(rt.body.anim, "none");
+        let backoff = rt.next_autonomy_at.saturating_duration_since(t_idle);
+        assert!(
+            backoff >= Duration::from_secs(600) && backoff <= Duration::from_secs(900),
+            "balanced deep sleep backoff {backoff:?} must be 600..=900s"
+        );
+
+        // Subsequent autonomy tick while still asleep stays asleep without force-waking
+        let t_later = rt.next_autonomy_at;
+        assert_eq!(rt.evaluate_deep_idle_sleep(t_later, false), (true, false));
+        assert!(rt.body.sleeping && rt.deep_sleep_active);
+
+        // User interaction immediately wakes it cleanly
+        let t_wake = t_later + Duration::from_secs(10);
+        rt.handle_species_click(t_wake);
+        assert!(!rt.body.sleeping);
+        assert!(!rt.deep_sleep_active);
+        assert_eq!(rt.last_user_interaction_at, t_wake);
+
+        // Quiet mode extends backoff to 1800s
+        rt.activity_level = PetActivityLevel::Quiet;
+        rt.activity = PetActivity::Idle;
+        rt.body.surface = PetSurface::Floor;
+        let t_quiet = t_wake + Duration::from_secs(180);
+        assert_eq!(rt.evaluate_deep_idle_sleep(t_quiet, false), (true, true));
+        assert_eq!(
+            rt.next_autonomy_at.saturating_duration_since(t_quiet),
+            Duration::from_secs(1800)
+        );
+
+        // Lively mode never enters deep sleep even after 10 minutes idle,
+        // and its awake autonomy cadence is shorter/livelier than Balanced & Quiet
+        rt.record_user_activity(t_quiet);
+        rt.activity_level = PetActivityLevel::Lively;
+        assert_eq!(
+            rt.evaluate_deep_idle_sleep(t_quiet + Duration::from_secs(600), false),
+            (false, false)
+        );
+        assert!(!rt.body.sleeping);
+        for _ in 0..20 {
+            rt.activity_level = PetActivityLevel::Lively;
+            let lively_d = rt.next_autonomy_delay();
+            assert!(
+                lively_d >= Duration::from_secs(16) && lively_d <= Duration::from_secs(32),
+                "lively delay {lively_d:?} out of 16..=32s"
+            );
+            rt.activity_level = PetActivityLevel::Balanced;
+            let balanced_d = rt.next_autonomy_delay();
+            assert!(
+                balanced_d >= Duration::from_secs(30) && balanced_d <= Duration::from_secs(55),
+                "balanced delay {balanced_d:?} out of 30..=55s"
+            );
+            rt.activity_level = PetActivityLevel::Quiet;
+            let quiet_d = rt.next_autonomy_delay();
+            assert!(
+                quiet_d >= Duration::from_secs(60) && quiet_d <= Duration::from_secs(120),
+                "quiet delay {quiet_d:?} out of 60..=120s"
+            );
+        }
+    }
+
+    #[test]
+    fn floor_idle_never_enumerates_windows_and_pacing_adapts_by_activity() {
+        // Idle on Floor: ZERO proactive OS window enumeration across awake, sleeping, non-interactive
+        assert!(!should_enumerate_perch_windows(
+            PetActivity::Idle,
+            PetSurface::Floor,
+            false,
+            true,
+            true
+        ));
+        assert!(!should_enumerate_perch_windows(
+            PetActivity::Idle,
+            PetSurface::Floor,
+            true,
+            true,
+            true
+        ));
+        assert!(!should_enumerate_perch_windows(
+            PetActivity::Idle,
+            PetSurface::Floor,
+            false,
+            false,
+            true
+        ));
+
+        // WindowTop idle enumerates ONLY when force_perch_refresh (every 2.5s or ZMemo move)
+        assert!(!should_enumerate_perch_windows(
+            PetActivity::Idle,
+            PetSurface::WindowTop,
+            false,
+            true,
+            false
+        ));
+        assert!(should_enumerate_perch_windows(
+            PetActivity::Idle,
+            PetSurface::WindowTop,
+            false,
+            true,
+            true
+        ));
+
+        // Active climb / airborne always enumerate
+        assert!(should_enumerate_perch_windows(
+            PetActivity::Climbing,
+            PetSurface::ClimbLeft,
+            false,
+            true,
+            false
+        ));
+        assert!(should_enumerate_perch_windows(
+            PetActivity::Airborne {
+                allow_wall_catch: true
+            },
+            PetSurface::Air,
+            false,
+            true,
+            false
+        ));
+
+        // Adaptive motion frame pacing
+        let t = Instant::now();
+        assert_eq!(
+            motion_frame_interval(PetActivity::Idle, true, false),
+            Some(Duration::from_millis(16))
+        );
+        assert_eq!(
+            motion_frame_interval(
+                PetActivity::Airborne {
+                    allow_wall_catch: false
+                },
+                false,
+                false
+            ),
+            Some(Duration::from_millis(16))
+        );
+        assert_eq!(
+            motion_frame_interval(
+                PetActivity::Strolling {
+                    until: t + Duration::from_secs(3)
+                },
+                false,
+                false
+            ),
+            Some(Duration::from_millis(33))
+        );
+        assert_eq!(
+            motion_frame_interval(PetActivity::Climbing, false, false),
+            Some(Duration::from_millis(33))
+        );
+        assert_eq!(
+            motion_frame_interval(PetActivity::Chasing { still_since: None }, false, false),
+            Some(Duration::from_millis(16))
+        );
+        assert_eq!(
+            motion_frame_interval(PetActivity::Chasing { still_since: Some(t) }, false, true),
+            Some(Duration::from_millis(500))
+        );
+
+        // Climb request with no climbable edge must advance next_autonomy_at (prevents tight retry loop)
+        let mut rt = PetRuntime::new_at(t);
+        rt.next_autonomy_at = t;
+        let snapped = rt.start_climb_request(t, &[], &[], false);
+        assert!(snapped.is_none());
+        assert!(rt.next_autonomy_at > t);
     }
 }

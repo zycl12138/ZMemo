@@ -8,16 +8,24 @@ use serde_json::json;
 use ulid::Ulid;
 
 use crate::db::models::{
-    current_platform, is_valid_pet_id, is_valid_pet_mode, is_valid_pet_size, is_valid_skin_id,
-    normalize_update_check_interval_minutes, now_ms, AppSettingsDto, CreateGroupInput,
-    CreateNoteInput, GroupDto, ListNotesQuery, NoteDto, StickyWindowDto, TrayBadgeInfo,
-    UpdateNoteInput, UpdateSettingsInput,
+    current_platform, is_valid_pet_activity_level, is_valid_pet_id, is_valid_pet_mode,
+    is_valid_pet_size, is_valid_skin_id, normalize_update_check_interval_minutes, now_ms,
+    AppSettingsDto, CreateGroupInput, CreateNoteInput, GroupDto, ListNotesQuery, NoteDto,
+    StickyWindowDto, TrayBadgeInfo, UpdateNoteInput, UpdateSettingsInput,
 };
 use crate::db::schema::{
     init_schema, META_APP_SETTINGS_JSON, META_DEVICE_ID, META_LAST_SYNC_CURSOR,
-    META_ONBOARDING_PENDING, META_PET_AFFECTION_SCORE, META_REMINDER_WATERMARK_MS,
-    META_STICKY_COORDS_V2_MIGRATED, META_SYNC_PROVIDER,
+    META_ONBOARDING_PENDING, META_PET_AFFECTION_SCORE, META_PET_MEMORY_JSON,
+    META_REMINDER_WATERMARK_MS, META_STICKY_COORDS_V2_MIGRATED, META_SYNC_PROVIDER,
 };
+
+fn meta_write_category(key: &str) -> &'static str {
+    match key {
+        META_APP_SETTINGS_JSON | META_ONBOARDING_PENDING => "settings",
+        META_PET_AFFECTION_SCORE | META_PET_MEMORY_JSON => "pet",
+        _ => "other",
+    }
+}
 
 pub struct NoteRepository {
     conn: Mutex<Connection>,
@@ -76,13 +84,18 @@ impl NoteRepository {
             params![key, value],
         )
         .map_err(|e| format!("failed to write sync_meta '{key}': {e}"))?;
+        crate::diagnostics::record_db_write(meta_write_category(key));
         Ok(())
     }
 
     pub fn delete_meta(&self, key: &str) -> Result<(), String> {
         let conn = self.lock_conn()?;
-        conn.execute("DELETE FROM sync_meta WHERE key = ?1", params![key])
+        let affected = conn
+            .execute("DELETE FROM sync_meta WHERE key = ?1", params![key])
             .map_err(|e| format!("failed to delete sync_meta '{key}': {e}"))?;
+        if affected > 0 {
+            crate::diagnostics::record_db_write(meta_write_category(key));
+        }
         Ok(())
     }
 
@@ -183,6 +196,7 @@ impl NoteRepository {
             params![id, name, color, next_order, ts, ts, device_id],
         )
         .map_err(|e| format!("failed to insert group: {e}"))?;
+        crate::diagnostics::record_db_write("other");
 
         Ok(GroupDto {
             id,
@@ -226,6 +240,7 @@ impl NoteRepository {
 
         tx.commit()
             .map_err(|e| format!("failed to commit delete_group transaction: {e}"))?;
+        crate::diagnostics::record_db_write("other");
         Ok(())
     }
 
@@ -326,6 +341,7 @@ impl NoteRepository {
             ],
         )
         .map_err(|e| format!("failed to insert note: {e}"))?;
+        crate::diagnostics::record_db_write("notes");
 
         Ok(NoteDto {
             id,
@@ -404,6 +420,7 @@ impl NoteRepository {
             ],
         )
         .map_err(|e| format!("failed to update note: {e}"))?;
+        crate::diagnostics::record_db_write("notes");
 
         Ok(note)
     }
@@ -436,6 +453,7 @@ impl NoteRepository {
             ],
         )
         .map_err(|e| format!("failed to toggle note done state: {e}"))?;
+        crate::diagnostics::record_db_write("notes");
 
         Ok(note)
     }
@@ -467,6 +485,7 @@ impl NoteRepository {
             ],
         )
         .map_err(|e| format!("failed to update note archive state: {e}"))?;
+        crate::diagnostics::record_db_write("notes");
 
         Ok(note)
     }
@@ -523,6 +542,7 @@ impl NoteRepository {
 
         tx.commit()
             .map_err(|e| format!("failed to commit pin_note_to_menubar transaction: {e}"))?;
+        crate::diagnostics::record_db_write("notes");
         Ok(())
     }
 
@@ -542,6 +562,7 @@ impl NoteRepository {
         if affected == 0 {
             return Err(format!("note not found: {id}"));
         }
+        crate::diagnostics::record_db_write("notes");
         Ok(())
     }
 
@@ -577,6 +598,7 @@ impl NoteRepository {
             params![restored_group_id, ts, existing.id],
         )
         .map_err(|e| format!("failed to restore note: {e}"))?;
+        crate::diagnostics::record_db_write("notes");
 
         read_note_by_id(&conn, id, false)?
             .ok_or_else(|| format!("failed to reload restored note: {id}"))
@@ -608,6 +630,9 @@ impl NoteRepository {
                 params![current_ms, cutoff_ms],
             )
             .map_err(|e| format!("failed to run auto-archive: {e}"))?;
+        if affected > 0 {
+            crate::diagnostics::record_db_write("notes");
+        }
 
         Ok(affected as u64)
     }
@@ -846,6 +871,7 @@ impl NoteRepository {
             ],
         )
         .map_err(|e| format!("failed to upsert sticky_window: {e}"))?;
+        crate::diagnostics::record_db_write("sticky");
 
         Ok(sticky.clone())
     }
@@ -867,6 +893,7 @@ impl NoteRepository {
             params![x, y, width, height, ts, id],
         )
         .map_err(|e| format!("failed to update sticky bounds: {e}"))?;
+        crate::diagnostics::record_db_write("sticky");
         Ok(())
     }
 
@@ -878,6 +905,7 @@ impl NoteRepository {
             params![bool_to_i64(is_open), ts, id],
         )
         .map_err(|e| format!("failed to update sticky is_open: {e}"))?;
+        crate::diagnostics::record_db_write("sticky");
         Ok(())
     }
 
@@ -907,6 +935,7 @@ impl NoteRepository {
         if affected == 0 {
             return Err(format!("sticky window not found: {id}"));
         }
+        crate::diagnostics::record_db_write("sticky");
 
         conn.query_row(
             "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, is_open
@@ -934,6 +963,7 @@ impl NoteRepository {
         if affected == 0 {
             return Err(format!("sticky window not found: {id}"));
         }
+        crate::diagnostics::record_db_write("sticky");
 
         conn.query_row(
             "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, is_open
@@ -1029,6 +1059,7 @@ impl NoteRepository {
 
         tx.commit()
             .map_err(|e| format!("failed to commit sticky coords migration transaction: {e}"))?;
+        crate::diagnostics::record_db_write("sticky");
 
         Ok(updated_count)
     }
@@ -1065,6 +1096,12 @@ impl NoteRepository {
             settings.pet_size = normalized_pet_size;
         } else {
             settings.pet_size = "auto".to_string();
+        }
+        let normalized_activity_level = settings.pet_activity_level.trim().to_lowercase();
+        if is_valid_pet_activity_level(&normalized_activity_level) {
+            settings.pet_activity_level = normalized_activity_level;
+        } else {
+            settings.pet_activity_level = "balanced".to_string();
         }
         settings.update_check_interval_minutes =
             normalize_update_check_interval_minutes(settings.update_check_interval_minutes);
@@ -1151,6 +1188,13 @@ impl NoteRepository {
         if let Some(v) = input.pet_routine_enabled {
             settings.pet_routine_enabled = v;
         }
+        if let Some(level) = input.pet_activity_level {
+            let trimmed = level.trim().to_lowercase();
+            if !is_valid_pet_activity_level(&trimmed) {
+                return Err(format!("invalid petActivityLevel: {level}"));
+            }
+            settings.pet_activity_level = trimmed;
+        }
         if let Some(v) = input.auto_check_updates {
             settings.auto_check_updates = v;
         }
@@ -1182,6 +1226,13 @@ impl NoteRepository {
         let conn = self.lock_conn()?;
         conn.query_row("PRAGMA journal_mode;", [], |row| row.get(0))
             .map_err(|e| format!("failed to read journal_mode: {e}"))
+    }
+
+    #[cfg(test)]
+    pub fn query_synchronous_mode(&self) -> Result<i64, String> {
+        let conn = self.lock_conn()?;
+        conn.query_row("PRAGMA synchronous;", [], |row| row.get(0))
+            .map_err(|e| format!("failed to read synchronous mode: {e}"))
     }
 
     #[cfg(test)]

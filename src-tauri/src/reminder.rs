@@ -738,7 +738,8 @@ fn present_reminder_window(
         .unwrap_or_default();
 
     let url = WebviewUrl::App("reminder.html".into());
-    let win = WebviewWindowBuilder::new(app, REMINDER_LABEL, url)
+    #[allow(unused_mut)]
+    let mut builder = WebviewWindowBuilder::new(app, REMINDER_LABEL, url)
         .title("ZMemo 提醒")
         .inner_size(REMINDER_CARD_WIDTH, est_h)
         .transparent(true)
@@ -749,7 +750,12 @@ fn present_reminder_window(
         .focused(false)
         // The card usually appears over another app: its buttons must work on the very first click.
         .accept_first_mouse(true)
-        .visible(false)
+        .visible(false);
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder.shadow(false);
+    }
+    let win = builder
         .build()
         .map_err(|e| format!("failed to build reminder window: {e}"))?;
 

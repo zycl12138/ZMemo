@@ -148,6 +148,7 @@ fn update_settings_inner(
 
     if updated.pet_mischief_enabled != previous.pet_mischief_enabled
         || updated.pet_routine_enabled != previous.pet_routine_enabled
+        || updated.pet_activity_level != previous.pet_activity_level
         || updated.pet_interactive != previous.pet_interactive
         || updated.pet_size != previous.pet_size
         || updated.pet_id != previous.pet_id

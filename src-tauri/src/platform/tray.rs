@@ -38,6 +38,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
                 let _ = drawer::toggle_drawer(app);
             }
             MENU_QUIT_ID => {
+                crate::window::sticky::flush_all_pending_sticky_bounds(app);
                 app.exit(0);
             }
             _ => {}

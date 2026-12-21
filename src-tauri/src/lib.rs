@@ -197,6 +197,14 @@ pub fn run() {
             commands::updater::check_for_update,
             commands::updater::install_update,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running ZMemo Tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building ZMemo Tauri application")
+        .run(|app_handle, event| {
+            if matches!(
+                event,
+                tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
+            ) {
+                sticky::flush_all_pending_sticky_bounds(app_handle);
+            }
+        });
 }

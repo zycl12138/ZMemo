@@ -287,6 +287,30 @@ pub fn set_window_frame_physical(
     let target_w = width.round().max(1.0) as i32;
     let target_h = height.round().max(1.0) as i32;
 
+    // Fast path: check current rect first to skip no-op moves and avoid redundant DWM layout
+    // recalculation (`SWP_NOSIZE`) when only position changes (e.g. desktop pet motion / drag).
+    let mut current = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
+    if unsafe { GetWindowRect(hwnd, &mut current) } != 0 {
+        let cur_w = current.right - current.left;
+        let cur_h = current.bottom - current.top;
+        if current.left == target_x
+            && current.top == target_y
+            && cur_w == target_w
+            && cur_h == target_h
+        {
+            return Ok(());
+        }
+        if cur_w == target_w && cur_h == target_h {
+            flags |= SWP_NOSIZE;
+        }
+    }
+
     let ok = unsafe {
         SetWindowPos(
             hwnd,
@@ -295,7 +319,7 @@ pub fn set_window_frame_physical(
             target_y,
             target_w,
             target_h,
-            SWP_NOZORDER | SWP_NOACTIVATE,
+            flags,
         )
     };
     if ok == 0 {
@@ -319,6 +343,13 @@ pub fn set_window_frame_physical(
             || actual_w != target_w
             || actual_h != target_h
         {
+            let retry_flags = SWP_NOZORDER
+                | SWP_NOACTIVATE
+                | if actual_w == target_w && actual_h == target_h {
+                    SWP_NOSIZE
+                } else {
+                    0
+                };
             let _ = unsafe {
                 SetWindowPos(
                     hwnd,
@@ -327,7 +358,7 @@ pub fn set_window_frame_physical(
                     target_y,
                     target_w,
                     target_h,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
+                    retry_flags,
                 )
             };
         }
@@ -444,6 +475,7 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
 
 /// Enumerate visible, non-minimized, non-cloaked third-party windows in Z-order.
 pub fn list_visible_external_windows() -> Vec<ExternalWindowRect> {
+    crate::diagnostics::record_window_enum();
     let mut ctx = EnumWindowsContext {
         self_pid: std::process::id(),
         windows: Vec::new(),

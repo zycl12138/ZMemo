@@ -635,13 +635,13 @@ pub fn drawer_drag_move(app: &AppHandle) -> Result<(), String> {
     };
 
     emit_dock_proximity_for_rect(app, &monitors, rect);
-    crate::window::pet::notify_zmemo_window_changed();
+    crate::window::pet::notify_zmemo_window_moved();
     Ok(())
 }
 
 /// Called on `"drawer"` `WindowEvent::Moved`. Active only while dragging (0% idle cost).
 pub fn on_drawer_moved(app: &AppHandle) {
-    crate::window::pet::notify_zmemo_window_changed();
+    crate::window::pet::notify_zmemo_window_moved();
     if !DRAWER_DRAGGING.load(Ordering::Relaxed) {
         return;
     }
@@ -691,7 +691,8 @@ fn emit_dock_proximity_for_rect(app: &AppHandle, monitors: &[MonitorRect], rect:
     };
 
     if should_emit {
-        let _ = app.emit(
+        let _ = app.emit_to(
+            DRAWER_LABEL,
             EVENT_DOCK_PROXIMITY,
             DockProximityPayload {
                 side: prox.side.as_str().to_string(),
@@ -805,7 +806,8 @@ pub fn drawer_drag_end(app: &AppHandle) -> Result<DrawerStateDto, String> {
         }) {
             let _ = app.emit(EVENT_SETTINGS_CHANGED, &updated_settings);
         }
-        let _ = app.emit(
+        let _ = app.emit_to(
+            DRAWER_LABEL,
             EVENT_DOCK_PROXIMITY,
             DockProximityPayload {
                 side: resolved_side.as_str().to_string(),
@@ -814,7 +816,8 @@ pub fn drawer_drag_end(app: &AppHandle) -> Result<DrawerStateDto, String> {
             },
         );
     } else {
-        let _ = app.emit(
+        let _ = app.emit_to(
+            DRAWER_LABEL,
             EVENT_DOCK_PROXIMITY,
             DockProximityPayload {
                 side: proximity_side.as_str().to_string(),
