@@ -255,7 +255,8 @@ export type PetSignalKind =
   | 'typing'
   | 'overdue'
   | 'celebrate'
-  | 'reminder';
+  | 'reminder'
+  | 'pomodoro-completed';
 
 export interface PetSignalEvent {
   signal: PetSignalKind;

@@ -2983,75 +2983,21 @@
     }
     let alive = true;
     let unlistenRpg: UnlistenFn | null = null;
-    let prevPomodoroActive = false;
-    let prevCompletedNoteId: string | null = null;
-    let prevPomodoroCount = -1;
 
-    const applyIncomingRpg = (next: PetRpgStateDto, isInitial: boolean): void => {
+    const syncIncomingRpg = (next: PetRpgStateDto): void => {
       rpgState = next;
       if (Number.isFinite(next.bond)) {
         affection = Math.max(0, Math.min(100, Math.round(next.bond)));
-      }
-      const nextPomoActive = Boolean(next.pomodoro?.active);
-      const nextCompletedId = next.pomodoro?.justCompletedNoteId ?? null;
-      const nextPomoCount = Number.isFinite(next.totalPomodoroCount) ? next.totalPomodoroCount : 0;
-
-      const newlyBoundCompleted = Boolean(nextCompletedId && nextCompletedId !== prevCompletedNoteId);
-      const newlySessionCompleted =
-        !isInitial &&
-        ((prevPomodoroActive && !nextPomoActive && nextPomoCount > prevPomodoroCount) ||
-          (prevPomodoroCount >= 0 && nextPomoCount > prevPomodoroCount));
-
-      prevPomodoroActive = nextPomoActive;
-      prevCompletedNoteId = nextCompletedId;
-      prevPomodoroCount = nextPomoCount;
-
-      if (
-        !isInitial &&
-        (newlyBoundCompleted || newlySessionCompleted) &&
-        !effectiveSleeping &&
-        interactive &&
-        petFocusMode !== 'muted'
-      ) {
-        markExplicitInteraction();
-        if (context === 'drawer') {
-          markUserActivity();
-        } else {
-          wakeIfAsleep();
-        }
-        actionTimer = cancelTimer(actionTimer);
-        typingTimer = cancelTimer(typingTimer);
-        pose = 'happy';
-        anim = 'celebrate';
-        triggerHearts();
-        triggerSnackBurst();
-        if (nextCompletedId) {
-          const rawTitle = (next.pomodoro?.justCompletedNoteTitle ?? '').trim();
-          const shortTitle = rawTitle.length > 12 ? `${rawTitle.slice(0, 12)}…` : rawTitle;
-          showSpeechBubble(
-            shortTitle
-              ? `🍅 番茄完成！右键或进养成中心顺手打勾「${shortTitle}」✨`
-              : '🍅 番茄专注完成！右键或进养成中心顺手打勾待办 ✨',
-            5200
-          );
-        } else {
-          showSpeechBubble('🍅 番茄专注完成啦！辛苦啦，喝口水歇一会儿 ✨', 4600);
-        }
-        const dur = resolveAnimDurationMs('celebrate', sp);
-        actionTimer = scheduleTimer(() => {
-          actionTimer = null;
-          settleToRestPose('natural');
-        }, dur);
       }
     };
 
     void getPetRpgState()
       .then((next) => {
-        if (alive) applyIncomingRpg(next, true);
+        if (alive) syncIncomingRpg(next);
       })
       .catch(() => {});
     void onPetRpgChanged((next) => {
-      if (alive) applyIncomingRpg(next, false);
+      if (alive) syncIncomingRpg(next);
     })
       .then((fn) => {
         if (alive) {
@@ -3134,14 +3080,56 @@
     return onPet(handlePetEvent);
   });
 
-  // Subscribe to cross-window reminder signals for drawer/sticky/compose pets
+  // Subscribe to cross-window reminder & Pomodoro completion signals for drawer/sticky/compose pets
   $effect(() => {
-    if (context === 'empty' || !species) return;
+    const sp = species;
+    if (context === 'empty' || !sp) return;
     let active = true;
     let unlisten: UnlistenFn | null = null;
     void onPetSignal((evt) => {
-      if (!active || evt.signal !== 'reminder') return;
-      triggerReminderReaction(evt.count ?? 1);
+      if (!active) return;
+      if (evt.signal === 'reminder') {
+        triggerReminderReaction(evt.count ?? 1);
+        return;
+      }
+      if (
+        evt.signal === 'pomodoro-completed' &&
+        petRpgEnabled &&
+        !effectiveSleeping &&
+        interactive &&
+        petFocusMode !== 'muted'
+      ) {
+        markExplicitInteraction();
+        if (context === 'drawer') {
+          markUserActivity();
+        } else {
+          wakeIfAsleep();
+        }
+        actionTimer = cancelTimer(actionTimer);
+        typingTimer = cancelTimer(typingTimer);
+        pose = 'happy';
+        anim = 'celebrate';
+        triggerHearts();
+        triggerSnackBurst();
+        const completedNoteId = rpgState?.pomodoro?.justCompletedNoteId ?? null;
+        if (completedNoteId) {
+          const rawTitle = (rpgState?.pomodoro?.justCompletedNoteTitle ?? '').trim();
+          const shortTitle = rawTitle.length > 12 ? `${rawTitle.slice(0, 12)}…` : rawTitle;
+          showSpeechBubble(
+            shortTitle
+              ? `🍅 番茄完成！右键或进养成中心顺手打勾「${shortTitle}」✨`
+              : '🍅 番茄专注完成！右键或进养成中心顺手打勾待办 ✨',
+            5200
+          );
+        } else {
+          showSpeechBubble('🍅 番茄专注完成啦！辛苦啦，喝口水歇一会儿 ✨', 4600);
+        }
+        const dur = resolveAnimDurationMs('celebrate', sp);
+        actionTimer = scheduleTimer(() => {
+          actionTimer = null;
+          settleToRestPose('natural');
+        }, dur);
+      }
     })
       .then((fn) => {
         if (active) {

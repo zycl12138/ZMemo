@@ -551,6 +551,16 @@
     if (level === null || level < 1 || coins === null || bond === null) {
       throw new Error('存档中的 petRpg 缺少有效的等级、羁绊或小鱼干数值');
     }
+    if (
+      typeof petRpg.hunger !== 'number' ||
+      !Number.isFinite(petRpg.hunger) ||
+      typeof petRpg.moodScore !== 'number' ||
+      !Number.isFinite(petRpg.moodScore) ||
+      typeof petRpg.energy !== 'number' ||
+      !Number.isFinite(petRpg.energy)
+    ) {
+      throw new Error('存档中的 petRpg 状态数值（饱食/心情/精力）必须是有效数字');
+    }
     if (petRpg.postcards !== undefined && !Array.isArray(petRpg.postcards)) {
       throw new Error('存档中的明信片数据格式无效');
     }

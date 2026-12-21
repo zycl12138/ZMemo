@@ -1416,21 +1416,14 @@
       return;
     }
     claimingMicroEvent = true;
-    const prevCoins = rpgState !== null && Number.isFinite(rpgState.coins) ? rpgState.coins : null;
     try {
       const nextRpg = await petClaimMicroEvent(target.id);
       applyIncomingRpgState(nextRpg);
       petState = { ...petState, activeMicroEvent: null };
       triggerSnackBurst();
       triggerHearts();
-      const actualGain =
-        prevCoins !== null && Number.isFinite(nextRpg.coins) && nextRpg.coins > prevCoins
-          ? Math.round(nextRpg.coins - prevCoins)
-          : null;
-      if (actualGain !== null) {
-        showLocalBubble(`🪙 捡到 +${actualGain} 小鱼干！真好运～`, 'care', 3200);
-      } else if (isTauriRuntime()) {
-        // Let the Rust backend's energized reward bubble show without overwriting it with base coinReward
+      if (isTauriRuntime()) {
+        // Let the Rust backend's accurate energized reward bubble on petState.bubbleText display directly
         if (localBubbleTimer !== null) {
           clearTimeout(localBubbleTimer);
           localBubbleTimer = null;

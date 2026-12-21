@@ -1,6 +1,7 @@
 import {
   EVENT_PET_HOOK_CHANGED,
   EVENT_PET_RPG_CHANGED,
+  EVENT_PET_SIGNAL,
   type ActiveExpeditionDto,
   type AgentHookItemDto,
   type ExpeditionRoutesDto,
@@ -655,6 +656,7 @@ export async function mockPetStartPomodoro(
       settleMockPomodoroCompletion(latest);
       persistMockRpgState(latest);
       emitMockEvent(EVENT_PET_RPG_CHANGED, cloneRpgState(latest));
+      emitMockEvent(EVENT_PET_SIGNAL, { signal: 'pomodoro-completed' });
     }
   }, clampedMinutes * 60_000 + 250);
   const snapshot = cloneRpgState(state);
@@ -1027,9 +1029,15 @@ export async function mockPetImportBackup(json: string): Promise<PetRpgStateDto>
     rawRpg.coins < 0 ||
     typeof rawRpg.bond !== 'number' ||
     !Number.isFinite(rawRpg.bond) ||
-    rawRpg.bond < 0
+    rawRpg.bond < 0 ||
+    typeof rawRpg.hunger !== 'number' ||
+    !Number.isFinite(rawRpg.hunger) ||
+    typeof rawRpg.moodScore !== 'number' ||
+    !Number.isFinite(rawRpg.moodScore) ||
+    typeof rawRpg.energy !== 'number' ||
+    !Number.isFinite(rawRpg.energy)
   ) {
-    throw new Error('存档中的 petRpg 缺少有效的等级、羁绊或小鱼干字段');
+    throw new Error('存档中的 petRpg 缺少有效的核心数字字段（等级/羁绊/小鱼干/饱食/心情/精力）');
   }
   if (rawRpg.postcards !== undefined && !Array.isArray(rawRpg.postcards)) {
     throw new Error('存档中的明信片数据格式无效');
