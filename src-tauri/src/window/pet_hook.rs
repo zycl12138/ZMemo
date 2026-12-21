@@ -5,7 +5,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
@@ -34,6 +34,7 @@ pub const MAX_REWARDS_PER_HOUR: usize = 12;
 pub const MAX_HTTP_BODY_BYTES: usize = 2048;
 const MAX_HTTP_HEADER_BYTES: usize = 8192;
 const SOCKET_TIMEOUT_MS: u64 = 500;
+const REQUEST_TOTAL_DEADLINE_MS: u64 = 2000;
 const PORT_FALLBACK_SPAN: u16 = 9;
 
 pub const VALID_HOOK_STATES: &[&str] = &[
@@ -212,6 +213,13 @@ impl PetHookCore {
         let expires_at_ms = now_ts_ms.saturating_add((ttl_sec as i64).saturating_mul(1000));
 
         self.prune_expired(now_ts_ms);
+
+        // Posting `state == "idle"` cleanly dismisses that agent's card immediately.
+        if state == "idle" {
+            self.slots.remove(&agent_id);
+            let status = self.status_dto(now_ts_ms, true);
+            return Ok((status, false));
+        }
 
         // Cap at MAX_HOOK_SLOTS (16): evict expired first (done above), then oldest by updated_at_ms.
         if !self.slots.contains_key(&agent_id) && self.slots.len() >= MAX_HOOK_SLOTS {
@@ -441,12 +449,28 @@ enum HttpParseError {
     PayloadTooLarge,
 }
 
+fn apply_remaining_read_timeout(
+    stream: &TcpStream,
+    deadline: Instant,
+) -> Result<(), HttpParseError> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(HttpParseError::BadRequest("request timeout"));
+    }
+    let remaining = deadline.saturating_duration_since(now);
+    let per_read = Duration::from_millis(SOCKET_TIMEOUT_MS).min(remaining);
+    let _ = stream.set_read_timeout(Some(per_read));
+    Ok(())
+}
+
 fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpParseError> {
+    let deadline = Instant::now() + Duration::from_millis(REQUEST_TOTAL_DEADLINE_MS);
     let mut buf = Vec::with_capacity(512);
     let mut chunk = [0u8; 512];
     let header_end;
 
     loop {
+        apply_remaining_read_timeout(stream, deadline)?;
         let n = stream
             .read(&mut chunk)
             .map_err(|_| HttpParseError::BadRequest("failed to read request"))?;
@@ -508,7 +532,17 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpParseErr
         Vec::new()
     };
 
+    let expects_continue = headers
+        .get("expect")
+        .map(|v| v.eq_ignore_ascii_case("100-continue"))
+        .unwrap_or(false);
+    if expects_continue && content_length > body.len() {
+        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let _ = stream.flush();
+    }
+
     while body.len() < content_length {
+        apply_remaining_read_timeout(stream, deadline)?;
         let remaining = content_length - body.len();
         let to_read = remaining.min(chunk.len());
         let n = stream
@@ -960,13 +994,16 @@ pub fn sync_from_settings(app: &AppHandle, settings: &AppSettingsDto) {
             handle.stop(&rt.core);
             crate::diagnostics::record_log("INFO", "pet-hook", "stopped local pet HTTP hook server");
         }
+        if let Ok(mut core) = rt.core.lock() {
+            core.slots.clear();
+        }
         drop(server_guard);
         let status = get_pet_hook_status();
         crate::window::pet::sync_hook_status_to_pet(
             app,
             status.primary_state.clone(),
             status.summary.clone(),
-            false,
+            true,
         );
         emit_hook_changed(app, &status);
         return;
@@ -1242,28 +1279,53 @@ mod tests {
             Some("2 个 Agent 正在并行干活…")
         );
 
-        // 5. Clear working agents -> add `idle` agent -> only now does `idle` win
-        core.clear_agent(Some("codex-1"), t0 + 8000);
-        core.clear_agent(Some("claude-2"), t0 + 8000);
-        let status_none = core.status_dto(t0 + 8000, true);
-        assert_eq!(status_none.primary_state, None);
-
-        let (status_idle, _) = core
+        // 5. Posting `state == "idle"` removes that agent's slot immediately without affecting others
+        let (status_after_idle_one, _) = core
             .ingest_event(
                 IncomingHookEvent {
-                    agent_id: "idle-bot".to_string(),
-                    label: Some("值守助手".to_string()),
+                    agent_id: "codex-1".to_string(),
+                    label: Some("前端窗口".to_string()),
                     state: "idle".to_string(),
                     note: None,
                     event_id: None,
                     ttl_sec: Some(600),
                 },
                 true,
-                t0 + 9000,
+                t0 + 8000,
             )
             .unwrap();
-        assert_eq!(status_idle.primary_state.as_deref(), Some("idle"));
-        assert_eq!(status_idle.summary.as_deref(), Some("[值守助手] 待命中"));
+        assert!(
+            !status_after_idle_one
+                .active_agents
+                .iter()
+                .any(|a| a.agent_id == "codex-1"),
+            "posting idle must remove the agent slot immediately"
+        );
+        assert_eq!(status_after_idle_one.primary_state.as_deref(), Some("running"));
+
+        // Dismiss remaining working agent via `idle` -> no active working agent remains
+        let (status_after_idle_all, _) = core
+            .ingest_event(
+                IncomingHookEvent {
+                    agent_id: "claude-2".to_string(),
+                    label: Some("测试窗口".to_string()),
+                    state: "idle".to_string(),
+                    note: None,
+                    event_id: None,
+                    ttl_sec: Some(600),
+                },
+                true,
+                t0 + 8500,
+            )
+            .unwrap();
+        assert!(
+            !status_after_idle_all
+                .active_agents
+                .iter()
+                .any(|a| a.agent_id == "claude-2")
+        );
+        assert_eq!(status_after_idle_all.primary_state, None);
+        assert_eq!(status_after_idle_all.summary, None);
     }
 
     #[test]
@@ -1437,6 +1499,38 @@ mod tests {
         );
         let (code, _) = send_raw_http(port, &big_req);
         assert_eq!(code, 413);
+
+        // 6b. Expect: 100-continue within body limit receives 100 Continue before body read
+        {
+            let mut stream =
+                TcpStream::connect(("127.0.0.1", port)).expect("connect for 100-continue");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("set timeout");
+            let cont_body = r#"{"agentId":"curl-agent","label":"Curl","state":"coding","note":"100-continue ok"}"#;
+            let headers_only = format!(
+                "POST /pet-hook HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-ZMemo-Token: testToken123456789012345\r\nExpect: 100-continue\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                cont_body.len()
+            );
+            stream.write_all(headers_only.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            let mut cont_buf = [0u8; 64];
+            let n = stream.read(&mut cont_buf).expect("read 100 Continue");
+            let cont_resp = std::str::from_utf8(&cont_buf[..n]).unwrap_or("");
+            assert!(
+                cont_resp.starts_with("HTTP/1.1 100 Continue\r\n\r\n"),
+                "expected 100 Continue, got: {cont_resp:?}"
+            );
+            stream.write_all(cont_body.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            let mut final_resp = String::new();
+            stream.read_to_string(&mut final_resp).unwrap();
+            assert!(final_resp.starts_with("HTTP/1.1 200 OK"));
+            let (_, json_body) = final_resp.split_once("\r\n\r\n").unwrap();
+            let dto: PetHookStatusDto = serde_json::from_str(json_body).unwrap();
+            assert_eq!(dto.primary_state.as_deref(), Some("coding"));
+            assert_eq!(dto.summary.as_deref(), Some("[Curl] 100-continue ok"));
+        }
 
         // 7. Clean server stop exits thread promptly and releases port
         handle.stop(&core);

@@ -2911,7 +2911,7 @@ pub fn sync_hook_status_to_pet(
         let state_changed =
             rt.body.hook_state != primary_state || rt.body.hook_summary != summary;
         rt.body.hook_state = primary_state.clone();
-        rt.body.hook_summary = summary.clone();
+        rt.body.hook_summary = summary;
 
         if apply_reaction && rt.active && rt.focus_mode != PetFocusMode::Hidden && !rt.dragging {
             let now = Instant::now();
@@ -2921,9 +2921,6 @@ pub fn sync_hook_status_to_pet(
                     rt.body.mood = "needy".to_string();
                     rt.body.pose = "stand".to_string();
                     rt.body.anim = "alert".to_string();
-                    rt.body.bubble_kind = "care".to_string();
-                    rt.body.bubble_text = summary;
-                    rt.bubble_clear_at = Some(now + Duration::from_secs(8));
                     rt.pose_reset_at = Some(now + Duration::from_millis(2400));
                     rt.pending_reset_kind = RestSettleKind::Preserve;
                 }
@@ -2932,9 +2929,6 @@ pub fn sync_hook_status_to_pet(
                     rt.body.mood = "needy".to_string();
                     rt.body.pose = "worried".to_string();
                     rt.body.anim = "pout".to_string();
-                    rt.body.bubble_kind = "care".to_string();
-                    rt.body.bubble_text = summary;
-                    rt.bubble_clear_at = Some(now + Duration::from_secs(7));
                     rt.pose_reset_at = Some(now + Duration::from_millis(2400));
                     rt.pending_reset_kind = RestSettleKind::Preserve;
                 }
@@ -2943,9 +2937,6 @@ pub fn sync_hook_status_to_pet(
                     rt.body.mood = "excited".to_string();
                     rt.body.pose = "happy".to_string();
                     rt.body.anim = "hop".to_string();
-                    rt.body.bubble_kind = "care".to_string();
-                    rt.body.bubble_text = summary;
-                    rt.bubble_clear_at = Some(now + Duration::from_secs(6));
                     rt.pose_reset_at = Some(now + Duration::from_millis(2400));
                     rt.pending_reset_kind = RestSettleKind::Natural;
                 }
@@ -2959,9 +2950,6 @@ pub fn sync_hook_status_to_pet(
                         rt.body.pose = "sit".to_string();
                     }
                     rt.body.anim = "perk".to_string();
-                    rt.body.bubble_kind = "chat".to_string();
-                    rt.body.bubble_text = summary;
-                    rt.bubble_clear_at = Some(now + Duration::from_secs(5));
                     rt.pose_reset_at = Some(now + Duration::from_millis(1600));
                     rt.pending_reset_kind = RestSettleKind::Preserve;
                 }
