@@ -54,7 +54,9 @@ pub fn run() {
             let _ = repo.run_auto_archive();
 
             let started_by_autostart = std::env::args().any(|arg| arg == "--autostart");
-            let start_collapsed = started_by_autostart && settings.onboarding_done;
+            let start_collapsed = started_by_autostart
+                && settings.onboarding_done
+                && settings.drawer_edge_dock_enabled;
 
             let app_state = AppState::new(repo, settings.dock_side.clone());
             if start_collapsed {
@@ -69,6 +71,10 @@ pub fn run() {
                     "boot",
                     "launched via autostart: starting collapsed to screen edge",
                 );
+            } else if !settings.drawer_edge_dock_enabled {
+                if let Ok(mut guard) = app_state.drawer_state.lock() {
+                    guard.docked = false;
+                }
             }
             app.manage(app_state);
 
@@ -80,13 +86,20 @@ pub fn run() {
             }
 
             if let Some(drawer_win) = app.get_webview_window(DRAWER_LABEL) {
-                platform::apply_window_effects(&drawer_win, true, false, &settings.skin_id);
+                let initial_always_on_top = start_collapsed || settings.drawer_always_on_top;
+                platform::apply_window_effects(
+                    &drawer_win,
+                    initial_always_on_top,
+                    false,
+                    &settings.skin_id,
+                );
                 if start_collapsed {
                     platform::apply_skin_vibrancy(&drawer_win, None);
                 }
                 platform::install_drawer_hover_tracking(&handle, &drawer_win);
                 #[cfg(target_os = "windows")]
                 platform::windows::install_display_tracking(&handle, &drawer_win);
+                drawer::sync_drawer_from_settings(&handle, &settings);
                 let side = DockSide::parse(&settings.dock_side).unwrap_or(DockSide::Right);
                 let _ = drawer::snap_drawer_window(&drawer_win, side, start_collapsed);
                 let _ = drawer_win.set_content_protected(settings.content_protected);
@@ -155,6 +168,10 @@ pub fn run() {
             commands::drawer::drawer_drag_start,
             commands::drawer::drawer_drag_move,
             commands::drawer::drawer_drag_end,
+            commands::drawer::drawer_resize_start,
+            commands::drawer::drawer_resize_move,
+            commands::drawer::drawer_resize_end,
+            commands::drawer::drawer_set_backdrop_vibrancy,
             // Torn-off sticky windows
             commands::sticky::list_sticky_windows,
             commands::sticky::get_sticky_window,

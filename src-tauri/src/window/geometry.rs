@@ -1,9 +1,64 @@
 pub const DRAWER_EXPANDED_WIDTH: f64 = 348.0;
 pub const DRAWER_EXPANDED_HEIGHT: f64 = 580.0;
+pub const DRAWER_MIN_WIDTH: f64 = 300.0;
+pub const DRAWER_MAX_WIDTH: f64 = 640.0;
+pub const DRAWER_MIN_HEIGHT: f64 = 400.0;
+pub const DRAWER_MAX_HEIGHT: f64 = 920.0;
 pub const DRAWER_COLLAPSED_WIDTH: f64 = 6.0;
+pub const DRAWER_COLLAPSED_WIDTH_WIDE: f64 = 10.0;
 pub const DRAWER_COLLAPSED_HEIGHT: f64 = 136.0;
 pub const DRAWER_PEEK_WIDTH: f64 = 36.0;
 pub const DRAWER_PEEK_HEIGHT: f64 = 180.0;
+pub const DRAWER_WORK_AREA_MARGIN: f64 = 16.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DrawerDimensions {
+    pub expanded_width: f64,
+    pub expanded_height: f64,
+    pub collapsed_width: f64,
+}
+
+impl Default for DrawerDimensions {
+    fn default() -> Self {
+        Self {
+            expanded_width: DRAWER_EXPANDED_WIDTH,
+            expanded_height: DRAWER_EXPANDED_HEIGHT,
+            collapsed_width: DRAWER_COLLAPSED_WIDTH,
+        }
+    }
+}
+
+impl DrawerDimensions {
+    pub fn clamped(w: f64, h: f64, collapsed_w: f64) -> Self {
+        let expanded_width = if w.is_finite() {
+            w.clamp(DRAWER_MIN_WIDTH, DRAWER_MAX_WIDTH)
+        } else {
+            DRAWER_EXPANDED_WIDTH
+        };
+        let expanded_height = if h.is_finite() {
+            h.clamp(DRAWER_MIN_HEIGHT, DRAWER_MAX_HEIGHT)
+        } else {
+            DRAWER_EXPANDED_HEIGHT
+        };
+        let collapsed_width = if collapsed_w.is_finite() && collapsed_w >= 8.0 {
+            DRAWER_COLLAPSED_WIDTH_WIDE
+        } else {
+            DRAWER_COLLAPSED_WIDTH
+        };
+        Self {
+            expanded_width,
+            expanded_height,
+            collapsed_width,
+        }
+    }
+}
+
+pub fn is_valid_resize_edge(edge: &str) -> bool {
+    matches!(
+        edge.trim().to_ascii_lowercase().as_str(),
+        "e" | "w" | "s" | "n" | "se" | "sw" | "ne" | "nw"
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrawerSizeMode {
@@ -505,25 +560,66 @@ pub fn resolve_cursor_expand_dock(
     select_dock_monitor(monitors, preferred_side, Some(cursor)).map(|m| (m, preferred_side))
 }
 
-/// Compute exact flush edge-docked placement for expanded, collapsed, or peek drawer modes.
+/// Compute exact flush edge-docked placement for expanded, collapsed, or peek drawer modes
+/// using default drawer dimensions.
 pub fn compute_drawer_rect_for_mode(
     monitors: &[MonitorRect],
     side: DockSide,
     mode: DrawerSizeMode,
     current_rect: Option<WindowRect>,
 ) -> Option<ResolvedDrawerPlacement> {
-    let current_center = current_rect.map(|r| r.center());
-    let target_idx = select_dock_monitor(monitors, side, current_center)?;
-    compute_drawer_rect_on_monitor(monitors, target_idx, side, mode, current_rect)
+    compute_drawer_rect_for_mode_with_dims(
+        monitors,
+        side,
+        mode,
+        current_rect,
+        DrawerDimensions::default(),
+    )
 }
 
-/// Compute exact flush edge-docked placement on a specific resolved `target_idx` and `side`.
+/// Compute exact flush edge-docked placement for expanded, collapsed, or peek drawer modes
+/// using custom user-configured `DrawerDimensions`.
+pub fn compute_drawer_rect_for_mode_with_dims(
+    monitors: &[MonitorRect],
+    side: DockSide,
+    mode: DrawerSizeMode,
+    current_rect: Option<WindowRect>,
+    dims: DrawerDimensions,
+) -> Option<ResolvedDrawerPlacement> {
+    let current_center = current_rect.map(|r| r.center());
+    let target_idx = select_dock_monitor(monitors, side, current_center)?;
+    compute_drawer_rect_on_monitor_with_dims(monitors, target_idx, side, mode, current_rect, dims)
+}
+
+/// Compute exact flush edge-docked placement on a specific resolved `target_idx` and `side`
+/// using default drawer dimensions.
 pub fn compute_drawer_rect_on_monitor(
     monitors: &[MonitorRect],
     target_idx: usize,
     side: DockSide,
     mode: DrawerSizeMode,
     current_rect: Option<WindowRect>,
+) -> Option<ResolvedDrawerPlacement> {
+    compute_drawer_rect_on_monitor_with_dims(
+        monitors,
+        target_idx,
+        side,
+        mode,
+        current_rect,
+        DrawerDimensions::default(),
+    )
+}
+
+/// Compute exact flush edge-docked placement on a specific resolved `target_idx` and `side`
+/// using custom `DrawerDimensions`, clamping expanded size safely inside the target monitor's
+/// usable work area (`work_width - 16`, `work_height - 16`).
+pub fn compute_drawer_rect_on_monitor_with_dims(
+    monitors: &[MonitorRect],
+    target_idx: usize,
+    side: DockSide,
+    mode: DrawerSizeMode,
+    current_rect: Option<WindowRect>,
+    dims: DrawerDimensions,
 ) -> Option<ResolvedDrawerPlacement> {
     let mon = monitors.get(target_idx)?;
     let current_center = current_rect.map(|r| r.center());
@@ -534,9 +630,26 @@ pub fn compute_drawer_rect_on_monitor(
         1.0
     };
 
+    let safe_dims = DrawerDimensions::clamped(
+        dims.expanded_width,
+        dims.expanded_height,
+        dims.collapsed_width,
+    );
+    let logical_work_w = (mon.work_width / scale).max(1.0);
+    let logical_work_h = (mon.work_height / scale).max(1.0);
+    let max_w_on_mon = (logical_work_w - DRAWER_WORK_AREA_MARGIN)
+        .max(1.0)
+        .min(logical_work_w);
+    let max_h_on_mon = (logical_work_h - DRAWER_WORK_AREA_MARGIN)
+        .max(1.0)
+        .min(logical_work_h);
+
     let (logical_w, logical_h) = match mode {
-        DrawerSizeMode::Expanded => (DRAWER_EXPANDED_WIDTH, DRAWER_EXPANDED_HEIGHT),
-        DrawerSizeMode::Collapsed => (DRAWER_COLLAPSED_WIDTH, DRAWER_COLLAPSED_HEIGHT),
+        DrawerSizeMode::Expanded => (
+            safe_dims.expanded_width.min(max_w_on_mon),
+            safe_dims.expanded_height.min(max_h_on_mon),
+        ),
+        DrawerSizeMode::Collapsed => (safe_dims.collapsed_width, DRAWER_COLLAPSED_HEIGHT),
         DrawerSizeMode::Peek => (DRAWER_PEEK_WIDTH, DRAWER_PEEK_HEIGHT),
     };
 
@@ -568,6 +681,139 @@ pub fn compute_drawer_rect_on_monitor(
         physical_width: phys_w as u32,
         physical_height: phys_h as u32,
     })
+}
+
+/// Pure geometry helper computing the next drawer frame while pointer-captured resizing along
+/// `"e" | "w" | "s" | "n" | "se" | "sw" | "ne" | "nw"`.
+///
+/// All coordinates (`initial`, `monitor`, `(dx, dy)`, and the returned `WindowRect`) are in the
+/// unified `MonitorRect` desktop coordinate space:
+/// - macOS: logical points (`monitor.scale_factor == 1.0`)
+/// - Windows: virtual desktop physical pixels (`monitor.scale_factor == DPI scale`)
+///
+/// Enforces logical bounds `300..=640` width and `400..=920` height (further capped to
+/// `monitor logical work_width - 16` / `work_height - 16`), keeps the docked outer edge strictly
+/// flush when `docked == true`, and anchors the opposite edge cleanly inside the work area when
+/// `docked == false`.
+pub fn compute_resized_drawer_rect(
+    initial: WindowRect,
+    monitor: &MonitorRect,
+    edge: &str,
+    dx: f64,
+    dy: f64,
+    docked: bool,
+    dock_side: DockSide,
+) -> WindowRect {
+    let scale = if monitor.scale_factor > 0.0 {
+        monitor.scale_factor
+    } else {
+        1.0
+    };
+    let dx = if dx.is_finite() { dx } else { 0.0 };
+    let dy = if dy.is_finite() { dy } else { 0.0 };
+
+    let work_left = monitor.work_x;
+    let work_top = monitor.work_y;
+    let work_w = monitor.work_width.max(1.0);
+    let work_h = monitor.work_height.max(1.0);
+    let work_right = work_left + work_w;
+    let work_bottom = work_top + work_h;
+
+    let max_w_logical = ((work_w / scale) - DRAWER_WORK_AREA_MARGIN)
+        .max(1.0)
+        .min(DRAWER_MAX_WIDTH);
+    let max_h_logical = ((work_h / scale) - DRAWER_WORK_AREA_MARGIN)
+        .max(1.0)
+        .min(DRAWER_MAX_HEIGHT);
+    let max_w_phys = (max_w_logical * scale).min(work_w).max(1.0);
+    let max_h_phys = (max_h_logical * scale).min(work_h).max(1.0);
+    let min_w_phys = (DRAWER_MIN_WIDTH * scale).min(max_w_phys);
+    let min_h_phys = (DRAWER_MIN_HEIGHT * scale).min(max_h_phys);
+
+    let edge_norm = edge.trim().to_ascii_lowercase();
+    let moves_west = matches!(edge_norm.as_str(), "w" | "nw" | "sw");
+    let moves_east = matches!(edge_norm.as_str(), "e" | "ne" | "se");
+    let moves_north = matches!(edge_norm.as_str(), "n" | "nw" | "ne");
+    let moves_south = matches!(edge_norm.as_str(), "s" | "sw" | "se");
+
+    let init_w = if initial.width.is_finite() && initial.width > 0.0 {
+        initial.width
+    } else {
+        DRAWER_EXPANDED_WIDTH * scale
+    };
+    let init_h = if initial.height.is_finite() && initial.height > 0.0 {
+        initial.height
+    } else {
+        DRAWER_EXPANDED_HEIGHT * scale
+    };
+    let init_left = if initial.x.is_finite() {
+        initial.x
+    } else {
+        work_left
+    };
+    let init_top = if initial.y.is_finite() {
+        initial.y
+    } else {
+        work_top
+    };
+    let init_right = init_left + init_w;
+    let init_bottom = init_top + init_h;
+
+    let (x, width) = if docked {
+        match dock_side {
+            DockSide::Right => {
+                let raw_w = if moves_west { init_w - dx } else { init_w };
+                let width = raw_w.clamp(min_w_phys, max_w_phys);
+                (work_right - width, width)
+            }
+            DockSide::Left => {
+                let raw_w = if moves_east { init_w + dx } else { init_w };
+                let width = raw_w.clamp(min_w_phys, max_w_phys);
+                (work_left, width)
+            }
+        }
+    } else if moves_west {
+        let anchor_right = init_right.clamp(work_left + min_w_phys, work_right);
+        let avail_w = (anchor_right - work_left).clamp(min_w_phys, max_w_phys);
+        let raw_w = anchor_right - (init_left + dx);
+        let width = raw_w.clamp(min_w_phys, avail_w);
+        (anchor_right - width, width)
+    } else if moves_east {
+        let anchor_left = init_left.clamp(work_left, work_right - min_w_phys);
+        let avail_w = (work_right - anchor_left).clamp(min_w_phys, max_w_phys);
+        let raw_w = (init_right + dx) - anchor_left;
+        let width = raw_w.clamp(min_w_phys, avail_w);
+        (anchor_left, width)
+    } else {
+        let width = init_w.clamp(min_w_phys, max_w_phys);
+        let max_x = (work_right - width).max(work_left);
+        (init_left.clamp(work_left, max_x), width)
+    };
+
+    let (y, height) = if moves_north {
+        let anchor_bottom = init_bottom.clamp(work_top + min_h_phys, work_bottom);
+        let avail_h = (anchor_bottom - work_top).clamp(min_h_phys, max_h_phys);
+        let raw_h = anchor_bottom - (init_top + dy);
+        let height = raw_h.clamp(min_h_phys, avail_h);
+        (anchor_bottom - height, height)
+    } else if moves_south {
+        let anchor_top = init_top.clamp(work_top, work_bottom - min_h_phys);
+        let avail_h = (work_bottom - anchor_top).clamp(min_h_phys, max_h_phys);
+        let raw_h = (init_bottom + dy) - anchor_top;
+        let height = raw_h.clamp(min_h_phys, avail_h);
+        (anchor_top, height)
+    } else {
+        let height = init_h.clamp(min_h_phys, max_h_phys);
+        let max_y = (work_bottom - height).max(work_top);
+        (init_top.clamp(work_top, max_y), height)
+    };
+
+    WindowRect {
+        x,
+        y,
+        width,
+        height,
+    }
 }
 
 /// Compute cascaded logical initial position for a new torn-off sticky window (primary fallback).
@@ -1909,5 +2155,290 @@ mod tests {
         .expect("fallback on primary");
         assert!(fx >= mon_150.work_x && fx + 280.0 * 1.5 <= mon_150.work_x + mon_150.work_width);
         assert!(fy >= mon_150.work_y && fy + 260.0 * 1.5 <= mon_150.work_y + mon_150.work_height);
+    }
+
+    #[test]
+    fn drawer_rect_with_custom_dims_clamps_to_small_screen_and_supports_10px_strip() {
+        // 1. Large 2K monitor uses full custom 480x760 expanded size and 10px collapsed strip
+        let desktop_2k = vec![MonitorRect::simple(0.0, 0.0, 2560.0, 1440.0, true)];
+        let custom_dims = DrawerDimensions::clamped(480.0, 760.0, 10.0);
+        let expanded = compute_drawer_rect_for_mode_with_dims(
+            &desktop_2k,
+            DockSide::Right,
+            DrawerSizeMode::Expanded,
+            None,
+            custom_dims,
+        )
+        .expect("custom expanded");
+        assert_eq!(expanded.logical_width, 480.0);
+        assert_eq!(expanded.logical_height, 760.0);
+        assert_eq!(expanded.physical_x, 2560 - 480);
+        assert_eq!(expanded.physical_y, (1440 - 760) / 2);
+
+        let collapsed = compute_drawer_rect_for_mode_with_dims(
+            &desktop_2k,
+            DockSide::Right,
+            DrawerSizeMode::Collapsed,
+            None,
+            custom_dims,
+        )
+        .expect("10px collapsed");
+        assert_eq!(collapsed.logical_width, 10.0);
+        assert_eq!(collapsed.physical_width, 10);
+        assert_eq!(collapsed.physical_x, 2560 - 10);
+
+        // 2. Small laptop screen (work area 600x680) safely clamps saved 640x920 to (work - 16)
+        let small_laptop = vec![MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 600.0,
+            height: 720.0,
+            work_x: 0.0,
+            work_y: 40.0,
+            work_width: 600.0,
+            work_height: 680.0,
+            scale_factor: 1.0,
+            is_primary: true,
+        }];
+        let huge_dims = DrawerDimensions::clamped(640.0, 920.0, 10.0);
+        let clamped_exp = compute_drawer_rect_for_mode_with_dims(
+            &small_laptop,
+            DockSide::Left,
+            DrawerSizeMode::Expanded,
+            None,
+            huge_dims,
+        )
+        .expect("small laptop expanded");
+        assert_eq!(clamped_exp.logical_width, 600.0 - 16.0);
+        assert_eq!(clamped_exp.logical_height, 680.0 - 16.0);
+        assert_eq!(clamped_exp.physical_x, 0);
+        assert!(clamped_exp.physical_y >= 40);
+        assert!(clamped_exp.physical_y + clamped_exp.physical_height as i32 <= 720);
+
+        // 3. Windows 150% DPI monitor with 10px collapsed strip scales cleanly to 15px physical
+        let win_150 = vec![MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 2560.0,
+            height: 1600.0,
+            work_x: 0.0,
+            work_y: 0.0,
+            work_width: 2560.0,
+            work_height: 1540.0,
+            scale_factor: 1.5,
+            is_primary: true,
+        }];
+        let collapsed_150 = compute_drawer_rect_for_mode_with_dims(
+            &win_150,
+            DockSide::Right,
+            DrawerSizeMode::Collapsed,
+            None,
+            DrawerDimensions::clamped(400.0, 620.0, 10.0),
+        )
+        .expect("win 150 collapsed");
+        assert_eq!(collapsed_150.logical_width, 10.0);
+        assert_eq!(collapsed_150.physical_width, 15);
+        assert_eq!(collapsed_150.physical_x, 2560 - 15);
+    }
+
+    #[test]
+    fn compute_resized_drawer_rect_handles_floating_8_edges_docked_flush_clamps_and_windows_dpi() {
+        let mon = MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+            work_x: 0.0,
+            work_y: 30.0,
+            work_width: 1920.0,
+            work_height: 1050.0,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+
+        // 1. Floating 8-edge resize anchors opposite edge cleanly
+        let floating_init = WindowRect {
+            x: 600.0,
+            y: 220.0,
+            width: 348.0,
+            height: 580.0,
+        };
+        let init_right = floating_init.x + floating_init.width; // 948
+        let init_bottom = floating_init.y + floating_init.height; // 800
+
+        let e = compute_resized_drawer_rect(floating_init, &mon, "e", 60.0, 0.0, false, DockSide::Right);
+        assert_eq!((e.x, e.y, e.width, e.height), (600.0, 220.0, 408.0, 580.0));
+
+        let w = compute_resized_drawer_rect(floating_init, &mon, "w", -52.0, 0.0, false, DockSide::Right);
+        assert_eq!(w.x + w.width, init_right);
+        assert_eq!((w.x, w.width, w.y, w.height), (548.0, 400.0, 220.0, 580.0));
+
+        let s = compute_resized_drawer_rect(floating_init, &mon, "s", 0.0, 80.0, false, DockSide::Right);
+        assert_eq!((s.x, s.y, s.width, s.height), (600.0, 220.0, 348.0, 660.0));
+
+        let n = compute_resized_drawer_rect(floating_init, &mon, "n", 0.0, -70.0, false, DockSide::Right);
+        assert_eq!(n.y + n.height, init_bottom);
+        assert_eq!((n.x, n.y, n.width, n.height), (600.0, 150.0, 348.0, 650.0));
+
+        let se = compute_resized_drawer_rect(floating_init, &mon, "se", 52.0, 40.0, false, DockSide::Right);
+        assert_eq!((se.x, se.y, se.width, se.height), (600.0, 220.0, 400.0, 620.0));
+
+        let sw = compute_resized_drawer_rect(floating_init, &mon, "sw", -52.0, 40.0, false, DockSide::Right);
+        assert_eq!(sw.x + sw.width, init_right);
+        assert_eq!((sw.x, sw.y, sw.width, sw.height), (548.0, 220.0, 400.0, 620.0));
+
+        let ne = compute_resized_drawer_rect(floating_init, &mon, "ne", 52.0, -40.0, false, DockSide::Right);
+        assert_eq!(ne.y + ne.height, init_bottom);
+        assert_eq!((ne.x, ne.y, ne.width, ne.height), (600.0, 180.0, 400.0, 620.0));
+
+        let nw = compute_resized_drawer_rect(floating_init, &mon, "nw", -52.0, -40.0, false, DockSide::Right);
+        assert_eq!(nw.x + nw.width, init_right);
+        assert_eq!(nw.y + nw.height, init_bottom);
+        assert_eq!((nw.x, nw.y, nw.width, nw.height), (548.0, 180.0, 400.0, 620.0));
+
+        // 2. Min / max clamping & work-area bounds clamping in floating mode
+        let min_clamp = compute_resized_drawer_rect(floating_init, &mon, "se", -400.0, -400.0, false, DockSide::Right);
+        assert_eq!((min_clamp.width, min_clamp.height), (300.0, 400.0));
+        assert_eq!((min_clamp.x, min_clamp.y), (600.0, 220.0));
+
+        let max_clamp = compute_resized_drawer_rect(floating_init, &mon, "nw", -900.0, -900.0, false, DockSide::Right);
+        assert_eq!(max_clamp.width, 640.0);
+        assert_eq!(max_clamp.x + max_clamp.width, init_right);
+        // Anchored at init_bottom=800, work_top=30 => max available height = 770 (<= 920)
+        assert_eq!(max_clamp.y, 30.0);
+        assert_eq!(max_clamp.height, 770.0);
+
+        // 3. Right-docked flush resize keeps right edge locked to work_x + work_width (1920)
+        let right_docked = WindowRect {
+            x: 1920.0 - 348.0,
+            y: 250.0,
+            width: 348.0,
+            height: 580.0,
+        };
+        let rd_w = compute_resized_drawer_rect(right_docked, &mon, "w", -120.0, 0.0, true, DockSide::Right);
+        assert_eq!(rd_w.width, 468.0);
+        assert_eq!(rd_w.x + rd_w.width, 1920.0);
+
+        let rd_sw = compute_resized_drawer_rect(right_docked, &mon, "sw", -500.0, 90.0, true, DockSide::Right);
+        assert_eq!(rd_sw.width, 640.0);
+        assert_eq!(rd_sw.x + rd_sw.width, 1920.0);
+        assert_eq!((rd_sw.y, rd_sw.height), (250.0, 670.0));
+
+        let rd_nw = compute_resized_drawer_rect(right_docked, &mon, "nw", 100.0, -60.0, true, DockSide::Right);
+        assert_eq!(rd_nw.width, 300.0); // 348 - 100 = 248 -> clamped to 300
+        assert_eq!(rd_nw.x + rd_nw.width, 1920.0);
+        assert_eq!(rd_nw.y + rd_nw.height, 250.0 + 580.0);
+        assert_eq!(rd_nw.height, 640.0);
+
+        // 4. Left-docked flush resize keeps left edge locked to work_x (0)
+        let left_docked = WindowRect {
+            x: 0.0,
+            y: 250.0,
+            width: 348.0,
+            height: 580.0,
+        };
+        let ld_e = compute_resized_drawer_rect(left_docked, &mon, "e", 152.0, 0.0, true, DockSide::Left);
+        assert_eq!(ld_e.x, 0.0);
+        assert_eq!(ld_e.width, 500.0);
+
+        let ld_se = compute_resized_drawer_rect(left_docked, &mon, "se", 600.0, 100.0, true, DockSide::Left);
+        assert_eq!(ld_se.x, 0.0);
+        assert_eq!(ld_se.width, 640.0);
+        assert_eq!((ld_se.y, ld_se.height), (250.0, 680.0));
+
+        let ld_ne = compute_resized_drawer_rect(left_docked, &mon, "ne", -200.0, -50.0, true, DockSide::Left);
+        assert_eq!(ld_ne.x, 0.0);
+        assert_eq!(ld_ne.width, 300.0);
+        assert_eq!(ld_ne.y, 200.0);
+        assert_eq!(ld_ne.height, 630.0);
+
+        // 5. Windows 150% DPI math (physical pixels in MonitorRect & WindowRect)
+        let win_150 = MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 2560.0,
+            height: 1600.0,
+            work_x: 0.0,
+            work_y: 0.0,
+            work_width: 2560.0,
+            work_height: 1540.0,
+            scale_factor: 1.5,
+            is_primary: true,
+        };
+        let win_init = WindowRect {
+            x: 2560.0 - 348.0 * 1.5, // 2038.0
+            y: 300.0,
+            width: 348.0 * 1.5,  // 522.0
+            height: 580.0 * 1.5, // 870.0
+        };
+        // Drag west by -150 physical px (-100 logical px) and south by +150 physical px (+100 logical px)
+        let win_resized = compute_resized_drawer_rect(
+            win_init,
+            &win_150,
+            "sw",
+            -150.0,
+            150.0,
+            true,
+            DockSide::Right,
+        );
+        assert_eq!(win_resized.width, 448.0 * 1.5); // 672.0 physical == 448 logical
+        assert_eq!(win_resized.height, 680.0 * 1.5); // 1020.0 physical == 680 logical
+        assert_eq!(win_resized.x + win_resized.width, 2560.0);
+        assert_eq!(win_resized.y, 300.0);
+
+        // Exceed max logical width (640 * 1.5 = 960 physical) and shrink below min (300 * 1.5 = 450)
+        let win_max = compute_resized_drawer_rect(
+            win_init,
+            &win_150,
+            "w",
+            -900.0,
+            0.0,
+            true,
+            DockSide::Right,
+        );
+        assert_eq!(win_max.width, 640.0 * 1.5);
+        assert_eq!(win_max.x + win_max.width, 2560.0);
+
+        let win_min = compute_resized_drawer_rect(
+            win_init,
+            &win_150,
+            "w",
+            400.0,
+            0.0,
+            true,
+            DockSide::Right,
+        );
+        assert_eq!(win_min.width, 300.0 * 1.5);
+        assert_eq!(win_min.x + win_min.width, 2560.0);
+
+        // Small Windows 150% screen (1920x1080 -> 1280x680 logical work area) caps max height to (680 - 16) * 1.5 = 996
+        let win_small_150 = MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+            work_x: 0.0,
+            work_y: 0.0,
+            work_width: 1920.0,
+            work_height: 1020.0,
+            scale_factor: 1.5,
+            is_primary: true,
+        };
+        let win_small_init = WindowRect {
+            x: 0.0,
+            y: 0.0,
+            width: 348.0 * 1.5,
+            height: 500.0 * 1.5,
+        };
+        let win_small_cap = compute_resized_drawer_rect(
+            win_small_init,
+            &win_small_150,
+            "s",
+            0.0,
+            600.0,
+            true,
+            DockSide::Left,
+        );
+        assert!((win_small_cap.height - (680.0 - 16.0) * 1.5).abs() < 1e-6);
     }
 }

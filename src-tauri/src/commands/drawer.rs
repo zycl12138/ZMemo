@@ -1,6 +1,6 @@
 use tauri::AppHandle;
 
-use crate::db::DrawerStateDto;
+use crate::db::{AppSettingsDto, DrawerSizeDto, DrawerStateDto};
 use crate::window::drawer;
 
 #[tauri::command]
@@ -55,4 +55,24 @@ pub fn drawer_drag_move(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub fn drawer_drag_end(app: AppHandle) -> Result<DrawerStateDto, String> {
     drawer::drawer_drag_end(&app)
+}
+
+#[tauri::command]
+pub fn drawer_resize_start(app: AppHandle, edge: String) -> Result<(), String> {
+    drawer::drawer_resize_start(&app, &edge)
+}
+
+#[tauri::command]
+pub fn drawer_resize_move(app: AppHandle) -> Result<DrawerSizeDto, String> {
+    drawer::drawer_resize_move(&app)
+}
+
+#[tauri::command]
+pub fn drawer_resize_end(app: AppHandle) -> Result<AppSettingsDto, String> {
+    drawer::drawer_resize_end(&app)
+}
+
+#[tauri::command]
+pub fn drawer_set_backdrop_vibrancy(app: AppHandle, enabled: bool) -> Result<(), String> {
+    drawer::drawer_set_backdrop_vibrancy(&app, enabled)
 }
