@@ -450,8 +450,10 @@ function readMockRpgState(): PetRpgStateDto {
   }
 
   let mutated = false;
+  let justSettledPomodoro = false;
   if (state.pomodoro.active && state.pomodoro.endsAtMs > 0 && Date.now() >= state.pomodoro.endsAtMs) {
     settleMockPomodoroCompletion(state);
+    justSettledPomodoro = true;
     mutated = true;
   }
   if (settleMockExpeditionIfReady(state)) {
@@ -460,6 +462,14 @@ function readMockRpgState(): PetRpgStateDto {
   syncMockEnergized(state);
   if (mutated) {
     persistMockRpgState(state);
+  }
+  if (justSettledPomodoro) {
+    if (mockPomodoroTimer) {
+      clearTimeout(mockPomodoroTimer);
+      mockPomodoroTimer = null;
+    }
+    emitMockEvent(EVENT_PET_RPG_CHANGED, cloneRpgState(state));
+    emitMockEvent(EVENT_PET_SIGNAL, { signal: 'pomodoro-completed' });
   }
   return state;
 }
@@ -651,13 +661,7 @@ export async function mockPetStartPomodoro(
   }
   mockPomodoroTimer = setTimeout(() => {
     mockPomodoroTimer = null;
-    const latest = readMockRpgState();
-    if (latest.pomodoro.active && Date.now() >= latest.pomodoro.endsAtMs) {
-      settleMockPomodoroCompletion(latest);
-      persistMockRpgState(latest);
-      emitMockEvent(EVENT_PET_RPG_CHANGED, cloneRpgState(latest));
-      emitMockEvent(EVENT_PET_SIGNAL, { signal: 'pomodoro-completed' });
-    }
+    readMockRpgState();
   }, clampedMinutes * 60_000 + 250);
   const snapshot = cloneRpgState(state);
   emitMockEvent(EVENT_PET_RPG_CHANGED, snapshot);
