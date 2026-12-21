@@ -54,10 +54,18 @@ impl DrawerDimensions {
 }
 
 pub fn is_valid_resize_edge(edge: &str) -> bool {
-    matches!(
-        edge.trim().to_ascii_lowercase().as_str(),
-        "e" | "w" | "s" | "n" | "se" | "sw" | "ne" | "nw"
-    )
+    let (w, h) = resize_edge_axes(edge);
+    w || h
+}
+
+/// Returns `(affects_width, affects_height)` for a drawer resize edge.
+pub fn resize_edge_axes(edge: &str) -> (bool, bool) {
+    match edge.trim().to_ascii_lowercase().as_str() {
+        "e" | "w" => (true, false),
+        "n" | "s" => (false, true),
+        "ne" | "nw" | "se" | "sw" => (true, true),
+        _ => (false, false),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -437,6 +445,62 @@ pub fn clamp_floating_drawer_to_monitor(monitors: &[MonitorRect], rect: WindowRe
     let max_x = (mon.work_x + mon.work_width - rect.width).max(mon.work_x);
     let max_y = (mon.work_y + mon.work_height - rect.height).max(mon.work_y);
     (rect.x.clamp(mon.work_x, max_x), rect.y.clamp(mon.work_y, max_y))
+}
+
+/// Resize a floating drawer strictly within its original monitor's usable work area using that
+/// monitor's own DPI scale factor. Selecting the monitor from `current_rect.center()` BEFORE
+/// changing width/height prevents expanding near an inter-monitor seam from shifting across to a
+/// neighbouring monitor with stale DPI-scaled physical dimensions.
+pub fn compute_floating_drawer_resize_on_current_monitor(
+    monitors: &[MonitorRect],
+    current_rect: WindowRect,
+    dims: DrawerDimensions,
+) -> WindowRect {
+    let safe_dims = DrawerDimensions::clamped(
+        dims.expanded_width,
+        dims.expanded_height,
+        dims.collapsed_width,
+    );
+    let Some(idx) = find_preferred_monitor(monitors, Some(current_rect.center())) else {
+        return WindowRect {
+            x: current_rect.x,
+            y: current_rect.y,
+            width: safe_dims.expanded_width,
+            height: safe_dims.expanded_height,
+        };
+    };
+
+    let mon = &monitors[idx];
+    let scale = if mon.scale_factor > 0.0 {
+        mon.scale_factor
+    } else {
+        1.0
+    };
+    let work_w = mon.work_width.max(1.0);
+    let work_h = mon.work_height.max(1.0);
+    let max_w_logical = ((work_w / scale) - DRAWER_WORK_AREA_MARGIN)
+        .max(1.0)
+        .min(DRAWER_MAX_WIDTH);
+    let max_h_logical = ((work_h / scale) - DRAWER_WORK_AREA_MARGIN)
+        .max(1.0)
+        .min(DRAWER_MAX_HEIGHT);
+    let target_w_phys = (safe_dims.expanded_width.min(max_w_logical) * scale)
+        .round()
+        .min(work_w)
+        .max(1.0);
+    let target_h_phys = (safe_dims.expanded_height.min(max_h_logical) * scale)
+        .round()
+        .min(work_h)
+        .max(1.0);
+    let max_x = (mon.work_x + work_w - target_w_phys).max(mon.work_x);
+    let max_y = (mon.work_y + work_h - target_h_phys).max(mon.work_y);
+
+    WindowRect {
+        x: current_rect.x.clamp(mon.work_x, max_x),
+        y: current_rect.y.clamp(mon.work_y, max_y),
+        width: target_w_phys,
+        height: target_h_phys,
+    }
 }
 
 /// Decide on `drawer_drag_end` whether the drawer magnetically snaps to a safe outer edge
@@ -2440,5 +2504,69 @@ mod tests {
             DockSide::Left,
         );
         assert!((win_small_cap.height - (680.0 - 16.0) * 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn floating_resize_near_mixed_dpi_seam_stays_on_original_monitor_and_clamps_inside_work_area() {
+        // Exact dual-monitor regression: left 1920x1080 @ 150% + right 1920x1080 @ 100%
+        let left_150 = MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+            work_x: 0.0,
+            work_y: 0.0,
+            work_width: 1920.0,
+            work_height: 1020.0,
+            scale_factor: 1.5,
+            is_primary: true,
+        };
+        let right_100 = MonitorRect {
+            x: 1920.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+            work_x: 1920.0,
+            work_y: 0.0,
+            work_width: 1920.0,
+            work_height: 1040.0,
+            scale_factor: 1.0,
+            is_primary: false,
+        };
+        let monitors = vec![left_150, right_100];
+
+        // Floating drawer near the seam on left monitor: x=1470, logical 300x580 -> physical 450x870.
+        // Center X = 1470 + 225 = 1695 (< 1920, clearly on left monitor).
+        // Expanding width 300 -> 640 would shift naïve center to 1470 + 480 = 1950 (past seam 1920!).
+        let floating_on_left = WindowRect {
+            x: 1470.0,
+            y: 120.0,
+            width: 300.0 * 1.5,
+            height: 580.0 * 1.5,
+        };
+        let expanded = compute_floating_drawer_resize_on_current_monitor(
+            &monitors,
+            floating_on_left,
+            DrawerDimensions::clamped(640.0, 580.0, 6.0),
+        );
+        assert_eq!(expanded.width, 640.0 * 1.5); // 960px physical at left monitor's 150% DPI
+        assert_eq!(expanded.height, 580.0 * 1.5); // 870px physical
+        assert_eq!(expanded.x, 1920.0 - 960.0); // clamped inside left work area, never jumps to x=1920!
+        assert!(expanded.x >= left_150.work_x);
+        assert!(expanded.x + expanded.width <= left_150.work_x + left_150.work_width);
+        assert_eq!(expanded.y, 120.0);
+        assert!(expanded.y + expanded.height <= left_150.work_y + left_150.work_height);
+
+        // Expanding height to 920px logical on the same 150% screen (logical work_h = 680) caps to (680 - 16) * 1.5 = 996
+        let tall = compute_floating_drawer_resize_on_current_monitor(
+            &monitors,
+            floating_on_left,
+            DrawerDimensions::clamped(640.0, 920.0, 6.0),
+        );
+        assert_eq!(tall.x, 960.0);
+        assert_eq!(tall.width, 960.0);
+        assert_eq!(tall.height, ((1020.0_f64 / 1.5 - 16.0) * 1.5).round()); // 996.0
+        assert!(tall.y >= left_150.work_y);
+        assert!(tall.y + tall.height <= left_150.work_y + left_150.work_height);
     }
 }

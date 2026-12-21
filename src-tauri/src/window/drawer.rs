@@ -13,10 +13,11 @@ use crate::state::AppState;
 use crate::window::geometry::{
     clamp_floating_drawer_to_monitor, compute_dock_proximity,
     compute_drawer_rect_for_mode_with_dims, compute_drawer_rect_on_monitor_with_dims,
-    compute_resized_drawer_rect, find_preferred_monitor, is_valid_resize_edge,
-    resolve_cursor_expand_dock, resolve_drag_drop_dock, resolve_edge_only_drag_drop, DockSide,
-    DragDropResolution, DrawerDimensions, DrawerSizeMode, MonitorRect, ResolvedDrawerPlacement,
-    WindowRect, DOCK_PROXIMITY_THRESHOLD, DRAWER_COLLAPSED_WIDTH, DRAWER_EXPANDED_HEIGHT,
+    compute_floating_drawer_resize_on_current_monitor, compute_resized_drawer_rect,
+    find_preferred_monitor, is_valid_resize_edge, resize_edge_axes, resolve_cursor_expand_dock,
+    resolve_drag_drop_dock, resolve_edge_only_drag_drop, DockSide, DragDropResolution,
+    DrawerDimensions, DrawerSizeMode, MonitorRect, ResolvedDrawerPlacement, WindowRect,
+    DOCK_PROXIMITY_THRESHOLD, DRAWER_COLLAPSED_WIDTH, DRAWER_EXPANDED_HEIGHT,
     DRAWER_EXPANDED_WIDTH, DRAWER_MAX_HEIGHT, DRAWER_MAX_WIDTH, DRAWER_MIN_HEIGHT,
     DRAWER_MIN_WIDTH, DRAWER_WORK_AREA_MARGIN,
 };
@@ -627,6 +628,10 @@ pub fn drawer_set_pinned(app: &AppHandle, pinned: bool) -> Result<DrawerStateDto
 
 pub fn drawer_set_dock_side(app: &AppHandle, side_str: &str) -> Result<DrawerStateDto, String> {
     let side = DockSide::parse(side_str)?;
+    let prefs = read_drawer_prefs(app);
+    if !prefs.edge_dock_enabled {
+        return Err("已关闭边缘磁吸，请先在偏好设置中开启边缘磁吸".to_string());
+    }
     let state = app.state::<AppState>();
 
     let snapshot = {
@@ -1076,6 +1081,38 @@ pub fn drawer_resize_start(app: &AppHandle, edge: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn apply_resize_frame(window: &WebviewWindow, rect: WindowRect) {
+    #[cfg(target_os = "macos")]
+    let _ = platform::set_window_frame_logical(
+        window,
+        rect.x,
+        rect.y,
+        rect.width,
+        rect.height,
+        None,
+    );
+    #[cfg(not(target_os = "macos"))]
+    let _ = platform::set_window_frame_desktop(
+        window,
+        rect.x,
+        rect.y,
+        rect.width,
+        rect.height,
+        None,
+    );
+}
+
+fn build_resize_persist_input(edge: &str, width: f64, height: f64) -> UpdateSettingsInput {
+    let (persist_w, persist_h) = resize_edge_axes(edge);
+    let final_w = width.round().clamp(DRAWER_MIN_WIDTH, DRAWER_MAX_WIDTH);
+    let final_h = height.round().clamp(DRAWER_MIN_HEIGHT, DRAWER_MAX_HEIGHT);
+    UpdateSettingsInput {
+        drawer_width: persist_w.then_some(final_w),
+        drawer_height: persist_h.then_some(final_h),
+        ..Default::default()
+    }
+}
+
 /// Pure-memory per-frame drawer resize driven by global OS cursor position.
 /// ZERO SQLite reads or writes!
 pub fn drawer_resize_move(app: &AppHandle) -> Result<DrawerSizeDto, String> {
@@ -1115,24 +1152,7 @@ pub fn drawer_resize_move(app: &AppHandle) -> Result<DrawerSizeDto, String> {
     );
 
     if let Some(window) = app.get_webview_window(DRAWER_LABEL) {
-        #[cfg(target_os = "macos")]
-        let _ = platform::set_window_frame_logical(
-            &window,
-            next_rect.x,
-            next_rect.y,
-            next_rect.width,
-            next_rect.height,
-            None,
-        );
-        #[cfg(not(target_os = "macos"))]
-        let _ = platform::set_window_frame_desktop(
-            &window,
-            next_rect.x,
-            next_rect.y,
-            next_rect.width,
-            next_rect.height,
-            None,
-        );
+        apply_resize_frame(&window, next_rect);
     }
 
     let scale = if active.monitor.scale_factor > 0.0 {
@@ -1160,9 +1180,48 @@ pub fn drawer_resize_move(app: &AppHandle) -> Result<DrawerSizeDto, String> {
     })
 }
 
-/// Complete drawer resize: restores Win10 Acrylic, updates cached dimensions, persists ONCE to
-/// SQLite, emits `EVENT_SETTINGS_CHANGED`, and returns the updated `AppSettingsDto`.
+/// Complete drawer resize: samples OS cursor one final time so fast drag-release never drops the
+/// trailing delta, restores Win10 Acrylic, updates cached dimensions, persists ONCE to SQLite
+/// (only the axis/axes affected by `edge`), emits `EVENT_SETTINGS_CHANGED`, and returns the
+/// updated `AppSettingsDto`.
 pub fn drawer_resize_end(app: &AppHandle) -> Result<AppSettingsDto, String> {
+    let active_snapshot = RESIZE_STATE.lock().ok().and_then(|g| g.clone());
+    let final_logical_size = if let Some(ref active) = active_snapshot {
+        if let Some((cursor_x, cursor_y)) = platform::get_cursor_logical_position() {
+            let dx = cursor_x - active.start_cursor.0;
+            let dy = cursor_y - active.start_cursor.1;
+            let next_rect = compute_resized_drawer_rect(
+                active.initial_rect,
+                &active.monitor,
+                &active.edge,
+                dx,
+                dy,
+                active.docked,
+                active.dock_side,
+            );
+            if let Some(window) = app.get_webview_window(DRAWER_LABEL) {
+                apply_resize_frame(&window, next_rect);
+            }
+            let scale = if active.monitor.scale_factor > 0.0 {
+                active.monitor.scale_factor
+            } else {
+                1.0
+            };
+            (
+                (next_rect.width / scale)
+                    .round()
+                    .clamp(DRAWER_MIN_WIDTH, DRAWER_MAX_WIDTH),
+                (next_rect.height / scale)
+                    .round()
+                    .clamp(DRAWER_MIN_HEIGHT, DRAWER_MAX_HEIGHT),
+            )
+        } else {
+            active.current_logical_size
+        }
+    } else {
+        (DRAWER_EXPANDED_WIDTH, DRAWER_EXPANDED_HEIGHT)
+    };
+
     let was_resizing = DRAWER_RESIZING.swap(false, Ordering::SeqCst);
     let active = RESIZE_STATE.lock().ok().and_then(|mut g| g.take());
 
@@ -1177,28 +1236,18 @@ pub fn drawer_resize_end(app: &AppHandle) -> Result<AppSettingsDto, String> {
         return state.repo.get_settings();
     };
 
-    let final_w = active
-        .current_logical_size
-        .0
-        .round()
-        .clamp(DRAWER_MIN_WIDTH, DRAWER_MAX_WIDTH);
-    let final_h = active
-        .current_logical_size
-        .1
-        .round()
-        .clamp(DRAWER_MIN_HEIGHT, DRAWER_MAX_HEIGHT);
-
+    let patch = build_resize_persist_input(&active.edge, final_logical_size.0, final_logical_size.1);
     if let Ok(mut guard) = DRAWER_PREFS.lock() {
-        guard.dims.expanded_width = final_w;
-        guard.dims.expanded_height = final_h;
+        if let Some(w) = patch.drawer_width {
+            guard.dims.expanded_width = w;
+        }
+        if let Some(h) = patch.drawer_height {
+            guard.dims.expanded_height = h;
+        }
     }
     DRAWER_PREFS_INITIALIZED.store(true, Ordering::Release);
 
-    let updated = state.repo.update_settings(UpdateSettingsInput {
-        drawer_width: Some(final_w),
-        drawer_height: Some(final_h),
-        ..Default::default()
-    })?;
+    let updated = state.repo.update_settings(patch)?;
 
     let _ = app.emit(EVENT_SETTINGS_CHANGED, &updated);
     crate::window::pet::notify_zmemo_window_changed();
@@ -1233,8 +1282,13 @@ pub fn sync_drawer_from_settings(app: &AppHandle, settings: &AppSettingsDto) {
         return;
     };
 
+    let edge_dock_re_enabled =
+        was_initialized && !prev_prefs.edge_dock_enabled && settings.drawer_edge_dock_enabled;
+    let saved_side = DockSide::parse(&settings.dock_side).unwrap_or(DockSide::Right);
+
     let mut state_changed = false;
     let mut auto_expanded_from_collapsed = false;
+    let mut re_docked_on_enable = false;
     let snapshot = {
         let Ok(mut guard) = state.drawer_state.lock() else {
             return;
@@ -1248,6 +1302,13 @@ pub fn sync_drawer_from_settings(app: &AppHandle, settings: &AppSettingsDto) {
                 state_changed = true;
             } else if guard.docked {
                 guard.docked = false;
+                state_changed = true;
+            }
+        } else if edge_dock_re_enabled {
+            if !guard.docked || guard.dock_side != saved_side.as_str() {
+                guard.docked = true;
+                guard.dock_side = saved_side.as_str().to_string();
+                re_docked_on_enable = true;
                 state_changed = true;
             }
         }
@@ -1278,6 +1339,22 @@ pub fn sync_drawer_from_settings(app: &AppHandle, settings: &AppSettingsDto) {
             reveal_drawer_vibrancy(&window, &settings.skin_id);
             let _ = window.show();
             let _ = window.unminimize();
+        } else if re_docked_on_enable {
+            DRAWER_PEEKING.store(false, Ordering::SeqCst);
+            let monitors = collect_monitors(&window);
+            let current_rect = read_current_window_rect(&window);
+            let mode = if snapshot.collapsed {
+                DrawerSizeMode::Collapsed
+            } else {
+                DrawerSizeMode::Expanded
+            };
+            if let Some(placement) =
+                compute_drawer_rect_for_mode_with_dims(&monitors, side, mode, current_rect, new_dims)
+            {
+                let _ = apply_drawer_placement(&window, placement, Some(DRAG_SNAP_ANIMATION_SECS));
+            } else {
+                let _ = snap_drawer_window(&window, side, snapshot.collapsed);
+            }
         } else if snapshot.collapsed {
             if collapsed_width_changed && !DRAWER_PEEKING.load(Ordering::Relaxed) {
                 let _ = snap_drawer_window_mode(&window, side, DrawerSizeMode::Collapsed);
@@ -1297,36 +1374,14 @@ pub fn sync_drawer_from_settings(app: &AppHandle, settings: &AppSettingsDto) {
                         apply_drawer_placement(&window, placement, Some(DRAG_SNAP_ANIMATION_SECS));
                 }
             } else if let Some(cur) = current_rect {
-                let mon_opt = find_preferred_monitor(&monitors, Some(cur.center()))
-                    .and_then(|idx| monitors.get(idx));
-                let (scale, max_w_logical, max_h_logical) = match mon_opt {
-                    Some(m) => {
-                        let s = if m.scale_factor > 0.0 {
-                            m.scale_factor
-                        } else {
-                            1.0
-                        };
-                        let mw = ((m.work_width / s) - DRAWER_WORK_AREA_MARGIN).max(1.0);
-                        let mh = ((m.work_height / s) - DRAWER_WORK_AREA_MARGIN).max(1.0);
-                        (s, mw, mh)
-                    }
-                    None => (1.0, DRAWER_MAX_WIDTH, DRAWER_MAX_HEIGHT),
-                };
-                let target_w_phys = new_dims.expanded_width.min(max_w_logical) * scale;
-                let target_h_phys = new_dims.expanded_height.min(max_h_logical) * scale;
-                let resized = WindowRect {
-                    x: cur.x,
-                    y: cur.y,
-                    width: target_w_phys,
-                    height: target_h_phys,
-                };
-                let (clamped_x, clamped_y) = clamp_floating_drawer_to_monitor(&monitors, resized);
+                let target =
+                    compute_floating_drawer_resize_on_current_monitor(&monitors, cur, new_dims);
                 let _ = platform::set_window_frame_desktop(
                     &window,
-                    clamped_x,
-                    clamped_y,
-                    target_w_phys,
-                    target_h_phys,
+                    target.x,
+                    target.y,
+                    target.width,
+                    target.height,
                     Some(DRAG_SNAP_ANIMATION_SECS),
                 );
             }
@@ -1477,5 +1532,46 @@ mod tests {
         assert!(parse_global_shortcut("Alt+Space").unwrap().is_some());
         assert!(parse_global_shortcut("Ctrl+Shift+M").unwrap().is_some());
         assert!(parse_global_shortcut("NotAModifier+Space").is_err());
+    }
+
+    #[test]
+    fn resize_persist_input_masks_single_axis_vs_corner_edges() {
+        use crate::db::NoteRepository;
+
+        // Horizontal-only edges persist width only and preserve saved height (e.g. 920px saved on 4K)
+        for edge in ["e", "w", "E", "W"] {
+            let patch = build_resize_persist_input(edge, 480.0, 664.0);
+            assert_eq!(patch.drawer_width, Some(480.0));
+            assert_eq!(patch.drawer_height, None);
+        }
+
+        // Vertical-only edges persist height only and preserve saved width
+        for edge in ["n", "s", "N", "S"] {
+            let patch = build_resize_persist_input(edge, 420.0, 720.0);
+            assert_eq!(patch.drawer_width, None);
+            assert_eq!(patch.drawer_height, Some(720.0));
+        }
+
+        // Corner edges persist both width and height (with clamping)
+        for edge in ["ne", "nw", "se", "sw", "SE"] {
+            let patch = build_resize_persist_input(edge, 510.4, 780.6);
+            assert_eq!(patch.drawer_width, Some(510.0));
+            assert_eq!(patch.drawer_height, Some(781.0));
+        }
+
+        // End-to-end persistence check: dragging "w" on a small laptop screen keeps saved 920px height intact
+        let repo = NoteRepository::open_in_memory().expect("in-memory repo");
+        repo.update_settings(UpdateSettingsInput {
+            drawer_width: Some(400.0),
+            drawer_height: Some(920.0),
+            ..Default::default()
+        })
+        .expect("seed 4K saved size");
+
+        let updated = repo
+            .update_settings(build_resize_persist_input("w", 520.0, 664.0))
+            .expect("apply horizontal-only resize patch");
+        assert_eq!(updated.drawer_width, 520.0);
+        assert_eq!(updated.drawer_height, 920.0);
     }
 }
