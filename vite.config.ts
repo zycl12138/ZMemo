@@ -25,7 +25,8 @@ export default defineConfig({
         drawer: resolve(rootDir, 'index.html'),
         sticky: resolve(rootDir, 'sticky.html'),
         pet: resolve(rootDir, 'pet.html'),
-        reminder: resolve(rootDir, 'reminder.html')
+        reminder: resolve(rootDir, 'reminder.html'),
+        hub: resolve(rootDir, 'hub.html')
       }
     }
   }

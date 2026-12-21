@@ -37,9 +37,12 @@
     onInWindowPetHost,
     onNativeHover,
     onNotesChanged,
+    onPetFocusChanged,
     onSettingsChanged,
     onUpdateProgress,
     openStickyWindow,
+    petOpenHub,
+    petSetFocusMode,
     pinNoteToMenubar,
     restoreNote,
     runAutoArchive,
@@ -203,8 +206,16 @@
     petId: 'auto',
     petInteractive: true,
     petMode: 'in-window',
+    petSize: 'auto',
     petMischiefEnabled: true,
     petRoutineEnabled: true,
+    petActivityLevel: 'balanced',
+    petDesktopZoneMode: 'free',
+    petStripWidthPct: 60,
+    petStripAlign: 'center',
+    petFocusMode: 'normal',
+    petDoubleClickAction: 'ball',
+    petRpgEnabled: true,
     autoCheckUpdates: true,
     updateCheckIntervalMinutes: 10,
     autoInstallUpdates: false,
@@ -366,6 +377,10 @@
   );
   const showSummonPetBtn = $derived(
     isInWindowPetEnabled && !isDrawerPetHost && inWindowPetHost.availableTargets.length > 0
+  );
+  const isPetStealthMode = $derived(
+    settings.petId !== 'none' &&
+      (settings.petFocusMode === 'ghost' || settings.petFocusMode === 'hidden')
   );
   const hideSkinMascot = $derived(settings.petId !== 'none');
   const isSleeping = $derived(
@@ -1025,6 +1040,9 @@
         const u7 = await onInWindowPetHost((host) => {
           inWindowPetHost = host;
         });
+        const u8 = await onPetFocusChanged((payload) => {
+          settings = { ...settings, petFocusMode: payload.focusMode };
+        });
         if (!active) {
           u1();
           u2();
@@ -1033,8 +1051,9 @@
           u5();
           u6();
           u7();
+          u8();
         } else {
-          unlisteners.push(u1, u2, u3, u4, u5, u6, u7);
+          unlisteners.push(u1, u2, u3, u4, u5, u6, u7, u8);
         }
       } catch (err) {
         console.error('[ZMemo] drawer init failed:', err);
@@ -2282,6 +2301,23 @@
     if (moreMenuEl?.contains(target) || moreBtnEl?.contains(target)) return;
     activePopover = 'none';
   }
+
+  async function handleOpenPetHubFromDrawer(): Promise<void> {
+    try {
+      await petOpenHub('status');
+    } catch (err) {
+      showToast(formatErrorMessage(err, '打开宠物养成中心失败'));
+    }
+  }
+
+  async function handleRecoverPetFromStealth(): Promise<void> {
+    try {
+      settings = await petSetFocusMode('normal');
+      showToast('已恢复宠物正常显示');
+    } catch (err) {
+      showToast(formatErrorMessage(err, '恢复宠物显示失败'));
+    }
+  }
 </script>
 
 <svelte:window onkeydown={handleWindowKeydown} onmousedown={handleWindowMouseDown} />
@@ -2421,6 +2457,22 @@
         </div>
 
         <div class="header-tools">
+          {#if isPetStealthMode}
+            <button
+              type="button"
+              class="tool-btn is-pet-summon"
+              title={settings.petFocusMode === 'hidden'
+                ? '宠物专注隐身中 · 点击恢复显示'
+                : '宠物半透明防误触中 · 点击恢复正常互动'}
+              aria-label="恢复宠物正常显示"
+              onclick={() => void handleRecoverPetFromStealth()}
+            >
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true">
+                <path d={ICONS.paw} />
+              </svg>
+            </button>
+          {/if}
+
           {#if showSummonPetBtn}
             <button
               type="button"
@@ -2931,6 +2983,40 @@
             </svg>
             <span>{viewMode === 'archive' ? '返回主清单' : '历史归档与搜索'}</span>
           </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            class="more-menu-item"
+            onclick={() => {
+              activePopover = 'none';
+              finishOnboardingForMenuAction(() => {
+                void handleOpenPetHubFromDrawer();
+              });
+            }}
+          >
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true">
+              <path d={ICONS.paw} />
+            </svg>
+            <span>宠物养成中心</span>
+          </button>
+
+          {#if isPetStealthMode}
+            <button
+              type="button"
+              role="menuitem"
+              class="more-menu-item"
+              onclick={() => {
+                activePopover = 'none';
+                void handleRecoverPetFromStealth();
+              }}
+            >
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d={ICONS.restore} />
+              </svg>
+              <span>恢复宠物显示</span>
+            </button>
+          {/if}
 
           <button
             type="button"

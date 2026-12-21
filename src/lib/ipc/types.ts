@@ -5,6 +5,11 @@ export type ExportFormat = 'markdown' | 'json';
 export type PetId = 'auto' | 'none' | 'puppy' | 'cat' | 'pixel' | 'xiaoman';
 export type PetMode = 'in-window' | 'desktop';
 export type PetSize = 'auto' | 'small' | 'medium' | 'large' | 'xlarge';
+export type PetActivityLevel = 'quiet' | 'balanced' | 'lively';
+export type PetDesktopZoneMode = 'free' | 'bottom-strip';
+export type PetStripAlign = 'left' | 'center' | 'right';
+export type PetFocusMode = 'normal' | 'ghost' | 'hidden' | 'muted';
+export type PetDoubleClickAction = 'ball' | 'hub' | 'pomodoro' | 'ghost';
 
 export interface GroupDto {
   id: string;
@@ -68,6 +73,13 @@ export interface AppSettingsDto {
   petSize?: PetSize;
   petMischiefEnabled: boolean;
   petRoutineEnabled?: boolean;
+  petActivityLevel?: PetActivityLevel;
+  petDesktopZoneMode?: PetDesktopZoneMode;
+  petStripWidthPct?: number;
+  petStripAlign?: PetStripAlign;
+  petFocusMode?: PetFocusMode;
+  petDoubleClickAction?: PetDoubleClickAction;
+  petRpgEnabled?: boolean;
   autoCheckUpdates: boolean;
   updateCheckIntervalMinutes: number;
   autoInstallUpdates: boolean;
@@ -208,6 +220,12 @@ export interface DesktopPetStateDto {
   typingPace?: 'normal' | 'fast';
   bowlState?: PetBowlState;
   companionDays?: number;
+  focusMode?: PetFocusMode;
+  pendingBoxes?: number;
+  pomodoroActive?: boolean;
+  pomodoroEndsAtMs?: number;
+  pomodoroNoteId?: string | null;
+  pomodoroNoteTitle?: string | null;
 }
 
 export type PetSignalKind =
@@ -333,6 +351,71 @@ export interface PetMealFeedResultDto {
   wasWaiting: boolean;
 }
 
+export interface PetPomodoroDto {
+  active: boolean;
+  durationMinutes: number;
+  startedAtMs: number;
+  endsAtMs: number;
+  noteId: string | null;
+  noteTitle: string | null;
+  justCompletedNoteId: string | null;
+  justCompletedNoteTitle: string | null;
+}
+
+export interface PetCatalogItemDto {
+  id: string;
+  name: string;
+  category: 'snack' | 'prop' | 'automation';
+  price: number;
+  icon: string;
+  description: string;
+  hungerDelta: number;
+  moodDelta: number;
+  energyDelta: number;
+  bondDelta: number;
+  maxOwned: number;
+}
+
+export interface PetCatalogDto {
+  items: PetCatalogItemDto[];
+}
+
+export interface PetRpgStateDto {
+  schemaVersion: number;
+  level: number;
+  xp: number;
+  xpForNextLevel: number;
+  bond: number;
+  coins: number;
+  hunger: number;
+  moodScore: number;
+  energized: boolean;
+  energy: number;
+  chargeProgress: number;
+  chargeCycleTarget: number;
+  boxCycleProgress: number;
+  boxCycleTarget: number;
+  pendingBoxes: number;
+  inventory: Record<string, number>;
+  activeProps: string[];
+  pomodoro: PetPomodoroDto;
+  totalPomodoroMinutes: number;
+  totalPomodoroCount: number;
+  totalBoxesOpened: number;
+}
+
+export interface MysteryBoxRewardDto {
+  rewardLabel: string;
+  coinsAdded: number;
+  itemId: string | null;
+  itemName: string | null;
+  state: PetRpgStateDto;
+}
+
+export interface PetFocusChangedPayload {
+  focusMode: PetFocusMode;
+}
+
 export const EVENT_NOTES_CHANGED = 'zmemo://notes-changed' as const;
 export const EVENT_DRAWER_STATE = 'zmemo://drawer-state' as const;
 export const EVENT_DRAWER_FOCUS = 'zmemo://drawer-focus' as const;
@@ -347,5 +430,7 @@ export const EVENT_INWINDOW_PET_HOST = 'zmemo://inwindow-pet-host' as const;
 export const EVENT_UPDATE_PROGRESS = 'zmemo://update-progress' as const;
 export const EVENT_REMINDER_STATE = 'zmemo://reminder-state' as const;
 export const EVENT_PET_MEMORY_CHANGED = 'zmemo://pet-memory-changed' as const;
+export const EVENT_PET_RPG_CHANGED = 'zmemo://pet-rpg-changed' as const;
+export const EVENT_PET_FOCUS_CHANGED = 'zmemo://pet-focus-changed' as const;
 
 export type UnlistenFn = () => void;

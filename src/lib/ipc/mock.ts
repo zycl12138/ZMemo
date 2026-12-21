@@ -3,6 +3,7 @@ import {
   EVENT_DRAWER_STATE,
   EVENT_INWINDOW_PET_HOST,
   EVENT_NOTES_CHANGED,
+  EVENT_PET_FOCUS_CHANGED,
   EVENT_PET_MEMORY_CHANGED,
   EVENT_PET_SIGNAL,
   EVENT_REMINDER_STATE,
@@ -24,7 +25,11 @@ import {
   type ListNotesQuery,
   type NoteDto,
   type OpenStickyInput,
+  type PetActivityLevel,
   type PetBowlState,
+  type PetDesktopZoneMode,
+  type PetDoubleClickAction,
+  type PetFocusMode,
   type PetId,
   type PetLifePollResultDto,
   type PetMealFeedResultDto,
@@ -32,6 +37,7 @@ import {
   type PetMode,
   type PetSignalKind,
   type PetSize,
+  type PetStripAlign,
   type PlatformKind,
   type ReminderCardItemDto,
   type ReminderCardStateDto,
@@ -102,6 +108,28 @@ const VALID_PET_SIZES: ReadonlySet<PetSize> = new Set<PetSize>([
   'large',
   'xlarge'
 ]);
+const VALID_PET_ACTIVITY_LEVELS: ReadonlySet<PetActivityLevel> = new Set<PetActivityLevel>([
+  'quiet',
+  'balanced',
+  'lively'
+]);
+const VALID_PET_ZONE_MODES: ReadonlySet<PetDesktopZoneMode> = new Set<PetDesktopZoneMode>([
+  'free',
+  'bottom-strip'
+]);
+const VALID_PET_STRIP_ALIGNS: ReadonlySet<PetStripAlign> = new Set<PetStripAlign>([
+  'left',
+  'center',
+  'right'
+]);
+const VALID_PET_FOCUS_MODES: ReadonlySet<PetFocusMode> = new Set<PetFocusMode>([
+  'normal',
+  'ghost',
+  'hidden',
+  'muted'
+]);
+const VALID_PET_DBLCLICK_ACTIONS: ReadonlySet<PetDoubleClickAction> =
+  new Set<PetDoubleClickAction>(['ball', 'hub', 'pomodoro', 'ghost']);
 const VALID_PET_POSES: ReadonlySet<DesktopPetPose> = new Set<DesktopPetPose>([
   'sit',
   'stand',
@@ -330,6 +358,48 @@ function normalizePetSize(raw: unknown): PetSize {
   return 'auto';
 }
 
+function normalizePetActivityLevel(raw: unknown): PetActivityLevel {
+  if (typeof raw === 'string' && VALID_PET_ACTIVITY_LEVELS.has(raw as PetActivityLevel)) {
+    return raw as PetActivityLevel;
+  }
+  return 'balanced';
+}
+
+function normalizePetDesktopZoneMode(raw: unknown): PetDesktopZoneMode {
+  if (typeof raw === 'string' && VALID_PET_ZONE_MODES.has(raw as PetDesktopZoneMode)) {
+    return raw as PetDesktopZoneMode;
+  }
+  return 'free';
+}
+
+function normalizePetStripAlign(raw: unknown): PetStripAlign {
+  if (typeof raw === 'string' && VALID_PET_STRIP_ALIGNS.has(raw as PetStripAlign)) {
+    return raw as PetStripAlign;
+  }
+  return 'center';
+}
+
+function normalizePetFocusMode(raw: unknown): PetFocusMode {
+  if (typeof raw === 'string' && VALID_PET_FOCUS_MODES.has(raw as PetFocusMode)) {
+    return raw as PetFocusMode;
+  }
+  return 'normal';
+}
+
+function normalizePetDoubleClickAction(raw: unknown): PetDoubleClickAction {
+  if (typeof raw === 'string' && VALID_PET_DBLCLICK_ACTIONS.has(raw as PetDoubleClickAction)) {
+    return raw as PetDoubleClickAction;
+  }
+  return 'ball';
+}
+
+function normalizePetStripWidthPct(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return Math.min(100, Math.max(30, Math.round(raw)));
+  }
+  return 60;
+}
+
 function defaultStickySize(targetType: StickyTargetType): { width: number; height: number } {
   switch (targetType) {
     case 'group':
@@ -498,6 +568,13 @@ function createSeedStore(): MockStore {
       petSize: 'auto',
       petMischiefEnabled: true,
       petRoutineEnabled: true,
+      petActivityLevel: 'balanced',
+      petDesktopZoneMode: 'free',
+      petStripWidthPct: 60,
+      petStripAlign: 'center',
+      petFocusMode: 'normal',
+      petDoubleClickAction: 'ball',
+      petRpgEnabled: true,
       autoCheckUpdates: true,
       updateCheckIntervalMinutes: 10,
       autoInstallUpdates: false,
@@ -541,6 +618,28 @@ function readStore(): MockStore {
             petRoutineEnabled:
               typeof (parsed.settings as Partial<AppSettingsDto>).petRoutineEnabled === 'boolean'
                 ? Boolean((parsed.settings as Partial<AppSettingsDto>).petRoutineEnabled)
+                : true,
+            petActivityLevel: normalizePetActivityLevel(
+              (parsed.settings as Partial<AppSettingsDto>).petActivityLevel
+            ),
+            petDesktopZoneMode: normalizePetDesktopZoneMode(
+              (parsed.settings as Partial<AppSettingsDto>).petDesktopZoneMode
+            ),
+            petStripWidthPct: normalizePetStripWidthPct(
+              (parsed.settings as Partial<AppSettingsDto>).petStripWidthPct
+            ),
+            petStripAlign: normalizePetStripAlign(
+              (parsed.settings as Partial<AppSettingsDto>).petStripAlign
+            ),
+            petFocusMode: normalizePetFocusMode(
+              (parsed.settings as Partial<AppSettingsDto>).petFocusMode
+            ),
+            petDoubleClickAction: normalizePetDoubleClickAction(
+              (parsed.settings as Partial<AppSettingsDto>).petDoubleClickAction
+            ),
+            petRpgEnabled:
+              typeof (parsed.settings as Partial<AppSettingsDto>).petRpgEnabled === 'boolean'
+                ? Boolean((parsed.settings as Partial<AppSettingsDto>).petRpgEnabled)
                 : true,
             autoCheckUpdates:
               typeof (parsed.settings as Partial<AppSettingsDto>).autoCheckUpdates === 'boolean'
@@ -628,6 +727,10 @@ function emitEvent(name: string, payload: unknown): void {
       // Ignore closed channel
     }
   }
+}
+
+export function emitMockEvent(name: string, payload: unknown): void {
+  emitEvent(name, payload);
 }
 
 function stripDeleted(record: MockNoteRecord): NoteDto {
@@ -1070,6 +1173,27 @@ export async function mockUpdateSettings(input: Partial<AppSettingsDto>): Promis
       throw new Error(`invalid petSize: ${trimmedSize}`);
     }
     next.petSize = trimmedSize as PetSize;
+  }
+  if (input.petActivityLevel !== undefined) {
+    next.petActivityLevel = normalizePetActivityLevel(input.petActivityLevel);
+  }
+  if (input.petDesktopZoneMode !== undefined) {
+    next.petDesktopZoneMode = normalizePetDesktopZoneMode(input.petDesktopZoneMode);
+  }
+  if (input.petStripWidthPct !== undefined) {
+    next.petStripWidthPct = normalizePetStripWidthPct(input.petStripWidthPct);
+  }
+  if (input.petStripAlign !== undefined) {
+    next.petStripAlign = normalizePetStripAlign(input.petStripAlign);
+  }
+  if (input.petFocusMode !== undefined) {
+    next.petFocusMode = normalizePetFocusMode(input.petFocusMode);
+  }
+  if (input.petDoubleClickAction !== undefined) {
+    next.petDoubleClickAction = normalizePetDoubleClickAction(input.petDoubleClickAction);
+  }
+  if (input.petRpgEnabled !== undefined) {
+    next.petRpgEnabled = Boolean(input.petRpgEnabled);
   }
   if (input.petSize !== undefined || input.petId !== undefined) {
     const prevSize = mockDesktopPet.windowSize ?? 156;
@@ -2134,4 +2258,27 @@ export async function mockConsumePetMealFeed(
     anim: resolveFeedAnimForSpecies(sp),
     wasWaiting: Boolean(mealSlot)
   };
+}
+
+export async function mockPetOpenHub(tab?: string): Promise<void> {
+  if (typeof window !== 'undefined') {
+    const query = tab ? `?tab=${encodeURIComponent(tab)}` : '';
+    window.open(
+      `/hub.html${query}`,
+      'zmemo-pet-hub',
+      'width=540,height=680,menubar=no,toolbar=no,location=no,status=no'
+    );
+  }
+}
+
+export async function mockPetSetFocusMode(mode: PetFocusMode): Promise<AppSettingsDto> {
+  const normalized = normalizePetFocusMode(mode);
+  const updated = await mockUpdateSettings({ petFocusMode: normalized });
+  mockDesktopPet = {
+    ...mockDesktopPet,
+    focusMode: normalized
+  };
+  emitEvent(EVENT_PET_FOCUS_CHANGED, { focusMode: normalized });
+  emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+  return updated;
 }
