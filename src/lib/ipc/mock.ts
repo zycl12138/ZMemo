@@ -446,9 +446,19 @@ function normalizeClampedInt(raw: unknown, min: number, max: number, fallback: n
   return fallback;
 }
 
+function assertI32(field: string, raw: unknown): number {
+  if (typeof raw !== 'number' || !Number.isInteger(raw)) {
+    throw new Error(`invalid ${field}: ${String(raw)} (expected integer)`);
+  }
+  return raw;
+}
+
 function normalizeListDensity(raw: unknown): ListDensity {
-  if (typeof raw === 'string' && VALID_LIST_DENSITIES.has(raw as ListDensity)) {
-    return raw as ListDensity;
+  if (typeof raw === 'string') {
+    const normalized = raw.trim().toLowerCase();
+    if (VALID_LIST_DENSITIES.has(normalized as ListDensity)) {
+      return normalized as ListDensity;
+    }
   }
   return 'comfortable';
 }
@@ -1345,6 +1355,7 @@ export async function mockGetSettings(): Promise<AppSettingsDto> {
 
 export async function mockUpdateSettings(input: Partial<AppSettingsDto>): Promise<AppSettingsDto> {
   const store = readStore();
+  const prevEdgeDock = store.settings.drawerEdgeDockEnabled !== false;
   const next: AppSettingsDto = {
     ...store.settings,
     ...input
@@ -1419,7 +1430,8 @@ export async function mockUpdateSettings(input: Partial<AppSettingsDto>): Promis
     next.drawerSizeLocked = Boolean(input.drawerSizeLocked);
   }
   if (input.drawerOpacity !== undefined) {
-    next.drawerOpacity = normalizeClampedInt(input.drawerOpacity, 35, 100, store.settings.drawerOpacity ?? 100);
+    const opacity = assertI32('drawerOpacity', input.drawerOpacity);
+    next.drawerOpacity = Math.min(100, Math.max(35, opacity));
   }
   if (input.drawerRestoreOpacityOnHover !== undefined) {
     next.drawerRestoreOpacityOnHover = Boolean(input.drawerRestoreOpacityOnHover);
@@ -1434,31 +1446,31 @@ export async function mockUpdateSettings(input: Partial<AppSettingsDto>): Promis
     next.drawerCollapseOnBlur = Boolean(input.drawerCollapseOnBlur);
   }
   if (input.drawerCollapsedWidth !== undefined) {
-    next.drawerCollapsedWidth = normalizeDrawerCollapsedWidth(input.drawerCollapsedWidth);
+    const collapsedWidth = assertI32('drawerCollapsedWidth', input.drawerCollapsedWidth);
+    next.drawerCollapsedWidth = collapsedWidth >= 8 ? 10 : 6;
   }
   if (input.fontSizePx !== undefined) {
-    next.fontSizePx = normalizeClampedInt(input.fontSizePx, 11, 20, store.settings.fontSizePx ?? 13);
+    const fontSize = assertI32('fontSizePx', input.fontSizePx);
+    next.fontSizePx = Math.min(20, Math.max(11, fontSize));
   }
   if (input.listDensity !== undefined) {
-    const trimmedDensity =
-      typeof input.listDensity === 'string' ? input.listDensity.trim() : String(input.listDensity);
-    if (!VALID_LIST_DENSITIES.has(trimmedDensity as ListDensity)) {
-      throw new Error(`invalid listDensity: ${trimmedDensity}`);
+    const normalizedDensity =
+      typeof input.listDensity === 'string'
+        ? input.listDensity.trim().toLowerCase()
+        : String(input.listDensity).trim().toLowerCase();
+    if (!VALID_LIST_DENSITIES.has(normalizedDensity as ListDensity)) {
+      throw new Error(`invalid listDensity: ${normalizedDensity}`);
     }
-    next.listDensity = trimmedDensity as ListDensity;
+    next.listDensity = normalizedDensity as ListDensity;
   }
   if (input.defaultStickyOpacity !== undefined) {
-    next.defaultStickyOpacity = normalizeClampedInt(
-      input.defaultStickyOpacity,
-      40,
-      100,
-      store.settings.defaultStickyOpacity ?? 100
-    );
+    const stickyOpacity = assertI32('defaultStickyOpacity', input.defaultStickyOpacity);
+    next.defaultStickyOpacity = Math.min(100, Math.max(40, stickyOpacity));
   }
   if (input.reminderAutoDismissSeconds !== undefined) {
-    const sec = input.reminderAutoDismissSeconds;
-    if (typeof sec !== 'number' || !Number.isFinite(sec) || !VALID_REMINDER_DISMISS_SECONDS.has(sec)) {
-      throw new Error(`invalid reminderAutoDismissSeconds: ${String(sec)} (expected 0, 15, or 30)`);
+    const sec = assertI32('reminderAutoDismissSeconds', input.reminderAutoDismissSeconds);
+    if (!VALID_REMINDER_DISMISS_SECONDS.has(sec)) {
+      throw new Error(`invalid reminderAutoDismissSeconds: ${sec} (expected 0, 15, or 30)`);
     }
     next.reminderAutoDismissSeconds = sec;
   }
@@ -1481,6 +1493,7 @@ export async function mockUpdateSettings(input: Partial<AppSettingsDto>): Promis
     urlOnboardingOverride = false;
   }
   store.settings = next;
+  const nextEdgeDock = store.settings.drawerEdgeDockEnabled !== false;
   let drawerChanged = false;
   if (input.dockSide) {
     store.drawer.dockSide = input.dockSide;
@@ -1490,6 +1503,10 @@ export async function mockUpdateSettings(input: Partial<AppSettingsDto>): Promis
     store.drawer.docked = false;
     store.drawer.collapsed = false;
     store.drawer.sleeping = false;
+    drawerChanged = true;
+  } else if (!prevEdgeDock && nextEdgeDock) {
+    store.drawer.docked = true;
+    store.drawer.dockSide = store.settings.dockSide;
     drawerChanged = true;
   }
   if (drawerChanged) {
