@@ -1465,7 +1465,7 @@
     padding: 2px 1px;
     background: transparent;
     color: var(--text-secondary);
-    font-size: 12.5px;
+    font-size: var(--zm-font-body, 12px);
     line-height: 1.55;
     outline: none;
     word-break: break-word;
@@ -1481,7 +1481,7 @@
     max-height: 168px;
     padding: 6px 8px;
     color: var(--text-primary);
-    font-size: 12px;
+    font-size: var(--zm-font-body, 12px);
     line-height: 1.48;
   }
 

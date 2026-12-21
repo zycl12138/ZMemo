@@ -43,10 +43,15 @@
   import PetCompanion from '../../lib/pet/PetCompanion.svelte';
   import { emitPet } from '../../lib/pet/bus';
   import { resolvePetSpecies } from '../../lib/pet/species';
-  import { SKIN_MANIFESTS, applySkinAttributes, resolveSkinId } from '../../lib/skins/registry';
+  import {
+    SKIN_MANIFESTS,
+    applyAppearanceAttributes,
+    applySkinAttributes,
+    resolveSkinId
+  } from '../../lib/skins/registry';
   import { playSkinSound } from '../../lib/skins/sound';
   import { formatShortDateTime } from '../../lib/utils/format';
-  import { readAppearance, saveAppearance, trackSurfaces } from './appearance';
+  import { hasSavedAppearance, readAppearance, saveAppearance, trackSurfaces } from './appearance';
 
   const runtimeKind = isTauriRuntime() ? 'tauri' : 'browser';
   const stickyId =
@@ -54,6 +59,7 @@
       ? new URLSearchParams(window.location.search).get('id') ?? ''
       : '';
   const windowLabel = getCurrentWindowLabel();
+  let hasCustomOpacity = $state(hasSavedAppearance(stickyId));
   let appearance = $state(readAppearance(stickyId));
   const PET_TOGGLE_STORAGE_KEY = stickyId ? `zmemo.sticky.pet.${stickyId}` : '';
 
@@ -90,7 +96,10 @@
     autoCheckUpdates: true,
     updateCheckIntervalMinutes: 10,
     autoInstallUpdates: false,
-    launchAtLogin: false
+    launchAtLogin: false,
+    fontSizePx: 13,
+    listDensity: 'comfortable',
+    defaultStickyOpacity: 100
   });
 
   let groups = $state<GroupDto[]>([]);
@@ -306,6 +315,27 @@
     if (isSleeping && spotlightRaf !== null) {
       cancelAnimationFrame(spotlightRaf);
       spotlightRaf = null;
+    }
+  });
+
+  // Sync global font scale & list density onto <html>
+  $effect(() => {
+    applyAppearanceAttributes({
+      fontSizePx: settings.fontSizePx,
+      listDensity: settings.listDensity
+    });
+  });
+
+  // Follow defaultStickyOpacity when this sticky has no custom saved opacity yet
+  $effect(() => {
+    if (hasCustomOpacity) return;
+    const raw = settings.defaultStickyOpacity;
+    const nextOpacity =
+      typeof raw === 'number' && Number.isFinite(raw)
+        ? Math.min(100, Math.max(10, Math.round(raw)))
+        : 100;
+    if (appearance.opacity !== nextOpacity) {
+      appearance.opacity = nextOpacity;
     }
   });
 
@@ -822,7 +852,13 @@
         aria-label="不透明度"
         aria-valuetext={appearance.opacity + '%'}
         bind:value={appearance.opacity}
-        onchange={() => saveAppearance(stickyId, appearance)}
+        oninput={() => {
+          hasCustomOpacity = true;
+        }}
+        onchange={() => {
+          hasCustomOpacity = true;
+          saveAppearance(stickyId, appearance);
+        }}
       />
       <output>{appearance.opacity}%</output>
     </label>
@@ -1846,8 +1882,8 @@
     align-items: center;
     gap: 6px;
     margin: 2px 8px 6px;
-    padding: 0 7px 0 8px;
-    height: 36px;
+    padding: 4px 7px 4px 8px;
+    min-height: 36px;
     border-radius: var(--radius-input);
     background: var(--bg-input);
     border: 1px solid var(--border-subtle);
@@ -1886,7 +1922,8 @@
     border: 0;
     background: transparent;
     color: var(--text-primary);
-    font-size: 12.5px;
+    font-size: var(--zm-font-input, 13px);
+    line-height: 1.35;
     outline: none;
   }
 
@@ -1949,7 +1986,7 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    font-size: 11.5px;
+    font-size: var(--zm-font-meta, 11px);
     font-weight: 600;
     color: var(--text-primary);
     min-width: 0;
@@ -1969,7 +2006,7 @@
   }
 
   .sticky-label {
-    font-size: 11.5px;
+    font-size: var(--zm-font-meta, 11px);
     font-weight: 600;
     color: var(--text-secondary);
   }
@@ -2098,7 +2135,7 @@
 
   .sticky-empty {
     margin: auto;
-    font-size: 12px;
+    font-size: var(--zm-font-body, 12px);
     color: var(--text-muted);
     text-align: center;
     padding: 16px 8px;
@@ -2126,7 +2163,7 @@
     border-bottom: 1px solid transparent;
     background: transparent;
     color: var(--text-primary);
-    font-size: 13.5px;
+    font-size: var(--zm-font-title, 13px);
     font-weight: 600;
     padding: 2px 0;
     outline: none;
@@ -2154,7 +2191,7 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    font-size: 10.5px;
+    font-size: var(--zm-font-meta, 11px);
     line-height: 1.5;
     padding: 1px 8px 1px 6px;
     border: 1px solid transparent;
@@ -2218,8 +2255,8 @@
     border-radius: 999px;
     background: var(--accent-soft);
     color: var(--accent);
-    font-size: 10px;
-    line-height: 16px;
+    font-size: var(--zm-font-meta, 11px);
+    line-height: 1.45;
     font-family: inherit;
     white-space: nowrap;
     cursor: pointer;
@@ -2303,7 +2340,7 @@
     border: 1px solid transparent;
     background: var(--bg-chip);
     color: var(--text-secondary);
-    font-size: 11px;
+    font-size: var(--zm-font-meta, 11px);
     cursor: pointer;
     flex-shrink: 0;
     transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
@@ -2325,8 +2362,8 @@
     display: flex;
     align-items: center;
     gap: 5px;
-    height: 30px;
-    padding: 0 8px 0 6px;
+    min-height: 30px;
+    padding: 3px 8px 3px 6px;
     border: 1px solid var(--input-border-idle, transparent);
     border-radius: var(--radius-input);
     background: var(--input-bg-idle, transparent);
@@ -2354,6 +2391,7 @@
     flex: 1;
     min-width: 0;
     width: auto;
+    min-height: 0;
     height: 100%;
     padding: 0;
     border: 0;
@@ -2371,13 +2409,14 @@
 
   .group-quick-input {
     width: 100%;
-    height: 30px;
+    min-height: 30px;
     border: 1px solid var(--input-border-idle, transparent);
     border-radius: var(--radius-input);
     background: var(--input-bg-idle, transparent);
     color: var(--text-primary);
-    font-size: 12px;
-    padding: 0 9px;
+    font-size: var(--zm-font-input, 13px);
+    line-height: 1.35;
+    padding: 4px 9px;
     outline: none;
     flex-shrink: 0;
     transition: background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
@@ -2398,7 +2437,7 @@
   .group-checklist {
     display: flex;
     flex-direction: column;
-    gap: var(--row-gap, 0px);
+    gap: var(--row-gap, var(--zm-row-gap, 4px));
   }
 
   .group-row {
@@ -2406,7 +2445,7 @@
     display: flex;
     align-items: flex-start;
     gap: 7px;
-    padding: var(--row-padding, 7px 8px);
+    padding: var(--row-padding, var(--zm-row-pad-y, 7px) 8px);
     border-radius: var(--row-radius, 8px);
     background: var(--row-bg, transparent);
     border: 1px var(--row-border-style, solid) var(--row-border, transparent);
@@ -2449,7 +2488,7 @@
     border: 0;
     background: transparent;
     color: var(--text-muted);
-    font-size: 11px;
+    font-size: var(--zm-font-meta, 11px);
     padding: 2px 3px;
     display: inline-flex;
     align-items: center;
@@ -2485,7 +2524,7 @@
   }
 
   .group-row-text {
-    font-size: 12.5px;
+    font-size: var(--zm-font-title, 13px);
     line-height: 1.4;
     color: var(--text-primary);
   }

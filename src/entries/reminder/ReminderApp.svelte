@@ -21,7 +21,12 @@
     ReminderCardStateDto,
     UnlistenFn
   } from '../../lib/ipc/types';
-  import { applySkinAttributes, playSkinSound, resolveSkinId } from '../../lib/skins';
+  import {
+    applyAppearanceAttributes,
+    applySkinAttributes,
+    playSkinSound,
+    resolveSkinId
+  } from '../../lib/skins';
   import { formatShortDateTime } from '../../lib/utils/format';
 
   const MAX_VISIBLE_ITEMS = 4;
@@ -51,11 +56,15 @@
     autoCheckUpdates: true,
     updateCheckIntervalMinutes: 10,
     autoInstallUpdates: false,
-    launchAtLogin: false
+    launchAtLogin: false,
+    fontSizePx: 13,
+    listDensity: 'comfortable',
+    reminderAutoDismissSeconds: 0
   });
 
   let items = $state<ReminderCardItemDto[]>([]);
   let lastRevision = -1;
+  let stateRevision = $state(-1);
   let loaded = $state(false);
   let busyNoteIds = $state<Record<string, boolean>>({});
   let snoozing = $state(false);
@@ -69,8 +78,13 @@
   let cardHovered = $state(false);
   let settleSleeping = $state(false);
   let sleepTimer: ReturnType<typeof setTimeout> | null = null;
+  let autoDismissTimer: ReturnType<typeof setTimeout> | null = null;
 
   const isSleeping = $derived(docHidden || (settleSleeping && winBlurred && !cardHovered));
+  const autoDismissSeconds = $derived.by(() => {
+    const raw = settings.reminderAutoDismissSeconds;
+    return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 0;
+  });
   const resolvedSkin = $derived(resolveSkinId(settings.skinId, settings.resolvedPlatform));
   const isSingle = $derived(items.length === 1);
   const singleItem = $derived(items.length === 1 ? items[0] : null);
@@ -91,6 +105,7 @@
   function applyIncomingState(next: ReminderCardStateDto): void {
     if (next.revision < lastRevision) return;
     lastRevision = next.revision;
+    stateRevision = next.revision;
     items = next.items;
     loaded = true;
     wakeCard();
@@ -126,6 +141,46 @@
       runtime: runtimeKind,
       platform: settings.resolvedPlatform
     });
+  });
+
+  $effect(() => {
+    applyAppearanceAttributes({
+      fontSizePx: settings.fontSizePx,
+      listDensity: settings.listDensity
+    });
+  });
+
+  // Single finite auto-dismiss timer; pauses immediately on pointerenter and restarts on pointerleave
+  $effect(() => {
+    const seconds = autoDismissSeconds;
+    const hovered = cardHovered;
+    const hasItems = items.length > 0;
+    const hidden = docHidden;
+    const _rev = stateRevision;
+    void _rev;
+
+    if (autoDismissTimer) {
+      clearTimeout(autoDismissTimer);
+      autoDismissTimer = null;
+    }
+
+    if (seconds <= 0 || hovered || !hasItems || hidden || dismissing) {
+      return;
+    }
+
+    autoDismissTimer = setTimeout(() => {
+      autoDismissTimer = null;
+      if (!cardHovered && !dismissing && items.length > 0) {
+        void handleDismiss();
+      }
+    }, seconds * 1000);
+
+    return () => {
+      if (autoDismissTimer) {
+        clearTimeout(autoDismissTimer);
+        autoDismissTimer = null;
+      }
+    };
   });
 
   $effect(() => {
@@ -193,6 +248,10 @@
         clearTimeout(sleepTimer);
         sleepTimer = null;
       }
+      if (autoDismissTimer) {
+        clearTimeout(autoDismissTimer);
+        autoDismissTimer = null;
+      }
       unlisteners.forEach((fn) => fn());
     };
   });
@@ -200,7 +259,9 @@
   $effect(() => {
     const el = cardEl;
     const itemCount = items.length;
+    const dismissHintSec = autoDismissSeconds;
     void itemCount;
+    void dismissHintSec;
     if (!el || !isTauriRuntime() || typeof ResizeObserver === 'undefined') return;
 
     const syncHeight = (): void => {
@@ -295,10 +356,10 @@
     tabindex="-1"
     aria-label="便签到点提醒"
     aria-live="polite"
-    onmouseenter={() => {
+    onpointerenter={() => {
       cardHovered = true;
     }}
-    onmouseleave={() => {
+    onpointerleave={() => {
       cardHovered = false;
     }}
   >
@@ -461,6 +522,10 @@
         <p class="empty-text">这些提醒都处理好啦</p>
       </div>
     {/if}
+
+    {#if autoDismissSeconds > 0 && items.length > 0}
+      <div class="auto-dismiss-hint">未操作将在 {autoDismissSeconds} 秒后自动收起</div>
+    {/if}
   </div>
 </div>
 
@@ -558,7 +623,7 @@
   }
 
   .header-title {
-    font-size: 13px;
+    font-size: var(--zm-font-title, 13px);
     font-weight: 600;
     color: var(--text-primary);
     letter-spacing: -0.01em;
@@ -566,7 +631,7 @@
   }
 
   .single-time-pill {
-    font-size: 11px;
+    font-size: var(--zm-font-meta, 11px);
     font-weight: 500;
     color: var(--accent);
     background: var(--accent-soft);
@@ -621,7 +686,7 @@
     padding: 1px 7px 1px 6px;
     border-radius: 999px;
     background: var(--bg-chip);
-    font-size: 11px;
+    font-size: var(--zm-font-meta, 11px);
     color: var(--text-secondary);
   }
 
@@ -641,7 +706,7 @@
 
   .single-title {
     margin: 0;
-    font-size: 15px;
+    font-size: calc(15px * var(--zm-font-scale, 1));
     line-height: 1.45;
     font-weight: 500;
     color: var(--text-primary);
@@ -663,7 +728,7 @@
     padding: 4px 10px 6px;
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: var(--zm-row-gap, 2px);
     flex: 1 1 auto;
   }
 
@@ -672,7 +737,7 @@
     display: flex;
     align-items: flex-start;
     gap: 8px;
-    padding: 6px 8px;
+    padding: var(--zm-row-pad-y, 6px) 8px;
     border-radius: var(--row-radius, 8px);
     background-color: var(--row-bg, transparent);
     border: 1px var(--row-border-style, solid) var(--row-border, transparent);
@@ -716,7 +781,7 @@
   }
 
   .row-title {
-    font-size: 13px;
+    font-size: var(--zm-font-title, 13px);
     line-height: 1.4;
     color: var(--text-primary);
     display: -webkit-box;
@@ -731,7 +796,7 @@
   }
 
   .row-time {
-    font-size: 11px;
+    font-size: var(--zm-font-meta, 11px);
     line-height: 1.4;
     color: var(--text-muted);
     white-space: nowrap;
@@ -744,7 +809,7 @@
     position: relative;
     z-index: 3;
     margin: 0 14px 8px;
-    font-size: 11.5px;
+    font-size: var(--zm-font-meta, 11px);
     color: var(--text-secondary);
     padding: 3px 9px;
     border-radius: 999px;
@@ -771,7 +836,7 @@
     border: 1px solid transparent;
     border-radius: var(--radius-card, 9px);
     padding: 6px 11px;
-    font-size: 12px;
+    font-size: var(--zm-font-body, 12px);
     font-weight: 500;
     line-height: 1.25;
     cursor: pointer;
@@ -835,8 +900,21 @@
 
   .empty-text {
     margin: 0;
-    font-size: 13px;
+    font-size: var(--zm-font-title, 13px);
     color: var(--text-secondary);
+  }
+
+  .auto-dismiss-hint {
+    position: relative;
+    z-index: 3;
+    padding: 0 14px 10px;
+    margin-top: -4px;
+    font-size: var(--zm-font-meta, 11px);
+    line-height: 1.35;
+    color: var(--text-muted);
+    text-align: center;
+    user-select: none;
+    -webkit-user-select: none;
   }
 
   /* Skin-specific fine tuning (Safari 15 safe, zero CSS nesting) */

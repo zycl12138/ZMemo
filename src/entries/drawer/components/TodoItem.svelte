@@ -484,7 +484,7 @@
 
   .todo-headline {
     width: 100%;
-    font-size: 13px;
+    font-size: var(--zm-font-title, 13px);
     line-height: 1.42;
     color: var(--text-primary);
     display: flex;
@@ -495,7 +495,7 @@
   .cyber-prompt {
     color: var(--accent);
     font-weight: 700;
-    font-size: 12px;
+    font-size: var(--zm-font-body, 12px);
     flex-shrink: 0;
   }
 
@@ -504,7 +504,7 @@
     flex-wrap: nowrap;
     align-items: center;
     gap: 6px;
-    font-size: 11px;
+    font-size: var(--zm-font-meta, 11px);
     line-height: 1.35;
     color: var(--text-muted);
     min-width: 0;
@@ -541,7 +541,7 @@
 
   .meta-remind {
     color: var(--text-secondary);
-    font-size: 10.5px;
+    font-size: var(--zm-font-meta, 11px);
     flex-shrink: 0;
     white-space: nowrap;
   }
@@ -684,7 +684,19 @@
     gap: 6px;
   }
 
-  .editor-title-input,
+  .editor-title-input {
+    width: 100%;
+    border: 1px solid var(--border-subtle);
+    border-radius: 7px;
+    background: var(--bg-input);
+    color: var(--text-primary);
+    font-size: var(--zm-font-input, 13px);
+    padding: 5px 8px;
+    outline: none;
+    transition: border-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+      box-shadow 150ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
   .editor-field select,
   .editor-field input {
     width: 100%;
@@ -692,7 +704,7 @@
     border-radius: 7px;
     background: var(--bg-input);
     color: var(--text-primary);
-    font-size: 12px;
+    font-size: var(--zm-font-body, 12px);
     padding: 5px 8px;
     outline: none;
     transition: border-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
@@ -716,7 +728,7 @@
     display: flex;
     flex-direction: column;
     gap: 3px;
-    font-size: 10px;
+    font-size: var(--zm-font-meta, 11px);
     color: var(--text-muted);
   }
 
@@ -739,7 +751,7 @@
     border: 0;
     background: transparent;
     color: var(--text-muted);
-    font-size: 11px;
+    font-size: var(--zm-font-meta, 11px);
     cursor: pointer;
     padding: 2px 4px;
     transition: color 150ms cubic-bezier(0.22, 1, 0.36, 1);
@@ -754,7 +766,7 @@
     background: var(--bg-chip);
     color: var(--text-secondary);
     border-radius: 6px;
-    font-size: 11px;
+    font-size: var(--zm-font-meta, 11px);
     padding: 4px 10px;
     cursor: pointer;
     transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1),

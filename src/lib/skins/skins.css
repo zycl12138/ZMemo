@@ -110,13 +110,23 @@ html[data-sleeping="true"] .todo-title-text.is-done {
   --done-strike-color: #868a94;
   --done-bg-highlight: transparent;
 
+  /* Typography Scale & List Density Tokens (Safari 15 safe calc) */
+  --zm-font-scale: 1;
+  --zm-font-base: 13px;
+  --zm-font-title: calc(13px * var(--zm-font-scale, 1));
+  --zm-font-body: calc(12px * var(--zm-font-scale, 1));
+  --zm-font-meta: calc(11px * var(--zm-font-scale, 1));
+  --zm-font-input: calc(13px * var(--zm-font-scale, 1));
+  --zm-row-pad-y: 7px;
+  --zm-row-gap: 4px;
+
   /* Row, Hero & Input Skin Contract Defaults (shared across A / B1 / B2) */
   --row-bg: transparent;
   --row-bg-hover: rgba(15, 23, 42, 0.045);
   --row-border: transparent;
   --row-border-style: solid;
   --row-radius: 8px;
-  --row-padding: 7px 8px;
+  --row-padding: var(--zm-row-pad-y, 7px) 8px;
   --row-gap: 0px;
   --row-shadow: none;
   --row-divider: rgba(15, 23, 42, 0.07);
@@ -126,6 +136,23 @@ html[data-sleeping="true"] .todo-title-text.is-done {
   --input-bg-idle: transparent;
   --input-border-idle: transparent;
   --focus-ring: 0 0 0 3px var(--accent-soft);
+}
+
+html[data-density="compact"] {
+  --zm-row-pad-y: 4px;
+  --zm-row-gap: 2px;
+}
+
+html[data-density="spacious"] {
+  --zm-row-pad-y: 10px;
+  --zm-row-gap: 7px;
+}
+
+[data-skin-preview] {
+  --zm-font-scale: 1;
+  --zm-font-base: 13px;
+  --zm-row-pad-y: 7px;
+  --zm-row-gap: 4px;
 }
 
 /* ==========================================================================
@@ -220,7 +247,7 @@ html[data-skin="macos-native"],
   --row-border: transparent;
   --row-border-style: solid;
   --row-radius: 7px;
-  --row-padding: 7px 6px;
+  --row-padding: var(--zm-row-pad-y, 7px) 6px;
   --row-gap: 0px;
   --row-shadow: none;
   --row-divider: rgba(15, 23, 42, 0.09);
@@ -357,8 +384,8 @@ html[data-skin="windows-native"],
   --row-border: rgba(0, 0, 0, 0.055);
   --row-border-style: solid;
   --row-radius: 4px;
-  --row-padding: 7px 9px 7px 11px;
-  --row-gap: 4px;
+  --row-padding: var(--zm-row-pad-y, 7px) 9px var(--zm-row-pad-y, 7px) 11px;
+  --row-gap: var(--zm-row-gap, 4px);
   --row-shadow: 0 1px 2px rgba(0, 0, 0, 0.025);
   --row-divider: transparent;
   --hero-weight: 600;
@@ -526,7 +553,7 @@ html[data-skin="creamy-puppy"],
   --row-border: transparent;
   --row-border-style: solid;
   --row-radius: 10px;
-  --row-padding: 9px 8px;
+  --row-padding: var(--zm-row-pad-y, 7px) 8px;
   --row-gap: 0px;
   --row-shadow: none;
   --row-divider: rgba(133, 106, 80, 0.28);
@@ -702,8 +729,8 @@ html[data-skin="strawberry-journal"],
   --row-border: rgba(240, 106, 142, 0.17);
   --row-border-style: solid;
   --row-radius: 4px;
-  --row-padding: 9px 10px 8px;
-  --row-gap: 9px;
+  --row-padding: var(--zm-row-pad-y, 7px) 10px;
+  --row-gap: calc(var(--zm-row-gap, 4px) + 4px);
   --row-shadow: 0 2px 6px rgba(214, 118, 146, 0.12), 0 1px 1px rgba(87, 54, 66, 0.05);
   --row-divider: transparent;
   --input-bg-idle: rgba(255, 255, 255, 0.8);
@@ -899,8 +926,8 @@ html[data-skin="pixel-pet"],
   --row-border: #4a5d57;
   --row-border-style: solid;
   --row-radius: 3px;
-  --row-padding: 7px 8px;
-  --row-gap: 7px;
+  --row-padding: var(--zm-row-pad-y, 7px) 8px;
+  --row-gap: calc(var(--zm-row-gap, 4px) + 2px);
   --row-shadow: 2px 2px 0 rgba(74, 93, 87, 0.28);
   --row-divider: transparent;
   --input-bg-idle: #f7fff9;
@@ -1064,8 +1091,8 @@ html[data-skin="cloud-cat"],
   --row-border: rgba(255, 255, 255, 0.98);
   --row-border-style: solid;
   --row-radius: 16px;
-  --row-padding: 9px 11px;
-  --row-gap: 6px;
+  --row-padding: var(--zm-row-pad-y, 7px) 11px;
+  --row-gap: calc(var(--zm-row-gap, 4px) + 2px);
   --row-shadow: 0 4px 12px rgba(109, 157, 212, 0.14), 0 1px 2px rgba(109, 157, 212, 0.07),
     inset 0 2px 3px rgba(255, 255, 255, 0.98), inset 0 -1px 2px rgba(168, 204, 242, 0.22);
   --row-divider: transparent;
@@ -1211,8 +1238,8 @@ html[data-skin="aurora-glass"],
   --row-border: rgba(186, 230, 253, 0.14);
   --row-border-style: solid;
   --row-radius: 12px;
-  --row-padding: 8px 10px;
-  --row-gap: 6px;
+  --row-padding: var(--zm-row-pad-y, 7px) 10px;
+  --row-gap: calc(var(--zm-row-gap, 4px) + 2px);
   --row-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 2px 10px rgba(4, 10, 26, 0.22);
   --row-divider: transparent;
   --hero-weight: 300;
@@ -1302,7 +1329,7 @@ html[data-skin="craft-paper"],
   --row-border: transparent;
   --row-border-style: solid;
   --row-radius: 3px;
-  --row-padding: 8px 6px;
+  --row-padding: var(--zm-row-pad-y, 7px) 6px;
   --row-gap: 0px;
   --row-shadow: none;
   --row-divider: rgba(122, 86, 50, 0.22);
@@ -1422,8 +1449,8 @@ html[data-skin="cyber-neon"],
   --row-border: transparent;
   --row-border-style: solid;
   --row-radius: 2px;
-  --row-padding: 6px 8px 6px 10px;
-  --row-gap: 2px;
+  --row-padding: var(--zm-row-pad-y, 7px) 8px var(--zm-row-pad-y, 7px) 10px;
+  --row-gap: var(--zm-row-gap, 4px);
   --row-shadow: none;
   --row-divider: rgba(31, 240, 255, 0.08);
   --hero-weight: 600;

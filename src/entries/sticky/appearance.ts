@@ -6,13 +6,28 @@ function storageKey(id: string): string {
   return 'zmemo.sticky.appearance.' + id;
 }
 
-export function readAppearance(id: string): Appearance {
-  const defaults = { opacity: 100, restoreOnHover: true };
+export function hasSavedAppearance(stickyId: string): boolean {
+  if (!stickyId || typeof window === 'undefined') return false;
+  try {
+    return localStorage.getItem(storageKey(stickyId)) !== null;
+  } catch {
+    return false;
+  }
+}
+
+export function readAppearance(id: string, defaultOpacity = 100): Appearance {
+  const fallbackOpacity = Number.isFinite(defaultOpacity)
+    ? Math.min(100, Math.max(10, Math.round(defaultOpacity)))
+    : 100;
+  const defaults = { opacity: fallbackOpacity, restoreOnHover: true };
+  if (!id) return defaults;
   try {
     const saved = JSON.parse(localStorage.getItem(storageKey(id)) ?? 'null');
     if (!saved) return defaults;
     return {
-      opacity: Number.isFinite(saved.opacity) ? Math.min(100, Math.max(10, saved.opacity)) : 100,
+      opacity: Number.isFinite(saved.opacity)
+        ? Math.min(100, Math.max(10, saved.opacity))
+        : fallbackOpacity,
       restoreOnHover: saved.restoreOnHover !== false
     };
   } catch {
