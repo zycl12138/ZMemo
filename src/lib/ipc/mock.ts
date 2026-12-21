@@ -16,12 +16,15 @@ import {
   type DesktopPetStateDto,
   type DiagnosticsExportDto,
   type DockSide,
+  type DrawerResizeEdge,
+  type DrawerSizeDto,
   type DrawerStateDto,
   type ExportFormat,
   type GroupDto,
   type InWindowPetHostDto,
   type InWindowPetTargetDto,
   type InWindowPetTargetKind,
+  type ListDensity,
   type ListNotesQuery,
   type NoteDto,
   type OpenStickyInput,
@@ -134,6 +137,11 @@ const VALID_PET_DBLCLICK_ACTIONS: ReadonlySet<PetDoubleClickAction> =
   new Set<PetDoubleClickAction>(['ball', 'hub', 'pomodoro', 'ghost']);
 const VALID_PET_EVENT_FREQUENCIES: ReadonlySet<PetEventFrequency> =
   new Set<PetEventFrequency>(['off', 'low', 'active']);
+const VALID_LIST_DENSITIES: ReadonlySet<ListDensity> = new Set<ListDensity>([
+  'compact',
+  'comfortable',
+  'spacious'
+]);
 const VALID_PET_POSES: ReadonlySet<DesktopPetPose> = new Set<DesktopPetPose>([
   'sit',
   'stand',
@@ -422,6 +430,36 @@ function normalizePetStripWidthPct(raw: unknown): number {
   return 60;
 }
 
+function normalizeClampedInt(raw: unknown, min: number, max: number, fallback: number): number {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return Math.min(max, Math.max(min, Math.round(raw)));
+  }
+  return fallback;
+}
+
+function normalizeListDensity(raw: unknown): ListDensity {
+  if (typeof raw === 'string' && VALID_LIST_DENSITIES.has(raw as ListDensity)) {
+    return raw as ListDensity;
+  }
+  return 'comfortable';
+}
+
+function normalizeDrawerCollapsedWidth(raw: unknown): number {
+  const n = Number(raw);
+  if (Number.isFinite(n)) {
+    return Math.min(16, Math.max(4, Math.round(n)));
+  }
+  return 6;
+}
+
+function normalizeReminderAutoDismissSeconds(raw: unknown): number {
+  const n = Number(raw);
+  if (Number.isFinite(n) && n >= 0) {
+    return Math.min(300, Math.round(n));
+  }
+  return 0;
+}
+
 function defaultStickySize(targetType: StickyTargetType): { width: number; height: number } {
   switch (targetType) {
     case 'group':
@@ -606,7 +644,20 @@ function createSeedStore(): MockStore {
       autoCheckUpdates: true,
       updateCheckIntervalMinutes: 10,
       autoInstallUpdates: false,
-      launchAtLogin: false
+      launchAtLogin: false,
+      drawerWidth: 348,
+      drawerHeight: 580,
+      drawerSizeLocked: false,
+      drawerOpacity: 100,
+      drawerRestoreOpacityOnHover: true,
+      drawerAlwaysOnTop: true,
+      drawerEdgeDockEnabled: true,
+      drawerCollapseOnBlur: true,
+      drawerCollapsedWidth: 6,
+      fontSizePx: 13,
+      listDensity: 'comfortable',
+      defaultStickyOpacity: 100,
+      reminderAutoDismissSeconds: 0
     },
     drawer: {
       collapsed: false,
@@ -718,7 +769,67 @@ function readStore(): MockStore {
             launchAtLogin:
               typeof (parsed.settings as Partial<AppSettingsDto>).launchAtLogin === 'boolean'
                 ? Boolean((parsed.settings as Partial<AppSettingsDto>).launchAtLogin)
-                : false
+                : false,
+            drawerWidth: normalizeClampedInt(
+              (parsed.settings as Partial<AppSettingsDto>).drawerWidth,
+              300,
+              640,
+              348
+            ),
+            drawerHeight: normalizeClampedInt(
+              (parsed.settings as Partial<AppSettingsDto>).drawerHeight,
+              400,
+              920,
+              580
+            ),
+            drawerSizeLocked:
+              typeof (parsed.settings as Partial<AppSettingsDto>).drawerSizeLocked === 'boolean'
+                ? Boolean((parsed.settings as Partial<AppSettingsDto>).drawerSizeLocked)
+                : false,
+            drawerOpacity: normalizeClampedInt(
+              (parsed.settings as Partial<AppSettingsDto>).drawerOpacity,
+              35,
+              100,
+              100
+            ),
+            drawerRestoreOpacityOnHover:
+              typeof (parsed.settings as Partial<AppSettingsDto>).drawerRestoreOpacityOnHover ===
+              'boolean'
+                ? Boolean((parsed.settings as Partial<AppSettingsDto>).drawerRestoreOpacityOnHover)
+                : true,
+            drawerAlwaysOnTop:
+              typeof (parsed.settings as Partial<AppSettingsDto>).drawerAlwaysOnTop === 'boolean'
+                ? Boolean((parsed.settings as Partial<AppSettingsDto>).drawerAlwaysOnTop)
+                : true,
+            drawerEdgeDockEnabled:
+              typeof (parsed.settings as Partial<AppSettingsDto>).drawerEdgeDockEnabled === 'boolean'
+                ? Boolean((parsed.settings as Partial<AppSettingsDto>).drawerEdgeDockEnabled)
+                : true,
+            drawerCollapseOnBlur:
+              typeof (parsed.settings as Partial<AppSettingsDto>).drawerCollapseOnBlur === 'boolean'
+                ? Boolean((parsed.settings as Partial<AppSettingsDto>).drawerCollapseOnBlur)
+                : true,
+            drawerCollapsedWidth: normalizeDrawerCollapsedWidth(
+              (parsed.settings as Partial<AppSettingsDto>).drawerCollapsedWidth
+            ),
+            fontSizePx: normalizeClampedInt(
+              (parsed.settings as Partial<AppSettingsDto>).fontSizePx,
+              11,
+              20,
+              13
+            ),
+            listDensity: normalizeListDensity(
+              (parsed.settings as Partial<AppSettingsDto>).listDensity
+            ),
+            defaultStickyOpacity: normalizeClampedInt(
+              (parsed.settings as Partial<AppSettingsDto>).defaultStickyOpacity,
+              40,
+              100,
+              100
+            ),
+            reminderAutoDismissSeconds: normalizeReminderAutoDismissSeconds(
+              (parsed.settings as Partial<AppSettingsDto>).reminderAutoDismissSeconds
+            )
           };
           parsed.drawer = {
             ...parsed.drawer,
@@ -1104,6 +1215,30 @@ export async function mockDrawerDragEnd(): Promise<DrawerStateDto> {
   return { ...store.drawer };
 }
 
+export async function mockDrawerResizeStart(_edge: DrawerResizeEdge): Promise<void> {
+  // No-op in browser preview
+}
+
+export async function mockDrawerResizeMove(): Promise<DrawerSizeDto> {
+  const store = readStore();
+  return {
+    width: store.settings.drawerWidth ?? 348,
+    height: store.settings.drawerHeight ?? 580
+  };
+}
+
+export async function mockDrawerResizeEnd(): Promise<AppSettingsDto> {
+  const store = readStore();
+  persistStore(store);
+  const emitted: AppSettingsDto = { ...store.settings };
+  emitEvent(EVENT_SETTINGS_CHANGED, emitted);
+  return emitted;
+}
+
+export async function mockDrawerSetBackdropVibrancy(_enabled: boolean): Promise<void> {
+  // No-op in browser preview
+}
+
 export async function mockListStickyWindows(): Promise<StickyWindowDto[]> {
   const store = readStore();
   return store.stickies.filter((s) => s.isOpen).map((s) => ({ ...s }));
@@ -1265,6 +1400,52 @@ export async function mockUpdateSettings(input: Partial<AppSettingsDto>): Promis
   if (input.petSedentaryMinutes !== undefined) {
     next.petSedentaryMinutes = normalizePetSedentaryMinutes(input.petSedentaryMinutes);
   }
+  if (input.drawerWidth !== undefined) {
+    next.drawerWidth = normalizeClampedInt(input.drawerWidth, 300, 640, store.settings.drawerWidth ?? 348);
+  }
+  if (input.drawerHeight !== undefined) {
+    next.drawerHeight = normalizeClampedInt(input.drawerHeight, 400, 920, store.settings.drawerHeight ?? 580);
+  }
+  if (input.drawerSizeLocked !== undefined) {
+    next.drawerSizeLocked = Boolean(input.drawerSizeLocked);
+  }
+  if (input.drawerOpacity !== undefined) {
+    next.drawerOpacity = normalizeClampedInt(input.drawerOpacity, 35, 100, store.settings.drawerOpacity ?? 100);
+  }
+  if (input.drawerRestoreOpacityOnHover !== undefined) {
+    next.drawerRestoreOpacityOnHover = Boolean(input.drawerRestoreOpacityOnHover);
+  }
+  if (input.drawerAlwaysOnTop !== undefined) {
+    next.drawerAlwaysOnTop = Boolean(input.drawerAlwaysOnTop);
+  }
+  if (input.drawerEdgeDockEnabled !== undefined) {
+    next.drawerEdgeDockEnabled = Boolean(input.drawerEdgeDockEnabled);
+  }
+  if (input.drawerCollapseOnBlur !== undefined) {
+    next.drawerCollapseOnBlur = Boolean(input.drawerCollapseOnBlur);
+  }
+  if (input.drawerCollapsedWidth !== undefined) {
+    next.drawerCollapsedWidth = normalizeDrawerCollapsedWidth(input.drawerCollapsedWidth);
+  }
+  if (input.fontSizePx !== undefined) {
+    next.fontSizePx = normalizeClampedInt(input.fontSizePx, 11, 20, store.settings.fontSizePx ?? 13);
+  }
+  if (input.listDensity !== undefined) {
+    next.listDensity = normalizeListDensity(input.listDensity);
+  }
+  if (input.defaultStickyOpacity !== undefined) {
+    next.defaultStickyOpacity = normalizeClampedInt(
+      input.defaultStickyOpacity,
+      40,
+      100,
+      store.settings.defaultStickyOpacity ?? 100
+    );
+  }
+  if (input.reminderAutoDismissSeconds !== undefined) {
+    next.reminderAutoDismissSeconds = normalizeReminderAutoDismissSeconds(
+      input.reminderAutoDismissSeconds
+    );
+  }
   if (input.petSize !== undefined || input.petId !== undefined) {
     const prevSize = mockDesktopPet.windowSize ?? 156;
     const nextSprite = resolveMockPetSpriteWidth(next.petSize, next.petId);
@@ -1284,8 +1465,18 @@ export async function mockUpdateSettings(input: Partial<AppSettingsDto>): Promis
     urlOnboardingOverride = false;
   }
   store.settings = next;
+  let drawerChanged = false;
   if (input.dockSide) {
     store.drawer.dockSide = input.dockSide;
+    drawerChanged = true;
+  }
+  if (input.drawerEdgeDockEnabled === false && (store.drawer.docked || store.drawer.collapsed)) {
+    store.drawer.docked = false;
+    store.drawer.collapsed = false;
+    store.drawer.sleeping = false;
+    drawerChanged = true;
+  }
+  if (drawerChanged) {
     emitEvent(EVENT_DRAWER_STATE, { ...store.drawer });
   }
   persistStore(store);

@@ -1,5 +1,7 @@
 export type PlatformKind = 'macos' | 'windows' | 'linux';
 export type DockSide = 'left' | 'right';
+export type ListDensity = 'compact' | 'comfortable' | 'spacious';
+export type DrawerResizeEdge = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
 export type StickyTargetType = 'note' | 'group' | 'list' | 'compose';
 export type ExportFormat = 'markdown' | 'json';
 export type PetId = 'auto' | 'none' | 'puppy' | 'cat' | 'pixel' | 'xiaoman';
@@ -91,9 +93,27 @@ export interface AppSettingsDto {
   updateCheckIntervalMinutes: number;
   autoInstallUpdates: boolean;
   launchAtLogin: boolean;
+  drawerWidth?: number;
+  drawerHeight?: number;
+  drawerSizeLocked?: boolean;
+  drawerOpacity?: number;
+  drawerRestoreOpacityOnHover?: boolean;
+  drawerAlwaysOnTop?: boolean;
+  drawerEdgeDockEnabled?: boolean;
+  drawerCollapseOnBlur?: boolean;
+  drawerCollapsedWidth?: number;
+  fontSizePx?: number;
+  listDensity?: ListDensity;
+  defaultStickyOpacity?: number;
+  reminderAutoDismissSeconds?: number;
 }
 
 export type UpdateSettingsInput = Partial<AppSettingsDto>;
+
+export interface DrawerSizeDto {
+  width: number;
+  height: number;
+}
 
 export interface DrawerStateDto {
   collapsed: boolean;

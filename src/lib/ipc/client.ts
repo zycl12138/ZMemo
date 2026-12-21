@@ -16,6 +16,10 @@ import {
   mockDrawerCollapse,
   mockDrawerDragEnd,
   mockDrawerExpand,
+  mockDrawerResizeEnd,
+  mockDrawerResizeMove,
+  mockDrawerResizeStart,
+  mockDrawerSetBackdropVibrancy,
   mockDrawerSetDockSide,
   mockDrawerSetPeek,
   mockDrawerSetPinned,
@@ -87,6 +91,8 @@ import {
   type DockProximityEvent,
   type DockSide,
   type DrawerFocusEvent,
+  type DrawerResizeEdge,
+  type DrawerSizeDto,
   type DrawerStateDto,
   type ExpeditionRoutesDto,
   type ExportFormat,
@@ -276,6 +282,26 @@ export async function drawerDragMove(): Promise<void> {
 export async function drawerDragEnd(): Promise<DrawerStateDto> {
   if (!isTauriRuntime()) return mockDrawerDragEnd();
   return invoke<DrawerStateDto>('drawer_drag_end');
+}
+
+export async function drawerResizeStart(edge: DrawerResizeEdge): Promise<void> {
+  if (!isTauriRuntime()) return mockDrawerResizeStart(edge);
+  return invoke<void>('drawer_resize_start', { edge });
+}
+
+export async function drawerResizeMove(): Promise<DrawerSizeDto> {
+  if (!isTauriRuntime()) return mockDrawerResizeMove();
+  return invoke<DrawerSizeDto>('drawer_resize_move');
+}
+
+export async function drawerResizeEnd(): Promise<AppSettingsDto> {
+  if (!isTauriRuntime()) return mockDrawerResizeEnd();
+  return invoke<AppSettingsDto>('drawer_resize_end');
+}
+
+export async function drawerSetBackdropVibrancy(enabled: boolean): Promise<void> {
+  if (!isTauriRuntime()) return mockDrawerSetBackdropVibrancy(enabled);
+  return invoke<void>('drawer_set_backdrop_vibrancy', { enabled });
 }
 
 /**
