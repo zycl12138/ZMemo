@@ -1516,8 +1516,6 @@
     padding: 5px 9px;
     border-radius: 11px;
     background: var(--bg-popover);
-    -webkit-backdrop-filter: blur(18px);
-    backdrop-filter: blur(18px);
     color: var(--text-primary);
     border: 1px solid var(--border-subtle);
     box-shadow: var(--shadow-popover);
@@ -1608,8 +1606,6 @@
     padding: 9px 10px 8px;
     border-radius: 4px 4px 10px 4px;
     background: linear-gradient(165deg, var(--bubble-note-bg) 0%, var(--bubble-note-bg-end) 100%);
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
     border: 1px solid var(--bubble-note-border);
     color: var(--bubble-note-text);
     font-weight: 600;
@@ -1690,8 +1686,6 @@
     padding: 3px 8px;
     border-radius: 999px;
     background: var(--bubble-perch-bg);
-    -webkit-backdrop-filter: blur(14px);
-    backdrop-filter: blur(14px);
     border: 1px solid var(--bubble-perch-border);
     color: var(--bubble-perch-text);
     box-shadow: 0 4px 12px rgba(15, 23, 42, 0.14);
@@ -1849,8 +1843,6 @@
     padding: 4px;
     border-radius: 12px;
     background: var(--bg-popover);
-    -webkit-backdrop-filter: blur(20px);
-    backdrop-filter: blur(20px);
     border: 1px solid var(--border-subtle);
     box-shadow: var(--shadow-popover);
     display: flex;

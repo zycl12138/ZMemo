@@ -599,8 +599,12 @@
     };
   });
 
+  const isMorphing = $derived(
+    morphSx !== 1 || morphSy !== 1 || morphY !== 0 || morphRot !== 0 || morphOpacity !== 1
+  );
+
   const morphTransformStyle = $derived(
-    morphSx === 1 && morphSy === 1 && morphY === 0 && morphRot === 0 && morphOpacity === 1
+    !isMorphing
       ? undefined
       : `transform:translate3d(0, ${morphY}px, 0) rotate(${morphRot}deg) scale(${morphSx}, ${morphSy});opacity:${morphOpacity};`
   );
@@ -665,7 +669,7 @@
     data-visual-pose={shown.pose}
     data-visual-anim={shown.anim}
   >
-    <span class="pet-sprite-morph-wrap" style={morphTransformStyle}>
+    <span class="pet-sprite-morph-wrap" class:is-morphing={isMorphing} style={morphTransformStyle}>
       <PetSvgLayer
         species={shown.species}
         pose={shown.pose}
@@ -707,6 +711,9 @@
     width: 100%;
     height: 100%;
     transform-origin: center bottom;
+  }
+
+  .pet-sprite-morph-wrap.is-morphing {
     will-change: transform, opacity;
   }
 

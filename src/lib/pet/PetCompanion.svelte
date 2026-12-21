@@ -133,6 +133,7 @@
   const IDLE_WANDER_MIN_MS = 32_000;
   const IDLE_WANDER_RANGE_MS = 32_000;
   const IDLE_NEEDY_MS = 150_000;
+  const STICKY_COMPOSE_IDLE_SLEEP_MS = 90_000;
   const AUTONOMOUS_SHUTTLE_MIN_MS = 38_000;
   const AUTONOMOUS_SHUTTLE_RANGE_MS = 22_000;
   const EYE_TRACK_RADIUS = 92;
@@ -1010,6 +1011,14 @@
       if (restPoseTimer === null && canRotateRestPoseNow()) {
         scheduleRestPoseRotation(false);
       }
+      const elapsed = Date.now() - lastActivityAt;
+      const remainingToSleep = Math.max(1000, STICKY_COMPOSE_IDLE_SLEEP_MS - elapsed);
+      sleepTimer = scheduleTimer(() => {
+        sleepTimer = null;
+        if (bowlState === 'none') {
+          enterSleepPose();
+        }
+      }, remainingToSleep);
       return;
     }
 
@@ -1629,11 +1638,7 @@
     typingStamps = typingStamps.filter((t) => now - t <= 1200);
     typingStamps.push(now);
     typingPace = typingStamps.length >= 4 ? 'fast' : 'normal';
-    if (context === 'drawer') {
-      markUserActivity();
-    } else {
-      wakeIfAsleep();
-    }
+    markUserActivity();
     pose = 'sit';
     anim = 'type';
     typingTimer = cancelTimer(typingTimer);
@@ -1936,11 +1941,7 @@
   function tossWoolBall(): void {
     if (!interactive || effectiveSleeping || isDragging || isAirborne) return;
     markExplicitInteraction();
-    if (context === 'drawer') {
-      markUserActivity();
-    } else {
-      wakeIfAsleep();
-    }
+    markUserActivity();
 
     if (!isStageContext || prefersReducedMotion()) {
       pose = 'happy';
@@ -2500,10 +2501,13 @@
 
     if (context === 'sticky' || context === 'compose') {
       if (evt.type === 'note-added') {
+        markUserActivity();
         triggerNoteAddedReaction();
       } else if (evt.type === 'note-completed') {
+        markUserActivity();
         triggerNoteCompletedReaction();
       } else if (evt.type === 'all-done') {
+        markUserActivity();
         triggerAllDoneCelebration();
       }
       return;
@@ -2993,6 +2997,7 @@
               lastRestPose = initPose;
             }
           }
+          lastActivityAt = Date.now();
           scheduleIdleCycle();
           armMealExpireTimer();
           scheduleLifeEventCheck(2800);
@@ -3004,6 +3009,7 @@
           anim = 'none';
           bubbleText = '';
         } else {
+          lastActivityAt = Date.now();
           scheduleIdleCycle();
         }
       }
@@ -3012,14 +3018,37 @@
     void curSkin;
   });
 
-  // Shell listeners: eye tracking + Oneko promenade cursor tease & trot (only when awake!)
+  // Shell listeners: rAF-throttled eye tracking + Oneko promenade cursor tease & trot (only when awake!)
   $effect(() => {
     if (!isStageContext || !species || effectiveSleeping || !stageEl) return;
     const shell =
       stageEl.closest<HTMLElement>('.drawer-shell, .sticky-card') ?? stageEl.parentElement;
     if (!shell) return;
 
-    const handleMouseMove = (event: MouseEvent): void => {
+    let moveRafId: number | null = null;
+    let pendingClientX = 0;
+    let pendingClientY = 0;
+    let cachedShellRect: DOMRect | null = null;
+    let cachedActorRect: DOMRect | null = null;
+    let cachedActorKey = '';
+
+    const invalidateRectCache = (): void => {
+      cachedShellRect = null;
+      cachedActorRect = null;
+    };
+
+    const resizeObserver =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            invalidateRectCache();
+          })
+        : null;
+    resizeObserver?.observe(shell);
+
+    const processMouseMove = (): void => {
+      moveRafId = null;
+      const clientX = pendingClientX;
+      const clientY = pendingClientY;
       const now = Date.now();
       if (context === 'drawer' && interactive && now - lastMouseActivityAt > 2000) {
         lastMouseActivityAt = now;
@@ -3038,9 +3067,12 @@
         return;
       }
 
-      const shellRect = shell.getBoundingClientRect();
-      const distFromBottom = shellRect.bottom - event.clientY;
-      const localX = event.clientX - shellRect.left;
+      if (!cachedShellRect) {
+        cachedShellRect = shell.getBoundingClientRect();
+      }
+      const shellRect = cachedShellRect;
+      const distFromBottom = shellRect.bottom - clientY;
+      const localX = clientX - shellRect.left;
 
       // Oneko cursor tease & trot along bottom promenade (never blocks todo items above!)
       if (
@@ -3072,11 +3104,16 @@
         return;
       }
 
-      const rect = actorEl.getBoundingClientRect();
+      const actorKey = `${petX}:${petBottom}:${petWidth}:${petHeight}:${moveDurationMs > 0 ? 1 : 0}`;
+      if (!cachedActorRect || cachedActorKey !== actorKey || moveDurationMs > 0) {
+        cachedActorRect = actorEl.getBoundingClientRect();
+        cachedActorKey = actorKey;
+      }
+      const rect = cachedActorRect;
       const cx = rect.left + rect.width * 0.5;
       const cy = rect.top + rect.height * (pose === 'lie' ? 0.58 : 0.36);
-      const dx = event.clientX - cx;
-      const dy = event.clientY - cy;
+      const dx = clientX - cx;
+      const dy = clientY - cy;
       const dist = Math.hypot(dx, dy);
 
       if (dist <= EYE_TRACK_RADIUS && dist > 1) {
@@ -3091,7 +3128,18 @@
       }
     };
 
+    const handleMouseMove = (event: MouseEvent): void => {
+      pendingClientX = event.clientX;
+      pendingClientY = event.clientY;
+      if (moveRafId !== null) return;
+      moveRafId = requestAnimationFrame(processMouseMove);
+    };
+
     const handleMouseLeave = (): void => {
+      if (moveRafId !== null) {
+        cancelAnimationFrame(moveRafId);
+        moveRafId = null;
+      }
       if (!lookingUp && (eyeX !== 0 || eyeY !== 0)) {
         eyeX = 0;
         eyeY = 0;
@@ -3099,7 +3147,7 @@
     };
 
     const handleInteract = (): void => {
-      if (context === 'drawer' && interactive) {
+      if ((context === 'drawer' || context === 'sticky') && interactive) {
         markUserActivity();
       }
     };
@@ -3108,12 +3156,19 @@
     shell.addEventListener('mouseleave', handleMouseLeave, { passive: true });
     shell.addEventListener('pointerdown', handleInteract, { passive: true });
     shell.addEventListener('keydown', handleInteract, { passive: true });
+    window.addEventListener('resize', invalidateRectCache, { passive: true });
 
     return () => {
+      if (moveRafId !== null) {
+        cancelAnimationFrame(moveRafId);
+        moveRafId = null;
+      }
+      resizeObserver?.disconnect();
       shell.removeEventListener('mousemove', handleMouseMove);
       shell.removeEventListener('mouseleave', handleMouseLeave);
       shell.removeEventListener('pointerdown', handleInteract);
       shell.removeEventListener('keydown', handleInteract);
+      window.removeEventListener('resize', invalidateRectCache);
     };
   });
 
@@ -3280,7 +3335,7 @@
           size={petWidth}
           {typingPace}
           compact={true}
-          sleeping={effectiveSleeping}
+          sleeping={effectiveSleeping || petAsleep}
           peek={true}
         />
       </button>
@@ -3320,6 +3375,7 @@
         class="pet-mover"
         class:is-sticky-mover={context === 'sticky'}
         class:is-dragging={isDragging}
+        class:is-moving={moveDurationMs > 0}
         class:is-pose-lie={visualPose === 'lie'}
         style={`width:${petWidth}px;height:${petHeight}px;transform:translate3d(${petX}px, ${-petBottom}px, 0);transition-duration:${moveDurationMs}ms, 180ms, 180ms;`}
       >
@@ -3562,7 +3618,7 @@
                   {eyeY}
                   {walkCycles}
                   moveSpeed={moveSpeedPx}
-                  sleeping={effectiveSleeping}
+                  sleeping={effectiveSleeping || petAsleep}
                   onvisualpose={(p) => {
                     visualPose = p;
                   }}
@@ -3620,7 +3676,6 @@
     width: 52px;
     height: 45px;
     pointer-events: none;
-    will-change: transform;
     transition: transform 0ms cubic-bezier(0.25, 0.85, 0.35, 1),
       width 180ms cubic-bezier(0.22, 1, 0.36, 1),
       height 180ms cubic-bezier(0.22, 1, 0.36, 1);
@@ -3629,6 +3684,11 @@
   .pet-mover.is-sticky-mover {
     width: 42px;
     height: 36px;
+  }
+
+  .pet-mover.is-moving,
+  .pet-mover.is-dragging {
+    will-change: transform;
   }
 
   .pet-mover.is-dragging {
@@ -3665,7 +3725,6 @@
     touch-action: none;
     outline: none;
     -webkit-tap-highlight-color: transparent;
-    filter: drop-shadow(0 2px 5px rgba(20, 30, 48, 0.16));
     transition: opacity 280ms ease,
       transform 280ms cubic-bezier(0.22, 1, 0.36, 1),
       width 180ms cubic-bezier(0.22, 1, 0.36, 1),
