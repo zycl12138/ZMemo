@@ -13,8 +13,7 @@ use crate::db::NoteRepository;
 use crate::state::AppState;
 use crate::window::drawer::{self, DRAWER_LABEL};
 use crate::window::geometry::DockSide;
-use crate::window::pet;
-use crate::window::sticky;
+use crate::window::{pet, pet_rpg, sticky};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -180,6 +179,17 @@ pub fn run() {
             commands::pet::update_pet_dates,
             commands::pet::poll_pet_life_event,
             commands::pet::consume_pet_meal_feed,
+            commands::pet::get_pet_rpg_state,
+            commands::pet::get_pet_catalog,
+            commands::pet::pet_open_hub,
+            commands::pet::pet_set_focus_mode,
+            commands::pet::pet_feed_item,
+            commands::pet::pet_buy_item,
+            commands::pet::pet_open_mystery_box,
+            commands::pet::pet_start_pomodoro,
+            commands::pet::pet_cancel_pomodoro,
+            commands::pet::pet_complete_pomodoro_note,
+            commands::pet::pet_quick_note_from_drop,
             // Note reminder card & background scheduler
             commands::reminder::get_reminder_state,
             commands::reminder::complete_reminder_note,
@@ -205,6 +215,7 @@ pub fn run() {
                 tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
             ) {
                 sticky::flush_all_pending_sticky_bounds(app_handle);
+                pet_rpg::flush_pet_rpg_if_dirty(app_handle);
             }
         });
 }

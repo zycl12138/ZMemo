@@ -335,6 +335,10 @@ pub fn sync_skin_vibrancy_all(app: &AppHandle, global_skin_id: &str) {
             apply_skin_vibrancy(&reminder_win, Some(global_skin_id));
         }
 
+        if let Some(hub_win) = app.get_webview_window("pet-hub") {
+            apply_skin_vibrancy(&hub_win, Some(global_skin_id));
+        }
+
         if let Some(state) = app.try_state::<AppState>() {
             if let Ok(stickies) = state.repo.list_open_sticky_windows() {
                 for sticky in stickies {
@@ -502,6 +506,24 @@ pub fn is_primary_mouse_button_down() -> Option<bool> {
     }
 }
 
+/// Query whether the OS session/workstation screen is currently locked (zero privacy permissions).
+pub fn is_screen_locked() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::is_screen_locked()
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        windows::is_screen_locked()
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        false
+    }
+}
+
 /// Install background-capable native hover tracking on the drawer window (`NSTrackingArea` on macOS).
 pub fn install_drawer_hover_tracking(app: &AppHandle, window: &WebviewWindow) {
     #[cfg(target_os = "macos")]
@@ -585,7 +607,11 @@ pub fn set_dock_or_taskbar_visibility(app: &AppHandle, visible: bool) {
 
 pub fn apply_content_protection_all(app: &AppHandle, enabled: bool) {
     for (label, window) in app.webview_windows() {
-        if label == "drawer" || label.starts_with("sticky-") || label == "reminder-card" {
+        if label == "drawer"
+            || label.starts_with("sticky-")
+            || label == "reminder-card"
+            || label == "pet-hub"
+        {
             let _ = window.set_content_protected(enabled);
         }
     }

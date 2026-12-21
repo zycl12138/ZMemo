@@ -1,9 +1,14 @@
-use tauri::AppHandle;
+use tauri::{AppHandle, State};
 
-use crate::db::{DesktopPetStateDto, InWindowPetHostDto};
+use crate::db::{CreateNoteInput, DesktopPetStateDto, InWindowPetHostDto, NoteDto};
+use crate::state::AppState;
+use crate::window::hub;
 use crate::window::pet;
 use crate::window::pet_memory::{
     self, PetLifePollResultDto, PetMealFeedResultDto, PetMemorySummaryDto, UpdatePetDatesInput,
+};
+use crate::window::pet_rpg::{
+    self, MysteryBoxRewardDto, PetCatalogItemDto, PetRpgStateDto,
 };
 
 #[tauri::command]
@@ -107,4 +112,103 @@ pub fn consume_pet_meal_feed(
     meal_slot: Option<String>,
 ) -> Result<PetMealFeedResultDto, String> {
     pet_memory::consume_meal_feed(&app, &species, meal_slot.as_deref())
+}
+
+#[tauri::command]
+pub fn get_pet_rpg_state(app: AppHandle) -> Result<PetRpgStateDto, String> {
+    pet_rpg::get_pet_rpg_state(&app)
+}
+
+#[tauri::command]
+pub fn get_pet_catalog() -> Vec<PetCatalogItemDto> {
+    pet_rpg::get_catalog()
+}
+
+#[tauri::command]
+pub async fn pet_open_hub(app: AppHandle, tab: Option<String>) -> Result<(), String> {
+    hub::open_pet_hub_window(app, tab).await
+}
+
+#[tauri::command]
+pub fn pet_set_focus_mode(app: AppHandle, mode: String) -> Result<String, String> {
+    pet::pet_set_focus_mode(&app, &mode)
+}
+
+#[tauri::command]
+pub fn pet_feed_item(app: AppHandle, item_id: Option<String>) -> Result<PetRpgStateDto, String> {
+    pet_rpg::pet_feed_item(&app, item_id)
+}
+
+#[tauri::command]
+pub fn pet_buy_item(app: AppHandle, item_id: String) -> Result<PetRpgStateDto, String> {
+    pet_rpg::pet_buy_item(&app, item_id)
+}
+
+#[tauri::command]
+pub fn pet_open_mystery_box(app: AppHandle) -> Result<MysteryBoxRewardDto, String> {
+    pet_rpg::pet_open_mystery_box(&app)
+}
+
+#[tauri::command]
+pub fn pet_start_pomodoro(
+    app: AppHandle,
+    duration_minutes: u32,
+    note_id: Option<String>,
+    note_title: Option<String>,
+) -> Result<PetRpgStateDto, String> {
+    pet_rpg::pet_start_pomodoro(&app, duration_minutes, note_id, note_title)
+}
+
+#[tauri::command]
+pub fn pet_cancel_pomodoro(app: AppHandle) -> Result<PetRpgStateDto, String> {
+    pet_rpg::pet_cancel_pomodoro(&app)
+}
+
+#[tauri::command]
+pub fn pet_complete_pomodoro_note(
+    app: AppHandle,
+    note_id: Option<String>,
+) -> Result<PetRpgStateDto, String> {
+    pet_rpg::pet_complete_pomodoro_note(&app, note_id)
+}
+
+#[tauri::command]
+pub fn pet_quick_note_from_drop(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    text: String,
+) -> Result<NoteDto, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("dropped text cannot be empty".to_string());
+    }
+
+    let mut lines = trimmed.lines();
+    let first_line = lines.next().unwrap_or(trimmed).trim();
+    let rest: String = lines.collect::<Vec<_>>().join("\n");
+    let (title, content) = if first_line.chars().count() > 120 {
+        let short_title: String = first_line.chars().take(120).collect();
+        let full_body = if rest.trim().is_empty() {
+            trimmed.to_string()
+        } else {
+            format!("{first_line}\n{rest}")
+        };
+        (short_title, Some(full_body))
+    } else if !rest.trim().is_empty() {
+        (first_line.to_string(), Some(rest.trim().to_string()))
+    } else {
+        (first_line.to_string(), None)
+    };
+
+    let note = state.repo.create_note(CreateNoteInput {
+        title: title.clone(),
+        content,
+        group_id: None,
+        remind_at: None,
+    })?;
+    pet_memory::record_reliable_activity(&app);
+    pet_rpg::record_note_created(&app);
+    crate::commands::notes::notify_notes_changed(&app, "note-created");
+    pet::notify_pet_quick_note_created(&app, &title);
+    Ok(note)
 }

@@ -63,6 +63,7 @@ pub fn create_note(
 ) -> Result<NoteDto, String> {
     let note = state.repo.create_note(input)?;
     crate::window::pet_memory::record_reliable_activity(&app);
+    crate::window::pet_rpg::record_note_created(&app);
     notify_notes_changed(&app, "note-created");
     Ok(note)
 }
@@ -93,6 +94,9 @@ pub fn toggle_note_done(
         .and_then(|n| n.done_at);
     let note = state.repo.toggle_note_done(&id)?;
     crate::window::pet_memory::record_note_done_toggle(&app, note.is_done, prev_done_at);
+    if note.is_done {
+        crate::window::pet_rpg::record_note_completed(&app);
+    }
     notify_notes_changed(&app, "note-toggled");
     Ok(note)
 }

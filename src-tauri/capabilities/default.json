@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capabilities for ZMemo drawer, torn-off sticky windows, desktop pet, and reminder card",
-  "windows": ["drawer", "sticky-*", "desktop-pet", "reminder-card"],
+  "description": "Default capabilities for ZMemo drawer, torn-off sticky windows, desktop pet, pet hub, and reminder card",
+  "windows": ["drawer", "sticky-*", "desktop-pet", "pet-hub", "reminder-card"],
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging",

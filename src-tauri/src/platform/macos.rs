@@ -21,8 +21,8 @@ use objc2_core_foundation::{
 use objc2_core_graphics::{
     kCGNullWindowID, kCGWindowAlpha, kCGWindowBounds, kCGWindowIsOnscreen, kCGWindowLayer,
     kCGWindowMemoryUsage, kCGWindowNumber, kCGWindowOwnerName, kCGWindowOwnerPID, CGDisplayBounds,
-    CGMainDisplayID, CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo,
-    CGWindowListOption,
+    CGMainDisplayID, CGRectMakeWithDictionaryRepresentation, CGSessionCopyCurrentDictionary,
+    CGWindowListCopyWindowInfo, CGWindowListOption,
 };
 use objc2_foundation::{
     MainThreadMarker, NSNotification, NSNotificationCenter, NSObject, NSPoint, NSRect, NSSize,
@@ -267,6 +267,17 @@ pub fn is_primary_mouse_button_down() -> Option<bool> {
     Some((NSEvent::pressedMouseButtons() & 1) != 0)
 }
 
+/// Zero-permission macOS lock-screen check via public `CGSessionCopyCurrentDictionary`
+/// inspecting `CGSSessionScreenIsLocked`.
+pub fn is_screen_locked() -> bool {
+    let Some(dict) = CGSessionCopyCurrentDictionary() else {
+        return false;
+    };
+    let key = CFString::from_static_str("CGSSessionScreenIsLocked");
+    // SAFETY: `dict` is a valid retained `CFDictionary` from CoreGraphics and `key` is a static `CFString`.
+    unsafe { cf_dict_bool(&dict, &key).unwrap_or(false) }
+}
+
 /// Perform a subtle native trackpad alignment haptic pulse on the main thread.
 pub fn trigger_alignment_haptic() {
     if MainThreadMarker::new().is_some() {
@@ -439,7 +450,7 @@ unsafe fn cf_dict_f64(dict: &CFDictionary, key: &'static CFString) -> Option<f64
     }
 }
 
-unsafe fn cf_dict_bool(dict: &CFDictionary, key: &'static CFString) -> Option<bool> {
+unsafe fn cf_dict_bool(dict: &CFDictionary, key: &CFString) -> Option<bool> {
     let ptr = dict.value((key as *const CFString).cast());
     if ptr.is_null() {
         return None;

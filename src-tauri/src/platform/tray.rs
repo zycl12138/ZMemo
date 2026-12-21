@@ -1,13 +1,18 @@
 use tauri::image::Image;
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager};
 
 use crate::state::AppState;
-use crate::window::drawer;
+use crate::window::{drawer, hub, pet, pet_rpg};
 
 pub const TRAY_ID: &str = "zmemo-tray";
 const MENU_TOGGLE_ID: &str = "toggle-drawer";
+const MENU_OPEN_HUB_ID: &str = "open-pet-hub";
+const MENU_FOCUS_NORMAL_ID: &str = "pet-focus-normal";
+const MENU_FOCUS_GHOST_ID: &str = "pet-focus-ghost";
+const MENU_FOCUS_HIDDEN_ID: &str = "pet-focus-hidden";
+const MENU_FOCUS_MUTED_ID: &str = "pet-focus-muted";
 const MENU_QUIT_ID: &str = "quit";
 const MAX_MENUBAR_TITLE_CHARS: usize = 18;
 // Win32 NOTIFYICONDATAW.szTip holds at most 128 UTF-16 code units (including NUL).
@@ -16,11 +21,47 @@ const MAX_TRAY_TOOLTIP_CHARS: usize = 100;
 pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
     let toggle_item = MenuItem::with_id(app, MENU_TOGGLE_ID, "展开/收起 ZMemo", true, None::<&str>)
         .map_err(|e| format!("failed to build tray toggle menu item: {e}"))?;
+    let sep_top = PredefinedMenuItem::separator(app)
+        .map_err(|e| format!("failed to build tray separator: {e}"))?;
+    let open_hub_item = MenuItem::with_id(app, MENU_OPEN_HUB_ID, "打开养成中心", true, None::<&str>)
+        .map_err(|e| format!("failed to build tray open-hub item: {e}"))?;
+    let focus_normal_item =
+        MenuItem::with_id(app, MENU_FOCUS_NORMAL_ID, "桌宠：正常", true, None::<&str>)
+            .map_err(|e| format!("failed to build tray focus-normal item: {e}"))?;
+    let focus_ghost_item = MenuItem::with_id(
+        app,
+        MENU_FOCUS_GHOST_ID,
+        "桌宠：半透明防误触",
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| format!("failed to build tray focus-ghost item: {e}"))?;
+    let focus_hidden_item =
+        MenuItem::with_id(app, MENU_FOCUS_HIDDEN_ID, "桌宠：专注隐身", true, None::<&str>)
+            .map_err(|e| format!("failed to build tray focus-hidden item: {e}"))?;
+    let focus_muted_item =
+        MenuItem::with_id(app, MENU_FOCUS_MUTED_ID, "桌宠：静音", true, None::<&str>)
+            .map_err(|e| format!("failed to build tray focus-muted item: {e}"))?;
+    let sep_bottom = PredefinedMenuItem::separator(app)
+        .map_err(|e| format!("failed to build tray bottom separator: {e}"))?;
     let quit_item = MenuItem::with_id(app, MENU_QUIT_ID, "退出", true, None::<&str>)
         .map_err(|e| format!("failed to build tray quit menu item: {e}"))?;
 
-    let menu = Menu::with_items(app, &[&toggle_item, &quit_item])
-        .map_err(|e| format!("failed to build tray menu: {e}"))?;
+    let menu = Menu::with_items(
+        app,
+        &[
+            &toggle_item,
+            &sep_top,
+            &open_hub_item,
+            &focus_normal_item,
+            &focus_ghost_item,
+            &focus_hidden_item,
+            &focus_muted_item,
+            &sep_bottom,
+            &quit_item,
+        ],
+    )
+    .map_err(|e| format!("failed to build tray menu: {e}"))?;
 
     #[cfg(target_os = "macos")]
     let icon = Image::from_bytes(include_bytes!("../../icons/tray-template.png"))
@@ -37,8 +78,27 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
             MENU_TOGGLE_ID => {
                 let _ = drawer::toggle_drawer(app);
             }
+            MENU_OPEN_HUB_ID => {
+                let app_handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = hub::open_pet_hub_window(app_handle, None).await;
+                });
+            }
+            MENU_FOCUS_NORMAL_ID => {
+                let _ = pet::pet_set_focus_mode(app, "normal");
+            }
+            MENU_FOCUS_GHOST_ID => {
+                let _ = pet::pet_set_focus_mode(app, "ghost");
+            }
+            MENU_FOCUS_HIDDEN_ID => {
+                let _ = pet::pet_set_focus_mode(app, "hidden");
+            }
+            MENU_FOCUS_MUTED_ID => {
+                let _ = pet::pet_set_focus_mode(app, "muted");
+            }
             MENU_QUIT_ID => {
                 crate::window::sticky::flush_all_pending_sticky_bounds(app);
+                pet_rpg::flush_pet_rpg_if_dirty(app);
                 app.exit(0);
             }
             _ => {}

@@ -3,11 +3,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 use crate::db::{
-    resolve_pet_sprite_width, resolve_pet_window_size, AppSettingsDto, DesktopPetStateDto,
-    InWindowPetHostDto, InWindowPetTargetDto, PetSignalPayload, UpdateSettingsInput,
+    is_valid_pet_focus_mode, resolve_pet_sprite_width, resolve_pet_window_size, AppSettingsDto,
+    DesktopPetStateDto, InWindowPetHostDto, InWindowPetTargetDto, PetSignalPayload,
+    UpdateSettingsInput,
 };
 use crate::platform::{self, normalize_zmemo_perch_type, ExternalWindowRect};
 use crate::state::AppState;
@@ -25,22 +27,59 @@ use crate::window::pet_physics::rest_pose::{
     RestSettleKind, RECENT_INTERACTION_WINDOW_SECS,
 };
 use crate::window::pet_physics::{
-    compute_jump_to_perch, compute_release_velocity_scaled, ensure_pet_on_visible_monitors,
-    find_nearest_monitor_index, find_nearest_screen_outer_edge_target,
-    find_nearest_visible_window_climb_target, initial_pet_position_for_size,
-    resolve_locomotion_anim, step_air, step_ball, step_chase_cursor,
-    step_chase_cursor_with_stop_dist, step_climb, step_drag_pendulum_with_velocity,
-    step_floor_walk_with_braking, step_mantle, step_walk_toward_x,
-    step_window_top_walk_with_braking, try_air_wall_catch, try_attach_screen_edge_climb_within,
-    try_attach_window_climb, try_start_window_climb_down, validate_supporting_surface,
-    ClimbDirection, ClimbTarget, ClimbTargetKind, PetBody, PetFacing, PetSurface, WalkTowardStatus,
+    compute_bottom_strip_x_bounds, compute_jump_to_perch, compute_release_velocity_scaled,
+    ensure_pet_on_visible_monitors, find_nearest_monitor_index,
+    find_nearest_screen_outer_edge_target, find_nearest_visible_window_climb_target,
+    initial_pet_position_for_size, resolve_locomotion_anim, step_air, step_ball,
+    step_bottom_strip_walk_with_braking, step_chase_cursor, step_chase_cursor_with_stop_dist,
+    step_climb, step_drag_pendulum_with_velocity, step_floor_walk_with_braking, step_mantle,
+    step_walk_toward_x, step_window_top_walk_with_braking, try_air_wall_catch,
+    try_attach_screen_edge_climb_within, try_attach_window_climb, try_start_window_climb_down,
+    validate_supporting_surface, ClimbDirection, ClimbTarget, ClimbTargetKind, PetBody,
+    PetDesktopZoneMode, PetFacing, PetStripAlign, PetSurface, WalkTowardStatus,
     MAX_DIRECT_CLIMB_ATTACH_DIST, PET_WINDOW_SIZE,
 };
+use crate::window::pet_rpg::{self, PetRpgPetSnapshot, PomodoroCompletedInfo};
 
 pub const DESKTOP_PET_LABEL: &str = "desktop-pet";
 pub const EVENT_DESKTOP_PET_STATE: &str = "zmemo://desktop-pet-state";
 pub const EVENT_PET_SIGNAL: &str = "zmemo://pet-signal";
 pub const EVENT_INWINDOW_PET_HOST: &str = "zmemo://inwindow-pet-host";
+pub const EVENT_PET_FOCUS_CHANGED: &str = "zmemo://pet-focus-changed";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PetFocusChangedPayload {
+    pub focus_mode: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PetFocusMode {
+    Normal,
+    Ghost,
+    Hidden,
+    Muted,
+}
+
+impl PetFocusMode {
+    fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ghost" => Self::Ghost,
+            "hidden" => Self::Hidden,
+            "muted" => Self::Muted,
+            _ => Self::Normal,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Ghost => "ghost",
+            Self::Hidden => "hidden",
+            Self::Muted => "muted",
+        }
+    }
+}
 
 const MISCHIEF_STAGE1_IDLE: Duration = Duration::from_secs(360);
 const MISCHIEF_STAGE2_DELAY: Duration = Duration::from_secs(90);
@@ -65,6 +104,9 @@ const DEEP_IDLE_SLEEP_THRESHOLD: Duration = Duration::from_secs(180);
 const WINDOW_TOP_CHECK_INTERVAL: Duration = Duration::from_millis(2500);
 const ZMEMO_MOVE_NOTIFY_DEBOUNCE: Duration = Duration::from_millis(200);
 const CHASING_SLEEP_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const LOCK_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+const MOUSE_CHARGE_MIN_DISTANCE: f64 = 24.0;
+const MOUSE_CHARGE_POINTS_PER_TICK: i64 = 4;
 
 static PET_CLICK_THROUGH_CACHE: AtomicBool = AtomicBool::new(false);
 
@@ -301,6 +343,14 @@ struct PetRuntime {
     mischief_hold_until: Option<Instant>,
     life_event_cooldown_until: Option<Instant>,
     last_wall_ms: i64,
+    focus_mode: PetFocusMode,
+    zone_mode: PetDesktopZoneMode,
+    strip_width_pct: i32,
+    strip_align: PetStripAlign,
+    rpg_enabled: bool,
+    next_mouse_sample_at: Instant,
+    mouse_sample_interval_secs: u64,
+    last_charge_cursor_pos: Option<(f64, f64)>,
 }
 
 impl PetRuntime {
@@ -376,16 +426,124 @@ impl PetRuntime {
             mischief_hold_until: None,
             life_event_cooldown_until: None,
             last_wall_ms: crate::db::now_ms(),
+            focus_mode: PetFocusMode::Normal,
+            zone_mode: PetDesktopZoneMode::Free,
+            strip_width_pct: 60,
+            strip_align: PetStripAlign::Center,
+            rpg_enabled: true,
+            next_mouse_sample_at: now + Duration::from_secs(2),
+            mouse_sample_interval_secs: 2,
+            last_charge_cursor_pos: None,
         }
     }
 
-    /// State sent to the pet window; with interaction off no reaction bubble is shown.
+    /// State sent to the pet window; with interaction off or muted focus mode, no bubble is shown.
     fn dto(&self) -> DesktopPetStateDto {
         let mut dto = self.body.to_dto();
-        if !self.interactive_enabled {
+        dto.focus_mode = self.focus_mode.as_str().to_string();
+        if !self.interactive_enabled || self.focus_mode == PetFocusMode::Muted {
             dto.bubble_text = None;
         }
         dto
+    }
+
+    fn apply_rpg_snapshot(&mut self, snap: &PetRpgPetSnapshot) -> bool {
+        let mut changed = false;
+        if self.body.pending_boxes != snap.pending_boxes {
+            self.body.pending_boxes = snap.pending_boxes;
+            changed = true;
+        }
+        if self.body.pomodoro_active != snap.pomodoro_active {
+            self.body.pomodoro_active = snap.pomodoro_active;
+            changed = true;
+        }
+        if self.body.pomodoro_ends_at_ms != snap.pomodoro_ends_at_ms {
+            self.body.pomodoro_ends_at_ms = snap.pomodoro_ends_at_ms;
+            changed = true;
+        }
+        if self.body.pomodoro_note_id != snap.pomodoro_note_id {
+            self.body.pomodoro_note_id = snap.pomodoro_note_id.clone();
+            changed = true;
+        }
+        if self.body.pomodoro_note_title != snap.pomodoro_note_title {
+            self.body.pomodoro_note_title = snap.pomodoro_note_title.clone();
+            changed = true;
+        }
+        let mirrored_aff = snap.bond.clamp(0, 100);
+        if self.body.affection != mirrored_aff {
+            self.body.affection = mirrored_aff;
+            changed = true;
+        }
+        changed
+    }
+
+    /// Smoothly guide the pet back onto the floor and inside `[min_x, max_x]` when `bottom-strip`
+    /// mode is active (zero teleport!). Returns `true` if a smooth transition was started.
+    fn ensure_inside_bottom_strip_smooth(&mut self, now: Instant, monitors: &[MonitorRect]) -> bool {
+        if self.zone_mode != PetDesktopZoneMode::BottomStrip || monitors.is_empty() {
+            return false;
+        }
+        if self.dragging {
+            return false;
+        }
+        let pet_size = self.body.effective_window_size();
+        let Some(idx) =
+            find_nearest_monitor_index(monitors, self.body.center_x(), self.body.center_y())
+        else {
+            return false;
+        };
+        let mon = &monitors[idx];
+        let (min_x, max_x) =
+            compute_bottom_strip_x_bounds(mon, pet_size, self.strip_width_pct, self.strip_align);
+
+        // If perched or climbing, hop smoothly down to floor first (no wall catch!).
+        if matches!(
+            self.body.surface,
+            PetSurface::WindowTop | PetSurface::ClimbLeft | PetSurface::ClimbRight
+        ) || matches!(self.activity, PetActivity::Mantling | PetActivity::Climbing)
+        {
+            let scale = self.body.current_scale.clamp(0.5, 4.0);
+            let target_x = self.body.x.clamp(min_x, max_x);
+            let dir = if target_x < self.body.x { -1.0 } else { 1.0 };
+            self.body.anchored_window = None;
+            self.body.screen_edge_climb = None;
+            self.body.mantle = None;
+            self.body.surface = PetSurface::Air;
+            self.body.vx = if (target_x - self.body.x).abs() > 8.0 {
+                dir * 140.0 * scale
+            } else {
+                0.0
+            };
+            self.body.vy = -120.0 * scale;
+            self.body.pose = "fall".to_string();
+            self.body.anim = "fall".to_string();
+            self.activity = PetActivity::Airborne {
+                allow_wall_catch: false,
+            };
+            return true;
+        }
+
+        if self.body.surface == PetSurface::Floor
+            && (self.body.x < min_x - 1.0 || self.body.x > max_x + 1.0)
+        {
+            let target_x = self.body.x.clamp(min_x, max_x);
+            self.body.chasing_cursor = false;
+            self.body.ball_active = false;
+            self.body.sleeping = false;
+            self.body.facing = if target_x < self.body.x {
+                PetFacing::Left
+            } else {
+                PetFacing::Right
+            };
+            self.body.pose = "walk".to_string();
+            self.body.anim = "walk".to_string();
+            self.activity = PetActivity::DodgeCorner {
+                target_x,
+                until: now + Duration::from_secs(12),
+            };
+            return true;
+        }
+        false
     }
 
     fn next_rand(&mut self) -> u64 {
@@ -1046,6 +1204,11 @@ impl PetRuntime {
         self.body.mood = "mischief".to_string();
 
         let prank = prank_override.unwrap_or_else(|| (self.next_rand() % 3) as usize) % 3;
+        let prank = if self.zone_mode == PetDesktopZoneMode::BottomStrip {
+            1
+        } else {
+            prank
+        };
         match prank {
             0 => {
                 // Prank 1: Brief playful cursor chase (strictly <= 5.5s cap)
@@ -1116,6 +1279,7 @@ impl PetRuntime {
     ) -> bool {
         if !self.mischief_enabled
             || !self.interactive_enabled
+            || self.body.pomodoro_active
             || self.dragging
             || self.activity != PetActivity::Idle
             || self.is_user_typing(now)
@@ -1568,6 +1732,7 @@ impl PetRuntime {
         };
         let idle_secs = now.saturating_duration_since(self.last_interaction_at).as_secs();
         let roll = self.next_rand();
+        let in_strip = self.zone_mode == PetDesktopZoneMode::BottomStrip;
         let ctx = HabitContext {
             profile: self.habit_profile,
             idle_secs,
@@ -1575,10 +1740,10 @@ impl PetRuntime {
             mood: &self.body.mood,
             time_band: HabitTimeBand::from_hour(local_hour),
             location,
-            has_cursor,
-            has_zmemo_open: !zmemo_windows.is_empty(),
+            has_cursor: has_cursor && !in_strip,
+            has_zmemo_open: !zmemo_windows.is_empty() && !in_strip,
             recent_return: self.pending_return_greeting,
-            mischief_enabled: self.mischief_enabled,
+            mischief_enabled: self.mischief_enabled && !self.body.pomodoro_active,
             user_typing,
             is_in_window: false,
         };
@@ -1842,9 +2007,14 @@ impl PetRuntime {
         let mon = &monitors[idx];
         let mon_scale = mon.scale_factor.clamp(0.5, 4.0);
         let mon_size = self.body.window_size * mon_scale;
-        let pad = 16.0 * mon_scale;
-        let left_x = mon.work_x + pad;
-        let right_x = (mon.work_x + mon.work_width - mon_size - pad).max(left_x);
+        let (left_x, right_x) = if self.zone_mode == PetDesktopZoneMode::BottomStrip {
+            compute_bottom_strip_x_bounds(mon, mon_size, self.strip_width_pct, self.strip_align)
+        } else {
+            let pad = 16.0 * mon_scale;
+            let lx = mon.work_x + pad;
+            let rx = (mon.work_x + mon.work_width - mon_size - pad).max(lx);
+            (lx, rx)
+        };
         let target_x = if (self.body.x - left_x).abs() <= (self.body.x - right_x).abs() {
             left_x
         } else {
@@ -2342,10 +2512,306 @@ pub fn bump_pet_affection(app: &AppHandle, delta: i64) -> Result<i64, String> {
     } else {
         (20 + clamped_delta).clamp(0, 100)
     };
+    if clamped_delta > 0 {
+        pet_rpg::sync_bond_from_legacy_delta(app, clamped_delta);
+    }
     if let Ok(mut rt) = engine().inner.lock() {
         rt.body.affection = next_score;
     }
     Ok(next_score)
+}
+
+/// Apply 4-state focus mode (`normal | ghost | hidden | muted`) to the running desktop pet window
+/// without re-writing settings (called by both `pet_set_focus_mode` and `sync_pet_settings`).
+fn apply_focus_mode_window(app: &AppHandle, mode: PetFocusMode) {
+    if let Some(win) = app.get_webview_window(DESKTOP_PET_LABEL) {
+        match mode {
+            PetFocusMode::Hidden => {
+                let _ = pet_set_click_through(app, false);
+                let _ = win.hide();
+            }
+            PetFocusMode::Ghost => {
+                if !win.is_visible().unwrap_or(false) {
+                    platform::show_window_no_activate(&win);
+                }
+                let _ = pet_set_click_through(app, true);
+            }
+            PetFocusMode::Normal | PetFocusMode::Muted => {
+                let _ = pet_set_click_through(app, false);
+                if !win.is_visible().unwrap_or(false) {
+                    platform::show_window_no_activate(&win);
+                }
+            }
+        }
+    }
+}
+
+/// Set 4-state focus mode (`normal | ghost | hidden | muted`), persist into settings, update the
+/// desktop pet window & controller loop, and emit `zmemo://pet-focus-changed`.
+pub fn pet_set_focus_mode(app: &AppHandle, mode: &str) -> Result<String, String> {
+    let normalized = mode.trim().to_lowercase();
+    if !is_valid_pet_focus_mode(&normalized) {
+        return Err(format!("invalid petFocusMode: {mode}"));
+    }
+    let parsed = PetFocusMode::parse(&normalized);
+
+    if let Some(state) = app.try_state::<AppState>() {
+        let updated = state.repo.update_settings(UpdateSettingsInput {
+            pet_focus_mode: Some(normalized.clone()),
+            ..Default::default()
+        })?;
+        let _ = app.emit(EVENT_SETTINGS_CHANGED, &updated);
+    }
+
+    let maybe_dto = {
+        let mut rt = engine()
+            .inner
+            .lock()
+            .map_err(|e| format!("pet engine lock poisoned: {e}"))?;
+        let now = Instant::now();
+        let prev = rt.focus_mode;
+        rt.focus_mode = parsed;
+        rt.body.focus_mode = normalized.clone();
+        if parsed == PetFocusMode::Hidden {
+            rt.dragging = false;
+            rt.body.chasing_cursor = false;
+            rt.body.ball_active = false;
+            rt.activity = PetActivity::Idle;
+        } else if prev == PetFocusMode::Hidden {
+            rt.record_user_activity(now);
+            rt.next_mouse_sample_at = now + Duration::from_secs(2);
+            rt.mouse_sample_interval_secs = 2;
+        }
+        if rt.active {
+            Some(rt.dto())
+        } else {
+            None
+        }
+    };
+
+    apply_focus_mode_window(app, parsed);
+    engine().wake.notify_all();
+    if let Some(dto) = maybe_dto {
+        emit_state(app, &dto);
+    }
+    let _ = app.emit(
+        EVENT_PET_FOCUS_CHANGED,
+        PetFocusChangedPayload {
+            focus_mode: normalized.clone(),
+        },
+    );
+    Ok(normalized)
+}
+
+pub fn sync_rpg_snapshot_to_pet(
+    app: &AppHandle,
+    snap: &PetRpgPetSnapshot,
+    pomodoro_completed: Option<&PomodoroCompletedInfo>,
+) {
+    let maybe_dto = {
+        let mut rt = match engine().inner.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let mut changed = rt.apply_rpg_snapshot(snap);
+        if let Some(info) = pomodoro_completed {
+            if rt.active && rt.focus_mode != PetFocusMode::Hidden {
+                let now = Instant::now();
+                rt.record_user_activity(now);
+                rt.body.mood = "happy".to_string();
+                rt.body.pose = "happy".to_string();
+                rt.body.anim = "hop".to_string();
+                rt.body.bubble_kind = "care".to_string();
+                let line = if let Some(ref title) = info.note_title {
+                    format!(
+                        "番茄完成！+{} 小鱼干 ✨ 要一键完成「{}」吗？",
+                        info.coins_added, title
+                    )
+                } else {
+                    format!(
+                        "专注 {} 分钟完成！+{} 小鱼干 +{} 经验 ✨",
+                        info.duration_minutes, info.coins_added, info.xp_added
+                    )
+                };
+                rt.body.bubble_text = Some(line);
+                rt.bubble_clear_at = Some(now + Duration::from_secs(7));
+                rt.pose_reset_at = Some(now + Duration::from_millis(2400));
+                rt.pending_reset_kind = RestSettleKind::Natural;
+                changed = true;
+            }
+        }
+        if rt.active && changed {
+            Some(rt.dto())
+        } else {
+            None
+        }
+    };
+    engine().wake.notify_all();
+    if let Some(dto) = maybe_dto {
+        emit_state(app, &dto);
+    }
+}
+
+pub fn notify_pet_fed_item(app: &AppHandle, item_name: &str) {
+    let maybe_dto = {
+        let mut rt = match engine().inner.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if !rt.active || rt.focus_mode == PetFocusMode::Hidden {
+            None
+        } else {
+            let now = Instant::now();
+            rt.record_user_activity(now);
+            let feed_anim = if rt.concrete_species() == "pixel" {
+                "pixel-charge"
+            } else {
+                "eat"
+            };
+            rt.body.mood = "happy".to_string();
+            rt.body.pose = "happy".to_string();
+            rt.body.anim = feed_anim.to_string();
+            rt.body.bubble_kind = "chat".to_string();
+            rt.body.bubble_text = Some(format!("咔嚓咔嚓！谢谢投喂{}～ 💖", item_name));
+            rt.bubble_clear_at = Some(now + Duration::from_millis(3600));
+            rt.pose_reset_at = Some(now + Duration::from_millis(2400));
+            rt.pending_reset_kind = RestSettleKind::Natural;
+            Some(rt.dto())
+        }
+    };
+    engine().wake.notify_all();
+    if let Some(dto) = maybe_dto {
+        emit_state(app, &dto);
+    }
+}
+
+pub fn notify_pet_mystery_box_opened(app: &AppHandle, reward_label: &str) {
+    let maybe_dto = {
+        let mut rt = match engine().inner.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if !rt.active || rt.focus_mode == PetFocusMode::Hidden {
+            None
+        } else {
+            let now = Instant::now();
+            rt.record_user_activity(now);
+            rt.body.mood = "excited".to_string();
+            rt.body.pose = "happy".to_string();
+            rt.body.anim = "hop".to_string();
+            rt.body.bubble_kind = "care".to_string();
+            rt.body.bubble_text = Some(format!("开盲盒啦！获得 {} 🎁", reward_label));
+            rt.bubble_clear_at = Some(now + Duration::from_millis(4500));
+            rt.pose_reset_at = Some(now + Duration::from_millis(2200));
+            rt.pending_reset_kind = RestSettleKind::Natural;
+            Some(rt.dto())
+        }
+    };
+    engine().wake.notify_all();
+    if let Some(dto) = maybe_dto {
+        emit_state(app, &dto);
+    }
+}
+
+pub fn notify_pet_pomodoro_started(
+    app: &AppHandle,
+    duration_minutes: u32,
+    note_title: Option<&str>,
+) {
+    let maybe_dto = {
+        let mut rt = match engine().inner.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if !rt.active || rt.focus_mode == PetFocusMode::Hidden {
+            None
+        } else {
+            let now = Instant::now();
+            rt.record_user_activity(now);
+            rt.forgive_and_calm(now);
+            rt.body.chasing_cursor = false;
+            rt.body.ball_active = false;
+            if rt.activity != PetActivity::Idle && rt.body.surface == PetSurface::Floor {
+                rt.activity = PetActivity::Idle;
+                rt.body.vx = 0.0;
+            }
+            rt.body.mood = "cozy".to_string();
+            rt.body.pose = "sit".to_string();
+            rt.body.anim = "none".to_string();
+            rt.body.bubble_kind = "care".to_string();
+            let line = match note_title {
+                Some(t) if !t.trim().is_empty() => {
+                    format!("专注 {} 分钟陪你搞定「{}」🍅", duration_minutes, t.trim())
+                }
+                _ => format!("{} 分钟番茄钟开始，我乖乖陪你专注 🍅", duration_minutes),
+            };
+            rt.body.bubble_text = Some(line);
+            rt.bubble_clear_at = Some(now + Duration::from_millis(4000));
+            rt.pose_reset_at = None;
+            Some(rt.dto())
+        }
+    };
+    engine().wake.notify_all();
+    if let Some(dto) = maybe_dto {
+        emit_state(app, &dto);
+    }
+}
+
+pub fn notify_pet_pomodoro_cancelled(app: &AppHandle, awarded_partial: bool, partial_coins: i64) {
+    let maybe_dto = {
+        let mut rt = match engine().inner.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if !rt.active || rt.focus_mode == PetFocusMode::Hidden {
+            None
+        } else {
+            let now = Instant::now();
+            rt.body.mood = "cozy".to_string();
+            rt.body.bubble_kind = "chat".to_string();
+            let line = if awarded_partial {
+                format!("辛苦啦！提前休息也收到 {} 枚鼓励小鱼干～", partial_coins)
+            } else {
+                "没关系，随时准备好再一起专注哦～".to_string()
+            };
+            rt.body.bubble_text = Some(line);
+            rt.bubble_clear_at = Some(now + Duration::from_millis(3600));
+            Some(rt.dto())
+        }
+    };
+    engine().wake.notify_all();
+    if let Some(dto) = maybe_dto {
+        emit_state(app, &dto);
+    }
+}
+
+pub fn notify_pet_quick_note_created(app: &AppHandle, title: &str) {
+    let maybe_dto = {
+        let mut rt = match engine().inner.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if !rt.active || rt.focus_mode == PetFocusMode::Hidden {
+            None
+        } else {
+            let now = Instant::now();
+            rt.record_user_activity(now);
+            rt.body.mood = "happy".to_string();
+            rt.body.pose = "happy".to_string();
+            rt.body.anim = "hop".to_string();
+            rt.body.bubble_kind = "chat".to_string();
+            let short: String = title.chars().take(16).collect();
+            rt.body.bubble_text = Some(format!("帮你记下「{}」啦 ✨", short));
+            rt.bubble_clear_at = Some(now + Duration::from_millis(3200));
+            rt.pose_reset_at = Some(now + Duration::from_millis(1600));
+            rt.pending_reset_kind = RestSettleKind::Natural;
+            Some(rt.dto())
+        }
+    };
+    engine().wake.notify_all();
+    if let Some(dto) = maybe_dto {
+        emit_state(app, &dto);
+    }
 }
 
 // ============================================================================
@@ -2619,7 +3085,8 @@ pub fn sync_pet_settings(app: &AppHandle, settings: &AppSettingsDto) {
     let active_species = pet_memory::resolve_concrete_species(&settings.pet_id, &settings.skin_id)
         .unwrap_or("puppy");
     let companion_days = pet_memory::read_companion_days(app, active_species);
-    let (maybe_move, maybe_dto) = {
+    let next_focus_mode = PetFocusMode::parse(&settings.pet_focus_mode);
+    let (maybe_move, maybe_dto, focus_changed) = {
         let mut rt = match engine().inner.lock() {
             Ok(g) => g,
             Err(_) => return,
@@ -2632,11 +3099,43 @@ pub fn sync_pet_settings(app: &AppHandle, settings: &AppSettingsDto) {
         rt.habit_profile = resolve_habit_profile(&settings.pet_id, &settings.skin_id);
         rt.mischief_enabled = settings.pet_mischief_enabled;
         rt.routine_enabled = settings.pet_routine_enabled;
+        rt.rpg_enabled = settings.pet_rpg_enabled;
+
+        let next_zone_mode = PetDesktopZoneMode::parse(&settings.pet_desktop_zone_mode);
+        let next_strip_pct = settings.pet_strip_width_pct.clamp(30, 100);
+        let next_strip_align = PetStripAlign::parse(&settings.pet_strip_align);
+        let strip_changed = rt.zone_mode != next_zone_mode
+            || rt.strip_width_pct != next_strip_pct
+            || rt.strip_align != next_strip_align;
+        rt.zone_mode = next_zone_mode;
+        rt.strip_width_pct = next_strip_pct;
+        rt.strip_align = next_strip_align;
+
+        let prev_focus = rt.focus_mode;
+        let focus_changed = prev_focus != next_focus_mode;
+        rt.focus_mode = next_focus_mode;
+        rt.body.focus_mode = next_focus_mode.as_str().to_string();
+
         let next_activity_level = PetActivityLevel::parse(&settings.pet_activity_level);
         let activity_level_changed = rt.activity_level != next_activity_level;
         rt.activity_level = next_activity_level;
 
-        let mut changed = rt.apply_interactive_setting(settings.pet_interactive, now);
+        let mut changed = rt.apply_interactive_setting(settings.pet_interactive, now) || focus_changed;
+        if focus_changed && next_focus_mode == PetFocusMode::Hidden {
+            rt.dragging = false;
+            rt.body.chasing_cursor = false;
+            rt.body.ball_active = false;
+            rt.activity = PetActivity::Idle;
+        } else if focus_changed && prev_focus == PetFocusMode::Hidden {
+            rt.record_user_activity(now);
+            rt.next_mouse_sample_at = now + Duration::from_secs(2);
+            rt.mouse_sample_interval_secs = 2;
+        }
+        if strip_changed && rt.zone_mode == PetDesktopZoneMode::BottomStrip {
+            if rt.ensure_inside_bottom_strip_smooth(now, &monitors) {
+                changed = true;
+            }
+        }
         if activity_level_changed {
             if rt.activity_level == PetActivityLevel::Lively && rt.deep_sleep_active {
                 rt.record_user_activity(now);
@@ -2689,9 +3188,12 @@ pub fn sync_pet_settings(app: &AppHandle, settings: &AppSettingsDto) {
         } else {
             None
         };
-        (move_args, dto)
+        (move_args, dto, focus_changed)
     };
 
+    if focus_changed {
+        apply_focus_mode_window(app, next_focus_mode);
+    }
     if let (Some(win), Some((x, y, win_size))) =
         (app.get_webview_window(DESKTOP_PET_LABEL), maybe_move)
     {
@@ -2809,6 +3311,27 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
     let active_species = pet_memory::resolve_concrete_species(&settings.pet_id, &settings.skin_id)
         .unwrap_or("puppy");
     let companion_days = pet_memory::read_companion_days(app, active_species);
+    let rpg_snap = pet_rpg::current_pet_snapshot(app);
+    let initial_focus_mode = PetFocusMode::parse(&settings.pet_focus_mode);
+    let initial_zone_mode = PetDesktopZoneMode::parse(&settings.pet_desktop_zone_mode);
+    let initial_strip_pct = settings.pet_strip_width_pct.clamp(30, 100);
+    let initial_strip_align = PetStripAlign::parse(&settings.pet_strip_align);
+    let (init_x, init_y) = if initial_zone_mode == PetDesktopZoneMode::BottomStrip {
+        if let Some(mon_idx) =
+            find_nearest_monitor_index(&monitors, init_x + window_size * 0.5, init_y + window_size * 0.5)
+        {
+            let mon = &monitors[mon_idx];
+            let pet_sz = window_size * init_scale;
+            let (min_x, max_x) =
+                compute_bottom_strip_x_bounds(mon, pet_sz, initial_strip_pct, initial_strip_align);
+            let floor_y = (mon.work_y + mon.work_height - pet_sz).max(mon.work_y);
+            (init_x.clamp(min_x, max_x), floor_y)
+        } else {
+            (init_x, init_y)
+        }
+    } else {
+        (init_x, init_y)
+    };
 
     let (generation, dto, need_spawn_thread, resized_move) = {
         let mut rt = match engine().inner.lock() {
@@ -2819,6 +3342,11 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
         rt.mischief_enabled = settings.pet_mischief_enabled;
         rt.routine_enabled = settings.pet_routine_enabled;
         rt.activity_level = PetActivityLevel::parse(&settings.pet_activity_level);
+        rt.focus_mode = initial_focus_mode;
+        rt.zone_mode = initial_zone_mode;
+        rt.strip_width_pct = initial_strip_pct;
+        rt.strip_align = initial_strip_align;
+        rt.rpg_enabled = settings.pet_rpg_enabled;
         rt.pet_id = settings.pet_id.clone();
         rt.skin_id = settings.skin_id.clone();
         rt.pet_size = settings.pet_size.clone();
@@ -2868,8 +3396,17 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
                 ball_x: window_size * 0.5,
                 ball_y: window_size - 36.0,
                 companion_days: companion_days.max(1),
+                focus_mode: initial_focus_mode.as_str().to_string(),
+                pending_boxes: rpg_snap.pending_boxes,
+                pomodoro_active: rpg_snap.pomodoro_active,
+                pomodoro_ends_at_ms: rpg_snap.pomodoro_ends_at_ms,
+                pomodoro_note_id: rpg_snap.pomodoro_note_id.clone(),
+                pomodoro_note_title: rpg_snap.pomodoro_note_title.clone(),
                 ..Default::default()
             };
+            rt.next_mouse_sample_at = now + Duration::from_secs(2);
+            rt.mouse_sample_interval_secs = 2;
+            rt.last_charge_cursor_pos = cursor;
             let delay = rt.next_autonomy_delay();
             rt.next_autonomy_at = now + delay;
             rt.pose_reset_at = Some(now + Duration::from_millis(1100));
@@ -2904,13 +3441,14 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
             .skip_taskbar(true)
             // Clicking the pet from another app must reach it at once, not just activate ZMemo.
             .accept_first_mouse(true)
-            .visible(true)
+            .visible(initial_focus_mode != PetFocusMode::Hidden)
             .build()
         {
             Ok(win) => {
                 PET_CLICK_THROUGH_CACHE.store(false, Ordering::Relaxed);
                 platform::configure_desktop_pet_window(&win);
                 move_pet_window(&win, &monitors, dto.x, dto.y, dto.window_size);
+                apply_focus_mode_window(app, initial_focus_mode);
                 let destroyed_gen = generation;
                 win.on_window_event(move |event| {
                     if let tauri::WindowEvent::Destroyed = event {
@@ -2940,9 +3478,7 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
         if let Some((rx, ry, rsize)) = resized_move {
             move_pet_window(&win, &monitors, rx, ry, rsize);
         }
-        if !win.is_visible().unwrap_or(false) {
-            let _ = win.show();
-        }
+        apply_focus_mode_window(app, initial_focus_mode);
     }
 
     emit_state(app, &dto);
@@ -3147,7 +3683,9 @@ fn finish_drag_inner(
     let logical_vx = vx / release_scale.max(0.5);
     let logical_vy = vy / release_scale.max(0.5);
     let gentle_release = logical_vx.abs() < 220.0 && logical_vy.abs() < 260.0;
-    let attached_climb = gentle_release
+    let in_bottom_strip = rt.zone_mode == PetDesktopZoneMode::BottomStrip;
+    let attached_climb = !in_bottom_strip
+        && gentle_release
         && (try_attach_window_climb(&mut rt.body, monitors, all_windows, 32.0, true)
             || try_attach_screen_edge_climb_within(&mut rt.body, monitors, 28.0));
 
@@ -3167,7 +3705,7 @@ fn finish_drag_inner(
         rt.body.pose = "fall".to_string();
         rt.body.anim = "fall".to_string();
         rt.activity = PetActivity::Airborne {
-            allow_wall_catch: gentle_release || logical_vx.abs() < 420.0,
+            allow_wall_catch: !in_bottom_strip && (gentle_release || logical_vx.abs() < 420.0),
         };
         (rt.dto(), None)
     }
@@ -3430,20 +3968,39 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
             }
             "climb-nearest" => {
                 rt.clear_meal_bowl();
-                if let Some((x, y)) = rt.start_climb_request(now, &monitors, &all_windows, false) {
+                if rt.zone_mode == PetDesktopZoneMode::BottomStrip {
+                    rt.body.bubble_kind = "chat".to_string();
+                    rt.body.bubble_text =
+                        Some("当前处于底部微活动带，切换回自由栖息就能爬窗啦～".to_string());
+                    rt.bubble_clear_at = Some(now + Duration::from_millis(2800));
+                } else if let Some((x, y)) =
+                    rt.start_climb_request(now, &monitors, &all_windows, false)
+                {
                     move_to = Some((x, y, rt.body.window_size));
                 }
             }
             "climb-edge" => {
                 rt.clear_meal_bowl();
-                if let Some((x, y)) = rt.start_climb_request(now, &monitors, &[], true) {
+                if rt.zone_mode == PetDesktopZoneMode::BottomStrip {
+                    rt.body.bubble_kind = "chat".to_string();
+                    rt.body.bubble_text =
+                        Some("当前处于底部微活动带，切换回自由栖息就能爬边边啦～".to_string());
+                    rt.bubble_clear_at = Some(now + Duration::from_millis(2800));
+                } else if let Some((x, y)) = rt.start_climb_request(now, &monitors, &[], true) {
                     move_to = Some((x, y, rt.body.window_size));
                 }
             }
             "jump-to-zmemo" => {
                 rt.clear_meal_bowl();
                 rt.forgive_and_calm(now);
-                rt.launch_jump_to_zmemo(now, &monitors, &zmemo_windows);
+                if rt.zone_mode == PetDesktopZoneMode::BottomStrip {
+                    rt.body.bubble_kind = "chat".to_string();
+                    rt.body.bubble_text =
+                        Some("当前处于底部微活动带，乖乖守在桌面底部陪你哦～".to_string());
+                    rt.bubble_clear_at = Some(now + Duration::from_millis(2800));
+                } else {
+                    rt.launch_jump_to_zmemo(now, &monitors, &zmemo_windows);
+                }
             }
             "mischief-now" => {
                 rt.clear_meal_bowl();
@@ -3464,6 +4021,15 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
     }
     if let Some(score) = new_affection {
         persist_affection(app, score);
+        let rpg_delta = match normalized.as_str() {
+            "feed" => 2,
+            "petted" => 2,
+            "click" => 1,
+            _ => 0,
+        };
+        if rpg_delta > 0 {
+            pet_rpg::sync_bond_from_legacy_delta(app, rpg_delta);
+        }
     }
     if let (Some(win), Some((x, y, win_size))) =
         (app.get_webview_window(DESKTOP_PET_LABEL), move_to)
@@ -3716,7 +4282,11 @@ fn should_enumerate_perch_windows(
     sleeping: bool,
     interactive_enabled: bool,
     force_perch_refresh: bool,
+    zone_mode: PetDesktopZoneMode,
 ) -> bool {
+    if zone_mode == PetDesktopZoneMode::BottomStrip {
+        return false;
+    }
     if matches!(
         activity,
         PetActivity::Airborne { .. }
@@ -3744,16 +4314,23 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
     let mut perches_refreshed_at = Instant::now()
         .checked_sub(Duration::from_secs(10))
         .unwrap_or_else(Instant::now);
+    let mut last_lock_check_at = Instant::now()
+        .checked_sub(LOCK_CHECK_INTERVAL)
+        .unwrap_or_else(Instant::now);
+    let mut screen_locked = false;
 
     loop {
+        let mut pomodoro_due_check = false;
         let (
             activity,
             dragging,
             surface,
             is_sleeping,
             interactive_enabled,
+            zone_mode,
             wait_duration,
             need_cursor_for_idle,
+            need_cursor_for_mouse_charge,
             force_perch_refresh,
         ) = {
             let mut rt = match engine().inner.lock() {
@@ -3764,13 +4341,29 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                 return;
             }
 
+            // Hidden focus mode: park indefinitely on Condvar (0% CPU, 0% GPU) until woken!
+            if rt.focus_mode == PetFocusMode::Hidden {
+                drop(engine().wake.wait(rt));
+                last_tick = Instant::now();
+                continue;
+            }
+
             let now = Instant::now();
             let now_wall_ms = crate::db::now_ms();
             let mut expired_emit = false;
 
+            // Check Pomodoro deadline outside the engine mutex right after lock release
+            if rt.body.pomodoro_active
+                && rt.body.pomodoro_ends_at_ms > 0
+                && now_wall_ms >= rt.body.pomodoro_ends_at_ms
+            {
+                pomodoro_due_check = true;
+            }
+
             // Detect OS sleep/wake jumps (> 2 min wall-clock gap) so meals expire & life checks catch up cleanly.
             if now_wall_ms.saturating_sub(rt.last_wall_ms) > 120_000 {
                 rt.last_cursor_pos = None;
+                rt.last_charge_cursor_pos = None;
                 rt.next_life_check_at = now;
             }
             rt.last_wall_ms = now_wall_ms;
@@ -3830,13 +4423,21 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     rt.body.surface,
                     rt.body.sleeping,
                     rt.interactive_enabled,
+                    rt.zone_mode,
                     motion_frame_interval(rt.activity, true, rt.body.sleeping),
+                    false,
                     false,
                     false,
                 )
             } else {
                 let mut need_cursor_for_idle = false;
+                let mut need_cursor_for_mouse_charge = false;
                 let mut force_perch_refresh = false;
+                let mouse_charge_eligible = rt.rpg_enabled
+                    && !rt.deep_sleep_active
+                    && !rt.body.sleeping
+                    && rt.focus_mode != PetFocusMode::Hidden
+                    && !screen_locked;
                 let wait = match rt.activity {
                     PetActivity::Airborne { .. }
                     | PetActivity::PlayingBall { .. }
@@ -3848,6 +4449,9 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     | PetActivity::Chasing { .. }
                     | PetActivity::ApproachCursor { .. }
                     | PetActivity::ApproachReminder { .. } => {
+                        if mouse_charge_eligible && now >= rt.next_mouse_sample_at {
+                            need_cursor_for_mouse_charge = true;
+                        }
                         motion_frame_interval(rt.activity, false, rt.body.sleeping)
                     }
                     PetActivity::ScreenEdgePause { until } | PetActivity::AlertThen { until, .. } => {
@@ -3871,6 +4475,18 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         } else {
                             rt.next_monitor_check_at
                         };
+                        if rt.body.pomodoro_active && rt.body.pomodoro_ends_at_ms > 0 {
+                            let rem_ms =
+                                rt.body.pomodoro_ends_at_ms.saturating_sub(now_wall_ms).max(0)
+                                    as u64;
+                            next_wake = next_wake.min(now + Duration::from_millis(rem_ms));
+                        }
+                        if mouse_charge_eligible {
+                            if now >= rt.next_mouse_sample_at {
+                                need_cursor_for_mouse_charge = true;
+                            }
+                            next_wake = next_wake.min(rt.next_mouse_sample_at);
+                        }
                         if behaviors_on
                             && !rt.deep_sleep_active
                             && !rt.body.sleeping
@@ -3915,7 +4531,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             }
                             next_wake = next_wake.min(rt.next_window_check_at);
                         }
-                        if next_wake > now {
+                        if !pomodoro_due_check && next_wake > now {
                             let dur = next_wake.saturating_duration_since(now);
                             drop(engine().wake.wait_timeout(rt, dur));
                             last_tick = Instant::now();
@@ -3931,12 +4547,36 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     rt.body.surface,
                     rt.body.sleeping,
                     rt.interactive_enabled,
+                    rt.zone_mode,
                     wait,
                     need_cursor_for_idle,
+                    need_cursor_for_mouse_charge,
                     force_perch_refresh,
                 )
             }
         };
+
+        if pomodoro_due_check {
+            let _ = pet_rpg::check_pomodoro_completion(&app);
+        }
+
+        // Zero-permission OS lock-screen check (at most once per 5s when not actively dragging).
+        if !dragging && Instant::now().saturating_duration_since(last_lock_check_at) >= LOCK_CHECK_INTERVAL {
+            last_lock_check_at = Instant::now();
+            screen_locked = platform::is_screen_locked();
+        }
+        if screen_locked && !dragging {
+            let guard = match engine().inner.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            if !guard.active || guard.generation != my_gen {
+                return;
+            }
+            drop(engine().wake.wait_timeout(guard, LOCK_CHECK_INTERVAL));
+            last_tick = Instant::now();
+            continue;
+        }
 
         // Frame pacing via interruptible Condvar wait
         if let Some(frame_dur) = wait_duration {
@@ -4044,13 +4684,14 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             continue;
         }
 
-        // Cached external/ZMemo window enumeration — ZERO calls when Idle on Floor!
+        // Cached external/ZMemo window enumeration — ZERO calls when Idle on Floor or BottomStrip!
         let need_perch_windows = should_enumerate_perch_windows(
             activity,
             surface,
             is_sleeping,
             interactive_enabled,
             force_perch_refresh,
+            zone_mode,
         );
         if need_perch_windows
             && (force_perch_refresh
@@ -4066,6 +4707,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             activity,
             PetActivity::Chasing { .. } | PetActivity::ApproachCursor { .. }
         ) || need_cursor_for_idle
+            || need_cursor_for_mouse_charge
         {
             platform::get_cursor_logical_position()
         } else {
@@ -4077,6 +4719,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
         let mut reward_affection_score: Option<i64> = None;
         let mut extra_chase_sleep = false;
         let mut cursor_moved_for_memory = false;
+        let mut mouse_charge_points: i64 = 0;
         let mut life_poll_request: Option<(String, bool, bool)> = None;
         let mut deferred_zmemo_jump = false;
         let mut deferred_climb_autonomy = false;
@@ -4099,6 +4742,37 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
 
             if rt.update_cursor_presence(cursor, now) {
                 cursor_moved_for_memory = true;
+            }
+
+            // Adaptive zero-permission mouse charge (2s -> 5s -> 10s backoff; 0 when hidden/sleeping/fullscreen/locked)
+            if need_cursor_for_mouse_charge
+                && rt.rpg_enabled
+                && !rt.deep_sleep_active
+                && !rt.body.sleeping
+                && rt.focus_mode != PetFocusMode::Hidden
+                && !is_fullscreen_now
+                && !screen_locked
+                && now >= rt.next_mouse_sample_at
+            {
+                let moved = match (rt.last_charge_cursor_pos, cursor) {
+                    (Some(prev), Some(cur)) => {
+                        (cur.0 - prev.0).hypot(cur.1 - prev.1) >= MOUSE_CHARGE_MIN_DISTANCE
+                    }
+                    _ => false,
+                };
+                if cursor.is_some() {
+                    rt.last_charge_cursor_pos = cursor;
+                }
+                if moved {
+                    mouse_charge_points = MOUSE_CHARGE_POINTS_PER_TICK;
+                    rt.mouse_sample_interval_secs = 2;
+                } else {
+                    rt.mouse_sample_interval_secs = match rt.mouse_sample_interval_secs {
+                        0..=2 => 5,
+                        _ => 10,
+                    };
+                }
+                rt.next_mouse_sample_at = now + Duration::from_secs(rt.mouse_sample_interval_secs);
             }
 
             // Monitor unplug / layout change recovery: never leave pet stranded off-screen!
@@ -4135,7 +4809,13 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     }
                     rt.body.drag_tilt_vel = 0.0;
 
-                    let landed = step_air(&mut rt.body, dt, &cached_monitors, &cached_all_windows);
+                    let air_windows: &[ExternalWindowRect] =
+                        if rt.zone_mode == PetDesktopZoneMode::BottomStrip {
+                            &[]
+                        } else {
+                            &cached_all_windows
+                        };
+                    let landed = step_air(&mut rt.body, dt, &cached_monitors, air_windows);
                     moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size));
                     if landed {
                         rt.body.drag_tilt_deg = 0.0;
@@ -4143,7 +4823,11 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         let delay = rt.next_autonomy_delay();
                         rt.next_autonomy_at = now + delay;
                         rt.next_window_check_at = now + WINDOW_TOP_CHECK_INTERVAL;
-                        if rt.mischief_stage == 1 {
+                        if rt.zone_mode == PetDesktopZoneMode::BottomStrip
+                            && rt.ensure_inside_bottom_strip_smooth(now, &cached_monitors)
+                        {
+                            // Smoothly walk back into bottom strip after landing outside
+                        } else if rt.mischief_stage == 1 {
                             rt.body.pose = "worried".to_string();
                             rt.body.anim = "pout".to_string();
                             rt.pose_reset_at = None;
@@ -4159,6 +4843,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         }
                         emit_dto = Some(rt.dto());
                     } else if allow_wall_catch
+                        && rt.zone_mode == PetDesktopZoneMode::Free
                         && try_air_wall_catch(&mut rt.body, &cached_monitors, &cached_all_windows)
                     {
                         // Shimeji-inspired mid-air wall catch!
@@ -4170,15 +4855,34 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                 }
                 PetActivity::Strolling { until } => {
                     let braking = now + Duration::from_millis(260) >= until;
-                    let hit = match rt.body.surface {
-                        PetSurface::WindowTop => step_window_top_walk_with_braking(
+                    let in_strip = rt.zone_mode == PetDesktopZoneMode::BottomStrip;
+                    let strip_width_pct = rt.strip_width_pct;
+                    let strip_align = rt.strip_align;
+                    let hit = if in_strip {
+                        step_bottom_strip_walk_with_braking(
                             &mut rt.body,
                             dt,
                             &cached_monitors,
-                            &cached_all_windows,
+                            strip_width_pct,
+                            strip_align,
                             braking,
-                        ),
-                        _ => step_floor_walk_with_braking(&mut rt.body, dt, &cached_monitors, braking),
+                        )
+                    } else {
+                        match rt.body.surface {
+                            PetSurface::WindowTop => step_window_top_walk_with_braking(
+                                &mut rt.body,
+                                dt,
+                                &cached_monitors,
+                                &cached_all_windows,
+                                braking,
+                            ),
+                            _ => step_floor_walk_with_braking(
+                                &mut rt.body,
+                                dt,
+                                &cached_monitors,
+                                braking,
+                            ),
+                        }
                     };
                     moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size));
 
@@ -4195,7 +4899,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         rt.next_autonomy_at = now + delay;
                         rt.next_window_check_at = now + WINDOW_TOP_CHECK_INTERVAL;
                         emit_dto = Some(rt.dto());
-                    } else if hit && rt.body.surface == PetSurface::WindowTop {
+                    } else if !in_strip && hit && rt.body.surface == PetSurface::WindowTop {
                         // Reached corner of a perched window -> sometimes climb smoothly DOWN!
                         if rt.next_rand() % 3 == 0
                             && try_start_window_climb_down(
@@ -4207,7 +4911,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             rt.activity = PetActivity::Mantling;
                             emit_dto = Some(rt.dto());
                         }
-                    } else if hit && rt.body.surface == PetSurface::Floor {
+                    } else if !in_strip && hit && rt.body.surface == PetSurface::Floor {
                         let roll = rt.next_rand() % 4;
                         if roll == 0
                             && try_attach_window_climb(
@@ -4460,7 +5164,41 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                 }
                 PetActivity::Chasing { still_since } => {
                     if let Some(cur) = cursor {
-                        let moved = step_chase_cursor(&mut rt.body, cur, dt, &cached_monitors);
+                        let moved = if rt.zone_mode == PetDesktopZoneMode::BottomStrip {
+                            // Keep cursor-chasing strictly inside the bottom strip floor bounds.
+                            if let Some(idx) = find_nearest_monitor_index(
+                                &cached_monitors,
+                                rt.body.center_x(),
+                                rt.body.center_y(),
+                            ) {
+                                let mon = &cached_monitors[idx];
+                                let pet_sz = rt.body.effective_window_size();
+                                let (min_x, max_x) = compute_bottom_strip_x_bounds(
+                                    mon,
+                                    pet_sz,
+                                    rt.strip_width_pct,
+                                    rt.strip_align,
+                                );
+                                let target_x = (cur.0 - pet_sz * 0.5).clamp(min_x, max_x);
+                                match step_walk_toward_x(
+                                    &mut rt.body,
+                                    target_x,
+                                    dt,
+                                    &cached_monitors,
+                                    14.0,
+                                ) {
+                                    WalkTowardStatus::Walking => {
+                                        rt.body.x = rt.body.x.clamp(min_x, max_x);
+                                        true
+                                    }
+                                    WalkTowardStatus::Arrived | WalkTowardStatus::Blocked => false,
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            step_chase_cursor(&mut rt.body, cur, dt, &cached_monitors)
+                        };
                         if moved {
                             rt.activity = PetActivity::Chasing { still_since: None };
                             rt.body.sleeping = false;
@@ -4805,12 +5543,19 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
 
                             if triggered_habit {
                                 emit_dto = Some(rt.dto());
-                            } else if choice == 5 && !rt.is_user_typing(now) {
+                            } else if rt.zone_mode == PetDesktopZoneMode::Free
+                                && !rt.body.pomodoro_active
+                                && choice == 5
+                                && !rt.is_user_typing(now)
+                            {
                                 // Enumerate ZMemo perches on-demand right before jumping (zero floor idle polling).
                                 deferred_zmemo_jump = true;
                                 let delay = rt.next_autonomy_delay();
                                 rt.next_autonomy_at = now + delay;
-                            } else if choice == 6 {
+                            } else if rt.zone_mode == PetDesktopZoneMode::Free
+                                && !rt.body.pomodoro_active
+                                && choice == 6
+                            {
                                 // Enumerate OS windows on-demand right before an intentional climb decision.
                                 deferred_climb_autonomy = true;
                                 let delay = rt.next_autonomy_delay();
@@ -4861,6 +5606,9 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
 
         if cursor_moved_for_memory {
             pet_memory::record_reliable_activity(&app);
+        }
+        if mouse_charge_points > 0 {
+            pet_rpg::record_mouse_activity(&app, mouse_charge_points);
         }
         if deferred_zmemo_jump {
             let zm = collect_zmemo_perch_windows(&app);
@@ -4941,6 +5689,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
         }
         if let Some(score) = reward_affection_score {
             persist_affection(&app, score);
+            pet_rpg::sync_bond_from_legacy_delta(&app, 2);
         }
         if let (Some(win), Some((x, y, win_size))) =
             (app.get_webview_window(DESKTOP_PET_LABEL), moved_to)
@@ -5833,21 +6582,24 @@ mod tests {
             PetSurface::Floor,
             false,
             true,
-            true
+            true,
+            PetDesktopZoneMode::Free
         ));
         assert!(!should_enumerate_perch_windows(
             PetActivity::Idle,
             PetSurface::Floor,
             true,
             true,
-            true
+            true,
+            PetDesktopZoneMode::Free
         ));
         assert!(!should_enumerate_perch_windows(
             PetActivity::Idle,
             PetSurface::Floor,
             false,
             false,
-            true
+            true,
+            PetDesktopZoneMode::Free
         ));
 
         // WindowTop idle enumerates ONLY when force_perch_refresh (every 2.5s or ZMemo move)
@@ -5856,23 +6608,26 @@ mod tests {
             PetSurface::WindowTop,
             false,
             true,
-            false
+            false,
+            PetDesktopZoneMode::Free
         ));
         assert!(should_enumerate_perch_windows(
             PetActivity::Idle,
             PetSurface::WindowTop,
             false,
             true,
-            true
+            true,
+            PetDesktopZoneMode::Free
         ));
 
-        // Active climb / airborne always enumerate
+        // Active climb / airborne always enumerate in Free mode, NEVER in BottomStrip mode
         assert!(should_enumerate_perch_windows(
             PetActivity::Climbing,
             PetSurface::ClimbLeft,
             false,
             true,
-            false
+            false,
+            PetDesktopZoneMode::Free
         ));
         assert!(should_enumerate_perch_windows(
             PetActivity::Airborne {
@@ -5881,7 +6636,18 @@ mod tests {
             PetSurface::Air,
             false,
             true,
-            false
+            false,
+            PetDesktopZoneMode::Free
+        ));
+        assert!(!should_enumerate_perch_windows(
+            PetActivity::Airborne {
+                allow_wall_catch: false
+            },
+            PetSurface::Air,
+            false,
+            true,
+            true,
+            PetDesktopZoneMode::BottomStrip
         ));
 
         // Adaptive motion frame pacing
@@ -5929,5 +6695,36 @@ mod tests {
         let snapped = rt.start_climb_request(t, &[], &[], false);
         assert!(snapped.is_none());
         assert!(rt.next_autonomy_at > t);
+    }
+
+    #[test]
+    fn focus_mode_muted_suppresses_bubbles_and_bottom_strip_slides_smoothly() {
+        let t0 = Instant::now();
+        let monitors = vec![MonitorRect::simple(0.0, 0.0, 1920.0, 1080.0, true)];
+        let mut rt = PetRuntime::new_at(t0);
+        rt.body.x = 50.0;
+        rt.body.y = 1080.0 - PET_WINDOW_SIZE;
+        rt.body.surface = PetSurface::Floor;
+        rt.body.bubble_text = Some("你好呀".to_string());
+
+        rt.focus_mode = PetFocusMode::Normal;
+        assert_eq!(rt.dto().focus_mode, "normal");
+        assert_eq!(rt.dto().bubble_text.as_deref(), Some("你好呀"));
+
+        rt.focus_mode = PetFocusMode::Muted;
+        assert_eq!(rt.dto().focus_mode, "muted");
+        assert_eq!(rt.dto().bubble_text, None, "muted mode must suppress bubbles");
+
+        rt.focus_mode = PetFocusMode::Ghost;
+        assert_eq!(rt.dto().focus_mode, "ghost");
+
+        // Switching to bottom-strip center (60% -> min_x = 384) smoothly initiates walk without teleport
+        rt.zone_mode = PetDesktopZoneMode::BottomStrip;
+        rt.strip_width_pct = 60;
+        rt.strip_align = PetStripAlign::Center;
+        let started_slide = rt.ensure_inside_bottom_strip_smooth(t0, &monitors);
+        assert!(started_slide);
+        assert!((rt.body.x - 50.0).abs() < 1e-6, "must not teleport x immediately");
+        assert!(matches!(rt.activity, PetActivity::DodgeCorner { target_x, .. } if (target_x - 384.0).abs() < 1e-6));
     }
 }

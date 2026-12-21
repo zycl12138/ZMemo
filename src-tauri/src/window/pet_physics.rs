@@ -75,6 +75,67 @@ impl PetSurface {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PetDesktopZoneMode {
+    Free,
+    BottomStrip,
+}
+
+impl PetDesktopZoneMode {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "bottom-strip" => Self::BottomStrip,
+            _ => Self::Free,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PetStripAlign {
+    Left,
+    Center,
+    Right,
+}
+
+impl PetStripAlign {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "left" => Self::Left,
+            "right" => Self::Right,
+            _ => Self::Center,
+        }
+    }
+}
+
+/// Compute horizontal `[min_x, max_x]` bounds for the pet window's top-left `x` inside `mon`'s
+/// bottom floor strip, honoring `width_pct` (`30..=100`) and `align` (`left | center | right`).
+/// Works uniformly on macOS logical coordinates and Windows DPI-scaled physical coordinates
+/// because `pet_size` is already scaled by `mon.scale_factor` (`body.effective_window_size()`).
+pub fn compute_bottom_strip_x_bounds(
+    mon: &MonitorRect,
+    pet_size: f64,
+    width_pct: i32,
+    align: PetStripAlign,
+) -> (f64, f64) {
+    let work_x = mon.work_x;
+    let work_w = mon.work_width.max(0.0);
+    let pet_w = pet_size.max(1.0);
+    let full_max_x = (work_x + work_w - pet_w).max(work_x);
+
+    let pct = (width_pct.clamp(30, 100) as f64) / 100.0;
+    let strip_w = (work_w * pct).clamp(pet_w.min(work_w), work_w);
+    let strip_left = match align {
+        PetStripAlign::Left => work_x,
+        PetStripAlign::Center => work_x + (work_w - strip_w) * 0.5,
+        PetStripAlign::Right => work_x + (work_w - strip_w),
+    };
+    let strip_right = strip_left + strip_w;
+
+    let min_x = strip_left.clamp(work_x, full_max_x);
+    let max_x = (strip_right - pet_w).max(min_x).min(full_max_x);
+    (min_x, max_x)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClimbDirection {
     Up,
     Down,
@@ -160,6 +221,12 @@ pub struct PetBody {
     pub climb_phase: f64,
     pub climb_dir: ClimbDirection,
     pub mantle: Option<MantleState>,
+    pub focus_mode: String,
+    pub pending_boxes: u32,
+    pub pomodoro_active: bool,
+    pub pomodoro_ends_at_ms: i64,
+    pub pomodoro_note_id: Option<String>,
+    pub pomodoro_note_title: Option<String>,
 }
 
 impl Default for PetBody {
@@ -198,6 +265,12 @@ impl Default for PetBody {
             climb_phase: 0.0,
             climb_dir: ClimbDirection::Up,
             mantle: None,
+            focus_mode: "normal".to_string(),
+            pending_boxes: 0,
+            pomodoro_active: false,
+            pomodoro_ends_at_ms: 0,
+            pomodoro_note_id: None,
+            pomodoro_note_title: None,
         }
     }
 }
@@ -263,6 +336,12 @@ impl PetBody {
             typing_pace: self.typing_pace.clone(),
             bowl_state: self.bowl_state.clone(),
             companion_days: self.companion_days.max(1),
+            focus_mode: self.focus_mode.clone(),
+            pending_boxes: self.pending_boxes,
+            pomodoro_active: self.pomodoro_active,
+            pomodoro_ends_at_ms: self.pomodoro_ends_at_ms,
+            pomodoro_note_id: self.pomodoro_note_id.clone(),
+            pomodoro_note_title: self.pomodoro_note_title.clone(),
         }
     }
 
@@ -1518,6 +1597,103 @@ pub fn step_floor_walk_with_braking(
 /// Walk smoothly along monitor floors, seamlessly crossing inter-monitor seams.
 pub fn step_floor_walk(body: &mut PetBody, dt: f64, monitors: &[MonitorRect]) -> bool {
     step_floor_walk_with_braking(body, dt, monitors, false)
+}
+
+/// Walk strictly inside the monitor's bottom floor strip `[min_x, max_x]`.
+/// Never climbs walls, never crosses to another monitor, and smoothly walks back inside
+/// `[min_x, max_x]` if currently outside (e.g. right after strip settings changed).
+/// Returns `true` if the pet reached a strip boundary and reversed direction.
+pub fn step_bottom_strip_walk_with_braking(
+    body: &mut PetBody,
+    dt: f64,
+    monitors: &[MonitorRect],
+    width_pct: i32,
+    align: PetStripAlign,
+    braking: bool,
+) -> bool {
+    let dt = dt.clamp(0.001, 0.05);
+    let cur_scale = body_scale(body, monitors);
+    body.sync_scale_preserving_feet(cur_scale);
+    let cur_pet_size = body.effective_window_size();
+
+    let cur_cx = body.x + cur_pet_size * 0.5;
+    let cur_feet = body.y + cur_pet_size;
+    let Some(cur_idx) = find_nearest_monitor_index(monitors, cur_cx, cur_feet - 12.0 * cur_scale) else {
+        return true;
+    };
+    let cur_mon = &monitors[cur_idx];
+    let (min_x, max_x) = compute_bottom_strip_x_bounds(cur_mon, cur_pet_size, width_pct, align);
+    let floor_top_y = (cur_mon.work_y + cur_mon.work_height - cur_pet_size).max(cur_mon.work_y);
+
+    // If currently outside strip bounds, face inward and walk smoothly back inside (zero teleport).
+    let outside_left = body.x < min_x - 1.0;
+    let outside_right = body.x > max_x + 1.0;
+    if outside_left {
+        body.facing = PetFacing::Right;
+    } else if outside_right {
+        body.facing = PetFacing::Left;
+    }
+
+    let dir = match body.facing {
+        PetFacing::Left => -1.0,
+        PetFacing::Right => 1.0,
+    };
+
+    let target_vx = if braking && !outside_left && !outside_right {
+        0.0
+    } else {
+        dir * PET_WALK_SPEED * cur_scale
+    };
+    let max_dv = PET_WALK_ACCEL * cur_scale * dt;
+    let dv = target_vx - body.vx;
+    if dv.abs() <= max_dv {
+        body.vx = target_vx;
+    } else {
+        body.vx += dv.signum() * max_dv;
+    }
+
+    if braking && !outside_left && !outside_right && body.vx.abs() < 3.0 * cur_scale {
+        body.vx = 0.0;
+        body.y = floor_top_y;
+        body.surface = PetSurface::Floor;
+        body.pose = "stand".to_string();
+        body.anim = "none".to_string();
+        return false;
+    }
+
+    let next_x = body.x + body.vx * dt;
+    body.y = floor_top_y;
+    body.surface = PetSurface::Floor;
+    body.anchored_window = None;
+    body.screen_edge_climb = None;
+
+    if !outside_left && dir < 0.0 && next_x <= min_x {
+        body.x = min_x;
+        body.vx = 0.0;
+        body.facing = PetFacing::Right;
+        body.pose = "walk".to_string();
+        body.anim = "walk".to_string();
+        return true;
+    }
+    if !outside_right && dir > 0.0 && next_x >= max_x {
+        body.x = max_x;
+        body.vx = 0.0;
+        body.facing = PetFacing::Left;
+        body.pose = "walk".to_string();
+        body.anim = "walk".to_string();
+        return true;
+    }
+
+    body.x = if outside_left {
+        next_x.min(min_x)
+    } else if outside_right {
+        next_x.max(max_x)
+    } else {
+        next_x.clamp(min_x, max_x)
+    };
+    body.pose = "walk".to_string();
+    body.anim = "walk".to_string();
+    false
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4785,5 +4961,100 @@ mod tests {
         assert!(saw_run, "cursor chase must accelerate into run anim");
         assert!(saw_slow_walk_after_run, "cursor chase must slow back to walk before stopping");
         assert!(switches <= 2, "hysteresis must prevent walk/run flicker, got {switches} switches");
+    }
+
+    #[test]
+    fn bottom_strip_bounds_clamp_across_alignments_and_mixed_dpi_scales() {
+        // 1. macOS 1.0 logical monitor (1920x1080, work_width=1920, pet_size=156)
+        let mac_mon = MonitorRect::simple(0.0, 0.0, 1920.0, 1080.0, true);
+        let (l_min, l_max) = compute_bottom_strip_x_bounds(&mac_mon, 156.0, 50, PetStripAlign::Left);
+        assert!((l_min - 0.0).abs() < 1e-6);
+        assert!((l_max - (960.0 - 156.0)).abs() < 1e-6);
+
+        let (c_min, c_max) =
+            compute_bottom_strip_x_bounds(&mac_mon, 156.0, 50, PetStripAlign::Center);
+        assert!((c_min - 480.0).abs() < 1e-6);
+        assert!((c_max - (1440.0 - 156.0)).abs() < 1e-6);
+
+        let (r_min, r_max) =
+            compute_bottom_strip_x_bounds(&mac_mon, 156.0, 50, PetStripAlign::Right);
+        assert!((r_min - 960.0).abs() < 1e-6);
+        assert!((r_max - (1920.0 - 156.0)).abs() < 1e-6);
+
+        // Clamping width_pct below 30 and above 100
+        let (min30, max30) = compute_bottom_strip_x_bounds(&mac_mon, 156.0, 10, PetStripAlign::Left);
+        let (min30_exact, max30_exact) =
+            compute_bottom_strip_x_bounds(&mac_mon, 156.0, 30, PetStripAlign::Left);
+        assert!((min30 - min30_exact).abs() < 1e-6);
+        assert!((max30 - max30_exact).abs() < 1e-6);
+
+        let (min100, max100) =
+            compute_bottom_strip_x_bounds(&mac_mon, 156.0, 150, PetStripAlign::Center);
+        assert!((min100 - 0.0).abs() < 1e-6);
+        assert!((max100 - (1920.0 - 156.0)).abs() < 1e-6);
+
+        // 2. Windows 1.5x HiDPI secondary monitor at x=1920, physical work_width=2880 (pet_size = 156 * 1.5 = 234)
+        let win_hidpi = MonitorRect {
+            x: 1920.0,
+            y: 0.0,
+            width: 2880.0,
+            height: 1620.0,
+            work_x: 1920.0,
+            work_y: 0.0,
+            work_width: 2880.0,
+            work_height: 1560.0,
+            scale_factor: 1.5,
+            is_primary: false,
+        };
+        let pet_phys = PET_WINDOW_SIZE * 1.5; // 234.0
+        let (h_min, h_max) =
+            compute_bottom_strip_x_bounds(&win_hidpi, pet_phys, 60, PetStripAlign::Center);
+        let expected_strip_w = 2880.0 * 0.60; // 1728.0
+        let expected_left = 1920.0 + (2880.0 - expected_strip_w) * 0.5; // 2496.0
+        assert!((h_min - expected_left).abs() < 1e-6);
+        assert!((h_max - (expected_left + expected_strip_w - pet_phys)).abs() < 1e-6);
+
+        // 3. Smooth bottom-strip walk returns smoothly into [min_x, max_x] without teleporting
+        //    and bounces cleanly at both strip edges.
+        let monitors = vec![win_hidpi];
+        let mut body = PetBody {
+            x: 1960.0, // outside left of center strip (h_min = 2496)
+            y: 1560.0 - pet_phys,
+            facing: PetFacing::Left,
+            surface: PetSurface::Floor,
+            current_scale: 1.5,
+            ..Default::default()
+        };
+        let mut prev_x = body.x;
+        let mut entered = false;
+        let mut hit_right = false;
+        for _ in 0..1200 {
+            let hit = step_bottom_strip_walk_with_braking(
+                &mut body,
+                1.0 / 30.0,
+                &monitors,
+                60,
+                PetStripAlign::Center,
+                false,
+            );
+            assert!(
+                (body.x - prev_x).abs() <= 16.0,
+                "bottom-strip return must slide smoothly with zero teleport (step delta={})",
+                (body.x - prev_x).abs()
+            );
+            prev_x = body.x;
+            assert_eq!(body.surface, PetSurface::Floor);
+            assert!((body.y - (1560.0 - pet_phys)).abs() < 1e-6);
+            if body.x >= h_min - 0.5 && body.x <= h_max + 0.5 {
+                entered = true;
+            }
+            if entered && hit {
+                hit_right = true;
+                assert!(body.x >= h_min - 1e-6 && body.x <= h_max + 1e-6);
+                break;
+            }
+        }
+        assert!(entered, "pet must smoothly walk into the bottom strip");
+        assert!(hit_right, "pet must bounce at strip boundary");
     }
 }

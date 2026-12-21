@@ -40,6 +40,10 @@ pub const VALID_PET_IDS: &[&str] = &["auto", "none", "puppy", "cat", "pixel", "x
 pub const VALID_PET_MODES: &[&str] = &["in-window", "desktop"];
 pub const VALID_PET_SIZES: &[&str] = &["auto", "small", "medium", "large", "xlarge"];
 pub const VALID_PET_ACTIVITY_LEVELS: &[&str] = &["quiet", "balanced", "lively"];
+pub const VALID_PET_DESKTOP_ZONE_MODES: &[&str] = &["free", "bottom-strip"];
+pub const VALID_PET_STRIP_ALIGNS: &[&str] = &["left", "center", "right"];
+pub const VALID_PET_FOCUS_MODES: &[&str] = &["normal", "ghost", "hidden", "muted"];
+pub const VALID_PET_DOUBLE_CLICK_ACTIONS: &[&str] = &["ball", "hub", "pomodoro", "ghost"];
 pub const VALID_STICKY_TARGET_TYPES: &[&str] = &["note", "group", "list", "compose"];
 
 pub fn is_valid_skin_id(skin_id: &str) -> bool {
@@ -60,6 +64,26 @@ pub fn is_valid_pet_size(pet_size: &str) -> bool {
 
 pub fn is_valid_pet_activity_level(level: &str) -> bool {
     VALID_PET_ACTIVITY_LEVELS.contains(&level)
+}
+
+pub fn is_valid_pet_desktop_zone_mode(mode: &str) -> bool {
+    VALID_PET_DESKTOP_ZONE_MODES.contains(&mode)
+}
+
+pub fn is_valid_pet_strip_align(align: &str) -> bool {
+    VALID_PET_STRIP_ALIGNS.contains(&align)
+}
+
+pub fn is_valid_pet_focus_mode(mode: &str) -> bool {
+    VALID_PET_FOCUS_MODES.contains(&mode)
+}
+
+pub fn is_valid_pet_double_click_action(action: &str) -> bool {
+    VALID_PET_DOUBLE_CLICK_ACTIONS.contains(&action)
+}
+
+pub fn normalize_pet_strip_width_pct(pct: i32) -> i32 {
+    pct.clamp(30, 100)
 }
 
 /// Default logical sprite width (px) when `petSize == "auto"`, resolved by pet ID.
@@ -191,6 +215,18 @@ pub struct AppSettingsDto {
     pub pet_routine_enabled: bool,
     #[serde(default = "default_pet_activity_level")]
     pub pet_activity_level: String,
+    #[serde(default = "default_pet_desktop_zone_mode")]
+    pub pet_desktop_zone_mode: String,
+    #[serde(default = "default_pet_strip_width_pct")]
+    pub pet_strip_width_pct: i32,
+    #[serde(default = "default_pet_strip_align")]
+    pub pet_strip_align: String,
+    #[serde(default = "default_pet_focus_mode")]
+    pub pet_focus_mode: String,
+    #[serde(default = "default_pet_double_click_action")]
+    pub pet_double_click_action: String,
+    #[serde(default = "default_true")]
+    pub pet_rpg_enabled: bool,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
     #[serde(default = "default_update_check_interval_minutes")]
@@ -249,6 +285,26 @@ fn default_pet_activity_level() -> String {
     "balanced".to_string()
 }
 
+fn default_pet_desktop_zone_mode() -> String {
+    "free".to_string()
+}
+
+fn default_pet_strip_width_pct() -> i32 {
+    60
+}
+
+fn default_pet_strip_align() -> String {
+    "center".to_string()
+}
+
+fn default_pet_focus_mode() -> String {
+    "normal".to_string()
+}
+
+fn default_pet_double_click_action() -> String {
+    "ball".to_string()
+}
+
 fn default_update_check_interval_minutes() -> u64 {
     10
 }
@@ -283,6 +339,12 @@ impl Default for AppSettingsDto {
             pet_mischief_enabled: true,
             pet_routine_enabled: true,
             pet_activity_level: default_pet_activity_level(),
+            pet_desktop_zone_mode: default_pet_desktop_zone_mode(),
+            pet_strip_width_pct: default_pet_strip_width_pct(),
+            pet_strip_align: default_pet_strip_align(),
+            pet_focus_mode: default_pet_focus_mode(),
+            pet_double_click_action: default_pet_double_click_action(),
+            pet_rpg_enabled: true,
             auto_check_updates: true,
             update_check_interval_minutes: default_update_check_interval_minutes(),
             auto_install_updates: false,
@@ -416,6 +478,18 @@ pub struct UpdateSettingsInput {
     #[serde(default)]
     pub pet_activity_level: Option<String>,
     #[serde(default)]
+    pub pet_desktop_zone_mode: Option<String>,
+    #[serde(default)]
+    pub pet_strip_width_pct: Option<i32>,
+    #[serde(default)]
+    pub pet_strip_align: Option<String>,
+    #[serde(default)]
+    pub pet_focus_mode: Option<String>,
+    #[serde(default)]
+    pub pet_double_click_action: Option<String>,
+    #[serde(default)]
+    pub pet_rpg_enabled: Option<bool>,
+    #[serde(default)]
     pub auto_check_updates: Option<bool>,
     #[serde(default)]
     pub update_check_interval_minutes: Option<u64>,
@@ -503,6 +577,18 @@ pub struct DesktopPetStateDto {
     pub bowl_state: String,
     #[serde(default = "default_companion_days")]
     pub companion_days: u32,
+    #[serde(default = "default_pet_focus_mode")]
+    pub focus_mode: String,
+    #[serde(default)]
+    pub pending_boxes: u32,
+    #[serde(default)]
+    pub pomodoro_active: bool,
+    #[serde(default)]
+    pub pomodoro_ends_at_ms: i64,
+    #[serde(default)]
+    pub pomodoro_note_id: Option<String>,
+    #[serde(default)]
+    pub pomodoro_note_title: Option<String>,
 }
 
 fn default_pet_sprite_width() -> f64 {
