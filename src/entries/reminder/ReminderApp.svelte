@@ -497,6 +497,14 @@
     animation: zm-reminder-in 200ms cubic-bezier(0.22, 1, 0.36, 1) 1 both;
   }
 
+  /* Crisp double-hairline framing so reminder cards remain clearly defined on bright
+     wallpapers even when macOS native NSWindow shadow is disabled (.shadow(false)). */
+  :global(html[data-runtime="tauri"]:not([data-skin="pixel-pet"]):not([data-skin="cyber-neon"]))
+    .reminder-card {
+    border-color: var(--border-outer, var(--border-shell));
+    box-shadow: var(--shadow-shell), inset 0 0 0 1px var(--border-shell);
+  }
+
   :global(html[data-runtime="browser"]) .reminder-card {
     width: 344px;
     min-height: 0;

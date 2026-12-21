@@ -106,7 +106,7 @@ export function trackSurfaces(card: HTMLElement, compact: boolean): () => void {
     }
     if (!frame) frame = requestAnimationFrame(measure);
   };
-  const scheduleOnWake = () => {
+  const flushOnWake = () => {
     if (skippedWhileSleeping && !isDocumentSleeping()) {
       skippedWhileSleeping = false;
       schedule();
@@ -125,18 +125,24 @@ export function trackSurfaces(card: HTMLElement, compact: boolean): () => void {
     pet.addEventListener('transitionend', schedule);
     pet.addEventListener('animationend', schedule);
   }
+  // Observe html[data-sleeping] so deferred region updates flush right after Svelte
+  // commits data-sleeping="false", avoiding races with synchronous focus/pointerenter.
+  const sleepObserver = new MutationObserver(flushOnWake);
+  sleepObserver.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ['data-sleeping']
+  });
   window.addEventListener('resize', schedule);
-  window.addEventListener('focus', scheduleOnWake);
-  root.addEventListener('pointerenter', scheduleOnWake);
+  document.addEventListener('visibilitychange', flushOnWake);
   schedule();
   return () => {
     if (frame) cancelAnimationFrame(frame);
     resize.disconnect();
     changes.disconnect();
+    sleepObserver.disconnect();
     pet?.removeEventListener('transitionend', schedule);
     pet?.removeEventListener('animationend', schedule);
     window.removeEventListener('resize', schedule);
-    window.removeEventListener('focus', scheduleOnWake);
-    root.removeEventListener('pointerenter', scheduleOnWake);
+    document.removeEventListener('visibilitychange', flushOnWake);
   };
 }
