@@ -227,6 +227,10 @@ pub struct PetBody {
     pub pomodoro_ends_at_ms: i64,
     pub pomodoro_note_id: Option<String>,
     pub pomodoro_note_title: Option<String>,
+    pub active_props: Vec<String>,
+    pub expedition_active: bool,
+    pub hook_state: Option<String>,
+    pub hook_summary: Option<String>,
 }
 
 impl Default for PetBody {
@@ -271,6 +275,10 @@ impl Default for PetBody {
             pomodoro_ends_at_ms: 0,
             pomodoro_note_id: None,
             pomodoro_note_title: None,
+            active_props: Vec::new(),
+            expedition_active: false,
+            hook_state: None,
+            hook_summary: None,
         }
     }
 }
@@ -342,6 +350,10 @@ impl PetBody {
             pomodoro_ends_at_ms: self.pomodoro_ends_at_ms,
             pomodoro_note_id: self.pomodoro_note_id.clone(),
             pomodoro_note_title: self.pomodoro_note_title.clone(),
+            active_props: self.active_props.clone(),
+            expedition_active: self.expedition_active,
+            hook_state: self.hook_state.clone(),
+            hook_summary: self.hook_summary.clone(),
         }
     }
 

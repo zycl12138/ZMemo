@@ -6,7 +6,7 @@ use crate::db::{AppSettingsDto, SyncStatusDto, UpdateSettingsInput};
 use crate::platform;
 use crate::state::AppState;
 use crate::window::drawer::{self, EVENT_SETTINGS_CHANGED};
-use crate::window::pet;
+use crate::window::{pet, pet_hook};
 
 fn sync_autostart_from_os(app: &AppHandle, settings: &mut AppSettingsDto) {
     #[cfg(not(debug_assertions))]
@@ -170,6 +170,13 @@ fn update_settings_inner(
                 focus_mode: updated.pet_focus_mode.clone(),
             },
         );
+    }
+
+    if updated.pet_hook_enabled != previous.pet_hook_enabled
+        || updated.pet_hook_port != previous.pet_hook_port
+        || updated.pet_hook_token != previous.pet_hook_token
+    {
+        pet_hook::sync_from_settings(app, &updated);
     }
 
     let _ = app.emit(EVENT_SETTINGS_CHANGED, &updated);

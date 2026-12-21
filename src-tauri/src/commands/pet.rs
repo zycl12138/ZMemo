@@ -4,6 +4,8 @@ use crate::db::{AppSettingsDto, CreateNoteInput, DesktopPetStateDto, InWindowPet
 use crate::state::AppState;
 use crate::window::hub;
 use crate::window::pet;
+use crate::window::pet_expedition::{self, ExpeditionRoutesDto};
+use crate::window::pet_hook::{self, PetHookStatusDto};
 use crate::window::pet_memory::{
     self, PetLifePollResultDto, PetMealFeedResultDto, PetMemorySummaryDto, UpdatePetDatesInput,
 };
@@ -170,6 +172,47 @@ pub fn pet_complete_pomodoro_note(
     note_id: Option<String>,
 ) -> Result<PetRpgStateDto, String> {
     pet_rpg::pet_complete_pomodoro_note(&app, note_id)
+}
+
+#[tauri::command]
+pub fn get_pet_expedition_routes() -> ExpeditionRoutesDto {
+    pet_expedition::get_expedition_routes()
+}
+
+#[tauri::command]
+pub fn pet_start_expedition(app: AppHandle, route_id: String) -> Result<PetRpgStateDto, String> {
+    pet_rpg::pet_start_expedition(&app, route_id)
+}
+
+#[tauri::command]
+pub fn pet_settle_expedition(app: AppHandle) -> Result<PetRpgStateDto, String> {
+    pet_rpg::pet_settle_expedition(&app)
+}
+
+#[tauri::command]
+pub fn pet_toggle_prop(app: AppHandle, prop_id: String) -> Result<PetRpgStateDto, String> {
+    pet_rpg::pet_toggle_prop(&app, prop_id)
+}
+
+#[tauri::command]
+pub fn get_pet_hook_status() -> PetHookStatusDto {
+    pet_hook::get_pet_hook_status()
+}
+
+#[tauri::command]
+pub fn pet_clear_hook_agent(app: AppHandle, agent_id: Option<String>) -> PetHookStatusDto {
+    pet_hook::clear_hook_agent(&app, agent_id)
+}
+
+#[tauri::command]
+pub fn pet_test_hook_event(
+    app: AppHandle,
+    agent_id: String,
+    label: String,
+    state: String,
+    note: Option<String>,
+) -> Result<PetHookStatusDto, String> {
+    pet_hook::inject_test_hook_event(&app, agent_id, label, state, note)
 }
 
 #[tauri::command]
