@@ -75,8 +75,8 @@
   const SETTLE_FRAME_MS = 1000 / 28;
   const WALK_VRAM_RELEASE_MS = 45_000;
   const WALK_VRAM_RELEASE_DORMANT_MS = 15_000;
-  const IDLE_SIGN_MIN_MS = 22_000;
-  const IDLE_SIGN_RANGE_MS = 20_000;
+  const IDLE_SIGN_MIN_MS = 10_000;
+  const IDLE_SIGN_RANGE_MS = 8_000;
 
   let canvas: HTMLCanvasElement | null = $state(null);
   let displayedClip = $state<ClipId>('stand');

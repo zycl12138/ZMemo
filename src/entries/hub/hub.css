@@ -131,9 +131,34 @@ html[data-runtime="browser"] .hub-shell {
 .hub-sub-row {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   font-size: var(--zm-font-meta, 11px);
   color: var(--text-muted);
+}
+
+.hub-anniversary-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-card);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+
+.hub-anniversary-pill:hover,
+.hub-anniversary-pill.is-open {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 
 .hub-focus-tag {
@@ -1408,67 +1433,59 @@ html[data-skin="cyber-neon"] .hub-agent-state-pill.is-tone-working {
   }
 }
 
-/* Links Tab Controls */
-.hub-segment-4 {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px;
+/* Pet Anniversaries Collapsible Card & Links Footer Note */
+.hub-anniversary-card {
+  gap: 8px;
 }
 
-.hub-segment-2 {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px;
-}
-
-.hub-segment-3 {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 5px;
-}
-
-.hub-seg-btn {
-  padding: 7px 9px;
-  border-radius: 8px;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-input);
-  color: var(--text-secondary);
-  font-size: 11.5px;
-  font-weight: 500;
-  cursor: pointer;
-  text-align: center;
-  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
-}
-
-.hub-seg-btn:hover {
-  color: var(--text-primary);
-}
-
-.hub-seg-btn.is-selected {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-weight: 600;
-}
-
-.hub-range-row {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.hub-range-head {
+.hub-date-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 11.5px;
-  color: var(--text-secondary);
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
-.hub-range-input {
-  width: 100%;
-  accent-color: var(--accent);
-  cursor: pointer;
+.hub-date-label {
+  font-size: var(--zm-font-body, 12px);
+  color: var(--text-primary);
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.hub-date-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.hub-date-input {
+  width: auto;
+  min-width: 148px;
+  max-width: 100%;
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: var(--zm-font-body, 12px);
+  outline: none;
+}
+
+.hub-date-input:focus {
+  border-color: var(--accent);
+}
+
+.hub-links-footer-note {
+  margin: 0;
+  padding: 2px 4px;
+  font-size: var(--zm-font-meta, 11px);
+  line-height: 1.45;
+  color: var(--text-muted);
+  text-align: center;
 }
 
 /* P2 Greeting Banner & Companion Statistics */
@@ -1545,36 +1562,7 @@ html[data-skin="cyber-neon"] .hub-agent-state-pill.is-tone-working {
   font-variant-numeric: tabular-nums;
 }
 
-/* P2 System Metrics Toggle & Save Backup / Restore */
-.hub-toggle-row {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 8px 9px;
-  border-radius: 9px;
-  background: var(--bg-input);
-  border: 1px solid var(--border-subtle);
-  cursor: pointer;
-}
-
-.hub-toggle-text {
-  font-size: var(--zm-font-body, 12px);
-  line-height: 1.45;
-  color: var(--text-primary);
-  flex: 1;
-  min-width: 0;
-}
-
-.hub-toggle-row input[type='checkbox'] {
-  width: 15px;
-  height: 15px;
-  margin-top: 2px;
-  accent-color: var(--accent);
-  cursor: pointer;
-  flex-shrink: 0;
-}
-
+/* P2 Save Backup / Restore */
 .hub-privacy-note {
   padding: 7px 9px;
   border-radius: 8px;
@@ -1744,7 +1732,7 @@ html[data-skin="craft-paper"] .hub-shell {
   .hub-chip-btn,
   .hub-btn,
   .hub-pill-opt,
-  .hub-seg-btn {
+  .hub-anniversary-pill {
     transition: none !important;
   }
 }

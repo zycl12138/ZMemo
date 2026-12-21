@@ -6,15 +6,12 @@
     exportNotes,
     exportNotesToFile,
     getAppVersion,
-    getPetMemorySummary,
     installUpdate,
     isTauriRuntime,
-    onPetMemoryChanged,
     onUpdateProgress,
     petOpenHub,
     petSetFocusMode,
-    runAutoArchive,
-    updatePetDates
+    runAutoArchive
   } from '../../../lib/ipc';
   import type {
     AppSettingsDto,
@@ -24,10 +21,8 @@
     PetActivityLevel,
     PetDesktopZoneMode,
     PetDoubleClickAction,
-    PetEventFrequency,
     PetFocusMode,
     PetId,
-    PetMemorySummaryDto,
     PetMode,
     PetSize,
     PetStripAlign,
@@ -40,12 +35,8 @@
     PET_OPTIONS,
     PET_SIZE_OPTIONS,
     normalizePetId,
-    normalizePetSize,
-    resolvePetSpecies,
-    type PetSpecies
+    normalizePetSize
   } from '../../../lib/pet/species';
-  import { formatCompanionDaysLabel, getTodayDateString } from '../../../lib/pet/memory';
-  import { resolveSkinId } from '../../../lib/skins/registry';
   import {
     PET_AVATAR_AUTO_SVG,
     PET_AVATAR_CAT_SVG,
@@ -66,7 +57,10 @@
     none: PET_AVATAR_NONE_SVG
   };
 
-  type SettingsTab = 'general' | 'appearance' | 'pet' | 'data' | 'about';
+  type SettingsTab = 'general' | 'appearance' | 'pet' | 'about';
+  type EdgeDockSensitivity = 'fast' | 'standard' | 'slow';
+  type PetRoamMode = 'in-window' | 'bottom-strip' | 'free';
+  type PetCompanionTier = 'static' | 'quiet' | 'balanced' | 'lively';
 
   interface AppearancePreviewPatch {
     drawerOpacity?: number;
@@ -78,7 +72,7 @@
     settings: AppSettingsDto;
     syncStatus: SyncStatusDto;
     updateResult: UpdateCheckResultDto | null;
-    initialTab?: SettingsTab;
+    initialTab?: SettingsTab | 'data';
     onpreviewappearance?: (preview: AppearancePreviewPatch) => void;
     onupdatechecked: (result: UpdateCheckResultDto) => void;
     onupdatesettings: (patch: Partial<AppSettingsDto>) => Promise<void>;
@@ -102,10 +96,88 @@
 
   const SETTINGS_TABS: readonly { id: SettingsTab; label: string }[] = [
     { id: 'general', label: '常规' },
-    { id: 'appearance', label: '外观' },
+    { id: 'appearance', label: '界面' },
     { id: 'pet', label: '宠物' },
-    { id: 'data', label: '数据' },
-    { id: 'about', label: '关于' }
+    { id: 'about', label: '数据与关于' }
+  ];
+
+  const EDGE_SENSITIVITY_OPTIONS: readonly {
+    id: EdgeDockSensitivity;
+    label: string;
+    hoverExpandDelayMs: number;
+    leaveCollapseDelayMs: number;
+  }[] = [
+    { id: 'fast', label: '灵敏', hoverExpandDelayMs: 80, leaveCollapseDelayMs: 250 },
+    { id: 'standard', label: '标准', hoverExpandDelayMs: 180, leaveCollapseDelayMs: 450 },
+    { id: 'slow', label: '舒缓', hoverExpandDelayMs: 360, leaveCollapseDelayMs: 900 }
+  ];
+
+  const PET_ROAM_OPTIONS: readonly { id: PetRoamMode; label: string; desc: string }[] = [
+    {
+      id: 'in-window',
+      label: '窗口内',
+      desc: '仅在主窗口与便签内陪伴，不占桌面空间，资源占用最低'
+    },
+    {
+      id: 'bottom-strip',
+      label: '桌面底部',
+      desc: '限制在桌面底部微活动带内走动，不遮挡屏幕上方工作区'
+    },
+    {
+      id: 'free',
+      label: '全屏自由',
+      desc: '全桌面跨屏漫步、拎起抛投并爬上其他软件窗口，切回窗口内立即释放内存'
+    }
+  ];
+
+  const PET_COMPANION_TIERS: readonly {
+    id: PetCompanionTier;
+    label: string;
+    desc: string;
+    patch: Partial<AppSettingsDto>;
+  }[] = [
+    {
+      id: 'static',
+      label: '静态摆件',
+      desc: '原地安静呆着，不乱跑也不主动弹窗',
+      patch: { petInteractive: false }
+    },
+    {
+      id: 'quiet',
+      label: '安静省电',
+      desc: '极低频走动，关闭随机气泡与轻捣乱，最省电',
+      patch: {
+        petInteractive: true,
+        petActivityLevel: 'quiet',
+        petEventFrequency: 'off',
+        petMischiefEnabled: false,
+        petRoutineEnabled: false
+      }
+    },
+    {
+      id: 'balanced',
+      label: '日常陪伴 · 推荐',
+      desc: '适度走动、日常作息与温和气泡，办公时绝不睡死，离开自动休眠',
+      patch: {
+        petInteractive: true,
+        petActivityLevel: 'balanced',
+        petEventFrequency: 'low',
+        petMischiefEnabled: true,
+        petRoutineEnabled: true
+      }
+    },
+    {
+      id: 'lively',
+      label: '元气活泼',
+      desc: '高频走动爬窗、活跃微事件与轻捣乱，持续保持在线',
+      patch: {
+        petInteractive: true,
+        petActivityLevel: 'lively',
+        petEventFrequency: 'active',
+        petMischiefEnabled: true,
+        petRoutineEnabled: true
+      }
+    }
   ];
 
   const DRAWER_SIZE_PRESETS = [
@@ -152,10 +224,8 @@
   ] as const;
 
   let activeTab = $state<SettingsTab>('general');
-  let lastInitialTab: SettingsTab | null = null;
+  let lastInitialTab: SettingsTab | 'data' | null = null;
 
-  let hoverDelay = $state(180);
-  let leaveDelay = $state(450);
   let archiveHours = $state(24);
   let shortcutText = $state('Alt+Space');
   let busy = $state(false);
@@ -165,30 +235,12 @@
   let updateProgress = $state<UpdateProgressEvent | null>(null);
   let exportingDiag = $state(false);
   let manualCheckedOnce = $state(false);
-  let petMemory = $state<PetMemorySummaryDto | null>(null);
-  let birthdayInput = $state('');
-  let adoptedDateInput = $state('');
-  let savingDates = $state(false);
-  let petDatesCardEl = $state<HTMLDivElement | null>(null);
-
-  const SPECIES_DISPLAY_NAMES: Readonly<Record<PetSpecies, string>> = {
-    xiaoman: '小满',
-    cat: '奶猫',
-    puppy: '小狗',
-    pixel: '像素'
-  };
 
   const PET_FOCUS_OPTIONS: readonly { id: PetFocusMode; label: string }[] = [
     { id: 'normal', label: '正常' },
     { id: 'ghost', label: '半透明防误触' },
     { id: 'hidden', label: '专注隐身' },
     { id: 'muted', label: '静音' }
-  ];
-
-  const PET_ACTIVITY_OPTIONS: readonly { id: PetActivityLevel; label: string }[] = [
-    { id: 'quiet', label: '安静（极省电）' },
-    { id: 'balanced', label: '适中（推荐）' },
-    { id: 'lively', label: '活泼' }
   ];
 
   const PET_STRIP_ALIGN_OPTIONS: readonly { id: PetStripAlign; label: string }[] = [
@@ -198,16 +250,10 @@
   ];
 
   const PET_DBLCLICK_OPTIONS: readonly { id: PetDoubleClickAction; label: string }[] = [
-    { id: 'ball', label: '抛毛线球（默认）' },
-    { id: 'hub', label: '打开养成中心' },
+    { id: 'ball', label: '抛毛线球' },
+    { id: 'hub', label: '养成中心' },
     { id: 'pomodoro', label: '番茄专注' },
     { id: 'ghost', label: '防打扰穿透' }
-  ];
-
-  const PET_EVENT_FREQ_OPTIONS: readonly { id: PetEventFrequency; label: string }[] = [
-    { id: 'off', label: '静默' },
-    { id: 'low', label: '低频' },
-    { id: 'active', label: '活跃' }
   ];
 
   const PET_SEDENTARY_OPTIONS: readonly { minutes: number; label: string }[] = [
@@ -247,66 +293,55 @@
       : 0
   );
 
+  const currentEdgeSensitivity = $derived<EdgeDockSensitivity>(
+    settings.hoverExpandDelayMs <= 120
+      ? 'fast'
+      : settings.hoverExpandDelayMs >= 270
+        ? 'slow'
+        : 'standard'
+  );
+
   const currentPetId = $derived<PetId>(normalizePetId(settings.petId));
   const currentPetMode = $derived<PetMode>(settings.petMode === 'desktop' ? 'desktop' : 'in-window');
   const currentPetSize = $derived<PetSize>(normalizePetSize(settings.petSize));
   const currentPetFocusMode = $derived<PetFocusMode>(settings.petFocusMode ?? 'normal');
   const currentPetActivityLevel = $derived<PetActivityLevel>(settings.petActivityLevel ?? 'balanced');
   const currentPetZoneMode = $derived<PetDesktopZoneMode>(settings.petDesktopZoneMode ?? 'free');
+  const currentPetRoamMode = $derived<PetRoamMode>(
+    currentPetMode === 'in-window'
+      ? 'in-window'
+      : currentPetZoneMode === 'bottom-strip'
+        ? 'bottom-strip'
+        : 'free'
+  );
+  const currentPetRoamMeta = $derived(
+    PET_ROAM_OPTIONS.find((opt) => opt.id === currentPetRoamMode) ?? PET_ROAM_OPTIONS[0]
+  );
+  const currentPetCompanionTier = $derived<PetCompanionTier>(
+    !settings.petInteractive
+      ? 'static'
+      : currentPetActivityLevel === 'quiet'
+        ? 'quiet'
+        : currentPetActivityLevel === 'lively'
+          ? 'lively'
+          : 'balanced'
+  );
+  const currentPetCompanionMeta = $derived(
+    PET_COMPANION_TIERS.find((t) => t.id === currentPetCompanionTier) ?? PET_COMPANION_TIERS[2]
+  );
   const currentPetStripAlign = $derived<PetStripAlign>(settings.petStripAlign ?? 'center');
   const currentPetDblClick = $derived<PetDoubleClickAction>(settings.petDoubleClickAction ?? 'ball');
-  const currentPetEventFreq = $derived<PetEventFrequency>(
-    settings.petEventFrequency === 'off' || settings.petEventFrequency === 'active'
-      ? settings.petEventFrequency
-      : 'low'
-  );
   const currentPetSedentaryMinutes = $derived<number>(
     settings.petSedentaryMinutes === 60 || settings.petSedentaryMinutes === 90
       ? settings.petSedentaryMinutes
       : 0
   );
   const rpgEnabled = $derived(settings.petRpgEnabled !== false);
+  const systemMetricsEnabled = $derived(Boolean(settings.petSystemMetricsEnabled));
   const hookEnabled = $derived(Boolean(settings.petHookEnabled));
-  const resolvedSkin = $derived(resolveSkinId(settings.skinId, settings.resolvedPlatform));
-  const activePetSpecies = $derived<PetSpecies | null>(resolvePetSpecies(currentPetId, resolvedSkin));
-  const routineEnabled = $derived(settings.petRoutineEnabled !== false);
-  const maxDateValue = $derived(petMemory?.todayDate || getTodayDateString());
-  const activePetHeading = $derived.by(() => {
-    if (!activePetSpecies) return '';
-    const name = SPECIES_DISPLAY_NAMES[activePetSpecies];
-    return currentPetId === 'auto' ? `${name}的纪念日（跟随皮肤）` : `${name}的纪念日`;
-  });
 
-  async function savePetDates(nextBirthday: string, nextAdopted: string): Promise<void> {
-    if (!activePetSpecies || savingDates) return;
-    const todayMax = maxDateValue;
-    if (nextBirthday && nextBirthday > todayMax) {
-      birthdayInput = petMemory?.birthday ?? '';
-      onnotify('生日不能选择未来的日期');
-      return;
-    }
-    if (nextAdopted && nextAdopted > todayMax) {
-      adoptedDateInput = petMemory?.adoptedDate ?? '';
-      onnotify('到家日不能选择未来的日期');
-      return;
-    }
-    savingDates = true;
-    try {
-      const updated = await updatePetDates({
-        species: activePetSpecies,
-        birthday: nextBirthday ? nextBirthday : null,
-        adoptedDate: nextAdopted ? nextAdopted : null
-      });
-      petMemory = updated;
-      birthdayInput = updated.birthday ?? '';
-      adoptedDateInput = updated.adoptedDate ?? '';
-    } catch (err) {
-      birthdayInput = petMemory?.birthday ?? '';
-      adoptedDateInput = petMemory?.adoptedDate ?? '';
-      onnotify(err instanceof Error ? err.message : '保存宠物日期失败');
-    } finally {
-      savingDates = false;
-    }
+  function normalizeInitialTab(tab: SettingsTab | 'data'): SettingsTab {
+    return tab === 'data' ? 'about' : tab;
   }
 
   async function handleSelectPet(petId: PetId): Promise<void> {
@@ -314,9 +349,42 @@
     await onupdatesettings({ petId });
   }
 
-  async function handleSelectPetMode(petMode: PetMode): Promise<void> {
-    if (petMode === currentPetMode) return;
-    await onupdatesettings({ petMode });
+  async function handleSelectPetRoamMode(mode: PetRoamMode): Promise<void> {
+    if (mode === currentPetRoamMode) return;
+    if (mode === 'in-window') {
+      await onupdatesettings({ petMode: 'in-window' });
+    } else if (mode === 'bottom-strip') {
+      await onupdatesettings({ petMode: 'desktop', petDesktopZoneMode: 'bottom-strip' });
+    } else {
+      await onupdatesettings({ petMode: 'desktop', petDesktopZoneMode: 'free' });
+    }
+  }
+
+  async function handleSelectCompanionTier(
+    tier: (typeof PET_COMPANION_TIERS)[number]
+  ): Promise<void> {
+    const patch = tier.patch;
+    const alreadyMatches = (Object.keys(patch) as (keyof AppSettingsDto)[]).every(
+      (k) => settings[k] === patch[k]
+    );
+    if (alreadyMatches) return;
+    await onupdatesettings(patch);
+  }
+
+  async function handleSelectEdgeSensitivity(
+    opt: (typeof EDGE_SENSITIVITY_OPTIONS)[number]
+  ): Promise<void> {
+    if (
+      currentEdgeSensitivity === opt.id &&
+      settings.hoverExpandDelayMs === opt.hoverExpandDelayMs &&
+      settings.leaveCollapseDelayMs === opt.leaveCollapseDelayMs
+    ) {
+      return;
+    }
+    await onupdatesettings({
+      hoverExpandDelayMs: opt.hoverExpandDelayMs,
+      leaveCollapseDelayMs: opt.leaveCollapseDelayMs
+    });
   }
 
   async function handleSelectPetSize(petSize: PetSize): Promise<void> {
@@ -336,7 +404,7 @@
     try {
       await petOpenHub('links');
     } catch (err) {
-      onnotify(err instanceof Error ? err.message : '打开多 Agent 联动面板失败');
+      onnotify(err instanceof Error ? err.message : '打开联动与存档面板失败');
     }
   }
 
@@ -347,16 +415,6 @@
     } catch (err) {
       onnotify(err instanceof Error ? err.message : '切换防打扰状态失败');
     }
-  }
-
-  async function handleSelectActivityLevel(level: PetActivityLevel): Promise<void> {
-    if (level === currentPetActivityLevel) return;
-    await onupdatesettings({ petActivityLevel: level });
-  }
-
-  async function handleSelectZoneMode(mode: PetDesktopZoneMode): Promise<void> {
-    if (mode === currentPetZoneMode) return;
-    await onupdatesettings({ petDesktopZoneMode: mode });
   }
 
   async function handleCommitStripWidth(val: number): Promise<void> {
@@ -373,11 +431,6 @@
   async function handleSelectDoubleClick(action: PetDoubleClickAction): Promise<void> {
     if (action === currentPetDblClick) return;
     await onupdatesettings({ petDoubleClickAction: action });
-  }
-
-  async function handleSelectEventFrequency(freq: PetEventFrequency): Promise<void> {
-    if (freq === currentPetEventFreq) return;
-    await onupdatesettings({ petEventFrequency: freq });
   }
 
   async function handleSelectSedentaryMinutes(minutes: number): Promise<void> {
@@ -476,8 +529,6 @@
     await onupdatesettings({ drawerCollapsedWidth: width });
   }
 
-  let prevHoverDelay: number | undefined;
-  let prevLeaveDelay: number | undefined;
   let prevArchiveHours: number | undefined;
   let prevShortcut: string | undefined;
   let prevStripWidth: number | undefined;
@@ -488,18 +539,6 @@
   let prevFontSize: number | undefined;
 
   $effect(() => {
-    const nextHoverDelay = settings.hoverExpandDelayMs;
-    if (nextHoverDelay !== prevHoverDelay) {
-      prevHoverDelay = nextHoverDelay;
-      hoverDelay = nextHoverDelay;
-    }
-
-    const nextLeaveDelay = settings.leaveCollapseDelayMs;
-    if (nextLeaveDelay !== prevLeaveDelay) {
-      prevLeaveDelay = nextLeaveDelay;
-      leaveDelay = nextLeaveDelay;
-    }
-
     const nextArchiveHours = settings.autoArchiveDoneHours;
     if (nextArchiveHours !== prevArchiveHours) {
       prevArchiveHours = nextArchiveHours;
@@ -556,62 +595,8 @@
     const requested = initialTab;
     if (requested !== lastInitialTab) {
       lastInitialTab = requested;
-      if (
-        !isTauriRuntime() &&
-        typeof window !== 'undefined' &&
-        new URLSearchParams(window.location.search).get('focusDates') === '1'
-      ) {
-        activeTab = 'pet';
-      } else {
-        activeTab = requested;
-      }
+      activeTab = normalizeInitialTab(requested);
     }
-  });
-
-  $effect(() => {
-    const card = petDatesCardEl;
-    if (!card || isTauriRuntime() || typeof window === 'undefined') return;
-    if (new URLSearchParams(window.location.search).get('focusDates') === '1') {
-      card.scrollIntoView({ block: 'center' });
-    }
-  });
-
-  $effect(() => {
-    const sp = activePetSpecies;
-    if (!sp) {
-      petMemory = null;
-      birthdayInput = '';
-      adoptedDateInput = '';
-      return;
-    }
-    let alive = true;
-    let unlistenMem: UnlistenFn | null = null;
-    void getPetMemorySummary(sp)
-      .then((summary) => {
-        if (!alive) return;
-        petMemory = summary;
-        birthdayInput = summary.birthday ?? '';
-        adoptedDateInput = summary.adoptedDate ?? '';
-      })
-      .catch(() => {});
-    void onPetMemoryChanged((summary) => {
-      if (!alive || summary.species !== sp) return;
-      petMemory = summary;
-      birthdayInput = summary.birthday ?? '';
-      adoptedDateInput = summary.adoptedDate ?? '';
-    })
-      .then((fn) => {
-        if (alive) {
-          unlistenMem = fn;
-        } else {
-          fn();
-        }
-      })
-      .catch(() => {});
-    return () => {
-      alive = false;
-      unlistenMem?.();
-    };
   });
 
   $effect(() => {
@@ -688,22 +673,11 @@
     }
   }
 
-  async function commitNumber(
-    field: 'hoverExpandDelayMs' | 'leaveCollapseDelayMs' | 'autoArchiveDoneHours',
-    value: number,
-    min: number,
-    max: number
-  ): Promise<void> {
-    const clamped = Math.max(min, Math.min(max, Math.round(Number(value) || min)));
-    if (field === 'hoverExpandDelayMs') {
-      hoverDelay = clamped;
-    } else if (field === 'leaveCollapseDelayMs') {
-      leaveDelay = clamped;
-    } else {
-      archiveHours = clamped;
-    }
-    if (clamped !== settings[field]) {
-      await onupdatesettings({ [field]: clamped });
+  async function commitArchiveHours(value: number): Promise<void> {
+    const clamped = Math.max(1, Math.min(720, Math.round(Number(value) || 1)));
+    archiveHours = clamped;
+    if (clamped !== settings.autoArchiveDoneHours) {
+      await onupdatesettings({ autoArchiveDoneHours: clamped });
     }
   }
 
@@ -786,7 +760,7 @@
     </button>
   </div>
 
-  <!-- 5-Tab Segmented Switcher -->
+  <!-- 4-Tab Segmented Switcher -->
   <div class="settings-tabs" role="tablist" aria-label="设置分类">
     {#each SETTINGS_TABS as tab (tab.id)}
       <button
@@ -858,96 +832,102 @@
         </label>
       </div>
 
-      <!-- Window & Edge Docking Behavior -->
+      <!-- Unified Edge Docking -->
       <div class="setting-group">
-        <div class="group-heading">窗口与贴边行为</div>
+        <div class="group-heading">边缘贴边</div>
 
-        <label class="toggle-row">
-          <span>开启边缘磁吸</span>
-          <input
-            type="checkbox"
-            checked={drawerEdgeDockEnabled}
-            onchange={(e) =>
-              void onupdatesettings({
-                drawerEdgeDockEnabled: (e.currentTarget as HTMLInputElement).checked
-              })}
-          />
-        </label>
+        <div class="pet-mode-box">
+          <label class="toggle-row">
+            <span>开启边缘磁吸</span>
+            <input
+              type="checkbox"
+              checked={drawerEdgeDockEnabled}
+              onchange={(e) =>
+                void onupdatesettings({
+                  drawerEdgeDockEnabled: (e.currentTarget as HTMLInputElement).checked
+                })}
+            />
+          </label>
 
-        <div class="pet-mode-box" class:is-dimmed={!drawerEdgeDockEnabled}>
-          <div class="pet-mode-head">默认贴边方向</div>
-          <div class="pet-grid-2" role="radiogroup" aria-label="默认贴边方向">
-            {#each DOCK_SIDE_OPTIONS as opt (opt.id)}
-              <button
-                type="button"
-                role="radio"
-                aria-checked={settings.dockSide === opt.id}
-                class="pet-mode-btn"
-                class:is-selected={settings.dockSide === opt.id}
-                disabled={!drawerEdgeDockEnabled}
-                onclick={() => void handleSelectDockSide(opt.id)}
-              >
-                {opt.label}
-              </button>
-            {/each}
-          </div>
-          {#if !drawerEdgeDockEnabled}
+          {#if drawerEdgeDockEnabled}
+            <div class="edge-sub-group">
+              <div class="edge-sub-field">
+                <div class="pet-mode-head">贴边方向</div>
+                <div class="pet-grid-2" role="radiogroup" aria-label="贴边方向">
+                  {#each DOCK_SIDE_OPTIONS as opt (opt.id)}
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={settings.dockSide === opt.id}
+                      class="pet-mode-btn"
+                      class:is-selected={settings.dockSide === opt.id}
+                      onclick={() => void handleSelectDockSide(opt.id)}
+                    >
+                      {opt.label}
+                    </button>
+                  {/each}
+                </div>
+              </div>
+
+              <label class="toggle-row">
+                <span>贴边失焦自动收起</span>
+                <input
+                  type="checkbox"
+                  checked={drawerCollapseOnBlur}
+                  onchange={(e) =>
+                    void onupdatesettings({
+                      drawerCollapseOnBlur: (e.currentTarget as HTMLInputElement).checked
+                    })}
+                />
+              </label>
+
+              <div class="edge-sub-field">
+                <div class="pet-mode-head">贴边细条宽度</div>
+                <div class="pet-grid-2" role="radiogroup" aria-label="贴边细条宽度">
+                  {#each COLLAPSED_WIDTH_OPTIONS as opt (opt.value)}
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={currentCollapsedWidth === opt.value}
+                      class="pet-mode-btn"
+                      class:is-selected={currentCollapsedWidth === opt.value}
+                      onclick={() => void handleSelectCollapsedWidth(opt.value)}
+                    >
+                      {opt.label}
+                    </button>
+                  {/each}
+                </div>
+              </div>
+
+              <div class="edge-sub-field">
+                <div class="pet-mode-head">贴边灵敏度</div>
+                <div class="pet-grid-3" role="radiogroup" aria-label="贴边灵敏度">
+                  {#each EDGE_SENSITIVITY_OPTIONS as opt (opt.id)}
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={currentEdgeSensitivity === opt.id}
+                      class="pet-mode-btn pet-compact-btn"
+                      class:is-selected={currentEdgeSensitivity === opt.id}
+                      onclick={() => void handleSelectEdgeSensitivity(opt)}
+                    >
+                      {opt.label}
+                    </button>
+                  {/each}
+                </div>
+              </div>
+            </div>
+          {:else}
             <p class="pet-mode-note">
-              边缘磁吸已关闭，当前主窗口以自由浮窗显示；重新开启磁吸后按所选方向贴边。
+              边缘磁吸已关闭，当前为自由浮窗模式；重新开启后自动吸附到原方向。
             </p>
           {/if}
         </div>
-
-        <label class="toggle-row">
-          <span>贴边失焦自动收起</span>
-          <input
-            type="checkbox"
-            checked={drawerCollapseOnBlur}
-            onchange={(e) =>
-              void onupdatesettings({
-                drawerCollapseOnBlur: (e.currentTarget as HTMLInputElement).checked
-              })}
-          />
-        </label>
-
-        <label class="setting-row">
-          <span>悬停滑出延迟 (ms)</span>
-          <input
-            type="number"
-            min="0"
-            max="1200"
-            step="20"
-            bind:value={hoverDelay}
-            onblur={() => void commitNumber('hoverExpandDelayMs', hoverDelay, 0, 1200)}
-            onkeydown={(e) => {
-              if (e.key === 'Enter') {
-                (e.currentTarget as HTMLInputElement).blur();
-              }
-            }}
-          />
-        </label>
-
-        <label class="setting-row">
-          <span>移开收起延迟 (ms)</span>
-          <input
-            type="number"
-            min="100"
-            max="3000"
-            step="50"
-            bind:value={leaveDelay}
-            onblur={() => void commitNumber('leaveCollapseDelayMs', leaveDelay, 100, 3000)}
-            onkeydown={(e) => {
-              if (e.key === 'Enter') {
-                (e.currentTarget as HTMLInputElement).blur();
-              }
-            }}
-          />
-        </label>
       </div>
 
-      <!-- Interaction, Reminder & Privacy -->
+      <!-- Reminder & Privacy -->
       <div class="setting-group">
-        <div class="group-heading">交互、提醒与隐私</div>
+        <div class="group-heading">提醒与隐私</div>
 
         <div class="pet-mode-box">
           <div class="pet-mode-head">提醒卡片自动收起</div>
@@ -968,7 +948,7 @@
         </div>
 
         <label class="toggle-row">
-          <span>打勾轻音效（Web Audio）</span>
+          <span>打勾轻音效</span>
           <input
             type="checkbox"
             checked={settings.soundEnabled}
@@ -999,50 +979,32 @@
       <div class="setting-group">
         <div class="group-heading">主页面尺寸与置顶</div>
 
-        <div class="privacy-box">
-          <label class="toggle-row">
-            <span>固定主页面大小</span>
-            <input
-              type="checkbox"
-              checked={drawerSizeLocked}
-              onchange={(e) =>
-                void onupdatesettings({
-                  drawerSizeLocked: (e.currentTarget as HTMLInputElement).checked
-                })}
-            />
-          </label>
-          <p class="privacy-note">
-            开启后锁定当前尺寸并隐藏缩放热区；关闭时在浮窗与贴边状态均可拖动边缘调大小。
-          </p>
-        </div>
-
-        <div class="privacy-box">
-          <label class="toggle-row">
-            <span>主页面始终置顶</span>
-            <input
-              type="checkbox"
-              checked={drawerAlwaysOnTop}
-              onchange={(e) =>
-                void onupdatesettings({
-                  drawerAlwaysOnTop: (e.currentTarget as HTMLInputElement).checked
-                })}
-            />
-          </label>
-          <p class="privacy-note">
-            关闭后在自由浮窗时可被其他软件覆盖，贴边细条仍保持可触达。
-          </p>
-        </div>
-
         <div class="pet-mode-box">
           <div class="appearance-box-head">
-            <span class="pet-mode-head">快捷尺寸</span>
-            <button
-              type="button"
-              class="reset-link-btn"
-              onclick={() => void handleResetDrawerSize()}
-            >
-              恢复默认
-            </button>
+            <span class="pet-mode-head">主页面尺寸</span>
+            <div class="size-head-actions">
+              <label
+                class="inline-lock-toggle"
+                title="开启后锁定当前尺寸并隐藏拖拽缩放热区"
+              >
+                <input
+                  type="checkbox"
+                  checked={drawerSizeLocked}
+                  onchange={(e) =>
+                    void onupdatesettings({
+                      drawerSizeLocked: (e.currentTarget as HTMLInputElement).checked
+                    })}
+                />
+                <span>锁定大小</span>
+              </label>
+              <button
+                type="button"
+                class="reset-link-btn"
+                onclick={() => void handleResetDrawerSize()}
+              >
+                恢复默认
+              </button>
+            </div>
           </div>
 
           <div class="size-preset-grid" role="group" aria-label="快捷尺寸预设">
@@ -1060,12 +1022,7 @@
             {/each}
           </div>
 
-          <div class="dim-editor-head">
-            <span class="dim-editor-label">精确宽高 (px)</span>
-            {#if drawerSizeLocked}
-              <span class="lock-badge">已锁定拖拽</span>
-            {/if}
-          </div>
+          <div class="dim-editor-label">精确宽高 (px)</div>
           <div class="dim-inputs-row">
             <label class="dim-field">
               <span class="dim-field-tag">宽</span>
@@ -1107,11 +1064,28 @@
           </div>
           <p class="pet-mode-note">宽 300–640 · 高 400–920，失焦或回车生效。</p>
         </div>
+
+        <div class="privacy-box">
+          <label class="toggle-row">
+            <span>主页面始终置顶</span>
+            <input
+              type="checkbox"
+              checked={drawerAlwaysOnTop}
+              onchange={(e) =>
+                void onupdatesettings({
+                  drawerAlwaysOnTop: (e.currentTarget as HTMLInputElement).checked
+                })}
+            />
+          </label>
+          <p class="privacy-note">
+            关闭后在自由浮窗时可被其他软件覆盖，贴边细条仍保持可触达。
+          </p>
+        </div>
       </div>
 
       <!-- Opacity Controls -->
       <div class="setting-group">
-        <div class="group-heading">主页面与便签透明度</div>
+        <div class="group-heading">透明度</div>
 
         <div class="pet-mode-box">
           <div class="slider-control">
@@ -1222,57 +1196,34 @@
             {/each}
           </div>
         </div>
-
-        <div class="pet-mode-box">
-          <div class="pet-mode-head">贴边细条宽度</div>
-          <div class="pet-grid-2" role="radiogroup" aria-label="贴边细条宽度">
-            {#each COLLAPSED_WIDTH_OPTIONS as opt (opt.value)}
-              <button
-                type="button"
-                role="radio"
-                aria-checked={currentCollapsedWidth === opt.value}
-                class="pet-mode-btn"
-                class:is-selected={currentCollapsedWidth === opt.value}
-                onclick={() => void handleSelectCollapsedWidth(opt.value)}
-              >
-                {opt.label}
-              </button>
-            {/each}
-          </div>
-        </div>
       </div>
     {:else if activeTab === 'pet'}
       <!-- Desktop Pet Companion -->
       <div class="setting-group">
-        <button
-          type="button"
-          class="pet-hub-launch-btn"
-          onclick={() => void handleOpenPetHub()}
-        >
-          <span class="pet-hub-launch-main">
-            <span class="pet-hub-launch-title">打开宠物养成中心</span>
-            <span class="pet-hub-launch-sub">成长状态 · 番茄陪跑 · 小铺摆件 · 探险明信片</span>
-          </span>
-          <span class="pet-hub-launch-arrow" aria-hidden="true">↗</span>
-        </button>
-
-        <button
-          type="button"
-          class="pet-hook-quick-btn"
-          onclick={() => void handleOpenPetLinks()}
-        >
-          <span class="pet-hook-quick-left">
-            <span class="pet-hook-quick-dot" class:is-on={hookEnabled} aria-hidden="true"></span>
-            <span class="pet-hook-quick-title">多 Agent 联动</span>
-          </span>
-          <span class="pet-hook-quick-right">
-            <span>{hookEnabled ? '已开启' : '去配置'}</span>
+        <!-- Top 1-Row Quick Bar -->
+        <div class="pet-quick-bar">
+          <button
+            type="button"
+            class="pet-quick-hub-btn"
+            onclick={() => void handleOpenPetHub()}
+          >
+            <span>打开宠物养成中心</span>
             <span aria-hidden="true">↗</span>
-          </span>
-        </button>
+          </button>
+          <button
+            type="button"
+            class="pet-quick-agent-pill"
+            title={hookEnabled ? '已开启' : '去配置'}
+            onclick={() => void handleOpenPetLinks()}
+          >
+            <span class="pet-hook-quick-dot" class:is-on={hookEnabled} aria-hidden="true"></span>
+            <span>Agent 联动</span>
+          </button>
+        </div>
 
-        <div class="group-heading">宠物选择</div>
-        <div class="pet-option-grid" role="radiogroup" aria-label="选择桌面宠物">
+        <!-- Block 1: Choose Pet -->
+        <div class="group-heading">选择宠物</div>
+        <div class="pet-option-grid" role="radiogroup" aria-label="选择宠物">
           {#each PET_OPTIONS as opt (opt.id)}
             <button
               type="button"
@@ -1291,35 +1242,66 @@
           {/each}
         </div>
 
+        <!-- Block 2: Roaming Mode (Merged 2-in-1) -->
         <div class="pet-mode-box">
-          <div class="pet-mode-head">栖息模式</div>
-          <div class="pet-mode-segment" role="radiogroup" aria-label="宠物栖息模式">
-            <button
-              type="button"
-              role="radio"
-              aria-checked={currentPetMode === 'in-window'}
-              class="pet-mode-btn"
-              class:is-selected={currentPetMode === 'in-window'}
-              onclick={() => void handleSelectPetMode('in-window')}
-            >
-              仅窗口内
-            </button>
-            <button
-              type="button"
-              role="radio"
-              aria-checked={currentPetMode === 'desktop'}
-              class="pet-mode-btn"
-              class:is-selected={currentPetMode === 'desktop'}
-              onclick={() => void handleSelectPetMode('desktop')}
-            >
-              全桌面跨屏 (Shimeji 爬窗)
-            </button>
+          <div class="pet-mode-head">活动方式</div>
+          <div class="pet-grid-3" role="radiogroup" aria-label="宠物活动方式">
+            {#each PET_ROAM_OPTIONS as opt (opt.id)}
+              <button
+                type="button"
+                role="radio"
+                aria-checked={currentPetRoamMode === opt.id}
+                class="pet-mode-btn pet-compact-btn"
+                class:is-selected={currentPetRoamMode === opt.id}
+                onclick={() => void handleSelectPetRoamMode(opt.id)}
+              >
+                {opt.label}
+              </button>
+            {/each}
           </div>
-          <p class="pet-mode-note">
-            全桌面模式可自由跨屏漫步、拎起抛投并爬上其他软件窗口，切回窗口内立即释放内存
-          </p>
+          <p class="pet-mode-note">{currentPetRoamMeta.desc}</p>
+
+          {#if currentPetRoamMode === 'bottom-strip'}
+            <div class="pet-strip-control">
+              <div class="pet-strip-head">
+                <span>活动带宽度</span>
+                <span>{stripWidthInput}%</span>
+              </div>
+              <input
+                type="range"
+                class="pet-strip-range"
+                min="30"
+                max="100"
+                step="5"
+                value={stripWidthInput}
+                oninput={(e) => {
+                  stripWidthInput = Number((e.currentTarget as HTMLInputElement).value);
+                }}
+                onchange={(e) =>
+                  void handleCommitStripWidth(Number((e.currentTarget as HTMLInputElement).value))}
+              />
+            </div>
+            <div class="pet-strip-align-row">
+              <span class="pet-strip-align-label">对齐位置</span>
+              <div class="pet-grid-3 pet-align-seg" role="radiogroup" aria-label="活动带对齐位置">
+                {#each PET_STRIP_ALIGN_OPTIONS as opt (opt.id)}
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={currentPetStripAlign === opt.id}
+                    class="pet-mode-btn pet-compact-btn"
+                    class:is-selected={currentPetStripAlign === opt.id}
+                    onclick={() => void handleSelectStripAlign(opt.id)}
+                  >
+                    {opt.label}
+                  </button>
+                {/each}
+              </div>
+            </div>
+          {/if}
         </div>
 
+        <!-- Block 3: Pet Size -->
         <div class="pet-mode-box">
           <div class="pet-mode-head">宠物大小</div>
           <div class="pet-size-segment" role="radiogroup" aria-label="宠物大小">
@@ -1339,6 +1321,28 @@
           </div>
         </div>
 
+        <!-- Block 4: Companion Activity Tier (Merged 5-in-1) -->
+        <div class="pet-mode-box">
+          <div class="pet-mode-head">陪伴活跃度</div>
+          <div class="pet-grid-2" role="radiogroup" aria-label="陪伴活跃度">
+            {#each PET_COMPANION_TIERS as tier (tier.id)}
+              <button
+                type="button"
+                role="radio"
+                aria-checked={currentPetCompanionTier === tier.id}
+                class="pet-mode-btn pet-compact-btn"
+                class:is-selected={currentPetCompanionTier === tier.id}
+                title={tier.desc}
+                onclick={() => void handleSelectCompanionTier(tier)}
+              >
+                {tier.label}
+              </button>
+            {/each}
+          </div>
+          <p class="pet-mode-note">{currentPetCompanionMeta.desc}</p>
+        </div>
+
+        <!-- Block 5: Focus / Do-Not-Disturb Mode -->
         <div class="pet-mode-box">
           <div class="pet-mode-head">防打扰状态</div>
           <div class="pet-grid-2" role="radiogroup" aria-label="防打扰状态">
@@ -1357,295 +1361,87 @@
           </div>
         </div>
 
-        <div class="pet-mode-box">
-          <div class="pet-mode-head">活力频率</div>
-          <div class="pet-grid-3" role="radiogroup" aria-label="宠物活力频率">
-            {#each PET_ACTIVITY_OPTIONS as opt (opt.id)}
-              <button
-                type="button"
-                role="radio"
-                aria-checked={currentPetActivityLevel === opt.id}
-                class="pet-mode-btn pet-compact-btn"
-                class:is-selected={currentPetActivityLevel === opt.id}
-                title={opt.label}
-                onclick={() => void handleSelectActivityLevel(opt.id)}
-              >
-                {opt.label}
-              </button>
-            {/each}
-          </div>
-        </div>
+        <!-- Default-Closed Fine-Grained Options -->
+        <details class="pet-more-box">
+          <summary class="pet-more-summary">
+            <span>更多细项（双击、养成与提醒）</span>
+            <span class="pet-more-chevron" aria-hidden="true">›</span>
+          </summary>
 
-        {#if currentPetMode === 'desktop'}
-          <div class="pet-mode-box">
-            <div class="pet-mode-head">桌面活动范围</div>
-            <div class="pet-grid-2" role="radiogroup" aria-label="桌面活动范围">
-              <button
-                type="button"
-                role="radio"
-                aria-checked={currentPetZoneMode === 'free'}
-                class="pet-mode-btn"
-                class:is-selected={currentPetZoneMode === 'free'}
-                onclick={() => void handleSelectZoneMode('free')}
-              >
-                自由栖息
-              </button>
-              <button
-                type="button"
-                role="radio"
-                aria-checked={currentPetZoneMode === 'bottom-strip'}
-                class="pet-mode-btn"
-                class:is-selected={currentPetZoneMode === 'bottom-strip'}
-                onclick={() => void handleSelectZoneMode('bottom-strip')}
-              >
-                底部微活动带
-              </button>
+          <div class="pet-more-body">
+            <div class="edge-sub-field">
+              <div class="pet-mode-head">双击动作</div>
+              <div class="pet-grid-2" role="radiogroup" aria-label="双击宠物动作">
+                {#each PET_DBLCLICK_OPTIONS as opt (opt.id)}
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={currentPetDblClick === opt.id}
+                    class="pet-mode-btn pet-compact-btn"
+                    class:is-selected={currentPetDblClick === opt.id}
+                    onclick={() => void handleSelectDoubleClick(opt.id)}
+                  >
+                    {opt.label}
+                  </button>
+                {/each}
+              </div>
             </div>
 
-            {#if currentPetZoneMode === 'bottom-strip'}
-              <div class="pet-strip-control">
-                <div class="pet-strip-head">
-                  <span>活动带宽度</span>
-                  <span>{stripWidthInput}%</span>
-                </div>
-                <input
-                  type="range"
-                  class="pet-strip-range"
-                  min="30"
-                  max="100"
-                  step="5"
-                  value={stripWidthInput}
-                  oninput={(e) => {
-                    stripWidthInput = Number((e.currentTarget as HTMLInputElement).value);
-                  }}
-                  onchange={(e) =>
-                    void handleCommitStripWidth(Number((e.currentTarget as HTMLInputElement).value))}
-                />
+            <div class="edge-sub-field">
+              <div class="pet-mode-head">久坐温和提醒</div>
+              <div class="pet-grid-3" role="radiogroup" aria-label="久坐温和提醒">
+                {#each PET_SEDENTARY_OPTIONS as opt (opt.minutes)}
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={currentPetSedentaryMinutes === opt.minutes}
+                    class="pet-mode-btn pet-compact-btn"
+                    class:is-selected={currentPetSedentaryMinutes === opt.minutes}
+                    onclick={() => void handleSelectSedentaryMinutes(opt.minutes)}
+                  >
+                    {opt.label}
+                  </button>
+                {/each}
               </div>
-              <div class="pet-strip-align-row">
-                <span class="pet-strip-align-label">对齐位置</span>
-                <div class="pet-grid-3 pet-align-seg" role="radiogroup" aria-label="活动带对齐位置">
-                  {#each PET_STRIP_ALIGN_OPTIONS as opt (opt.id)}
-                    <button
-                      type="button"
-                      role="radio"
-                      aria-checked={currentPetStripAlign === opt.id}
-                      class="pet-mode-btn pet-compact-btn"
-                      class:is-selected={currentPetStripAlign === opt.id}
-                      onclick={() => void handleSelectStripAlign(opt.id)}
-                    >
-                      {opt.label}
-                    </button>
-                  {/each}
-                </div>
-              </div>
-            {/if}
-          </div>
-        {/if}
+            </div>
 
-        <div class="pet-mode-box">
-          <div class="pet-mode-head">双击动作</div>
-          <div class="pet-grid-2" role="radiogroup" aria-label="双击宠物动作">
-            {#each PET_DBLCLICK_OPTIONS as opt (opt.id)}
-              <button
-                type="button"
-                role="radio"
-                aria-checked={currentPetDblClick === opt.id}
-                class="pet-mode-btn pet-compact-btn"
-                class:is-selected={currentPetDblClick === opt.id}
-                title={opt.label}
-                onclick={() => void handleSelectDoubleClick(opt.id)}
-              >
-                {opt.label}
-              </button>
-            {/each}
-          </div>
-        </div>
-
-        <div class="pet-mode-box">
-          <div class="pet-mode-head">桌面微事件</div>
-          <div class="pet-grid-3" role="radiogroup" aria-label="桌面微事件频率">
-            {#each PET_EVENT_FREQ_OPTIONS as opt (opt.id)}
-              <button
-                type="button"
-                role="radio"
-                aria-checked={currentPetEventFreq === opt.id}
-                class="pet-mode-btn pet-compact-btn"
-                class:is-selected={currentPetEventFreq === opt.id}
-                onclick={() => void handleSelectEventFrequency(opt.id)}
-              >
-                {opt.label}
-              </button>
-            {/each}
-          </div>
-        </div>
-
-        <div class="pet-mode-box">
-          <div class="pet-mode-head">久坐温和提醒</div>
-          <div class="pet-grid-3" role="radiogroup" aria-label="久坐温和提醒">
-            {#each PET_SEDENTARY_OPTIONS as opt (opt.minutes)}
-              <button
-                type="button"
-                role="radio"
-                aria-checked={currentPetSedentaryMinutes === opt.minutes}
-                class="pet-mode-btn pet-compact-btn"
-                class:is-selected={currentPetSedentaryMinutes === opt.minutes}
-                onclick={() => void handleSelectSedentaryMinutes(opt.minutes)}
-              >
-                {opt.label}
-              </button>
-            {/each}
-          </div>
-          <p class="pet-mode-note">
-            系统状态感知与宠物存档备份可在「养成中心 → 联动与存档」中管理
-          </p>
-        </div>
-
-        <label class="toggle-row">
-          <span>轻养成显示（小鱼干、盲盒与番茄陪跑）</span>
-          <input
-            type="checkbox"
-            checked={rpgEnabled}
-            onchange={() =>
-              void onupdatesettings({
-                petRpgEnabled: !rpgEnabled
-              })}
-          />
-        </label>
-
-        <label class="toggle-row">
-          <span>宠物互动</span>
-          <input
-            type="checkbox"
-            checked={settings.petInteractive}
-            onchange={(e) =>
-              void onupdatesettings({
-                petInteractive: (e.currentTarget as HTMLInputElement).checked
-              })}
-          />
-        </label>
-
-        <label class="toggle-row">
-          <span>久不互动轻捣乱（求摸/小纸条/跳便签）</span>
-          <input
-            type="checkbox"
-            checked={settings.petMischiefEnabled}
-            onchange={() =>
-              void onupdatesettings({
-                petMischiefEnabled: !settings.petMischiefEnabled
-              })}
-          />
-        </label>
-
-        <label class="toggle-row">
-          <span>作息与小需求（饭点小碗/早安伸懒腰/深夜犯困）</span>
-          <input
-            type="checkbox"
-            checked={routineEnabled}
-            onchange={() =>
-              void onupdatesettings({
-                petRoutineEnabled: !routineEnabled
-              })}
-          />
-        </label>
-
-        {#if activePetSpecies}
-          <div bind:this={petDatesCardEl} class="pet-dates-card">
-            <div class="pet-dates-head">
-              <span class="pet-mode-head">{activePetHeading}</span>
-              <span class="pet-days-pill">
-                {formatCompanionDaysLabel(petMemory?.companionDays ?? 1)}
+            <label class="toggle-row toggle-row-stacked">
+              <span class="toggle-stack">
+                <span class="toggle-title">轻养成显示</span>
+                <span class="toggle-sub">小鱼干、盲盒与番茄陪跑</span>
               </span>
-            </div>
+              <input
+                type="checkbox"
+                checked={rpgEnabled}
+                onchange={() =>
+                  void onupdatesettings({
+                    petRpgEnabled: !rpgEnabled
+                  })}
+              />
+            </label>
 
-            <div class="pet-date-row">
-              <label class="pet-date-label" for="zm-pet-birthday">生日</label>
-              <div class="pet-date-controls">
-                <input
-                  id="zm-pet-birthday"
-                  type="date"
-                  class="pet-date-input"
-                  max={maxDateValue}
-                  disabled={savingDates}
-                  value={birthdayInput}
-                  onchange={(e) => {
-                    const val = (e.currentTarget as HTMLInputElement).value;
-                    birthdayInput = val;
-                    void savePetDates(val, adoptedDateInput);
-                  }}
-                />
-                {#if birthdayInput}
-                  <button
-                    type="button"
-                    class="pet-date-clear"
-                    disabled={savingDates}
-                    onclick={() => {
-                      birthdayInput = '';
-                      void savePetDates('', adoptedDateInput);
-                    }}
-                  >
-                    清空
-                  </button>
-                {/if}
-              </div>
-            </div>
-
-            <div class="pet-date-row">
-              <label class="pet-date-label" for="zm-pet-adopted">到家日</label>
-              <div class="pet-date-controls">
-                <input
-                  id="zm-pet-adopted"
-                  type="date"
-                  class="pet-date-input"
-                  max={maxDateValue}
-                  disabled={savingDates}
-                  value={adoptedDateInput}
-                  onchange={(e) => {
-                    const val = (e.currentTarget as HTMLInputElement).value;
-                    adoptedDateInput = val;
-                    void savePetDates(birthdayInput, val);
-                  }}
-                />
-                {#if adoptedDateInput}
-                  <button
-                    type="button"
-                    class="pet-date-clear"
-                    disabled={savingDates}
-                    onclick={() => {
-                      adoptedDateInput = '';
-                      void savePetDates(birthdayInput, '');
-                    }}
-                  >
-                    清空
-                  </button>
-                {/if}
-              </div>
-            </div>
-            <p class="pet-mode-note">
-              仅保存在本机，用于计算陪伴天数与纪念日庆祝；关闭作息开关不影响纪念日与回忆
-            </p>
+            <label class="toggle-row toggle-row-stacked">
+              <span class="toggle-stack">
+                <span class="toggle-title">系统状态感知</span>
+                <span class="toggle-sub">CPU &gt;75% 或电量 &lt;20% 温和提醒，全屏/休眠自动暂停</span>
+              </span>
+              <input
+                type="checkbox"
+                checked={systemMetricsEnabled}
+                onchange={() =>
+                  void onupdatesettings({
+                    petSystemMetricsEnabled: !systemMetricsEnabled
+                  })}
+              />
+            </label>
           </div>
-        {/if}
+        </details>
       </div>
-    {:else if activeTab === 'data'}
-      <!-- Sync Reservation Status Badge -->
+    {:else}
+      <!-- Auto Archive, Export & Storage -->
       <div class="setting-group">
-        <div class="group-heading">存储状态</div>
-        <div class="sync-card">
-          <div class="sync-badge-row">
-            <span class="sync-dot" aria-hidden="true"></span>
-            <span class="sync-label">纯本地离线 · 已预留同步口子</span>
-          </div>
-          <div class="sync-meta">
-            <span title={syncStatus.deviceId}>设备 {shortDeviceId(syncStatus.deviceId)}</span>
-            <span>待同步变更 {syncStatus.pendingCount} 条</span>
-          </div>
-        </div>
-      </div>
+        <div class="group-heading">自动归档与导出</div>
 
-      <!-- Auto Archive -->
-      <div class="setting-group">
-        <div class="group-heading">自动归档</div>
         <div class="setting-row">
           <span>已完成自动归档 (小时)</span>
           <div class="inline-pair">
@@ -1655,7 +1451,7 @@
               max="720"
               step="1"
               bind:value={archiveHours}
-              onblur={() => void commitNumber('autoArchiveDoneHours', archiveHours, 1, 720)}
+              onblur={() => void commitArchiveHours(archiveHours)}
               onkeydown={(e) => {
                 if (e.key === 'Enter') {
                   (e.currentTarget as HTMLInputElement).blur();
@@ -1672,11 +1468,7 @@
             </button>
           </div>
         </div>
-      </div>
 
-      <!-- Data Export -->
-      <div class="setting-group">
-        <div class="group-heading">数据导出（离线明文备份）</div>
         <div class="export-grid">
           <button
             type="button"
@@ -1723,8 +1515,23 @@
             下载 JSON
           </button>
         </div>
+
+        <button
+          type="button"
+          class="guide-replay-btn"
+          onclick={() => void handleOpenPetLinks()}
+        >
+          🐾 宠物存档独立备份与还原 ↗
+        </button>
+
+        <div class="sync-status-line" title={syncStatus.deviceId}>
+          <span class="sync-dot" aria-hidden="true"></span>
+          <span>
+            纯本地离线 · 设备 {shortDeviceId(syncStatus.deviceId)} · 待同步 {syncStatus.pendingCount} 条
+          </span>
+        </div>
       </div>
-    {:else}
+
       <!-- About, Auto-Updates & Zero-SSD-Wear Diagnostics -->
       <div class="setting-group">
         <div class="group-heading-row">
@@ -1851,19 +1658,15 @@
           <p class="privacy-note">
             诊断日志仅保存在内存环形缓冲区（平时零写盘、不损伤硬盘）；点击导出时才生成一份脱敏文本，绝不包含任何便签标题、正文或自定义贴纸。
           </p>
-        </div>
-      </div>
 
-      <!-- Help & Onboarding Replay -->
-      <div class="setting-group">
-        <div class="group-heading">帮助与引导</div>
-        <button
-          type="button"
-          class="guide-replay-btn"
-          onclick={() => void handleReplayOnboarding()}
-        >
-          重新查看入门指引
-        </button>
+          <button
+            type="button"
+            class="guide-replay-btn"
+            onclick={() => void handleReplayOnboarding()}
+          >
+            重新查看入门指引
+          </button>
+        </div>
       </div>
     {/if}
   </div>
@@ -1898,7 +1701,7 @@
 
   .settings-tabs {
     display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 2px;
     padding: 3px;
     border-radius: 9px;
@@ -1979,38 +1782,26 @@
     color: var(--text-primary);
   }
 
-  .sync-card {
-    padding: 9px 10px;
-    border-radius: 9px;
-    background: var(--bg-card);
-    border: 1px solid var(--border-subtle);
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-
-  .sync-badge-row {
+  .sync-status-line {
     display: flex;
     align-items: center;
     gap: 6px;
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--text-primary);
+    padding: 5px 8px;
+    border-radius: 8px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    font-size: 10.5px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
   }
 
   .sync-dot {
-    width: 7px;
-    height: 7px;
+    width: 6px;
+    height: 6px;
     border-radius: 50%;
     background: #34c759;
     box-shadow: 0 0 0 2px rgba(52, 199, 89, 0.22);
-  }
-
-  .sync-meta {
-    display: flex;
-    justify-content: space-between;
-    font-size: 11px;
-    color: var(--text-muted);
+    flex-shrink: 0;
   }
 
   .setting-group {
@@ -2092,6 +1883,50 @@
     height: 15px;
     accent-color: var(--accent);
     cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .toggle-row-stacked {
+    align-items: flex-start;
+  }
+
+  .toggle-row-stacked input[type='checkbox'] {
+    margin-top: 2px;
+  }
+
+  .toggle-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .toggle-title {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-primary);
+    line-height: 1.3;
+  }
+
+  .toggle-sub {
+    font-size: 10px;
+    line-height: 1.4;
+    color: var(--text-muted);
+  }
+
+  .edge-sub-group {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .edge-sub-field {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
   }
 
   .privacy-box {
@@ -2136,76 +1971,55 @@
     color: var(--accent);
   }
 
-  .pet-hub-launch-btn {
-    width: 100%;
-    padding: 9px 11px;
-    border-radius: 10px;
+  .pet-quick-bar {
+    display: flex;
+    align-items: stretch;
+    gap: 6px;
+  }
+
+  .pet-quick-hub-btn {
+    flex: 1;
+    min-width: 0;
+    padding: 7px 10px;
+    border-radius: 9px;
     border: 1px solid var(--accent);
     background: var(--accent-soft);
     color: var(--accent);
-    display: flex;
+    display: inline-flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 6px;
+    font-size: 11.5px;
+    font-weight: 700;
     cursor: pointer;
-    text-align: left;
-    transition: opacity 140ms ease, background-color 140ms ease;
+    white-space: nowrap;
+    transition: opacity 140ms ease;
   }
 
-  .pet-hub-launch-btn:hover {
-    opacity: 0.92;
+  .pet-quick-hub-btn:hover {
+    opacity: 0.9;
   }
 
-  .pet-hub-launch-main {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    min-width: 0;
-  }
-
-  .pet-hub-launch-title {
-    font-size: 12px;
-    font-weight: 700;
-    color: var(--accent);
-  }
-
-  .pet-hub-launch-sub {
-    font-size: 10.5px;
-    color: var(--text-secondary);
-  }
-
-  .pet-hub-launch-arrow {
-    font-size: 14px;
-    font-weight: 700;
+  .pet-quick-agent-pill {
     flex-shrink: 0;
-  }
-
-  .pet-hook-quick-btn {
-    width: 100%;
     padding: 7px 10px;
     border-radius: 9px;
     border: 1px solid var(--border-subtle);
     background: var(--bg-card);
     color: var(--text-primary);
-    display: flex;
+    display: inline-flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 8px;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 600;
     cursor: pointer;
-    font-size: 11.5px;
+    white-space: nowrap;
     transition: border-color 140ms ease, color 140ms ease;
   }
 
-  .pet-hook-quick-btn:hover {
+  .pet-quick-agent-pill:hover {
     border-color: var(--accent);
     color: var(--accent);
-  }
-
-  .pet-hook-quick-left {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-weight: 600;
   }
 
   .pet-hook-quick-dot {
@@ -2220,12 +2034,53 @@
     background: #22c55e;
   }
 
-  .pet-hook-quick-right {
-    display: inline-flex;
+  .pet-more-box {
+    border-radius: 8px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    overflow: hidden;
+  }
+
+  .pet-more-summary {
+    display: flex;
     align-items: center;
-    gap: 4px;
-    font-size: 11px;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 9px;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    cursor: pointer;
+    list-style: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  .pet-more-summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .pet-more-summary:hover {
+    color: var(--text-primary);
+  }
+
+  .pet-more-chevron {
+    font-size: 14px;
+    line-height: 1;
     color: var(--text-muted);
+    transition: transform 140ms ease;
+  }
+
+  .pet-more-box[open] .pet-more-chevron {
+    transform: rotate(90deg);
+  }
+
+  .pet-more-body {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 8px 9px 9px;
+    border-top: 1px solid var(--border-subtle);
   }
 
   .pet-grid-2 {
@@ -2356,16 +2211,6 @@
     color: var(--text-primary);
   }
 
-  .pet-mode-segment {
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr);
-    gap: 4px;
-    padding: 3px;
-    border-radius: 8px;
-    background: var(--bg-chip);
-    border: 1px solid var(--border-subtle);
-  }
-
   .pet-size-segment {
     display: grid;
     grid-template-columns: repeat(5, minmax(0, 1fr));
@@ -2409,20 +2254,36 @@
     font-weight: 600;
   }
 
-  .pet-mode-box.is-dimmed {
-    opacity: 0.72;
-  }
-
-  .pet-mode-btn:disabled {
-    cursor: not-allowed;
-    opacity: 0.55;
-  }
-
   .appearance-box-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
+  }
+
+  .size-head-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .inline-lock-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 10.5px;
+    color: var(--text-secondary);
+    cursor: pointer;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  .inline-lock-toggle input[type='checkbox'] {
+    width: 13px;
+    height: 13px;
+    accent-color: var(--accent);
+    cursor: pointer;
   }
 
   .reset-link-btn {
@@ -2504,27 +2365,10 @@
     white-space: nowrap;
   }
 
-  .dim-editor-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-    padding-top: 2px;
-  }
-
   .dim-editor-label {
     font-size: 11px;
     color: var(--text-secondary);
-  }
-
-  .lock-badge {
-    padding: 1px 6px;
-    border-radius: 999px;
-    background: var(--accent-soft);
-    color: var(--accent);
-    font-size: 10px;
-    font-weight: 600;
-    white-space: nowrap;
+    padding-top: 2px;
   }
 
   .dim-inputs-row {
@@ -2592,89 +2436,6 @@
     font-size: 10.5px;
     line-height: 1.45;
     color: var(--text-muted);
-  }
-
-  .pet-dates-card {
-    padding: 8px 9px;
-    border-radius: 9px;
-    background: var(--bg-card);
-    border: 1px solid var(--border-subtle);
-    display: flex;
-    flex-direction: column;
-    gap: 7px;
-  }
-
-  .pet-dates-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-  }
-
-  .pet-days-pill {
-    padding: 1px 7px;
-    border-radius: 999px;
-    background: var(--accent-soft);
-    color: var(--accent);
-    font-size: 10px;
-    font-weight: 600;
-    white-space: nowrap;
-  }
-
-  .pet-date-row {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
-
-  .pet-date-label {
-    font-size: 11.5px;
-    color: var(--text-primary);
-    flex-shrink: 0;
-  }
-
-  .pet-date-controls {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    min-width: 0;
-    max-width: 100%;
-  }
-
-  .pet-date-input {
-    width: auto;
-    min-width: 138px;
-    max-width: 100%;
-    border: 1px solid var(--border-subtle);
-    border-radius: 6px;
-    background: var(--bg-input);
-    color: var(--text-primary);
-    font-family: var(--font-sans);
-    font-size: 11px;
-    padding: 3px 6px;
-    outline: none;
-  }
-
-  .pet-date-input:focus {
-    border-color: var(--accent);
-  }
-
-  .pet-date-clear {
-    border: 1px solid var(--border-subtle);
-    border-radius: 6px;
-    background: var(--bg-chip);
-    color: var(--text-secondary);
-    font-size: 10.5px;
-    padding: 3px 7px;
-    cursor: pointer;
-    flex-shrink: 0;
-  }
-
-  .pet-date-clear:hover {
-    border-color: var(--accent);
-    color: var(--accent);
   }
 
   .guide-replay-btn {
@@ -2854,6 +2615,9 @@
     .settings-tab-btn,
     .preset-pill-btn,
     .reset-link-btn,
+    .pet-quick-hub-btn,
+    .pet-quick-agent-pill,
+    .pet-more-chevron,
     .pet-option-card,
     .pet-mode-btn,
     .guide-replay-btn,
