@@ -423,7 +423,7 @@ pub fn sync_skin_vibrancy_all(app: &AppHandle, global_skin_id: &str) {
             .and_then(|s| s.drawer_state.lock().ok().map(|g| g.collapsed))
             .unwrap_or(false);
 
-        if !collapsed {
+        if !collapsed && !crate::window::drawer::is_drawer_vibrancy_suppressed() {
             if let Some(drawer) = app.get_webview_window("drawer") {
                 apply_skin_vibrancy(&drawer, Some(global_skin_id));
             }

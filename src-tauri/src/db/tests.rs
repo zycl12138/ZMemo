@@ -1525,3 +1525,207 @@ fn p2_settings_backward_compat_validation_and_corrupted_fallback() {
     assert_eq!(fallback.pet_event_frequency, "low");
     assert_eq!(fallback.pet_sedentary_minutes, 0);
 }
+
+#[test]
+fn wave5_drawer_and_appearance_settings_backward_compat_clamping_and_validation() {
+    use crate::db::{AppSettingsDto, DrawerSizeDto};
+
+    let repo = NoteRepository::open_in_memory().expect("open mem db");
+
+    // 1. Legacy JSON missing all 13 Wave 5 fields deserializes cleanly with exact prior-behavior defaults
+    repo.set_meta(
+        META_APP_SETTINGS_JSON,
+        r#"{"skinId":"macos-native","dockSide":"right","soundEnabled":false}"#,
+    )
+    .expect("seed legacy json");
+    let legacy = repo.get_settings().expect("read legacy settings");
+    assert_eq!(legacy.drawer_width, 348.0);
+    assert_eq!(legacy.drawer_height, 580.0);
+    assert!(!legacy.drawer_size_locked);
+    assert_eq!(legacy.drawer_opacity, 100);
+    assert!(legacy.drawer_restore_opacity_on_hover);
+    assert!(legacy.drawer_always_on_top);
+    assert!(legacy.drawer_edge_dock_enabled);
+    assert!(legacy.drawer_collapse_on_blur);
+    assert_eq!(legacy.drawer_collapsed_width, 6);
+    assert_eq!(legacy.font_size_px, 13);
+    assert_eq!(legacy.list_density, "comfortable");
+    assert_eq!(legacy.default_sticky_opacity, 100);
+    assert_eq!(legacy.reminder_auto_dismiss_seconds, 0);
+
+    // Verify camelCase serialization contract for AppSettingsDto and DrawerSizeDto
+    let serialized = serde_json::to_value(&legacy).expect("serialize settings");
+    assert_eq!(serialized["drawerWidth"], 348.0);
+    assert_eq!(serialized["drawerHeight"], 580.0);
+    assert_eq!(serialized["drawerSizeLocked"], false);
+    assert_eq!(serialized["drawerOpacity"], 100);
+    assert_eq!(serialized["drawerRestoreOpacityOnHover"], true);
+    assert_eq!(serialized["drawerAlwaysOnTop"], true);
+    assert_eq!(serialized["drawerEdgeDockEnabled"], true);
+    assert_eq!(serialized["drawerCollapseOnBlur"], true);
+    assert_eq!(serialized["drawerCollapsedWidth"], 6);
+    assert_eq!(serialized["fontSizePx"], 13);
+    assert_eq!(serialized["listDensity"], "comfortable");
+    assert_eq!(serialized["defaultStickyOpacity"], 100);
+    assert_eq!(serialized["reminderAutoDismissSeconds"], 0);
+
+    let size_json = serde_json::to_value(DrawerSizeDto {
+        width: 420.0,
+        height: 680.0,
+    })
+    .expect("serialize DrawerSizeDto");
+    assert_eq!(size_json["width"], 420.0);
+    assert_eq!(size_json["height"], 680.0);
+
+    // 2. Partial camelCase JSON update persists all 13 fields
+    let patch: UpdateSettingsInput = serde_json::from_str(
+        r#"{
+            "drawerWidth": 460.0,
+            "drawerHeight": 720.0,
+            "drawerSizeLocked": true,
+            "drawerOpacity": 75,
+            "drawerRestoreOpacityOnHover": false,
+            "drawerAlwaysOnTop": false,
+            "drawerEdgeDockEnabled": false,
+            "drawerCollapseOnBlur": false,
+            "drawerCollapsedWidth": 10,
+            "fontSizePx": 16,
+            "listDensity": "spacious",
+            "defaultStickyOpacity": 80,
+            "reminderAutoDismissSeconds": 30
+        }"#,
+    )
+    .expect("deserialize wave5 patch");
+    let updated = repo.update_settings(patch).expect("apply wave5 patch");
+    assert_eq!(updated.drawer_width, 460.0);
+    assert_eq!(updated.drawer_height, 720.0);
+    assert!(updated.drawer_size_locked);
+    assert_eq!(updated.drawer_opacity, 75);
+    assert!(!updated.drawer_restore_opacity_on_hover);
+    assert!(!updated.drawer_always_on_top);
+    assert!(!updated.drawer_edge_dock_enabled);
+    assert!(!updated.drawer_collapse_on_blur);
+    assert_eq!(updated.drawer_collapsed_width, 10);
+    assert_eq!(updated.font_size_px, 16);
+    assert_eq!(updated.list_density, "spacious");
+    assert_eq!(updated.default_sticky_opacity, 80);
+    assert_eq!(updated.reminder_auto_dismiss_seconds, 30);
+
+    let reloaded = repo.get_settings().expect("reload wave5 settings");
+    assert_eq!(reloaded, updated);
+
+    // 3. Lower & upper clamping and normalization
+    let low_clamped = repo
+        .update_settings(UpdateSettingsInput {
+            drawer_width: Some(120.0),
+            drawer_height: Some(200.0),
+            drawer_opacity: Some(10),
+            drawer_collapsed_width: Some(7),
+            font_size_px: Some(6),
+            list_density: Some("  COMPACT ".to_string()),
+            default_sticky_opacity: Some(15),
+            reminder_auto_dismiss_seconds: Some(15),
+            ..Default::default()
+        })
+        .expect("clamp low");
+    assert_eq!(low_clamped.drawer_width, 300.0);
+    assert_eq!(low_clamped.drawer_height, 400.0);
+    assert_eq!(low_clamped.drawer_opacity, 35);
+    assert_eq!(low_clamped.drawer_collapsed_width, 6);
+    assert_eq!(low_clamped.font_size_px, 11);
+    assert_eq!(low_clamped.list_density, "compact");
+    assert_eq!(low_clamped.default_sticky_opacity, 40);
+    assert_eq!(low_clamped.reminder_auto_dismiss_seconds, 15);
+
+    let high_clamped = repo
+        .update_settings(UpdateSettingsInput {
+            drawer_width: Some(1200.0),
+            drawer_height: Some(2000.0),
+            drawer_opacity: Some(150),
+            drawer_collapsed_width: Some(8),
+            font_size_px: Some(42),
+            default_sticky_opacity: Some(180),
+            reminder_auto_dismiss_seconds: Some(0),
+            ..Default::default()
+        })
+        .expect("clamp high");
+    assert_eq!(high_clamped.drawer_width, 640.0);
+    assert_eq!(high_clamped.drawer_height, 920.0);
+    assert_eq!(high_clamped.drawer_opacity, 100);
+    assert_eq!(high_clamped.drawer_collapsed_width, 10);
+    assert_eq!(high_clamped.font_size_px, 20);
+    assert_eq!(high_clamped.default_sticky_opacity, 100);
+    assert_eq!(high_clamped.reminder_auto_dismiss_seconds, 0);
+
+    // Non-finite float sizes fall back to defaults cleanly
+    let non_finite = repo
+        .update_settings(UpdateSettingsInput {
+            drawer_width: Some(f64::NAN),
+            drawer_height: Some(f64::INFINITY),
+            ..Default::default()
+        })
+        .expect("non-finite fallback");
+    assert_eq!(non_finite.drawer_width, 348.0);
+    assert_eq!(non_finite.drawer_height, 580.0);
+
+    // 4. Invalid discrete values rejected on update
+    assert!(repo
+        .update_settings(UpdateSettingsInput {
+            list_density: Some("ultra-wide".to_string()),
+            ..Default::default()
+        })
+        .is_err());
+    assert!(repo
+        .update_settings(UpdateSettingsInput {
+            reminder_auto_dismiss_seconds: Some(45),
+            ..Default::default()
+        })
+        .is_err());
+    assert!(repo
+        .update_settings(UpdateSettingsInput {
+            reminder_auto_dismiss_seconds: Some(-5),
+            ..Default::default()
+        })
+        .is_err());
+
+    // 5. Corrupted persisted JSON values normalize cleanly on read
+    repo.set_meta(
+        META_APP_SETTINGS_JSON,
+        r#"{
+            "drawerWidth": 50.0,
+            "drawerHeight": 9999.0,
+            "drawerOpacity": 5,
+            "drawerCollapsedWidth": 12,
+            "fontSizePx": 99,
+            "listDensity": "broken",
+            "defaultStickyOpacity": 5,
+            "reminderAutoDismissSeconds": 999
+        }"#,
+    )
+    .expect("seed corrupted wave5 values");
+    let normalized = repo.get_settings().expect("read normalized wave5");
+    assert_eq!(normalized.drawer_width, 300.0);
+    assert_eq!(normalized.drawer_height, 920.0);
+    assert_eq!(normalized.drawer_opacity, 35);
+    assert_eq!(normalized.drawer_collapsed_width, 10);
+    assert_eq!(normalized.font_size_px, 20);
+    assert_eq!(normalized.list_density, "comfortable");
+    assert_eq!(normalized.default_sticky_opacity, 40);
+    assert_eq!(normalized.reminder_auto_dismiss_seconds, 0);
+
+    // Direct AppSettingsDto serde default check on empty JSON object
+    let empty_dto: AppSettingsDto = serde_json::from_str("{}").expect("empty object defaults");
+    assert_eq!(empty_dto.drawer_width, 348.0);
+    assert_eq!(empty_dto.drawer_height, 580.0);
+    assert!(!empty_dto.drawer_size_locked);
+    assert_eq!(empty_dto.drawer_opacity, 100);
+    assert!(empty_dto.drawer_restore_opacity_on_hover);
+    assert!(empty_dto.drawer_always_on_top);
+    assert!(empty_dto.drawer_edge_dock_enabled);
+    assert!(empty_dto.drawer_collapse_on_blur);
+    assert_eq!(empty_dto.drawer_collapsed_width, 6);
+    assert_eq!(empty_dto.font_size_px, 13);
+    assert_eq!(empty_dto.list_density, "comfortable");
+    assert_eq!(empty_dto.default_sticky_opacity, 100);
+    assert_eq!(empty_dto.reminder_auto_dismiss_seconds, 0);
+}

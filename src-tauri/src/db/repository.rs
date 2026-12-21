@@ -8,11 +8,14 @@ use serde_json::json;
 use ulid::Ulid;
 
 use crate::db::models::{
-    current_platform, generate_pet_hook_token, is_valid_pet_activity_level,
+    current_platform, generate_pet_hook_token, is_valid_list_density, is_valid_pet_activity_level,
     is_valid_pet_desktop_zone_mode, is_valid_pet_double_click_action, is_valid_pet_event_frequency,
     is_valid_pet_focus_mode, is_valid_pet_id, is_valid_pet_mode, is_valid_pet_sedentary_minutes,
-    is_valid_pet_size, is_valid_pet_strip_align, is_valid_skin_id, normalize_pet_hook_port,
-    normalize_pet_sedentary_minutes, normalize_pet_strip_width_pct,
+    is_valid_pet_size, is_valid_pet_strip_align, is_valid_reminder_auto_dismiss_seconds,
+    is_valid_skin_id, normalize_default_sticky_opacity, normalize_drawer_collapsed_width,
+    normalize_drawer_height, normalize_drawer_opacity, normalize_drawer_width,
+    normalize_font_size_px, normalize_pet_hook_port, normalize_pet_sedentary_minutes,
+    normalize_pet_strip_width_pct, normalize_reminder_auto_dismiss_seconds,
     normalize_update_check_interval_minutes, now_ms, AppSettingsDto, CreateGroupInput,
     CreateNoteInput, GroupDto, ListNotesQuery, NoteDto, StickyWindowDto, TrayBadgeInfo,
     UpdateNoteInput, UpdateSettingsInput,
@@ -1214,6 +1217,22 @@ impl NoteRepository {
             normalize_pet_sedentary_minutes(settings.pet_sedentary_minutes);
         settings.update_check_interval_minutes =
             normalize_update_check_interval_minutes(settings.update_check_interval_minutes);
+        settings.drawer_width = normalize_drawer_width(settings.drawer_width);
+        settings.drawer_height = normalize_drawer_height(settings.drawer_height);
+        settings.drawer_opacity = normalize_drawer_opacity(settings.drawer_opacity);
+        settings.drawer_collapsed_width =
+            normalize_drawer_collapsed_width(settings.drawer_collapsed_width);
+        settings.font_size_px = normalize_font_size_px(settings.font_size_px);
+        let normalized_density = settings.list_density.trim().to_lowercase();
+        if is_valid_list_density(&normalized_density) {
+            settings.list_density = normalized_density;
+        } else {
+            settings.list_density = "comfortable".to_string();
+        }
+        settings.default_sticky_opacity =
+            normalize_default_sticky_opacity(settings.default_sticky_opacity);
+        settings.reminder_auto_dismiss_seconds =
+            normalize_reminder_auto_dismiss_seconds(settings.reminder_auto_dismiss_seconds);
         settings.resolved_platform = current_platform().to_string();
         Ok(settings)
     }
@@ -1377,6 +1396,52 @@ impl NoteRepository {
         }
         if let Some(v) = input.launch_at_login {
             settings.launch_at_login = v;
+        }
+        if let Some(v) = input.drawer_width {
+            settings.drawer_width = normalize_drawer_width(v);
+        }
+        if let Some(v) = input.drawer_height {
+            settings.drawer_height = normalize_drawer_height(v);
+        }
+        if let Some(v) = input.drawer_size_locked {
+            settings.drawer_size_locked = v;
+        }
+        if let Some(v) = input.drawer_opacity {
+            settings.drawer_opacity = normalize_drawer_opacity(v);
+        }
+        if let Some(v) = input.drawer_restore_opacity_on_hover {
+            settings.drawer_restore_opacity_on_hover = v;
+        }
+        if let Some(v) = input.drawer_always_on_top {
+            settings.drawer_always_on_top = v;
+        }
+        if let Some(v) = input.drawer_edge_dock_enabled {
+            settings.drawer_edge_dock_enabled = v;
+        }
+        if let Some(v) = input.drawer_collapse_on_blur {
+            settings.drawer_collapse_on_blur = v;
+        }
+        if let Some(v) = input.drawer_collapsed_width {
+            settings.drawer_collapsed_width = normalize_drawer_collapsed_width(v);
+        }
+        if let Some(v) = input.font_size_px {
+            settings.font_size_px = normalize_font_size_px(v);
+        }
+        if let Some(density) = input.list_density {
+            let trimmed = density.trim().to_lowercase();
+            if !is_valid_list_density(&trimmed) {
+                return Err(format!("invalid listDensity: {density}"));
+            }
+            settings.list_density = trimmed;
+        }
+        if let Some(v) = input.default_sticky_opacity {
+            settings.default_sticky_opacity = normalize_default_sticky_opacity(v);
+        }
+        if let Some(seconds) = input.reminder_auto_dismiss_seconds {
+            if !is_valid_reminder_auto_dismiss_seconds(seconds) {
+                return Err(format!("invalid reminderAutoDismissSeconds: {seconds}"));
+            }
+            settings.reminder_auto_dismiss_seconds = seconds;
         }
 
         settings.resolved_platform = current_platform().to_string();

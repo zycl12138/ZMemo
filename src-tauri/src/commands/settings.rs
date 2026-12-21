@@ -138,7 +138,11 @@ fn update_settings_inner(
         platform::set_dock_or_taskbar_visibility(app, updated.show_in_dock_or_taskbar);
     }
 
-    if updated.dock_side != previous.dock_side {
+    drawer::sync_drawer_from_settings(app, &updated);
+
+    if updated.dock_side != previous.dock_side
+        || (!previous.drawer_edge_dock_enabled && updated.drawer_edge_dock_enabled)
+    {
         drawer::sync_drawer_dock_side_from_settings(app, &updated.dock_side);
     }
 

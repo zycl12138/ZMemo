@@ -893,7 +893,9 @@ impl ZMemoDrawerHoverTracker {
     }
 
     fn handle_pointer_inside(&self, event: Option<&NSEvent>, force_enter: bool) {
-        if crate::window::drawer::is_drawer_dragging() {
+        if crate::window::drawer::is_drawer_dragging()
+            || crate::window::drawer::is_drawer_resizing()
+        {
             return;
         }
         let Some(event) = event else {
@@ -949,7 +951,9 @@ impl ZMemoDrawerHoverTracker {
     }
 
     fn handle_pointer_exited(&self) {
-        if crate::window::drawer::is_drawer_dragging() {
+        if crate::window::drawer::is_drawer_dragging()
+            || crate::window::drawer::is_drawer_resizing()
+        {
             return;
         }
         let ivars = self.ivars();

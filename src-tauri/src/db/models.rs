@@ -46,6 +46,8 @@ pub const VALID_PET_FOCUS_MODES: &[&str] = &["normal", "ghost", "hidden", "muted
 pub const VALID_PET_DOUBLE_CLICK_ACTIONS: &[&str] = &["ball", "hub", "pomodoro", "ghost"];
 pub const VALID_PET_EVENT_FREQUENCIES: &[&str] = &["off", "low", "active"];
 pub const VALID_PET_SEDENTARY_MINUTES: &[i32] = &[0, 60, 90];
+pub const VALID_LIST_DENSITIES: &[&str] = &["compact", "comfortable", "spacious"];
+pub const VALID_REMINDER_AUTO_DISMISS_SECONDS: &[i32] = &[0, 15, 30];
 pub const VALID_STICKY_TARGET_TYPES: &[&str] = &["note", "group", "list", "compose"];
 
 pub fn is_valid_skin_id(skin_id: &str) -> bool {
@@ -98,6 +100,58 @@ pub fn normalize_pet_sedentary_minutes(minutes: i32) -> i32 {
     } else {
         0
     }
+}
+
+pub fn is_valid_list_density(density: &str) -> bool {
+    VALID_LIST_DENSITIES.contains(&density)
+}
+
+pub fn is_valid_reminder_auto_dismiss_seconds(seconds: i32) -> bool {
+    VALID_REMINDER_AUTO_DISMISS_SECONDS.contains(&seconds)
+}
+
+pub fn normalize_reminder_auto_dismiss_seconds(seconds: i32) -> i32 {
+    if is_valid_reminder_auto_dismiss_seconds(seconds) {
+        seconds
+    } else {
+        0
+    }
+}
+
+pub fn normalize_drawer_width(width: f64) -> f64 {
+    if width.is_finite() {
+        width.clamp(300.0, 640.0)
+    } else {
+        default_drawer_width()
+    }
+}
+
+pub fn normalize_drawer_height(height: f64) -> f64 {
+    if height.is_finite() {
+        height.clamp(400.0, 920.0)
+    } else {
+        default_drawer_height()
+    }
+}
+
+pub fn normalize_drawer_opacity(opacity: i32) -> i32 {
+    opacity.clamp(35, 100)
+}
+
+pub fn normalize_drawer_collapsed_width(width: i32) -> i32 {
+    if width >= 8 {
+        10
+    } else {
+        6
+    }
+}
+
+pub fn normalize_font_size_px(px: i32) -> i32 {
+    px.clamp(11, 20)
+}
+
+pub fn normalize_default_sticky_opacity(opacity: i32) -> i32 {
+    opacity.clamp(40, 100)
 }
 
 pub const DEFAULT_PET_HOOK_PORT: u16 = 47891;
@@ -298,6 +352,32 @@ pub struct AppSettingsDto {
     pub auto_install_updates: bool,
     #[serde(default)]
     pub launch_at_login: bool,
+    #[serde(default = "default_drawer_width")]
+    pub drawer_width: f64,
+    #[serde(default = "default_drawer_height")]
+    pub drawer_height: f64,
+    #[serde(default)]
+    pub drawer_size_locked: bool,
+    #[serde(default = "default_drawer_opacity")]
+    pub drawer_opacity: i32,
+    #[serde(default = "default_true")]
+    pub drawer_restore_opacity_on_hover: bool,
+    #[serde(default = "default_true")]
+    pub drawer_always_on_top: bool,
+    #[serde(default = "default_true")]
+    pub drawer_edge_dock_enabled: bool,
+    #[serde(default = "default_true")]
+    pub drawer_collapse_on_blur: bool,
+    #[serde(default = "default_drawer_collapsed_width")]
+    pub drawer_collapsed_width: i32,
+    #[serde(default = "default_font_size_px")]
+    pub font_size_px: i32,
+    #[serde(default = "default_list_density")]
+    pub list_density: String,
+    #[serde(default = "default_sticky_opacity")]
+    pub default_sticky_opacity: i32,
+    #[serde(default)]
+    pub reminder_auto_dismiss_seconds: i32,
 }
 
 fn default_skin_id() -> String {
@@ -380,6 +460,34 @@ fn default_pet_event_frequency() -> String {
     "low".to_string()
 }
 
+fn default_drawer_width() -> f64 {
+    348.0
+}
+
+fn default_drawer_height() -> f64 {
+    580.0
+}
+
+fn default_drawer_opacity() -> i32 {
+    100
+}
+
+fn default_drawer_collapsed_width() -> i32 {
+    6
+}
+
+fn default_font_size_px() -> i32 {
+    13
+}
+
+fn default_list_density() -> String {
+    "comfortable".to_string()
+}
+
+fn default_sticky_opacity() -> i32 {
+    100
+}
+
 pub fn normalize_update_check_interval_minutes(minutes: u64) -> u64 {
     if minutes == 0 {
         return default_update_check_interval_minutes();
@@ -426,8 +534,28 @@ impl Default for AppSettingsDto {
             update_check_interval_minutes: default_update_check_interval_minutes(),
             auto_install_updates: false,
             launch_at_login: false,
+            drawer_width: default_drawer_width(),
+            drawer_height: default_drawer_height(),
+            drawer_size_locked: false,
+            drawer_opacity: default_drawer_opacity(),
+            drawer_restore_opacity_on_hover: true,
+            drawer_always_on_top: true,
+            drawer_edge_dock_enabled: true,
+            drawer_collapse_on_blur: true,
+            drawer_collapsed_width: default_drawer_collapsed_width(),
+            font_size_px: default_font_size_px(),
+            list_density: default_list_density(),
+            default_sticky_opacity: default_sticky_opacity(),
+            reminder_auto_dismiss_seconds: 0,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DrawerSizeDto {
+    pub width: f64,
+    pub height: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -586,6 +714,32 @@ pub struct UpdateSettingsInput {
     pub auto_install_updates: Option<bool>,
     #[serde(default)]
     pub launch_at_login: Option<bool>,
+    #[serde(default)]
+    pub drawer_width: Option<f64>,
+    #[serde(default)]
+    pub drawer_height: Option<f64>,
+    #[serde(default)]
+    pub drawer_size_locked: Option<bool>,
+    #[serde(default)]
+    pub drawer_opacity: Option<i32>,
+    #[serde(default)]
+    pub drawer_restore_opacity_on_hover: Option<bool>,
+    #[serde(default)]
+    pub drawer_always_on_top: Option<bool>,
+    #[serde(default)]
+    pub drawer_edge_dock_enabled: Option<bool>,
+    #[serde(default)]
+    pub drawer_collapse_on_blur: Option<bool>,
+    #[serde(default)]
+    pub drawer_collapsed_width: Option<i32>,
+    #[serde(default)]
+    pub font_size_px: Option<i32>,
+    #[serde(default)]
+    pub list_density: Option<String>,
+    #[serde(default)]
+    pub default_sticky_opacity: Option<i32>,
+    #[serde(default)]
+    pub reminder_auto_dismiss_seconds: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
