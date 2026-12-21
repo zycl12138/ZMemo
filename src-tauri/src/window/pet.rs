@@ -105,7 +105,9 @@ const RETURN_ABSENCE_THRESHOLD: Duration = Duration::from_secs(90);
 const REMINDER_APPROACH_MAX_DURATION: Duration = Duration::from_millis(4500);
 const REMINDER_PENDING_TTL: Duration = Duration::from_secs(30);
 const REMINDER_OVERDUE_SUPPRESS_WINDOW: Duration = Duration::from_secs(90);
-const DEEP_IDLE_SLEEP_THRESHOLD: Duration = Duration::from_secs(180);
+const DEEP_IDLE_SLEEP_THRESHOLD_QUIET: Duration = Duration::from_secs(180);
+const DEEP_IDLE_SLEEP_THRESHOLD_BALANCED: Duration = Duration::from_secs(300);
+const DEEP_SLEEP_CURSOR_PROBE_INTERVAL: Duration = Duration::from_secs(30);
 const WINDOW_TOP_CHECK_INTERVAL: Duration = Duration::from_millis(2500);
 const ZMEMO_MOVE_NOTIFY_DEBOUNCE: Duration = Duration::from_millis(200);
 const CHASING_SLEEP_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -233,6 +235,14 @@ impl PetActivityLevel {
             "quiet" => Self::Quiet,
             "lively" => Self::Lively,
             _ => Self::Balanced,
+        }
+    }
+
+    fn deep_idle_sleep_threshold(self) -> Option<Duration> {
+        match self {
+            Self::Quiet => Some(DEEP_IDLE_SLEEP_THRESHOLD_QUIET),
+            Self::Balanced => Some(DEEP_IDLE_SLEEP_THRESHOLD_BALANCED),
+            Self::Lively => None,
         }
     }
 }
@@ -416,6 +426,7 @@ struct PetRuntime {
     last_explicit_interaction_at: Option<Instant>,
     activity_level: PetActivityLevel,
     deep_sleep_active: bool,
+    next_deep_sleep_cursor_probe_at: Instant,
     last_typing_at: Option<Instant>,
     typing_timestamps: VecDeque<Instant>,
     last_petted_at: Option<Instant>,
@@ -513,6 +524,7 @@ impl PetRuntime {
             last_explicit_interaction_at: None,
             activity_level: PetActivityLevel::Balanced,
             deep_sleep_active: false,
+            next_deep_sleep_cursor_probe_at: now + DEEP_SLEEP_CURSOR_PROBE_INTERVAL,
             last_typing_at: None,
             typing_timestamps: VecDeque::with_capacity(12),
             last_petted_at: None,
@@ -624,6 +636,9 @@ impl PetRuntime {
         }
         if self.next_autonomy_at <= now {
             self.next_autonomy_at = now + FULLSCREEN_CHECK_INTERVAL;
+        }
+        if self.next_deep_sleep_cursor_probe_at <= now {
+            self.next_deep_sleep_cursor_probe_at = now + DEEP_SLEEP_CURSOR_PROBE_INTERVAL;
         }
     }
 
@@ -1049,10 +1064,18 @@ impl PetRuntime {
     fn next_autonomy_delay(&mut self) -> Duration {
         let secs = match self.activity_level {
             PetActivityLevel::Quiet => 60 + (self.next_rand() % 61), // 60..=120s
-            PetActivityLevel::Balanced => 30 + (self.next_rand() % 26), // 30..=55s
+            PetActivityLevel::Balanced => 25 + (self.next_rand() % 24), // 25..=48s
             PetActivityLevel::Lively => 16 + (self.next_rand() % 17), // 16..=32s
         };
         Duration::from_secs(secs)
+    }
+
+    fn nap_sleep_duration(&mut self) -> Duration {
+        match self.activity_level {
+            PetActivityLevel::Quiet => Duration::from_secs(1800),
+            PetActivityLevel::Balanced => Duration::from_secs(60 + (self.next_rand() % 61)), // 60..=120s
+            PetActivityLevel::Lively => Duration::from_secs(45 + (self.next_rand() % 31)), // 45..=75s
+        }
     }
 
     fn deep_sleep_backoff(&mut self) -> Duration {
@@ -1065,17 +1088,85 @@ impl PetRuntime {
 
     fn record_user_activity(&mut self, now: Instant) {
         self.last_user_interaction_at = now;
+        self.last_cursor_active_at = self.last_cursor_active_at.max(now);
         self.deep_sleep_active = false;
         self.body.sleeping = false;
     }
 
-    /// Evaluate smart idle deep-sleep backoff when idle on floor without user interaction for >= 180s.
+    /// Whether the 30s lightweight cursor probe should be armed during daytime Balanced deep sleep.
+    /// Quiet mode keeps it off (ultra battery-saving) and late-night sleep is never broken by cursor motion.
+    fn should_probe_cursor_in_deep_sleep(&self, system_paused: bool, local_hour: u32) -> bool {
+        self.activity == PetActivity::Idle
+            && self.interactive_enabled
+            && self.deep_sleep_active
+            && self.activity_level == PetActivityLevel::Balanced
+            && !system_paused
+            && !self.is_night_asleep(local_hour)
+    }
+
+    /// Wake smoothly from daytime Balanced deep sleep when the user returns to the desk and moves the cursor.
+    /// Returns `true` if the pet woke up and its DTO should be emitted.
+    fn wake_from_deep_sleep_on_cursor_return(&mut self, now: Instant, local_hour: u32) -> bool {
+        if !self.deep_sleep_active
+            || self.activity_level != PetActivityLevel::Balanced
+            || self.is_night_asleep(local_hour)
+        {
+            return false;
+        }
+        self.deep_sleep_active = false;
+        self.body.sleeping = false;
+        if self.activity == PetActivity::Idle && !self.dragging {
+            self.settle_to_rest(now, local_hour, RestSettleKind::Natural);
+        }
+        self.next_autonomy_at = now + Duration::from_secs(4);
+        self.next_mouse_sample_at = now + Duration::from_secs(2);
+        self.mouse_sample_interval_secs = 2;
+        self.last_charge_cursor_pos = None;
+        true
+    }
+
+    /// Apply a new `PetActivityLevel`, immediately waking the pet when switching to a livelier mode
+    /// while asleep. Returns `true` if visible state changed and should be emitted.
+    fn apply_activity_level_setting(
+        &mut self,
+        next_level: PetActivityLevel,
+        now: Instant,
+        local_hour: u32,
+    ) -> bool {
+        if self.activity_level == next_level {
+            return false;
+        }
+        self.activity_level = next_level;
+        let should_wake = (self.activity_level == PetActivityLevel::Lively
+            && (self.deep_sleep_active || self.body.sleeping))
+            || (self.activity_level == PetActivityLevel::Balanced && self.deep_sleep_active);
+        if should_wake {
+            self.record_user_activity(now);
+            self.last_cursor_active_at = now;
+            if self.activity == PetActivity::Idle && !self.dragging {
+                self.settle_to_rest(now, local_hour, RestSettleKind::Natural);
+            }
+            let delay = self.next_autonomy_delay().min(Duration::from_secs(10));
+            self.next_autonomy_at = now + delay;
+            true
+        } else {
+            let delay = self.next_autonomy_delay();
+            self.next_autonomy_at = now + delay;
+            false
+        }
+    }
+
+    /// Evaluate mouse-aware smart idle deep-sleep backoff when idle on floor without user or cursor activity.
+    /// Quiet: >= 180s, Balanced: >= 300s, Lively: never enters deep sleep.
     /// Returns `(in_deep_sleep, state_changed)`.
     fn evaluate_deep_idle_sleep(
         &mut self,
         now: Instant,
         has_active_reminder: bool,
     ) -> (bool, bool) {
+        let Some(threshold) = self.activity_level.deep_idle_sleep_threshold() else {
+            return (false, false);
+        };
         if !self.interactive_enabled
             || self.dragging
             || self.activity != PetActivity::Idle
@@ -1085,12 +1176,12 @@ impl PetRuntime {
             || self.pending_reminder.is_some()
             || self.is_meal_active()
             || self.is_user_typing(now)
-            || self.activity_level == PetActivityLevel::Lively
         {
             return (false, false);
         }
 
-        if now.saturating_duration_since(self.last_user_interaction_at) < DEEP_IDLE_SLEEP_THRESHOLD {
+        let last_activity = self.last_user_interaction_at.max(self.last_cursor_active_at);
+        if now.saturating_duration_since(last_activity) < threshold {
             return (false, false);
         }
 
@@ -1100,6 +1191,7 @@ impl PetRuntime {
         if !self.deep_sleep_active || !self.body.sleeping {
             self.body.sleeping = true;
             self.deep_sleep_active = true;
+            self.next_deep_sleep_cursor_probe_at = now + DEEP_SLEEP_CURSOR_PROBE_INTERVAL;
             self.body.mood = "sleepy".to_string();
             self.body.pose = "sleep".to_string();
             self.body.anim = "none".to_string();
@@ -1485,6 +1577,7 @@ impl PetRuntime {
     fn forgive_and_calm(&mut self, now: Instant) {
         self.last_interaction_at = now;
         self.last_user_interaction_at = now;
+        self.last_cursor_active_at = self.last_cursor_active_at.max(now);
         self.deep_sleep_active = false;
         self.mischief_stage = 0;
         self.stage1_entered_at = None;
@@ -1543,6 +1636,7 @@ impl PetRuntime {
             // Same as in-window re-enable: fresh idle clock, then the normal idle/life schedule.
             self.last_interaction_at = now;
             self.last_user_interaction_at = now;
+            self.last_cursor_active_at = self.last_cursor_active_at.max(now);
             self.deep_sleep_active = false;
             let delay = self.next_autonomy_delay();
             self.next_autonomy_at = now + delay;
@@ -2423,13 +2517,7 @@ impl PetRuntime {
                 }
                 self.pose_reset_at = None;
                 self.next_rest_pose_at = None;
-                let nap_delay = match self.activity_level {
-                    PetActivityLevel::Quiet => Duration::from_secs(1800),
-                    PetActivityLevel::Balanced => {
-                        Duration::from_secs(180 + (self.next_rand() % 121))
-                    }
-                    PetActivityLevel::Lively => Duration::from_secs(45 + (self.next_rand() % 31)),
-                };
+                let nap_delay = self.nap_sleep_duration();
                 self.next_autonomy_at = now + nap_delay;
                 true
             }
@@ -3833,8 +3921,6 @@ pub fn sync_pet_settings(app: &AppHandle, settings: &AppSettingsDto) {
         rt.body.focus_mode = next_focus_mode.as_str().to_string();
 
         let next_activity_level = PetActivityLevel::parse(&settings.pet_activity_level);
-        let activity_level_changed = rt.activity_level != next_activity_level;
-        rt.activity_level = next_activity_level;
 
         let mut changed = rt.apply_interactive_setting(settings.pet_interactive, now)
             || focus_changed
@@ -3862,16 +3948,8 @@ pub fn sync_pet_settings(app: &AppHandle, settings: &AppSettingsDto) {
                 changed = true;
             }
         }
-        if activity_level_changed {
-            if rt.activity_level == PetActivityLevel::Lively && rt.deep_sleep_active {
-                rt.record_user_activity(now);
-                if rt.activity == PetActivity::Idle && !rt.dragging {
-                    rt.settle_to_rest(now, current_local_hour(), RestSettleKind::Natural);
-                }
-                changed = true;
-            }
-            let delay = rt.next_autonomy_delay();
-            rt.next_autonomy_at = now + delay;
+        if rt.apply_activity_level_setting(next_activity_level, now, current_local_hour()) {
+            changed = true;
         }
         if rt.body.companion_days != companion_days {
             rt.body.companion_days = companion_days.max(1);
@@ -4093,6 +4171,7 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
             rt.last_interaction_at = now;
             rt.last_user_interaction_at = now;
             rt.deep_sleep_active = false;
+            rt.next_deep_sleep_cursor_probe_at = now + DEEP_SLEEP_CURSOR_PROBE_INTERVAL;
             rt.last_cursor_active_at = now;
             rt.last_cursor_pos = cursor;
             rt.pending_return_greeting = false;
@@ -5402,6 +5481,28 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             need_cursor_for_idle = true;
                             need_fullscreen_for_events = true;
                         }
+                        // Waking from an ordinary nap: refresh cursor presence & fullscreen BEFORE
+                        // `evaluate_deep_idle_sleep` runs so active desktop mouse motion prevents sleep-death.
+                        if behaviors_on
+                            && !system_paused
+                            && rt.body.sleeping
+                            && !rt.deep_sleep_active
+                            && now >= rt.next_autonomy_at
+                        {
+                            need_cursor_for_idle = true;
+                            need_fullscreen_for_events = true;
+                        }
+                        // Balanced daytime deep sleep: lightweight 30s O(1) cursor probe (ZERO window
+                        // enumeration, ZERO fullscreen scan, ZERO disk writes) to wake smoothly on desk return.
+                        let local_hour = current_local_hour();
+                        if rt.should_probe_cursor_in_deep_sleep(system_paused, local_hour) {
+                            if now >= rt.next_deep_sleep_cursor_probe_at {
+                                need_cursor_for_idle = true;
+                                rt.next_deep_sleep_cursor_probe_at =
+                                    now + DEEP_SLEEP_CURSOR_PROBE_INTERVAL;
+                            }
+                            next_wake = next_wake.min(rt.next_deep_sleep_cursor_probe_at);
+                        }
                         if let Some(t) = rt.micro_event_expires_at {
                             next_wake = next_wake.min(t);
                         }
@@ -5446,6 +5547,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             && !expedition_due_check
                             && !hook_refresh_due
                             && !need_fullscreen_for_events
+                            && !need_cursor_for_idle
                             && next_wake > now
                         {
                             let dur = next_wake.saturating_duration_since(now);
@@ -5646,7 +5748,6 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             last_fullscreen_check_at = now;
             checked_fullscreen_this_tick = true;
         } else if !screen_locked
-            && !is_sleeping
             && (need_metrics_sample || need_fullscreen_for_events)
         {
             // Force a fresh geometry scan for 15s paused-in-fullscreen rechecks, 15s metrics
@@ -5726,6 +5827,9 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
 
             if rt.update_cursor_presence(cursor, now) {
                 cursor_moved_for_memory = true;
+                if rt.wake_from_deep_sleep_on_cursor_return(now, current_local_hour()) {
+                    emit_dto = Some(rt.dto());
+                }
             }
 
             // Adaptive zero-permission mouse charge (2s -> 5s -> 10s backoff; stationary mouse
@@ -7519,16 +7623,16 @@ mod tests {
         rt.activity = PetActivity::Idle;
         rt.activity_level = PetActivityLevel::Balanced;
 
-        // Before 180s idle -> does NOT enter deep sleep
+        // Before 300s idle -> Balanced does NOT enter deep sleep
         assert_eq!(
-            rt.evaluate_deep_idle_sleep(t0 + Duration::from_secs(179), false),
+            rt.evaluate_deep_idle_sleep(t0 + Duration::from_secs(299), false),
             (false, false)
         );
         assert!(!rt.body.sleeping);
         assert!(!rt.deep_sleep_active);
 
-        // Active reminder blocks deep sleep even past 180s
-        let t_idle = t0 + Duration::from_secs(180);
+        // Active reminder blocks deep sleep even past 300s
+        let t_idle = t0 + Duration::from_secs(300);
         assert_eq!(rt.evaluate_deep_idle_sleep(t_idle, true), (false, false));
 
         // WindowTop perch does NOT enter floor deep sleep
@@ -7536,12 +7640,16 @@ mod tests {
         assert_eq!(rt.evaluate_deep_idle_sleep(t_idle, false), (false, false));
         rt.body.surface = PetSurface::Floor;
 
-        // Balanced mode at >= 180s enters deep sleep with 600..=900s backoff
+        // Balanced mode at >= 300s enters deep sleep with 600..=900s backoff
         assert_eq!(rt.evaluate_deep_idle_sleep(t_idle, false), (true, true));
         assert!(rt.body.sleeping);
         assert!(rt.deep_sleep_active);
         assert_eq!(rt.body.pose, "sleep");
         assert_eq!(rt.body.anim, "none");
+        assert_eq!(
+            rt.next_deep_sleep_cursor_probe_at,
+            t_idle + DEEP_SLEEP_CURSOR_PROBE_INTERVAL
+        );
         let backoff = rt.next_autonomy_at.saturating_duration_since(t_idle);
         assert!(
             backoff >= Duration::from_secs(600) && backoff <= Duration::from_secs(900),
@@ -7553,17 +7661,22 @@ mod tests {
         assert_eq!(rt.evaluate_deep_idle_sleep(t_later, false), (true, false));
         assert!(rt.body.sleeping && rt.deep_sleep_active);
 
-        // User interaction immediately wakes it cleanly
+        // User interaction immediately wakes it cleanly and refreshes cursor activity too
         let t_wake = t_later + Duration::from_secs(10);
         rt.handle_species_click(t_wake);
         assert!(!rt.body.sleeping);
         assert!(!rt.deep_sleep_active);
         assert_eq!(rt.last_user_interaction_at, t_wake);
+        assert_eq!(rt.last_cursor_active_at, t_wake);
 
-        // Quiet mode extends backoff to 1800s
+        // Quiet mode keeps 180s threshold and extends backoff to 1800s
         rt.activity_level = PetActivityLevel::Quiet;
         rt.activity = PetActivity::Idle;
         rt.body.surface = PetSurface::Floor;
+        assert_eq!(
+            rt.evaluate_deep_idle_sleep(t_wake + Duration::from_secs(179), false),
+            (false, false)
+        );
         let t_quiet = t_wake + Duration::from_secs(180);
         assert_eq!(rt.evaluate_deep_idle_sleep(t_quiet, false), (true, true));
         assert_eq!(
@@ -7590,8 +7703,8 @@ mod tests {
             rt.activity_level = PetActivityLevel::Balanced;
             let balanced_d = rt.next_autonomy_delay();
             assert!(
-                balanced_d >= Duration::from_secs(30) && balanced_d <= Duration::from_secs(55),
-                "balanced delay {balanced_d:?} out of 30..=55s"
+                balanced_d >= Duration::from_secs(25) && balanced_d <= Duration::from_secs(48),
+                "balanced delay {balanced_d:?} out of 25..=48s"
             );
             rt.activity_level = PetActivityLevel::Quiet;
             let quiet_d = rt.next_autonomy_delay();
@@ -7600,6 +7713,204 @@ mod tests {
                 "quiet delay {quiet_d:?} out of 60..=120s"
             );
         }
+    }
+
+    #[test]
+    fn balanced_stays_awake_when_cursor_is_active_despite_old_user_interaction() {
+        let t0 = Instant::now();
+        let mut rt = PetRuntime::new_at(t0);
+        rt.active = true;
+        rt.body.surface = PetSurface::Floor;
+        rt.activity = PetActivity::Idle;
+        rt.activity_level = PetActivityLevel::Balanced;
+        rt.last_user_interaction_at = t0;
+        rt.last_cursor_pos = Some((100.0, 100.0));
+        rt.last_cursor_active_at = t0;
+
+        // User hasn't clicked ZMemo for > 10 minutes, but actively moved the cursor recently
+        let t_cursor_move = t0 + Duration::from_secs(680);
+        assert!(rt.update_cursor_presence(Some((260.0, 180.0)), t_cursor_move));
+        assert_eq!(rt.last_cursor_active_at, t_cursor_move);
+
+        let t_check = t0 + Duration::from_secs(700);
+        assert_eq!(rt.evaluate_deep_idle_sleep(t_check, false), (false, false));
+        assert!(!rt.deep_sleep_active);
+        assert!(!rt.body.sleeping);
+    }
+
+    #[test]
+    fn balanced_deep_sleep_at_300s_and_cursor_return_wake_respects_night_sleep() {
+        let t0 = Instant::now();
+        let mut rt = PetRuntime::new_at(t0);
+        rt.active = true;
+        rt.routine_enabled = true;
+        rt.body.surface = PetSurface::Floor;
+        rt.activity = PetActivity::Idle;
+        rt.activity_level = PetActivityLevel::Balanced;
+        rt.last_cursor_pos = Some((300.0, 300.0));
+        rt.last_cursor_active_at = t0;
+        rt.last_user_interaction_at = t0;
+
+        // Both interaction & cursor idle -> stays awake at 299s, enters deep sleep at 300s
+        assert_eq!(
+            rt.evaluate_deep_idle_sleep(t0 + Duration::from_secs(299), false),
+            (false, false)
+        );
+        let t_sleep = t0 + Duration::from_secs(300);
+        assert_eq!(rt.evaluate_deep_idle_sleep(t_sleep, false), (true, true));
+        assert!(rt.deep_sleep_active && rt.body.sleeping);
+        assert_eq!(
+            rt.next_deep_sleep_cursor_probe_at,
+            t_sleep + DEEP_SLEEP_CURSOR_PROBE_INTERVAL
+        );
+        assert!(rt.should_probe_cursor_in_deep_sleep(false, 14));
+        assert!(!rt.should_probe_cursor_in_deep_sleep(true, 14));
+        assert!(!rt.should_probe_cursor_in_deep_sleep(false, 2));
+
+        // defer_sampling_deadlines preserves the 30s probe; defer_system_paused_deadlines advances it
+        let t_expired = t_sleep + Duration::from_secs(60);
+        rt.defer_sampling_deadlines(t_expired);
+        assert_eq!(
+            rt.next_deep_sleep_cursor_probe_at,
+            t_sleep + DEEP_SLEEP_CURSOR_PROBE_INTERVAL
+        );
+        rt.defer_system_paused_deadlines(t_expired);
+        assert_eq!(
+            rt.next_deep_sleep_cursor_probe_at,
+            t_expired + DEEP_SLEEP_CURSOR_PROBE_INTERVAL
+        );
+
+        // Late-night sleep must NOT break on cursor movement
+        let t_night = t_sleep + Duration::from_secs(90);
+        assert!(rt.is_night_asleep(2));
+        assert!(!rt.wake_from_deep_sleep_on_cursor_return(t_night, 2));
+        assert!(rt.deep_sleep_active && rt.body.sleeping);
+
+        // Daytime cursor return wakes cleanly and arms quick return-greeting autonomy
+        let t_day_return = t_sleep + Duration::from_secs(120);
+        assert!(rt.update_cursor_presence(Some((520.0, 420.0)), t_day_return));
+        assert!(rt.pending_return_greeting);
+        assert!(rt.wake_from_deep_sleep_on_cursor_return(t_day_return, 14));
+        assert!(!rt.deep_sleep_active);
+        assert!(!rt.body.sleeping);
+        assert_ne!(rt.body.pose, "sleep");
+        assert_eq!(rt.next_autonomy_at, t_day_return + Duration::from_secs(4));
+        assert_eq!(rt.next_mouse_sample_at, t_day_return + Duration::from_secs(2));
+        assert_eq!(rt.mouse_sample_interval_secs, 2);
+    }
+
+    #[test]
+    fn balanced_nap_sleep_duration_stays_within_60_to_120s_below_deep_sleep_threshold() {
+        let t0 = Instant::now();
+        let mut rt = PetRuntime::new_at(t0);
+        rt.active = true;
+        rt.body.surface = PetSurface::Floor;
+        rt.activity = PetActivity::Idle;
+
+        for _ in 0..40 {
+            rt.activity_level = PetActivityLevel::Balanced;
+            let balanced_nap = rt.nap_sleep_duration();
+            assert!(
+                balanced_nap >= Duration::from_secs(60)
+                    && balanced_nap <= Duration::from_secs(120),
+                "balanced nap {balanced_nap:?} out of 60..=120s"
+            );
+            assert!(balanced_nap < DEEP_IDLE_SLEEP_THRESHOLD_BALANCED);
+            // Waking right after a Balanced nap with activity at t0 never trips deep sleep
+            assert_eq!(
+                rt.evaluate_deep_idle_sleep(t0 + balanced_nap, false),
+                (false, false)
+            );
+
+            rt.activity_level = PetActivityLevel::Lively;
+            let lively_nap = rt.nap_sleep_duration();
+            assert!(
+                lively_nap >= Duration::from_secs(45) && lively_nap <= Duration::from_secs(75),
+                "lively nap {lively_nap:?} out of 45..=75s"
+            );
+
+            rt.activity_level = PetActivityLevel::Quiet;
+            assert_eq!(rt.nap_sleep_duration(), Duration::from_secs(1800));
+        }
+    }
+
+    #[test]
+    fn switching_activity_level_wakes_from_nap_and_deep_sleep() {
+        let t0 = Instant::now();
+
+        // 1. Balanced ordinary NapSleep -> Lively wakes immediately
+        let mut rt = PetRuntime::new_at(t0);
+        rt.active = true;
+        rt.body.surface = PetSurface::Floor;
+        rt.activity = PetActivity::Idle;
+        rt.activity_level = PetActivityLevel::Balanced;
+        rt.body.sleeping = true;
+        rt.deep_sleep_active = false;
+        rt.body.pose = "sleep".to_string();
+        let t1 = t0 + Duration::from_secs(80);
+        assert!(rt.apply_activity_level_setting(PetActivityLevel::Lively, t1, 14));
+        assert!(!rt.body.sleeping && !rt.deep_sleep_active);
+        assert_ne!(rt.body.pose, "sleep");
+        assert_eq!(rt.last_user_interaction_at, t1);
+        assert_eq!(rt.last_cursor_active_at, t1);
+        assert!(rt.next_autonomy_at <= t1 + Duration::from_secs(10));
+
+        // 2. Balanced deep sleep -> Lively wakes immediately
+        rt.activity_level = PetActivityLevel::Balanced;
+        rt.body.sleeping = true;
+        rt.deep_sleep_active = true;
+        rt.body.pose = "sleep".to_string();
+        let t2 = t1 + Duration::from_secs(400);
+        assert!(rt.apply_activity_level_setting(PetActivityLevel::Lively, t2, 14));
+        assert!(!rt.body.sleeping && !rt.deep_sleep_active);
+        assert_ne!(rt.body.pose, "sleep");
+        assert!(rt.next_autonomy_at <= t2 + Duration::from_secs(10));
+
+        // 3. Quiet deep sleep -> Balanced wakes immediately
+        rt.activity_level = PetActivityLevel::Quiet;
+        rt.body.sleeping = true;
+        rt.deep_sleep_active = true;
+        rt.body.pose = "sleep".to_string();
+        let t3 = t2 + Duration::from_secs(400);
+        assert!(rt.apply_activity_level_setting(PetActivityLevel::Balanced, t3, 14));
+        assert!(!rt.body.sleeping && !rt.deep_sleep_active);
+        assert_ne!(rt.body.pose, "sleep");
+        assert!(rt.next_autonomy_at <= t3 + Duration::from_secs(10));
+
+        // 4. Quiet ordinary NapSleep -> Balanced does not force-wake
+        rt.activity_level = PetActivityLevel::Quiet;
+        rt.body.sleeping = true;
+        rt.deep_sleep_active = false;
+        rt.body.pose = "sleep".to_string();
+        let t4 = t3 + Duration::from_secs(100);
+        assert!(!rt.apply_activity_level_setting(PetActivityLevel::Balanced, t4, 14));
+        assert!(rt.body.sleeping && !rt.deep_sleep_active);
+    }
+
+    #[test]
+    fn quiet_mode_keeps_180s_threshold_1800s_backoff_and_disables_deep_sleep_cursor_probe() {
+        let t0 = Instant::now();
+        let mut rt = PetRuntime::new_at(t0);
+        rt.active = true;
+        rt.body.surface = PetSurface::Floor;
+        rt.activity = PetActivity::Idle;
+        rt.activity_level = PetActivityLevel::Quiet;
+
+        assert_eq!(
+            rt.evaluate_deep_idle_sleep(t0 + Duration::from_secs(179), false),
+            (false, false)
+        );
+        let t_sleep = t0 + Duration::from_secs(180);
+        assert_eq!(rt.evaluate_deep_idle_sleep(t_sleep, false), (true, true));
+        assert_eq!(
+            rt.next_autonomy_at.saturating_duration_since(t_sleep),
+            Duration::from_secs(1800)
+        );
+
+        // Quiet mode NEVER enables the 30s deep-sleep cursor probe or cursor-return wake
+        assert!(!rt.should_probe_cursor_in_deep_sleep(false, 14));
+        assert!(!rt.wake_from_deep_sleep_on_cursor_return(t_sleep + Duration::from_secs(45), 14));
+        assert!(rt.deep_sleep_active && rt.body.sleeping);
     }
 
     #[test]
