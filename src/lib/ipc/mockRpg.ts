@@ -4,6 +4,7 @@ import {
   EVENT_PET_SIGNAL,
   type ActiveExpeditionDto,
   type AgentHookItemDto,
+  type DetectedAgentHookDto,
   type ExpeditionRoutesDto,
   type ExpeditionRouteSummaryDto,
   type MysteryBoxRewardDto,
@@ -15,7 +16,8 @@ import {
   type PetCatalogItemDto,
   type PetHookStatusDto,
   type PetPostcardDto,
-  type PetRpgStateDto
+  type PetRpgStateDto,
+  type ToggleLocalAgentHookResultDto
 } from './types';
 import {
   emitMockEvent,
@@ -26,6 +28,7 @@ import {
   mockGetSettings,
   mockListNotes,
   mockToggleNoteDone,
+  mockUpdateSettings,
   restoreMockPetMemorySnapshot,
   setMockPetAffection,
   syncMockDesktopPetP1
@@ -897,6 +900,79 @@ export async function mockPetTestHookEvent(
   });
   emitMockEvent(EVENT_PET_HOOK_CHANGED, status);
   return status;
+}
+
+const mockLocalAgents: DetectedAgentHookDto[] = [
+  {
+    id: 'claude',
+    name: 'Claude Code',
+    installed: true,
+    hookEnabled: false,
+    configPath: '~/.claude/settings.json',
+    note: null
+  },
+  {
+    id: 'codex',
+    name: 'Codex',
+    installed: true,
+    hookEnabled: false,
+    configPath: '~/.codex/config.toml',
+    note: '任务完成时自动通知'
+  },
+  {
+    id: 'antigravity',
+    name: 'Antigravity',
+    installed: true,
+    hookEnabled: false,
+    configPath: '~/.gemini/antigravity/hooks.json',
+    note: null
+  }
+];
+
+export async function mockPetScanLocalAgents(): Promise<DetectedAgentHookDto[]> {
+  return mockLocalAgents.map((agent) => ({ ...agent }));
+}
+
+export async function mockPetToggleLocalAgentHook(
+  agentId: string,
+  enabled: boolean
+): Promise<ToggleLocalAgentHookResultDto> {
+  const normalized = agentId.trim();
+  const target = mockLocalAgents.find((agent) => agent.id === normalized);
+  if (!target) {
+    throw new Error(`未检测到本机 Agent：${normalized || agentId}`);
+  }
+
+  target.hookEnabled = Boolean(enabled);
+
+  const prevSettings = await mockGetSettings();
+  const wasListenerEnabled = Boolean(prevSettings.petHookEnabled);
+  const anyEnabled = mockLocalAgents.some((agent) => agent.hookEnabled);
+
+  let autoToggledListener: 'started' | 'stopped' | null = null;
+  if (target.hookEnabled && !wasListenerEnabled) {
+    await mockUpdateSettings({ petHookEnabled: true });
+    autoToggledListener = 'started';
+  } else if (!target.hookEnabled && !anyEnabled) {
+    mockHookAgents.clear();
+    if (wasListenerEnabled) {
+      await mockUpdateSettings({ petHookEnabled: false });
+      autoToggledListener = 'stopped';
+    }
+  }
+
+  const hookStatus = await buildMockHookStatus();
+  syncMockDesktopPetP1({
+    hookState: hookStatus.primaryState,
+    hookSummary: hookStatus.summary
+  });
+  emitMockEvent(EVENT_PET_HOOK_CHANGED, hookStatus);
+
+  return {
+    agents: mockLocalAgents.map((agent) => ({ ...agent })),
+    hookStatus,
+    autoToggledListener
+  };
 }
 
 // ============================================================

@@ -509,6 +509,23 @@ export interface PetHookStatusDto {
   summary: string | null;
 }
 
+export type LocalAgentId = 'claude' | 'codex' | 'antigravity' | 'cursor' | 'gemini_cli';
+
+export interface DetectedAgentHookDto {
+  id: LocalAgentId | string;
+  name: string;
+  installed: boolean;
+  hookEnabled: boolean;
+  configPath: string;
+  note: string | null;
+}
+
+export interface ToggleLocalAgentHookResultDto {
+  agents: DetectedAgentHookDto[];
+  hookStatus: PetHookStatusDto;
+  autoToggledListener: 'started' | 'stopped' | null;
+}
+
 export interface PetBackupSummaryDto {
   level: number;
   bond: number;
