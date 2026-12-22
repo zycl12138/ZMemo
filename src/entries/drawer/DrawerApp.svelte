@@ -1555,10 +1555,7 @@
   }
 
   function isEdgeStripHoverActive(): boolean {
-    if (nativeHoverInitialized) {
-      return nativeHoverInside;
-    }
-    return stripDomHovered;
+    return nativeHoverInside || stripDomHovered;
   }
 
   // Edge strip hover -> water-drop peek -> expand
@@ -1697,6 +1694,9 @@
   function handleNativeHover(evt: NativeHoverEvent): void {
     nativeHoverInitialized = true;
     nativeHoverInside = evt.inside;
+    if (!evt.inside) {
+      stripDomHovered = false;
+    }
     if (isDraggingDrawer || isResizing) {
       return;
     }

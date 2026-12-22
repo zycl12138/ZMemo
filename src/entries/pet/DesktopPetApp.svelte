@@ -265,7 +265,12 @@
 
   const PET_HIT_REGION_SELECTOR = [
     '.desktop-actor',
-    '.desktop-bubble:not(.is-leaving)',
+    '.desktop-bubble',
+    '.desktop-perch-tip',
+    '.desktop-zzz',
+    '.desktop-emote',
+    '.desktop-hearts',
+    '.pet-snack-burst',
     '.pet-mini-menu',
     '.desktop-mystery-box',
     '.desktop-pomo-pill',
@@ -1238,7 +1243,14 @@
 
     const measureAndPush = (): void => {
       rafId = 0;
-      if (effectiveDragging || isGhostFocus || isHiddenFocus || !isDesktopPetMode || !species) {
+      if (
+        effectiveDragging ||
+        ballVisible ||
+        isGhostFocus ||
+        isHiddenFocus ||
+        !isDesktopPetMode ||
+        !species
+      ) {
         pushPetHitRegions([]);
         return;
       }
@@ -1303,11 +1315,16 @@
     };
   });
 
-  // Re-sync Windows desktop pet hit regions on reactive state changes; unclip immediately during drag/ghost
+  // Re-sync Windows desktop pet hit regions on reactive state changes; unclip immediately during drag/ball/ghost
   $effect(() => {
     if (!isWindowsPetRegionsActive || !stageEl) return;
     const unclipNow =
-      effectiveDragging || isGhostFocus || isHiddenFocus || !isDesktopPetMode || !species;
+      effectiveDragging ||
+      ballVisible ||
+      isGhostFocus ||
+      isHiddenFocus ||
+      !isDesktopPetMode ||
+      !species;
     void [
       stageSize,
       spriteWidth,
@@ -1321,6 +1338,13 @@
       topPillsHeight,
       hookBadgeHeight,
       pomoDoneHeight,
+      showPerchTooltip,
+      perchTipHeight,
+      zzzVisible,
+      emoteVisible,
+      showHearts,
+      showSnackBurst,
+      ballVisible,
       showMysteryBox,
       showPomodoroPill,
       showExpeditionPill,
