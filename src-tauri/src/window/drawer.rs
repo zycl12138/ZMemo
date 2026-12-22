@@ -472,6 +472,9 @@ pub fn drawer_expand(app: &AppHandle) -> Result<DrawerStateDto, String> {
         } else {
             set_drawer_vibrancy_enabled(&window, true, &skin_id);
         }
+        if !prefs.show_in_dock_or_taskbar {
+            platform::sync_drawer_taskbar_style(&window, false, false);
+        }
         let _ = window.unminimize();
         let _ = window.show();
         platform::sync_drawer_taskbar_style(&window, false, prefs.show_in_dock_or_taskbar);
@@ -498,6 +501,9 @@ pub fn focus_or_expand_drawer(app: &AppHandle) -> Result<DrawerStateDto, String>
 
     let prefs = read_drawer_prefs(app);
     if let Some(window) = app.get_webview_window(DRAWER_LABEL) {
+        if !prefs.show_in_dock_or_taskbar {
+            platform::sync_drawer_taskbar_style(&window, false, false);
+        }
         let _ = window.unminimize();
         let _ = window.show();
         platform::sync_drawer_taskbar_style(&window, false, prefs.show_in_dock_or_taskbar);
@@ -597,6 +603,9 @@ pub fn drawer_expand_at_cursor(app: &AppHandle) -> Result<DrawerStateDto, String
         reveal_drawer_vibrancy(&window, &skin_id);
     } else {
         set_drawer_vibrancy_enabled(&window, true, &skin_id);
+    }
+    if !prefs.show_in_dock_or_taskbar {
+        platform::sync_drawer_taskbar_style(&window, false, false);
     }
     let _ = window.unminimize();
     let _ = window.show();

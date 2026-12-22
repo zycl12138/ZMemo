@@ -433,7 +433,9 @@ pub fn install_drawer_hover_tracking(app: &tauri::AppHandle, window: &WebviewWin
                         }
                     }
                 });
-                if let Some(app) = leave_app {
+                if needed {
+                    evaluate_drawer_hover(hwnd, true);
+                } else if let Some(app) = leave_app {
                     let _ = app.emit_to(
                         "drawer",
                         EVENT_NATIVE_HOVER,
