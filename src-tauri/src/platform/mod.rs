@@ -373,6 +373,94 @@ pub fn configure_desktop_pet_window(window: &WebviewWindow) {
     }
 }
 
+pub const WIN32_WS_EX_TRANSPARENT: isize = 0x0000_0020;
+pub const WIN32_WS_EX_TOOLWINDOW: isize = 0x0000_0080;
+pub const WIN32_WS_EX_APPWINDOW: isize = 0x0004_0000;
+pub const WIN32_WS_EX_LAYERED: isize = 0x0008_0000;
+pub const WIN32_WS_EX_NOACTIVATE: isize = 0x0800_0000;
+
+/// Compute the next Win32 `GWL_EXSTYLE` for desktop-pet click-through transitions while
+/// preserving existing extended styles, maintaining non-activating tool-window behavior,
+/// and avoiding taskbar appearance.
+pub fn compute_windows_pet_click_through_ex_style(
+    current_ex_style: isize,
+    enabled: bool,
+    restore_layered_on_disable: bool,
+) -> isize {
+    let base = (current_ex_style | WIN32_WS_EX_TOOLWINDOW | WIN32_WS_EX_NOACTIVATE)
+        & !WIN32_WS_EX_APPWINDOW;
+    if enabled {
+        base | WIN32_WS_EX_LAYERED | WIN32_WS_EX_TRANSPARENT
+    } else if restore_layered_on_disable {
+        base & !WIN32_WS_EX_TRANSPARENT
+    } else {
+        base & !(WIN32_WS_EX_TRANSPARENT | WIN32_WS_EX_LAYERED)
+    }
+}
+
+/// Toggle desktop-pet click-through reliably across platforms:
+/// - macOS: uses native `set_ignore_cursor_events`.
+/// - Windows: uses a local Win32 implementation that preserves extended styles and initializes
+///   layered alpha to 255 (avoiding tao 0.38.0's `GWL_EXSTYLE` rewrite & invisible layered window).
+pub fn set_desktop_pet_click_through(window: &WebviewWindow, enabled: bool) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::set_desktop_pet_click_through(window, enabled)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        window
+            .set_ignore_cursor_events(enabled)
+            .map_err(|e| format!("failed to toggle desktop-pet click-through: {e}"))
+    }
+}
+
+/// Hide the desktop-pet window without letting tao rewrite `GWL_EXSTYLE` on Windows.
+pub fn hide_desktop_pet_window(window: &WebviewWindow) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::hide_desktop_pet_window(window)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        window
+            .hide()
+            .map_err(|e| format!("failed to hide desktop-pet window: {e}"))
+    }
+}
+
+/// Show/restore the desktop-pet window topmost without stealing focus, ensuring Windows layered
+/// alpha and transparent DWM styles stay intact.
+pub fn show_desktop_pet_window(window: &WebviewWindow) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::show_window_no_activate(window);
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        windows::show_desktop_pet_window(window)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        window
+            .show()
+            .map_err(|e| format!("failed to show desktop-pet window: {e}"))
+    }
+}
+
+/// Reset per-HWND desktop-pet platform state on destroy/recreate.
+pub fn reset_desktop_pet_window_state() {
+    #[cfg(target_os = "windows")]
+    {
+        windows::reset_desktop_pet_window_state();
+    }
+}
+
 pub fn configure_reminder_window(window: &WebviewWindow, skin_id: &str) {
     #[cfg(target_os = "macos")]
     {
@@ -718,13 +806,17 @@ pub fn set_dock_or_taskbar_visibility(app: &AppHandle, visible: bool) {
     }
 }
 
+pub fn is_content_protected_window_label(label: &str) -> bool {
+    label == "drawer"
+        || label.starts_with("sticky-")
+        || label == "reminder-card"
+        || label == "pet-hub"
+        || label == "desktop-pet"
+}
+
 pub fn apply_content_protection_all(app: &AppHandle, enabled: bool) {
     for (label, window) in app.webview_windows() {
-        if label == "drawer"
-            || label.starts_with("sticky-")
-            || label == "reminder-card"
-            || label == "pet-hub"
-        {
+        if is_content_protected_window_label(&label) {
             let _ = window.set_content_protected(enabled);
         }
     }
@@ -862,5 +954,48 @@ mod tests {
         if let Some(bat) = snap.battery_pct {
             assert!(bat <= 100);
         }
+    }
+
+    #[test]
+    fn windows_pet_click_through_ex_style_preserves_flags_and_restores_cleanly() {
+        const WS_EX_TOPMOST_BIT: isize = 0x0000_0008;
+        let initial = WS_EX_TOPMOST_BIT | WIN32_WS_EX_APPWINDOW | WIN32_WS_EX_TOOLWINDOW;
+
+        // Enable click-through: preserves WS_EX_TOPMOST, ensures TOOLWINDOW|NOACTIVATE,
+        // clears APPWINDOW, adds LAYERED|TRANSPARENT.
+        let ghost = compute_windows_pet_click_through_ex_style(initial, true, false);
+        assert_ne!(ghost & WS_EX_TOPMOST_BIT, 0);
+        assert_ne!(ghost & WIN32_WS_EX_TOOLWINDOW, 0);
+        assert_ne!(ghost & WIN32_WS_EX_NOACTIVATE, 0);
+        assert_eq!(ghost & WIN32_WS_EX_APPWINDOW, 0);
+        assert_ne!(ghost & WIN32_WS_EX_LAYERED, 0);
+        assert_ne!(ghost & WIN32_WS_EX_TRANSPARENT, 0);
+
+        // Disable click-through when window was NOT originally layered: removes both bits,
+        // still preserves TOPMOST | TOOLWINDOW | NOACTIVATE.
+        let normal = compute_windows_pet_click_through_ex_style(ghost, false, false);
+        assert_ne!(normal & WS_EX_TOPMOST_BIT, 0);
+        assert_ne!(normal & WIN32_WS_EX_TOOLWINDOW, 0);
+        assert_ne!(normal & WIN32_WS_EX_NOACTIVATE, 0);
+        assert_eq!(normal & WIN32_WS_EX_APPWINDOW, 0);
+        assert_eq!(normal & WIN32_WS_EX_LAYERED, 0);
+        assert_eq!(normal & WIN32_WS_EX_TRANSPARENT, 0);
+
+        // Disable click-through when window WAS originally layered: clears TRANSPARENT only.
+        let kept_layered = compute_windows_pet_click_through_ex_style(ghost, false, true);
+        assert_ne!(kept_layered & WIN32_WS_EX_LAYERED, 0);
+        assert_eq!(kept_layered & WIN32_WS_EX_TRANSPARENT, 0);
+        assert_ne!(kept_layered & WIN32_WS_EX_TOOLWINDOW, 0);
+        assert_ne!(kept_layered & WIN32_WS_EX_NOACTIVATE, 0);
+    }
+
+    #[test]
+    fn content_protection_window_filter_includes_desktop_pet() {
+        assert!(is_content_protected_window_label("drawer"));
+        assert!(is_content_protected_window_label("sticky-abc123"));
+        assert!(is_content_protected_window_label("reminder-card"));
+        assert!(is_content_protected_window_label("pet-hub"));
+        assert!(is_content_protected_window_label("desktop-pet"));
+        assert!(!is_content_protected_window_label("unknown-window"));
     }
 }

@@ -5,6 +5,7 @@ import {
   EVENT_NOTES_CHANGED,
   EVENT_PET_FOCUS_CHANGED,
   EVENT_PET_MEMORY_CHANGED,
+  EVENT_PET_OPACITY_PREVIEW,
   EVENT_PET_SIGNAL,
   EVENT_REMINDER_STATE,
   EVENT_SETTINGS_CHANGED,
@@ -41,6 +42,7 @@ import {
   type PetMemorySummaryDto,
   type PetMicroEventDto,
   type PetMode,
+  type PetOpacityPreviewPayload,
   type PetSignalKind,
   type PetSize,
   type PetStripAlign,
@@ -646,6 +648,8 @@ function createSeedStore(): MockStore {
       petInteractive: true,
       petMode: 'in-window',
       petSize: 'auto',
+      petOpacity: 100,
+      petGhostOpacity: 42,
       petMischiefEnabled: true,
       petRoutineEnabled: true,
       petActivityLevel: 'balanced',
@@ -710,6 +714,18 @@ function readStore(): MockStore {
                 : true,
             petMode: normalizePetMode((parsed.settings as Partial<AppSettingsDto>).petMode),
             petSize: normalizePetSize((parsed.settings as Partial<AppSettingsDto>).petSize),
+            petOpacity: normalizeClampedInt(
+              (parsed.settings as Partial<AppSettingsDto>).petOpacity,
+              10,
+              100,
+              100
+            ),
+            petGhostOpacity: normalizeClampedInt(
+              (parsed.settings as Partial<AppSettingsDto>).petGhostOpacity,
+              10,
+              100,
+              42
+            ),
             petMischiefEnabled:
               typeof (parsed.settings as Partial<AppSettingsDto>).petMischiefEnabled === 'boolean'
                 ? Boolean((parsed.settings as Partial<AppSettingsDto>).petMischiefEnabled)
@@ -1381,6 +1397,14 @@ export async function mockUpdateSettings(input: Partial<AppSettingsDto>): Promis
       throw new Error(`invalid petSize: ${trimmedSize}`);
     }
     next.petSize = trimmedSize as PetSize;
+  }
+  if (input.petOpacity !== undefined) {
+    const opacity = assertI32('petOpacity', input.petOpacity);
+    next.petOpacity = Math.min(100, Math.max(10, opacity));
+  }
+  if (input.petGhostOpacity !== undefined) {
+    const opacity = assertI32('petGhostOpacity', input.petGhostOpacity);
+    next.petGhostOpacity = Math.min(100, Math.max(10, opacity));
   }
   if (input.petActivityLevel !== undefined) {
     next.petActivityLevel = normalizePetActivityLevel(input.petActivityLevel);
@@ -2582,11 +2606,35 @@ export async function mockPetSetFocusMode(mode: PetFocusMode): Promise<AppSettin
   const updated = await mockUpdateSettings({ petFocusMode: normalized });
   mockDesktopPet = {
     ...mockDesktopPet,
-    focusMode: normalized
+    focusMode: normalized,
+    ...(normalized === 'ghost' || normalized === 'hidden'
+      ? {
+          chasingCursor: false,
+          ballActive: false,
+          activeMicroEvent: null
+        }
+      : {}),
+    ...(normalized === 'muted' || normalized === 'hidden'
+      ? {
+          bubbleText: null,
+          activeMicroEvent: null
+        }
+      : {})
   };
   emitEvent(EVENT_PET_FOCUS_CHANGED, { focusMode: normalized });
   emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
   return updated;
+}
+
+export function mockEmitPetOpacityPreview(payload: PetOpacityPreviewPayload): void {
+  const sanitized: PetOpacityPreviewPayload = {};
+  if (typeof payload.petOpacity === 'number' && Number.isFinite(payload.petOpacity)) {
+    sanitized.petOpacity = Math.min(100, Math.max(10, Math.round(payload.petOpacity)));
+  }
+  if (typeof payload.petGhostOpacity === 'number' && Number.isFinite(payload.petGhostOpacity)) {
+    sanitized.petGhostOpacity = Math.min(100, Math.max(10, Math.round(payload.petGhostOpacity)));
+  }
+  emitEvent(EVENT_PET_OPACITY_PREVIEW, sanitized);
 }
 
 export function syncMockDesktopPetP1(

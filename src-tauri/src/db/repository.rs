@@ -14,8 +14,8 @@ use crate::db::models::{
     is_valid_pet_size, is_valid_pet_strip_align, is_valid_reminder_auto_dismiss_seconds,
     is_valid_skin_id, normalize_default_sticky_opacity, normalize_drawer_collapsed_width,
     normalize_drawer_height, normalize_drawer_opacity, normalize_drawer_width,
-    normalize_font_size_px, normalize_pet_hook_port, normalize_pet_sedentary_minutes,
-    normalize_pet_strip_width_pct, normalize_reminder_auto_dismiss_seconds,
+    normalize_font_size_px, normalize_pet_ghost_opacity, normalize_pet_hook_port,
+    normalize_pet_opacity, normalize_pet_sedentary_minutes, normalize_pet_strip_width_pct, normalize_reminder_auto_dismiss_seconds,
     normalize_update_check_interval_minutes, now_ms, AppSettingsDto, CreateGroupInput,
     CreateNoteInput, GroupDto, ListNotesQuery, NoteDto, StickyWindowDto, TrayBadgeInfo,
     UpdateNoteInput, UpdateSettingsInput,
@@ -36,6 +36,9 @@ fn meta_write_category(key: &str) -> &'static str {
 
 pub struct NoteRepository {
     conn: Mutex<Connection>,
+    // Always acquired BEFORE `conn` (never while holding `conn`) to serialize
+    // read-modify-write updates on `app_settings_json` without deadlock.
+    settings_write_lock: Mutex<()>,
 }
 
 impl NoteRepository {
@@ -49,6 +52,7 @@ impl NoteRepository {
         init_schema(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            settings_write_lock: Mutex::new(()),
         })
     }
 
@@ -58,6 +62,7 @@ impl NoteRepository {
         init_schema(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            settings_write_lock: Mutex::new(()),
         })
     }
 
@@ -65,6 +70,68 @@ impl NoteRepository {
         self.conn
             .lock()
             .map_err(|e| format!("database mutex poisoned: {e}"))
+    }
+
+    fn lock_settings_write(&self) -> Result<MutexGuard<'_, ()>, String> {
+        self.settings_write_lock
+            .lock()
+            .map_err(|e| format!("settings write mutex poisoned: {e}"))
+    }
+
+    // Read `app_settings_json` and `onboarding_pending` under a single connection lock
+    // so concurrent onboarding completion cannot produce a torn read.
+    fn read_raw_settings_state(&self) -> Result<(Option<String>, bool), String> {
+        let conn = self.lock_conn()?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM sync_meta WHERE key = ?1",
+                params![META_APP_SETTINGS_JSON],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("failed to read sync_meta '{META_APP_SETTINGS_JSON}': {e}"))?;
+        let pending = if raw.is_none() {
+            conn.query_row(
+                "SELECT 1 FROM sync_meta WHERE key = ?1",
+                params![META_ONBOARDING_PENDING],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|e| format!("failed to read sync_meta '{META_ONBOARDING_PENDING}': {e}"))?
+            .is_some()
+        } else {
+            false
+        };
+        Ok((raw, pending))
+    }
+
+    // Persist `app_settings_json` and optional `onboarding_pending` cleanup in one SQLite transaction.
+    fn write_app_settings_atomic(
+        &self,
+        serialized: &str,
+        clear_onboarding_pending: bool,
+    ) -> Result<(), String> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("failed to start settings transaction: {e}"))?;
+        tx.execute(
+            "INSERT INTO sync_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![META_APP_SETTINGS_JSON, serialized],
+        )
+        .map_err(|e| format!("failed to write sync_meta '{META_APP_SETTINGS_JSON}': {e}"))?;
+        if clear_onboarding_pending {
+            tx.execute(
+                "DELETE FROM sync_meta WHERE key = ?1",
+                params![META_ONBOARDING_PENDING],
+            )
+            .map_err(|e| format!("failed to delete sync_meta '{META_ONBOARDING_PENDING}': {e}"))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("failed to commit settings transaction: {e}"))?;
+        crate::diagnostics::record_db_write("settings");
+        Ok(())
     }
 
     pub fn get_device_id(&self) -> Result<String, String> {
@@ -1144,14 +1211,13 @@ impl NoteRepository {
     // ==================== Settings ====================
 
     pub fn get_settings(&self) -> Result<AppSettingsDto, String> {
-        let raw = self.get_meta(META_APP_SETTINGS_JSON)?;
+        let (raw, pending) = self.read_raw_settings_state()?;
         let mut settings = match raw {
             Some(json_str) => {
                 serde_json::from_str::<AppSettingsDto>(&json_str).unwrap_or_default()
             }
             None => {
                 let mut defaults = AppSettingsDto::default();
-                let pending = self.get_meta(META_ONBOARDING_PENDING)?.is_some();
                 defaults.onboarding_done = !pending;
                 defaults
             }
@@ -1174,6 +1240,8 @@ impl NoteRepository {
         } else {
             settings.pet_size = "auto".to_string();
         }
+        settings.pet_opacity = normalize_pet_opacity(settings.pet_opacity);
+        settings.pet_ghost_opacity = normalize_pet_ghost_opacity(settings.pet_ghost_opacity);
         let normalized_activity_level = settings.pet_activity_level.trim().to_lowercase();
         if is_valid_pet_activity_level(&normalized_activity_level) {
             settings.pet_activity_level = normalized_activity_level;
@@ -1238,6 +1306,8 @@ impl NoteRepository {
     }
 
     pub fn update_settings(&self, input: UpdateSettingsInput) -> Result<AppSettingsDto, String> {
+        // Lock ordering: settings_write_lock -> conn, ensuring atomic read-modify-write without deadlock.
+        let _settings_guard = self.lock_settings_write()?;
         let mut settings = self.get_settings()?;
 
         if let Some(skin_id) = input.skin_id {
@@ -1309,6 +1379,12 @@ impl NoteRepository {
                 return Err(format!("invalid petSize: {pet_size}"));
             }
             settings.pet_size = trimmed;
+        }
+        if let Some(v) = input.pet_opacity {
+            settings.pet_opacity = normalize_pet_opacity(v);
+        }
+        if let Some(v) = input.pet_ghost_opacity {
+            settings.pet_ghost_opacity = normalize_pet_ghost_opacity(v);
         }
         if let Some(v) = input.pet_mischief_enabled {
             settings.pet_mischief_enabled = v;
@@ -1448,11 +1524,7 @@ impl NoteRepository {
 
         let serialized = serde_json::to_string(&settings)
             .map_err(|e| format!("failed to serialize settings: {e}"))?;
-        self.set_meta(META_APP_SETTINGS_JSON, &serialized)?;
-
-        if input.onboarding_done == Some(true) {
-            self.delete_meta(META_ONBOARDING_PENDING)?;
-        }
+        self.write_app_settings_atomic(&serialized, input.onboarding_done == Some(true))?;
 
         Ok(settings)
     }

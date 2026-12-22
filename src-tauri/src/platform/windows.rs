@@ -6,9 +6,15 @@ use std::time::{Duration, Instant};
 
 use tauri::{Emitter, WebviewWindow};
 use window_vibrancy::{apply_acrylic, apply_mica, clear_acrylic, clear_mica};
-use windows_sys::Win32::Foundation::{BOOL, FILETIME, HWND, LPARAM, POINT, RECT};
+use windows_sys::Win32::Foundation::{
+    GetLastError, SetLastError, BOOL, FILETIME, HWND, LPARAM, POINT, RECT,
+};
 use windows_sys::Win32::Graphics::Dwm::{
-    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+    DwmEnableBlurBehindWindow, DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED,
+    DWMWA_EXTENDED_FRAME_BOUNDS, DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    CreateRectRgn, DeleteObject, RedrawWindow, RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE,
 };
 use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows_sys::Win32::System::StationsAndDesktops::{
@@ -18,16 +24,18 @@ use windows_sys::Win32::System::Threading::GetSystemTimes;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetLayeredWindowAttributes,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST, LWA_ALPHA, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WS_EX_APPWINDOW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    GWL_EXSTYLE, HWND_TOPMOST, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WS_EX_APPWINDOW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
 use crate::db::NativeHoverPayload;
 use crate::platform::{
-    is_ignored_windows_overlay_class, is_windows_translucent_skin,
-    rect_covers_any_monitor_fullscreen, ExternalWindowRect, SystemMetricsSnapshot,
+    compute_windows_pet_click_through_ex_style, is_ignored_windows_overlay_class,
+    is_windows_translucent_skin, rect_covers_any_monitor_fullscreen, ExternalWindowRect,
+    SystemMetricsSnapshot,
 };
 use crate::window::geometry::MonitorRect;
 
@@ -49,6 +57,82 @@ const DWMWA_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
 
 static DRAWER_ACRYLIC_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DRAG_SUSPENDED_ACRYLIC: AtomicBool = AtomicBool::new(false);
+
+fn pet_click_through_layered_origin() -> &'static Mutex<Option<(usize, bool)>> {
+    static ORIGIN: OnceLock<Mutex<Option<(usize, bool)>>> = OnceLock::new();
+    ORIGIN.get_or_init(|| Mutex::new(None))
+}
+
+pub fn reset_desktop_pet_window_state() {
+    if let Ok(mut guard) = pet_click_through_layered_origin().lock() {
+        *guard = None;
+    }
+}
+
+fn desktop_pet_hwnd(window: &WebviewWindow) -> Result<HWND, String> {
+    let raw_hwnd = window
+        .hwnd()
+        .map_err(|e| format!("failed to read desktop-pet HWND: {e}"))?;
+    let hwnd = raw_hwnd.0 as HWND;
+    if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
+        return Err("desktop-pet HWND is null or invalid".to_string());
+    }
+    Ok(hwnd)
+}
+
+unsafe fn set_window_ex_style_checked(hwnd: HWND, ex_style: isize) -> Result<isize, u32> {
+    SetLastError(0);
+    let prev = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style);
+    if prev == 0 {
+        let err = GetLastError();
+        if err != 0 {
+            return Err(err);
+        }
+    }
+    Ok(prev)
+}
+
+unsafe fn ensure_transparent_dwm_background(hwnd: HWND) {
+    let region = CreateRectRgn(0, 0, -1, -1);
+    if !region.is_null() {
+        let bb = DWM_BLURBEHIND {
+            dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
+            fEnable: 1,
+            hRgnBlur: region,
+            fTransitionOnMaximized: 0,
+        };
+        let _ = DwmEnableBlurBehindWindow(hwnd, &bb);
+        let _ = DeleteObject(region);
+    }
+}
+
+unsafe fn ensure_layered_full_alpha(hwnd: HWND) -> Result<(), u32> {
+    // Initialize layered alpha to 255 (100% opaque at the HWND level) so:
+    // 1. Adding WS_EX_LAYERED never leaves the window uninitialized / invisible on Windows.
+    // 2. Per-pixel WebView2 transparency and CSS opacity control visual translucency without stacking.
+    if SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) == 0 {
+        return Err(GetLastError());
+    }
+    Ok(())
+}
+
+unsafe fn rollback_pet_ex_style(hwnd: HWND, prev_ex_style: isize) {
+    let _ = set_window_ex_style_checked(hwnd, prev_ex_style);
+    if (prev_ex_style & (WS_EX_LAYERED as isize)) != 0 {
+        let _ = ensure_layered_full_alpha(hwnd);
+    }
+    ensure_transparent_dwm_background(hwnd);
+    disable_win11_dwm_border_and_rounding(hwnd);
+    let _ = SetWindowPos(
+        hwnd,
+        HWND_TOPMOST,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+    );
+}
 
 /// Subscribe once on the permanent drawer HWND. Defer actual window moves until
 /// Windows has finished the display change and any associated DPI transitions.
@@ -366,19 +450,17 @@ pub fn configure_transparent_floating_window(window: &WebviewWindow) {
 /// Configure standalone desktop pet as a non-activating topmost tool window so it floats cleanly
 /// above fullscreen/borderless windows and clicking/dragging never steals focus.
 pub fn configure_desktop_pet_window(window: &WebviewWindow) {
-    let Ok(raw_hwnd) = window.hwnd() else {
+    let Ok(hwnd) = desktop_pet_hwnd(window) else {
         return;
     };
-    let hwnd = raw_hwnd.0 as HWND;
-    if hwnd.is_null() {
-        return;
-    }
 
     unsafe {
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let updated = ex_style | (WS_EX_TOOLWINDOW as isize) | (WS_EX_NOACTIVATE as isize);
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, updated);
-        SetWindowPos(
+        let updated = (ex_style | (WS_EX_TOOLWINDOW as isize) | (WS_EX_NOACTIVATE as isize))
+            & !(WS_EX_APPWINDOW as isize);
+        let _ = set_window_ex_style_checked(hwnd, updated);
+        ensure_transparent_dwm_background(hwnd);
+        let _ = SetWindowPos(
             hwnd,
             HWND_TOPMOST,
             0,
@@ -389,6 +471,180 @@ pub fn configure_desktop_pet_window(window: &WebviewWindow) {
         );
     }
     disable_win11_dwm_border_and_rounding(hwnd);
+}
+
+/// Toggle desktop-pet click-through directly via Win32 extended styles instead of tao 0.38.0's
+/// `set_ignore_cursor_events` (which overwrites `GWL_EXSTYLE` and adds `WS_EX_LAYERED` without
+/// initializing layered alpha, causing transparent WebView2 windows to disappear).
+pub fn set_desktop_pet_click_through(window: &WebviewWindow, enabled: bool) -> Result<(), String> {
+    let hwnd = desktop_pet_hwnd(window)?;
+    let hwnd_key = hwnd as usize;
+
+    unsafe {
+        let prev_ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let prev_had_layered = (prev_ex_style & (WS_EX_LAYERED as isize)) != 0;
+
+        let (restore_layered_on_disable, inserted_origin) =
+            if let Ok(mut guard) = pet_click_through_layered_origin().lock() {
+                if enabled {
+                    match *guard {
+                        Some((saved_hwnd, had_layered)) if saved_hwnd == hwnd_key => {
+                            (had_layered, false)
+                        }
+                        _ => {
+                            *guard = Some((hwnd_key, prev_had_layered));
+                            (prev_had_layered, true)
+                        }
+                    }
+                } else {
+                    let restore = match *guard {
+                        Some((saved_hwnd, had_layered)) if saved_hwnd == hwnd_key => had_layered,
+                        _ => false,
+                    };
+                    (restore, false)
+                }
+            } else {
+                (false, false)
+            };
+
+        let next_ex_style = compute_windows_pet_click_through_ex_style(
+            prev_ex_style,
+            enabled,
+            restore_layered_on_disable,
+        );
+
+        if next_ex_style != prev_ex_style {
+            if let Err(err_code) = set_window_ex_style_checked(hwnd, next_ex_style) {
+                if inserted_origin {
+                    reset_desktop_pet_window_state();
+                }
+                return Err(format!(
+                    "SetWindowLongPtrW(GWL_EXSTYLE) failed (enabled={enabled}, win32={err_code})"
+                ));
+            }
+        }
+
+        if enabled || restore_layered_on_disable {
+            if let Err(err_code) = ensure_layered_full_alpha(hwnd) {
+                rollback_pet_ex_style(hwnd, prev_ex_style);
+                if inserted_origin {
+                    reset_desktop_pet_window_state();
+                }
+                return Err(format!(
+                    "SetLayeredWindowAttributes(LWA_ALPHA=255) failed (enabled={enabled}, win32={err_code})"
+                ));
+            }
+        }
+
+        ensure_transparent_dwm_background(hwnd);
+        disable_win11_dwm_border_and_rounding(hwnd);
+
+        if SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        ) == 0
+        {
+            let err_code = GetLastError();
+            rollback_pet_ex_style(hwnd, prev_ex_style);
+            if inserted_origin {
+                reset_desktop_pet_window_state();
+            }
+            return Err(format!(
+                "SetWindowPos(HWND_TOPMOST) failed after click-through update (enabled={enabled}, win32={err_code})"
+            ));
+        }
+
+        if !enabled {
+            if let Ok(mut guard) = pet_click_through_layered_origin().lock() {
+                if matches!(*guard, Some((saved_hwnd, _)) if saved_hwnd == hwnd_key) {
+                    *guard = None;
+                }
+            }
+        }
+
+        if IsWindowVisible(hwnd) != 0 {
+            let _ = RedrawWindow(
+                hwnd,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN,
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// Hide the desktop-pet window directly via `ShowWindow(SW_HIDE)` so tao does not rewrite
+/// `GWL_EXSTYLE` and wipe `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`.
+pub fn hide_desktop_pet_window(window: &WebviewWindow) -> Result<(), String> {
+    let hwnd = desktop_pet_hwnd(window)?;
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    Ok(())
+}
+
+/// Show/restore the desktop-pet window topmost without activating it, preserving existing
+/// click-through/tool-window styles and ensuring layered alpha + DWM transparency stay valid.
+pub fn show_desktop_pet_window(window: &WebviewWindow) -> Result<(), String> {
+    let hwnd = desktop_pet_hwnd(window)?;
+    unsafe {
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let updated = (ex_style | (WS_EX_TOOLWINDOW as isize) | (WS_EX_NOACTIVATE as isize))
+            & !(WS_EX_APPWINDOW as isize);
+        if updated != ex_style {
+            if let Err(err_code) = set_window_ex_style_checked(hwnd, updated) {
+                return Err(format!(
+                    "SetWindowLongPtrW(GWL_EXSTYLE) failed before show (win32={err_code})"
+                ));
+            }
+        }
+        if (updated & (WS_EX_LAYERED as isize)) != 0 {
+            let mut alpha: u8 = 0;
+            let mut flags: u32 = 0;
+            let valid_alpha =
+                GetLayeredWindowAttributes(hwnd, std::ptr::null_mut(), &mut alpha, &mut flags) != 0
+                    && (flags & LWA_ALPHA) != 0
+                    && alpha == 255;
+            if !valid_alpha {
+                if let Err(err_code) = ensure_layered_full_alpha(hwnd) {
+                    return Err(format!(
+                        "SetLayeredWindowAttributes failed before show (win32={err_code})"
+                    ));
+                }
+            }
+        }
+        ensure_transparent_dwm_background(hwnd);
+        disable_win11_dwm_border_and_rounding(hwnd);
+        if SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+        ) == 0
+        {
+            let err_code = GetLastError();
+            return Err(format!(
+                "SetWindowPos(SWP_SHOWWINDOW) failed for desktop-pet (win32={err_code})"
+            ));
+        }
+        let _ = RedrawWindow(
+            hwnd,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN,
+        );
+    }
+    Ok(())
 }
 
 /// Configure the standalone reminder card window: skin-matched Mica/Acrylic or clean rounded frame,

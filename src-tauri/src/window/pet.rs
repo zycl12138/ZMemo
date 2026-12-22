@@ -37,10 +37,10 @@ use crate::window::pet_physics::{
     step_bottom_strip_walk_with_braking, step_chase_cursor, step_chase_cursor_with_stop_dist,
     step_climb, step_drag_pendulum_with_velocity, step_floor_walk_with_braking, step_mantle,
     step_walk_toward_x, step_window_top_walk_with_braking, try_air_wall_catch,
-    try_attach_screen_edge_climb_within, try_attach_window_climb, try_start_window_climb_down,
-    validate_supporting_surface, ClimbDirection, ClimbTarget, ClimbTargetKind, PetBody,
-    PetDesktopZoneMode, PetFacing, PetStripAlign, PetSurface, WalkTowardStatus,
-    MAX_DIRECT_CLIMB_ATTACH_DIST, PET_WINDOW_SIZE,
+    try_attach_climb_target, try_attach_screen_edge_climb_within, try_attach_window_climb,
+    try_start_window_climb_down, validate_supporting_surface, ClimbDirection, ClimbTarget,
+    ClimbTargetKind, PetBody, PetDesktopZoneMode, PetFacing, PetStripAlign, PetSurface,
+    WalkTowardStatus, MAX_DIRECT_CLIMB_ATTACH_DIST, PET_WALK_SPEED, PET_WINDOW_SIZE,
 };
 use crate::window::pet_expedition::PetPostcardDto;
 use crate::window::pet_hook;
@@ -94,7 +94,8 @@ const NEEDY_APPROACH_MAX_DURATION: Duration = Duration::from_millis(3200);
 const MISCHIEF_CHASE_MAX_DURATION: Duration = Duration::from_millis(5200);
 const NEEDY_CURSOR_STOP_DIST: f64 = 64.0;
 const MISCHIEF_CURSOR_STOP_DIST: f64 = 56.0;
-const SCREEN_EDGE_PAUSE_DURATION: Duration = Duration::from_millis(1600);
+const SCREEN_EDGE_PAUSE_MIN_MS: u64 = 3000;
+const SCREEN_EDGE_PAUSE_MAX_MS: u64 = 6000;
 const ONEKO_ALERT_DURATION: Duration = Duration::from_millis(580);
 const CLICK_COMBO_RESET_WINDOW: Duration = Duration::from_millis(5500);
 const SMALL_CLICK_LOCK_DURATION: Duration = Duration::from_millis(220);
@@ -2676,6 +2677,20 @@ impl PetRuntime {
         true
     }
 
+    fn next_screen_edge_pause_duration(&mut self) -> Duration {
+        let span = SCREEN_EDGE_PAUSE_MAX_MS - SCREEN_EDGE_PAUSE_MIN_MS + 1;
+        Duration::from_millis(SCREEN_EDGE_PAUSE_MIN_MS + (self.next_rand() % span))
+    }
+
+    fn walk_to_climb_timeout(&self, target_approach_x: f64, monitors: &[MonitorRect]) -> Duration {
+        let scale = find_nearest_monitor_index(monitors, self.body.center_x(), self.body.center_y())
+            .map(|i| monitors[i].scale_factor.clamp(0.5, 4.0))
+            .unwrap_or_else(|| self.body.current_scale.clamp(0.5, 4.0));
+        let logical_dist = (target_approach_x - self.body.x).abs() / scale;
+        let est_secs = logical_dist / (PET_WALK_SPEED * 0.72) + 4.0;
+        Duration::from_secs_f64(est_secs.clamp(12.0, 60.0))
+    }
+
     /// Start walking smoothly to a climbable edge (or attach immediately if already adjacent).
     /// NEVER teleports across the screen!
     fn start_climb_request(
@@ -2703,42 +2718,47 @@ impl PetRuntime {
             return None;
         }
 
-        // 1. Already adjacent to a visible window edge -> attach directly from current height
-        if !prefer_screen_edge_only
-            && try_attach_window_climb(
+        // 1. Normal climb prefers a visible climbable window over an adjacent screen outer edge,
+        // and attaches directly to the exact planned edge when already adjacent.
+        let mut target = None;
+        if !prefer_screen_edge_only {
+            if let Some(win_target) =
+                find_nearest_visible_window_climb_target(&self.body, monitors, all_windows)
+            {
+                if try_attach_climb_target(
+                    &mut self.body,
+                    &win_target,
+                    monitors,
+                    all_windows,
+                    MAX_DIRECT_CLIMB_ATTACH_DIST,
+                ) {
+                    self.activity = PetActivity::Climbing;
+                    self.body.mood = "excited".to_string();
+                    self.body.bubble_kind = "chat".to_string();
+                    self.body.bubble_text = Some("爬窗去啦！".to_string());
+                    self.bubble_clear_at = Some(now + Duration::from_millis(1800));
+                    return Some((self.body.x, self.body.y));
+                }
+                target = Some(win_target);
+            }
+        }
+
+        // 2. Explicit screen-edge climb, or fallback when no visible climbable window exists.
+        if target.is_none() {
+            if try_attach_screen_edge_climb_within(
                 &mut self.body,
                 monitors,
-                all_windows,
                 MAX_DIRECT_CLIMB_ATTACH_DIST,
-                true,
-            )
-        {
-            self.activity = PetActivity::Climbing;
-            self.body.mood = "excited".to_string();
-            self.body.bubble_kind = "chat".to_string();
-            self.body.bubble_text = Some("爬窗去啦！".to_string());
-            self.bubble_clear_at = Some(now + Duration::from_millis(1800));
-            return Some((self.body.x, self.body.y));
+            ) {
+                self.activity = PetActivity::Climbing;
+                self.body.mood = "excited".to_string();
+                self.body.bubble_kind = "chat".to_string();
+                self.body.bubble_text = Some("沿着屏幕边边向上爬～".to_string());
+                self.bubble_clear_at = Some(now + Duration::from_millis(2200));
+                return Some((self.body.x, self.body.y));
+            }
+            target = find_nearest_screen_outer_edge_target(&self.body, monitors);
         }
-
-        // 2. Already adjacent to a desktop outermost screen edge -> attach directly from current height
-        if try_attach_screen_edge_climb_within(&mut self.body, monitors, MAX_DIRECT_CLIMB_ATTACH_DIST)
-        {
-            self.activity = PetActivity::Climbing;
-            self.body.mood = "excited".to_string();
-            self.body.bubble_kind = "chat".to_string();
-            self.body.bubble_text = Some("沿着屏幕边边向上爬～".to_string());
-            self.bubble_clear_at = Some(now + Duration::from_millis(2200));
-            return Some((self.body.x, self.body.y));
-        }
-
-        // 3. Not yet next to an edge -> walk smoothly to the nearest visible edge first!
-        let target = if prefer_screen_edge_only {
-            find_nearest_screen_outer_edge_target(&self.body, monitors)
-        } else {
-            find_nearest_visible_window_climb_target(&self.body, monitors, all_windows)
-                .or_else(|| find_nearest_screen_outer_edge_target(&self.body, monitors))
-        };
 
         if let Some(target) = target {
             if self.body.surface != PetSurface::Floor {
@@ -2763,9 +2783,10 @@ impl PetRuntime {
                 };
                 self.body.pose = "walk".to_string();
                 self.body.anim = "walk".to_string();
+                let walk_timeout = self.walk_to_climb_timeout(target.approach_x, monitors);
                 self.activity = PetActivity::WalkToClimb {
                     target,
-                    until: now + Duration::from_secs(12),
+                    until: now + walk_timeout,
                 };
             }
             self.body.mood = "excited".to_string();
@@ -3123,33 +3144,160 @@ pub fn bump_pet_affection(app: &AppHandle, delta: i64) -> Result<i64, String> {
     Ok(next_score)
 }
 
-/// Apply 4-state focus mode (`normal | ghost | hidden | muted`) to the running desktop pet window
-/// without re-writing settings (called by both `pet_set_focus_mode` and `sync_pet_settings`).
-fn apply_focus_mode_window(app: &AppHandle, mode: PetFocusMode) {
-    if let Some(win) = app.get_webview_window(DESKTOP_PET_LABEL) {
-        match mode {
-            PetFocusMode::Hidden => {
-                let _ = pet_set_click_through(app, false);
-                let _ = win.hide();
-            }
-            PetFocusMode::Ghost => {
-                if !win.is_visible().unwrap_or(false) {
-                    platform::show_window_no_activate(&win);
-                }
-                let _ = pet_set_click_through(app, true);
-            }
-            PetFocusMode::Normal | PetFocusMode::Muted => {
-                let _ = pet_set_click_through(app, false);
-                if !win.is_visible().unwrap_or(false) {
-                    platform::show_window_no_activate(&win);
-                }
-            }
-        }
+fn sanitize_pet_log_reason(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let compact = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = compact.chars();
+    let truncated: String = chars.by_ref().take(160).collect();
+    if chars.next().is_some() {
+        format!("{truncated}...")
+    } else {
+        truncated
     }
 }
 
-/// Set 4-state focus mode (`normal | ghost | hidden | muted`), persist into settings, update the
-/// desktop pet window & controller loop, and emit `zmemo://pet-focus-changed`.
+fn apply_desktop_pet_click_through(
+    win: &WebviewWindow,
+    enabled: bool,
+    force: bool,
+) -> Result<(), String> {
+    if !force && PET_CLICK_THROUGH_CACHE.load(Ordering::Relaxed) == enabled {
+        return Ok(());
+    }
+    platform::set_desktop_pet_click_through(win, enabled)?;
+    PET_CLICK_THROUGH_CACHE.store(enabled, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Apply 4-state focus mode (`normal | ghost | hidden | muted`) to the running desktop pet window
+/// without re-writing settings (called by `pet_set_focus_mode`, `sync_pet_settings`, and startup).
+/// Returns `Ok(true)` when a desktop-pet window was updated, `Ok(false)` when no window exists.
+fn apply_focus_mode_window(app: &AppHandle, mode: PetFocusMode) -> Result<bool, String> {
+    let Some(win) = app.get_webview_window(DESKTOP_PET_LABEL) else {
+        return Ok(false);
+    };
+    let was_visible = win.is_visible().unwrap_or(false);
+    match mode {
+        PetFocusMode::Hidden => {
+            if let Err(err) = apply_desktop_pet_click_through(&win, false, false) {
+                crate::diagnostics::record_log(
+                    "WARN",
+                    "desktop-pet",
+                    format!(
+                        "failed to clear click-through before hide: {}",
+                        sanitize_pet_log_reason(&err)
+                    ),
+                );
+            }
+            platform::hide_desktop_pet_window(&win)?;
+        }
+        PetFocusMode::Ghost => {
+            apply_desktop_pet_click_through(&win, true, !was_visible)?;
+            if !was_visible {
+                if let Err(err) = platform::show_desktop_pet_window(&win) {
+                    let _ = apply_desktop_pet_click_through(&win, false, true);
+                    return Err(err);
+                }
+            }
+        }
+        PetFocusMode::Normal | PetFocusMode::Muted => {
+            apply_desktop_pet_click_through(&win, false, !was_visible)?;
+            if !was_visible {
+                platform::show_desktop_pet_window(&win)?;
+            }
+        }
+    }
+    Ok(true)
+}
+
+impl PetRuntime {
+    /// Unified runtime state cleanup & recovery for 4-state focus mode transitions across
+    /// settings, double-click, tray, and context-menu paths.
+    fn apply_focus_mode_transition(&mut self, next_mode: PetFocusMode, now: Instant) -> bool {
+        let prev = self.focus_mode;
+        let changed = prev != next_mode;
+        self.focus_mode = next_mode;
+        self.body.focus_mode = next_mode.as_str().to_string();
+
+        if next_mode != PetFocusMode::Normal {
+            self.clear_active_micro_event();
+        }
+
+        if matches!(next_mode, PetFocusMode::Ghost | PetFocusMode::Hidden) {
+            let was_dragging = self.dragging || self.body.surface == PetSurface::Drag;
+            self.dragging = false;
+            self.drag_started_at = None;
+            self.drag_prev_cursor = None;
+            self.drag_prev_vx = 0.0;
+            self.drag_samples.clear();
+            self.body.drag_tilt_deg = 0.0;
+            self.body.drag_tilt_vel = 0.0;
+            self.body.chasing_cursor = false;
+            self.body.ball_active = false;
+
+            if next_mode == PetFocusMode::Hidden {
+                self.activity = PetActivity::Idle;
+                self.pending_reminder = None;
+                self.body.bubble_text = None;
+                self.body.bubble_kind = "chat".to_string();
+                self.bubble_clear_at = None;
+                if was_dragging {
+                    self.body.surface = PetSurface::Floor;
+                    self.body.vx = 0.0;
+                    self.body.vy = 0.0;
+                    self.body.anchored_window = None;
+                    self.body.screen_edge_climb = None;
+                    self.body.mantle = None;
+                }
+                self.sedentary_tracker.note_resting(now);
+            } else if was_dragging {
+                self.body.surface = PetSurface::Air;
+                self.body.vx = 0.0;
+                self.body.vy = 20.0;
+                self.body.anchored_window = None;
+                self.body.screen_edge_climb = None;
+                self.body.mantle = None;
+                self.body.pose = "fall".to_string();
+                self.body.anim = "fall".to_string();
+                self.activity = PetActivity::Airborne {
+                    allow_wall_catch: false,
+                };
+            } else if matches!(
+                self.activity,
+                PetActivity::Chasing { .. }
+                    | PetActivity::PlayingBall { .. }
+                    | PetActivity::ApproachCursor { .. }
+                    | PetActivity::AlertThen {
+                        next: AlertNext::ChaseCursor | AlertNext::PounceNearCursor { .. },
+                        ..
+                    }
+            ) {
+                self.activity = PetActivity::Idle;
+                self.settle_to_rest(now, current_local_hour(), RestSettleKind::Preserve);
+            }
+        } else if next_mode == PetFocusMode::Muted {
+            self.body.bubble_text = None;
+            self.body.bubble_kind = "chat".to_string();
+            self.bubble_clear_at = None;
+        }
+
+        if prev == PetFocusMode::Hidden && next_mode != PetFocusMode::Hidden {
+            self.record_user_activity(now);
+            self.sedentary_tracker.note_active(now);
+            self.next_mouse_sample_at = now + Duration::from_secs(2);
+            self.mouse_sample_interval_secs = 2;
+        }
+
+        changed
+    }
+}
+
+/// Set 4-state focus mode (`normal | ghost | hidden | muted`), apply OS window state with
+/// failure rollback & sanitized diagnostics logging, persist into settings, update the
+/// controller loop, and emit `zmemo://pet-focus-changed`.
 pub fn pet_set_focus_mode(app: &AppHandle, mode: &str) -> Result<AppSettingsDto, String> {
     let normalized = mode.trim().to_lowercase();
     if !is_valid_pet_focus_mode(&normalized) {
@@ -3160,31 +3308,56 @@ pub fn pet_set_focus_mode(app: &AppHandle, mode: &str) -> Result<AppSettingsDto,
     let state = app
         .try_state::<AppState>()
         .ok_or_else(|| "application state not initialized".to_string())?;
-    let updated = state.repo.update_settings(UpdateSettingsInput {
+    let prev_settings = state.repo.get_settings()?;
+    let prev_mode = PetFocusMode::parse(&prev_settings.pet_focus_mode);
+
+    let window_present = match apply_focus_mode_window(app, parsed) {
+        Ok(present) => present,
+        Err(err) => {
+            let _ = apply_focus_mode_window(app, prev_mode);
+            crate::platform::tray::refresh_tray_focus_mode(prev_mode.as_str());
+            crate::diagnostics::record_log(
+                "WARN",
+                "desktop-pet",
+                format!(
+                    "focus mode switch failed: {} -> {} ({})",
+                    prev_mode.as_str(),
+                    normalized,
+                    sanitize_pet_log_reason(&err)
+                ),
+            );
+            return Err(format!("切换防打扰状态失败：{err}"));
+        }
+    };
+
+    let updated = match state.repo.update_settings(UpdateSettingsInput {
         pet_focus_mode: Some(normalized.clone()),
         ..Default::default()
-    })?;
-    let _ = app.emit(EVENT_SETTINGS_CHANGED, &updated);
+    }) {
+        Ok(u) => u,
+        Err(err) => {
+            let _ = apply_focus_mode_window(app, prev_mode);
+            crate::platform::tray::refresh_tray_focus_mode(prev_mode.as_str());
+            crate::diagnostics::record_log(
+                "WARN",
+                "desktop-pet",
+                format!(
+                    "focus mode persist failed: {} -> {} ({})",
+                    prev_mode.as_str(),
+                    normalized,
+                    sanitize_pet_log_reason(&err)
+                ),
+            );
+            return Err(err);
+        }
+    };
 
     let maybe_dto = {
         let mut rt = engine()
             .inner
             .lock()
             .map_err(|e| format!("pet engine lock poisoned: {e}"))?;
-        let now = Instant::now();
-        let prev = rt.focus_mode;
-        rt.focus_mode = parsed;
-        rt.body.focus_mode = normalized.clone();
-        if parsed == PetFocusMode::Hidden {
-            rt.dragging = false;
-            rt.body.chasing_cursor = false;
-            rt.body.ball_active = false;
-            rt.activity = PetActivity::Idle;
-        } else if prev == PetFocusMode::Hidden {
-            rt.record_user_activity(now);
-            rt.next_mouse_sample_at = now + Duration::from_secs(2);
-            rt.mouse_sample_interval_secs = 2;
-        }
+        rt.apply_focus_mode_transition(parsed, Instant::now());
         if rt.active {
             Some(rt.dto())
         } else {
@@ -3192,9 +3365,21 @@ pub fn pet_set_focus_mode(app: &AppHandle, mode: &str) -> Result<AppSettingsDto,
         }
     };
 
-    apply_focus_mode_window(app, parsed);
+    crate::diagnostics::record_log(
+        "INFO",
+        "desktop-pet",
+        format!(
+            "focus mode switched: {} -> {} (window_present={}, click_through={})",
+            prev_mode.as_str(),
+            normalized,
+            window_present,
+            parsed == PetFocusMode::Ghost
+        ),
+    );
+
     crate::platform::tray::refresh_tray_focus_mode(&normalized);
     engine().wake.notify_all();
+    let _ = app.emit(EVENT_SETTINGS_CHANGED, &updated);
     if let Some(dto) = maybe_dto {
         emit_state(app, &dto);
     }
@@ -3892,7 +4077,7 @@ pub fn sync_pet_settings(app: &AppHandle, settings: &AppSettingsDto) {
         .unwrap_or("puppy");
     let companion_days = pet_memory::read_companion_days(app, active_species);
     let next_focus_mode = PetFocusMode::parse(&settings.pet_focus_mode);
-    let (maybe_move, maybe_dto, focus_changed) = {
+    let (maybe_move, mut maybe_dto, focus_transition) = {
         let mut rt = match engine().inner.lock() {
             Ok(g) => g,
             Err(_) => return,
@@ -3947,9 +4132,7 @@ pub fn sync_pet_settings(app: &AppHandle, settings: &AppSettingsDto) {
         rt.strip_align = next_strip_align;
 
         let prev_focus = rt.focus_mode;
-        let focus_changed = prev_focus != next_focus_mode;
-        rt.focus_mode = next_focus_mode;
-        rt.body.focus_mode = next_focus_mode.as_str().to_string();
+        let focus_changed = rt.apply_focus_mode_transition(next_focus_mode, now);
 
         let next_activity_level = PetActivityLevel::parse(&settings.pet_activity_level);
 
@@ -3958,21 +4141,6 @@ pub fn sync_pet_settings(app: &AppHandle, settings: &AppSettingsDto) {
             || cleared_coin_from_rpg_off;
         if event_freq_changed && next_event_freq == PetEventFrequency::Off && rt.clear_active_micro_event() {
             changed = true;
-        }
-        if focus_changed && next_focus_mode != PetFocusMode::Normal && rt.clear_active_micro_event() {
-            changed = true;
-        }
-        if focus_changed && next_focus_mode == PetFocusMode::Hidden {
-            rt.dragging = false;
-            rt.body.chasing_cursor = false;
-            rt.body.ball_active = false;
-            rt.activity = PetActivity::Idle;
-            rt.sedentary_tracker.note_resting(now);
-        } else if focus_changed && prev_focus == PetFocusMode::Hidden {
-            rt.record_user_activity(now);
-            rt.sedentary_tracker.note_active(now);
-            rt.next_mouse_sample_at = now + Duration::from_secs(2);
-            rt.mouse_sample_interval_secs = 2;
         }
         if strip_changed && rt.zone_mode == PetDesktopZoneMode::BottomStrip {
             if rt.ensure_inside_bottom_strip_smooth(now, &monitors) {
@@ -4028,11 +4196,67 @@ pub fn sync_pet_settings(app: &AppHandle, settings: &AppSettingsDto) {
         } else {
             None
         };
-        (move_args, dto, focus_changed)
+        (
+            move_args,
+            dto,
+            if focus_changed {
+                Some(prev_focus)
+            } else {
+                None
+            },
+        )
     };
 
-    if focus_changed {
-        apply_focus_mode_window(app, next_focus_mode);
+    if let Some(prev_focus) = focus_transition {
+        match apply_focus_mode_window(app, next_focus_mode) {
+            Ok(window_present) => {
+                crate::diagnostics::record_log(
+                    "INFO",
+                    "desktop-pet",
+                    format!(
+                        "focus mode synced via settings: {} -> {} (window_present={}, click_through={})",
+                        prev_focus.as_str(),
+                        next_focus_mode.as_str(),
+                        window_present,
+                        next_focus_mode == PetFocusMode::Ghost
+                    ),
+                );
+            }
+            Err(err) => {
+                let _ = apply_focus_mode_window(app, prev_focus);
+                crate::diagnostics::record_log(
+                    "WARN",
+                    "desktop-pet",
+                    format!(
+                        "focus mode sync failed: {} -> {} ({})",
+                        prev_focus.as_str(),
+                        next_focus_mode.as_str(),
+                        sanitize_pet_log_reason(&err)
+                    ),
+                );
+                if let Ok(mut rt) = engine().inner.lock() {
+                    rt.apply_focus_mode_transition(prev_focus, Instant::now());
+                    if rt.active {
+                        maybe_dto = Some(rt.dto());
+                    }
+                }
+                if let Some(state) = app.try_state::<AppState>() {
+                    if let Ok(reverted) = state.repo.update_settings(UpdateSettingsInput {
+                        pet_focus_mode: Some(prev_focus.as_str().to_string()),
+                        ..Default::default()
+                    }) {
+                        let _ = app.emit(EVENT_SETTINGS_CHANGED, &reverted);
+                    }
+                }
+                crate::platform::tray::refresh_tray_focus_mode(prev_focus.as_str());
+                let _ = app.emit(
+                    EVENT_PET_FOCUS_CHANGED,
+                    PetFocusChangedPayload {
+                        focus_mode: prev_focus.as_str().to_string(),
+                    },
+                );
+            }
+        }
     }
     if let (Some(win), Some((x, y, win_size, cur_scale))) =
         (app.get_webview_window(DESKTOP_PET_LABEL), maybe_move)
@@ -4119,6 +4343,7 @@ fn destroy_desktop_pet(app: &AppHandle) {
         rt.clear_meal_bowl();
     }
     PET_CLICK_THROUGH_CACHE.store(false, Ordering::Relaxed);
+    platform::reset_desktop_pet_window_state();
     engine().wake.notify_all();
 
     if let Some(win) = app.get_webview_window(DESKTOP_PET_LABEL) {
@@ -4303,6 +4528,7 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
             .resizable(false)
             .always_on_top(true)
             .skip_taskbar(true)
+            .content_protected(settings.content_protected)
             // Clicking the pet from another app must reach it at once, not just activate ZMemo.
             .accept_first_mouse(true)
             .visible(initial_focus_mode != PetFocusMode::Hidden)
@@ -4310,6 +4536,7 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
         {
             Ok(win) => {
                 PET_CLICK_THROUGH_CACHE.store(false, Ordering::Relaxed);
+                platform::reset_desktop_pet_window_state();
                 platform::configure_desktop_pet_window(&win);
                 move_pet_window(
                     &win,
@@ -4319,10 +4546,41 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
                     dto.window_size,
                     initial_cur_scale,
                 );
-                apply_focus_mode_window(app, initial_focus_mode);
+                if let Err(err) = apply_focus_mode_window(app, initial_focus_mode) {
+                    crate::diagnostics::record_log(
+                        "WARN",
+                        "desktop-pet",
+                        format!(
+                            "initial focus mode '{}' failed on window create ({}); falling back to normal",
+                            initial_focus_mode.as_str(),
+                            sanitize_pet_log_reason(&err)
+                        ),
+                    );
+                    let _ = apply_focus_mode_window(app, PetFocusMode::Normal);
+                    if let Ok(mut rt) = engine().inner.lock() {
+                        rt.apply_focus_mode_transition(PetFocusMode::Normal, Instant::now());
+                    }
+                    if let Some(state) = app.try_state::<AppState>() {
+                        if let Ok(reverted) = state.repo.update_settings(UpdateSettingsInput {
+                            pet_focus_mode: Some("normal".to_string()),
+                            ..Default::default()
+                        }) {
+                            let _ = app.emit(EVENT_SETTINGS_CHANGED, &reverted);
+                        }
+                    }
+                    crate::platform::tray::refresh_tray_focus_mode("normal");
+                    let _ = app.emit(
+                        EVENT_PET_FOCUS_CHANGED,
+                        PetFocusChangedPayload {
+                            focus_mode: "normal".to_string(),
+                        },
+                    );
+                }
                 let destroyed_gen = generation;
                 win.on_window_event(move |event| {
                     if let tauri::WindowEvent::Destroyed = event {
+                        PET_CLICK_THROUGH_CACHE.store(false, Ordering::Relaxed);
+                        platform::reset_desktop_pet_window_state();
                         if let Ok(mut rt) = engine().inner.lock() {
                             if rt.generation == destroyed_gen {
                                 rt.active = false;
@@ -4349,7 +4607,17 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
         if let Some((rx, ry, rsize, rscale)) = resized_move {
             move_pet_window(&win, &monitors, rx, ry, rsize, rscale);
         }
-        apply_focus_mode_window(app, initial_focus_mode);
+        if let Err(err) = apply_focus_mode_window(app, initial_focus_mode) {
+            crate::diagnostics::record_log(
+                "WARN",
+                "desktop-pet",
+                format!(
+                    "re-apply focus mode '{}' failed: {}",
+                    initial_focus_mode.as_str(),
+                    sanitize_pet_log_reason(&err)
+                ),
+            );
+        }
     }
 
     emit_state(app, &dto);
@@ -4427,6 +4695,9 @@ pub fn pet_drag_start(
             .inner
             .lock()
             .map_err(|e| format!("pet engine lock poisoned: {e}"))?;
+        if matches!(rt.focus_mode, PetFocusMode::Ghost | PetFocusMode::Hidden) {
+            return Ok(rt.dto());
+        }
         rt.begin_drag(anchor_x, anchor_y, cursor, Instant::now());
         rt.dto()
     };
@@ -4632,7 +4903,17 @@ fn finish_drag_inner(
 
 pub fn pet_drag_end(app: &AppHandle) -> Result<DesktopPetStateDto, String> {
     let monitors = collect_desktop_monitors(app);
-    let (_zmemo_windows, all_windows) = collect_all_perch_windows(app);
+    let in_bottom_strip = engine()
+        .inner
+        .lock()
+        .map(|rt| rt.zone_mode == PetDesktopZoneMode::BottomStrip)
+        .unwrap_or(false);
+    let all_windows = if in_bottom_strip {
+        Vec::new()
+    } else {
+        let (_zmemo_windows, all) = collect_all_perch_windows(app);
+        all
+    };
 
     let (dto, snap_pos) = {
         let mut rt = engine()
@@ -4958,13 +5239,8 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
 }
 
 pub fn pet_set_click_through(app: &AppHandle, enabled: bool) -> Result<(), String> {
-    if PET_CLICK_THROUGH_CACHE.load(Ordering::Relaxed) == enabled {
-        return Ok(());
-    }
     if let Some(win) = app.get_webview_window(DESKTOP_PET_LABEL) {
-        win.set_ignore_cursor_events(enabled)
-            .map_err(|e| format!("failed to toggle desktop-pet click-through: {e}"))?;
-        PET_CLICK_THROUGH_CACHE.store(enabled, Ordering::Relaxed);
+        apply_desktop_pet_click_through(&win, enabled, false)?;
     }
     Ok(())
 }
@@ -5199,9 +5475,77 @@ fn motion_frame_interval(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PerchRefreshPlan {
+    None,
+    ZMemoOnly,
+    All,
+}
+
+/// Decide the minimal window-enumeration scope needed for this controller tick.
+/// - Strictly `None` when `Idle` on `Floor`, in `BottomStrip`, climbing screen outer edges, or
+///   walking across the floor far from a window climb edge.
+/// - `ZMemoOnly` when perched/climbing/mantling on ZMemo's own windows (zero external OS scan).
+/// - `All` only when airborne or actively tracking/attaching to a third-party window.
+fn plan_perch_window_refresh(
+    activity: PetActivity,
+    surface: PetSurface,
+    screen_edge_climbing: bool,
+    anchored_zmemo: bool,
+    walk_to_climb_near_window: bool,
+    force_perch_refresh: bool,
+    zone_mode: PetDesktopZoneMode,
+) -> PerchRefreshPlan {
+    if zone_mode == PetDesktopZoneMode::BottomStrip {
+        return PerchRefreshPlan::None;
+    }
+    match activity {
+        PetActivity::Airborne { .. } => PerchRefreshPlan::All,
+        PetActivity::Climbing => {
+            if screen_edge_climbing {
+                PerchRefreshPlan::None
+            } else if anchored_zmemo {
+                PerchRefreshPlan::ZMemoOnly
+            } else {
+                PerchRefreshPlan::All
+            }
+        }
+        PetActivity::Mantling => {
+            if anchored_zmemo {
+                PerchRefreshPlan::ZMemoOnly
+            } else {
+                PerchRefreshPlan::All
+            }
+        }
+        PetActivity::WalkToClimb { target, .. } => {
+            if matches!(target.kind, ClimbTargetKind::WindowEdge { .. })
+                && walk_to_climb_near_window
+            {
+                PerchRefreshPlan::All
+            } else {
+                PerchRefreshPlan::None
+            }
+        }
+        _ => {
+            if surface == PetSurface::WindowTop
+                && (!matches!(activity, PetActivity::Idle) || force_perch_refresh)
+            {
+                if anchored_zmemo {
+                    PerchRefreshPlan::ZMemoOnly
+                } else {
+                    PerchRefreshPlan::All
+                }
+            } else {
+                PerchRefreshPlan::None
+            }
+        }
+    }
+}
+
 /// Decide whether the controller tick should enumerate OS external windows upfront.
 /// Strictly returns `false` when `Idle` on `Floor` (zero `CGWindowListCopyWindowInfo`/`EnumWindows`
 /// while resting/sleeping/non-interactive); intentional climb autonomy enumerates on-demand.
+#[cfg(test)]
 fn should_enumerate_perch_windows(
     activity: PetActivity,
     surface: PetSurface,
@@ -5210,23 +5554,26 @@ fn should_enumerate_perch_windows(
     force_perch_refresh: bool,
     zone_mode: PetDesktopZoneMode,
 ) -> bool {
-    if zone_mode == PetDesktopZoneMode::BottomStrip {
-        return false;
-    }
-    if matches!(
-        activity,
-        PetActivity::Airborne { .. }
-            | PetActivity::Climbing
-            | PetActivity::Mantling
-            | PetActivity::WalkToClimb { .. }
-    ) {
-        return true;
-    }
-    if surface == PetSurface::WindowTop {
-        return !matches!(activity, PetActivity::Idle) || force_perch_refresh;
-    }
     let _ = (sleeping, interactive_enabled);
-    false
+    let near_window = matches!(
+        activity,
+        PetActivity::WalkToClimb {
+            target: ClimbTarget {
+                kind: ClimbTargetKind::WindowEdge { .. },
+                ..
+            },
+            ..
+        }
+    );
+    plan_perch_window_refresh(
+        activity,
+        surface,
+        false,
+        false,
+        near_window,
+        force_perch_refresh,
+        zone_mode,
+    ) == PerchRefreshPlan::All
 }
 
 /// Decide whether the controller tick should query foreground fullscreen geometry.
@@ -5270,8 +5617,10 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             dragging,
             surface,
             is_sleeping,
-            interactive_enabled,
             zone_mode,
+            screen_edge_climbing,
+            anchored_zmemo,
+            walk_to_climb_near_window,
             wait_duration,
             need_cursor_for_idle,
             need_cursor_for_mouse_charge,
@@ -5395,8 +5744,10 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     true,
                     rt.body.surface,
                     rt.body.sleeping,
-                    rt.interactive_enabled,
                     rt.zone_mode,
+                    false,
+                    false,
+                    false,
                     motion_frame_interval(rt.activity, true, rt.body.sleeping),
                     false,
                     false,
@@ -5604,13 +5955,32 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     }
                 };
 
+                let screen_edge_climbing = rt.body.screen_edge_climb.is_some();
+                let anchored_zmemo = rt.body.anchored_zmemo_type().is_some()
+                    || rt
+                        .body
+                        .mantle
+                        .map(|m| m.window.zmemo_type.is_some())
+                        .unwrap_or(false);
+                let walk_to_climb_near_window = match rt.activity {
+                    PetActivity::WalkToClimb { target, .. }
+                        if matches!(target.kind, ClimbTargetKind::WindowEdge { .. }) =>
+                    {
+                        let scale = rt.body.current_scale.clamp(0.5, 4.0);
+                        (rt.body.x - target.approach_x).abs() <= 48.0 * scale
+                    }
+                    _ => false,
+                };
+
                 (
                     rt.activity,
                     false,
                     rt.body.surface,
                     rt.body.sleeping,
-                    rt.interactive_enabled,
                     rt.zone_mode,
+                    screen_edge_climbing,
+                    anchored_zmemo,
+                    walk_to_climb_near_window,
                     wait,
                     need_cursor_for_idle,
                     need_cursor_for_mouse_charge,
@@ -5703,7 +6073,12 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             };
 
             if should_auto_release {
-                let (_zm, all_wins) = collect_all_perch_windows(&app);
+                let all_wins = if zone_mode == PetDesktopZoneMode::BottomStrip {
+                    Vec::new()
+                } else {
+                    let (_zm, all) = collect_all_perch_windows(&app);
+                    all
+                };
                 let finished = {
                     let mut rt = match engine().inner.lock() {
                         Ok(g) => g,
@@ -5761,38 +6136,44 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             continue;
         }
 
-        // Cached external/ZMemo window enumeration — ZERO calls when Idle on Floor or BottomStrip!
-        let need_perch_windows = should_enumerate_perch_windows(
+        // Cached external/ZMemo window enumeration — ZERO external OS calls when Idle on Floor,
+        // BottomStrip, climbing screen edges, walking far from a climb edge, or anchored on ZMemo!
+        let perch_plan = plan_perch_window_refresh(
             activity,
             surface,
-            is_sleeping,
-            interactive_enabled,
+            screen_edge_climbing,
+            anchored_zmemo,
+            walk_to_climb_near_window,
             force_perch_refresh,
             zone_mode,
         );
-        let mut perches_refreshed_this_tick = false;
-        if need_perch_windows
+        if perch_plan != PerchRefreshPlan::None
             && (force_perch_refresh
-                || now.duration_since(perches_refreshed_at) >= Duration::from_millis(220))
+                || now.duration_since(perches_refreshed_at) >= Duration::from_millis(250))
         {
-            let (zm, all) = collect_all_perch_windows(&app);
-            cached_zmemo = zm;
-            cached_all_windows = all;
+            match perch_plan {
+                PerchRefreshPlan::All => {
+                    let (zm, all) = collect_all_perch_windows(&app);
+                    cached_zmemo = zm;
+                    cached_all_windows = all;
+                }
+                PerchRefreshPlan::ZMemoOnly => {
+                    let zm = collect_zmemo_perch_windows(&app);
+                    cached_zmemo = zm.clone();
+                    cached_all_windows = zm;
+                }
+                PerchRefreshPlan::None => {}
+            }
             perches_refreshed_at = now;
-            perches_refreshed_this_tick = true;
         }
 
         // Check foreground fullscreen on-demand BEFORE sampling metrics or firing micro-events.
-        // Stationary mouse-charge ticks short-circuit BEFORE querying fullscreen so floor idle
-        // with stationary cursor performs ZERO window enumeration!
+        // Always delegate to `platform::is_foreground_fullscreen_with_max_age` so macOS and
+        // Windows use consistent foreground-only detection (never treating any background window
+        // in `cached_all_windows` as foreground fullscreen, and adding zero extra polling!).
         let prev_fullscreen = fullscreen_active;
         let mut checked_fullscreen_this_tick = false;
-        if perches_refreshed_this_tick {
-            fullscreen_active =
-                pet_memory::is_external_fullscreen_active(&cached_monitors, &cached_all_windows);
-            last_fullscreen_check_at = now;
-            checked_fullscreen_this_tick = true;
-        } else if should_run_fullscreen_check(
+        if should_run_fullscreen_check(
             screen_locked,
             need_metrics_sample,
             need_fullscreen_for_events,
@@ -6089,22 +6470,13 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             14.0,
                         ) {
                             WalkTowardStatus::Arrived => {
-                                let attached = match target.kind {
-                                    ClimbTargetKind::WindowEdge { .. } => try_attach_window_climb(
-                                        &mut rt.body,
-                                        &cached_monitors,
-                                        &cached_all_windows,
-                                        MAX_DIRECT_CLIMB_ATTACH_DIST,
-                                        true,
-                                    ),
-                                    ClimbTargetKind::ScreenOuterEdge { .. } => {
-                                        try_attach_screen_edge_climb_within(
-                                            &mut rt.body,
-                                            &cached_monitors,
-                                            MAX_DIRECT_CLIMB_ATTACH_DIST,
-                                        )
-                                    }
-                                };
+                                let attached = try_attach_climb_target(
+                                    &mut rt.body,
+                                    &target,
+                                    &cached_monitors,
+                                    &cached_all_windows,
+                                    MAX_DIRECT_CLIMB_ATTACH_DIST,
+                                );
                                 if attached {
                                     rt.activity = PetActivity::Climbing;
                                 } else {
@@ -6154,8 +6526,9 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             rt.body.bubble_kind = "chat".to_string();
                             rt.body.bubble_text = Some("全屏也挡不住我爬边边看你～".to_string());
                             rt.bubble_clear_at = Some(now + Duration::from_millis(2800));
+                            let pause_dur = rt.next_screen_edge_pause_duration();
                             rt.activity = PetActivity::ScreenEdgePause {
-                                until: now + SCREEN_EDGE_PAUSE_DURATION,
+                                until: now + pause_dur,
                             };
                         } else {
                             rt.activity = PetActivity::Idle;
@@ -6816,13 +7189,19 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             }
         }
         if deferred_climb_autonomy {
-            let (zm, all) = collect_all_perch_windows(&app);
-            cached_zmemo = zm;
-            cached_all_windows = all;
-            perches_refreshed_at = Instant::now();
-            let fullscreen_check =
-                pet_memory::is_external_fullscreen_active(&cached_monitors, &cached_all_windows);
+            let fullscreen_check = if checked_fullscreen_this_tick {
+                fullscreen_active
+            } else {
+                platform::is_foreground_fullscreen_with_max_age(
+                    &cached_monitors,
+                    Some(FULLSCREEN_CHECK_INTERVAL),
+                )
+            };
             if !fullscreen_check {
+                let (zm, all) = collect_all_perch_windows(&app);
+                cached_zmemo = zm;
+                cached_all_windows = all;
+                perches_refreshed_at = Instant::now();
                 if let Ok(mut rt) = engine().inner.lock() {
                     if rt.active
                         && rt.generation == my_gen
@@ -7165,6 +7544,75 @@ mod tests {
         assert!(snapped.is_none(), "distant climb request must NOT teleport immediately");
         assert_eq!(rt.body.x, 120.0);
         assert!(matches!(rt.activity, PetActivity::WalkToClimb { .. }));
+
+        rt.body.x = 0.0;
+        assert!(rt.start_climb_request(t0, &monitors, &[win], false).is_none());
+        assert!(matches!(rt.activity, PetActivity::WalkToClimb {
+            target: ClimbTarget { kind: ClimbTargetKind::WindowEdge { .. }, .. }, ..
+        }));
+        assert!(rt.start_climb_request(t0, &monitors, &[win], true).is_some());
+        assert!(rt.body.screen_edge_climb.is_some());
+    }
+
+    #[test]
+    fn screen_edge_pause_is_random_3_to_6s_and_walk_to_climb_handles_long_distance_and_planned_side()
+    {
+        let monitors = vec![
+            MonitorRect::simple(0.0, 0.0, 1920.0, 1080.0, true),
+            MonitorRect::simple(-2560.0, 0.0, 2560.0, 1080.0, false),
+        ];
+        let t0 = Instant::now();
+        let mut rt = PetRuntime::new_at(t0);
+
+        // 1. Screen-edge top pause stays randomly in 3..=6s (never fixed 1.6s)
+        let mut min_ms = u64::MAX;
+        let mut max_ms = 0u64;
+        for _ in 0..40 {
+            let ms = rt.next_screen_edge_pause_duration().as_millis() as u64;
+            assert!((3000..=6000).contains(&ms), "pause {ms}ms out of 3000..=6000ms");
+            min_ms = min_ms.min(ms);
+            max_ms = max_ms.max(ms);
+        }
+        assert!(max_ms > min_ms, "pause duration should vary randomly within 3..=6s");
+
+        // 2. Long cross-screen walk to climb scales timeout above 12s without teleporting
+        rt.body.x = -2400.0;
+        rt.body.y = 1080.0 - PET_WINDOW_SIZE;
+        rt.body.surface = PetSurface::Floor;
+        let far_win = ExternalWindowRect::external_with_key(1200.0, 260.0, 500.0, 820.0, 77);
+        assert!(rt.start_climb_request(t0, &monitors, &[far_win], false).is_none());
+        match rt.activity {
+            PetActivity::WalkToClimb { target, until } => {
+                assert!(matches!(target.kind, ClimbTargetKind::WindowEdge { .. }));
+                let timeout = until.saturating_duration_since(t0);
+                assert!(
+                    timeout > Duration::from_secs(20) && timeout <= Duration::from_secs(60),
+                    "long walk timeout {timeout:?} should exceed 20s and stay bounded <= 60s"
+                );
+            }
+            other => panic!("expected WalkToClimb, got {other:?}"),
+        }
+
+        // 3. Standing next to a mid-path-blocked Left edge walks to the planned clear Right edge
+        let win = ExternalWindowRect::external_with_key(420.0, 240.0, 500.0, 840.0, 81);
+        let blocker = ExternalWindowRect::external_with_key(360.0, 512.0, 160.0, 100.0, 82);
+        rt.body.x = 420.0 - PET_WINDOW_SIZE + 10.0;
+        rt.body.y = 1080.0 - PET_WINDOW_SIZE;
+        rt.body.surface = PetSurface::Floor;
+        assert!(rt.start_climb_request(t0, &monitors[..1], &[blocker, win], false).is_none());
+        assert!(matches!(
+            rt.activity,
+            PetActivity::WalkToClimb {
+                target: ClimbTarget {
+                    kind: ClimbTargetKind::WindowEdge {
+                        window,
+                        side: DockSide::Right,
+                    },
+                    ..
+                },
+                ..
+            } if window == win
+        ));
     }
 
     #[test]
@@ -8103,6 +8551,195 @@ mod tests {
             PetDesktopZoneMode::BottomStrip
         ));
 
+        // Screen-edge climbing, distant WalkToClimb, and ZMemo-anchored perches avoid OS scans
+        let t_climb = Instant::now();
+        let window_target = ClimbTarget {
+            edge_x: 400.0,
+            approach_x: 420.0,
+            kind: ClimbTargetKind::WindowEdge {
+                window: ExternalWindowRect::external(400.0, 120.0, 500.0, 400.0),
+                side: DockSide::Left,
+            },
+        };
+        let screen_edge_target = ClimbTarget {
+            edge_x: 0.0,
+            approach_x: 0.0,
+            kind: ClimbTargetKind::ScreenOuterEdge {
+                monitor_index: 0,
+                side: DockSide::Left,
+            },
+        };
+        assert_eq!(
+            plan_perch_window_refresh(
+                PetActivity::Climbing,
+                PetSurface::ClimbLeft,
+                true,
+                false,
+                false,
+                false,
+                PetDesktopZoneMode::Free
+            ),
+            PerchRefreshPlan::None
+        );
+        assert_eq!(
+            plan_perch_window_refresh(
+                PetActivity::Climbing,
+                PetSurface::ClimbLeft,
+                false,
+                true,
+                false,
+                false,
+                PetDesktopZoneMode::Free
+            ),
+            PerchRefreshPlan::ZMemoOnly
+        );
+        assert_eq!(
+            plan_perch_window_refresh(
+                PetActivity::Mantling,
+                PetSurface::ClimbRight,
+                false,
+                true,
+                false,
+                false,
+                PetDesktopZoneMode::Free
+            ),
+            PerchRefreshPlan::ZMemoOnly
+        );
+        assert_eq!(
+            plan_perch_window_refresh(
+                PetActivity::WalkToClimb {
+                    target: screen_edge_target,
+                    until: t_climb + Duration::from_secs(4),
+                },
+                PetSurface::Floor,
+                false,
+                false,
+                true,
+                false,
+                PetDesktopZoneMode::Free
+            ),
+            PerchRefreshPlan::None
+        );
+        assert_eq!(
+            plan_perch_window_refresh(
+                PetActivity::WalkToClimb {
+                    target: window_target,
+                    until: t_climb + Duration::from_secs(4),
+                },
+                PetSurface::Floor,
+                false,
+                false,
+                false,
+                false,
+                PetDesktopZoneMode::Free
+            ),
+            PerchRefreshPlan::None
+        );
+        assert_eq!(
+            plan_perch_window_refresh(
+                PetActivity::WalkToClimb {
+                    target: window_target,
+                    until: t_climb + Duration::from_secs(4),
+                },
+                PetSurface::Floor,
+                false,
+                false,
+                true,
+                false,
+                PetDesktopZoneMode::Free
+            ),
+            PerchRefreshPlan::All
+        );
+        assert_eq!(
+            plan_perch_window_refresh(
+                PetActivity::Strolling {
+                    until: t_climb + Duration::from_secs(3),
+                },
+                PetSurface::WindowTop,
+                false,
+                true,
+                false,
+                false,
+                PetDesktopZoneMode::Free
+            ),
+            PerchRefreshPlan::ZMemoOnly
+        );
+        assert_eq!(
+            plan_perch_window_refresh(
+                PetActivity::Strolling {
+                    until: t_climb + Duration::from_secs(3),
+                },
+                PetSurface::WindowTop,
+                false,
+                false,
+                false,
+                false,
+                PetDesktopZoneMode::Free
+            ),
+            PerchRefreshPlan::All
+        );
+    }
+
+    #[test]
+    fn focus_mode_transition_cleans_up_residual_interactions_and_restores_cleanly() {
+        let t0 = Instant::now();
+        let mut rt = PetRuntime::new_at(t0);
+        rt.active = true;
+        rt.dragging = true;
+        rt.drag_started_at = Some(t0);
+        rt.body.surface = PetSurface::Drag;
+        rt.body.drag_tilt_deg = 14.0;
+        rt.body.chasing_cursor = true;
+        rt.body.ball_active = true;
+        rt.body.active_micro_event = Some(PetMicroEventDto {
+            id: "ev-1".to_string(),
+            kind: "coin".to_string(),
+            title: "小鱼干".to_string(),
+            bubble_text: "捡到小鱼干".to_string(),
+            coin_reward: 8,
+        });
+
+        // Normal -> Ghost clears active drag, chase, ball, and micro-event, and drops cleanly to air
+        assert!(rt.apply_focus_mode_transition(PetFocusMode::Ghost, t0 + Duration::from_secs(1)));
+        assert_eq!(rt.focus_mode, PetFocusMode::Ghost);
+        assert_eq!(rt.body.focus_mode, "ghost");
+        assert!(!rt.dragging);
+        assert!(rt.drag_started_at.is_none());
+        assert_eq!(rt.body.drag_tilt_deg, 0.0);
+        assert!(!rt.body.chasing_cursor);
+        assert!(!rt.body.ball_active);
+        assert!(rt.body.active_micro_event.is_none());
+        assert_eq!(rt.body.surface, PetSurface::Air);
+        assert!(matches!(rt.activity, PetActivity::Airborne { allow_wall_catch: false }));
+
+        // Ghost -> Muted clears residual speech bubble
+        rt.body.bubble_text = Some("测试气泡".to_string());
+        rt.bubble_clear_at = Some(t0 + Duration::from_secs(10));
+        assert!(rt.apply_focus_mode_transition(PetFocusMode::Muted, t0 + Duration::from_secs(2)));
+        assert_eq!(rt.focus_mode, PetFocusMode::Muted);
+        assert!(rt.body.bubble_text.is_none());
+        assert!(rt.bubble_clear_at.is_none());
+
+        // Muted -> Hidden resets activity to Idle and pauses sedentary tracking
+        rt.body.chasing_cursor = true;
+        rt.body.bubble_text = Some("隐藏前残留".to_string());
+        assert!(rt.apply_focus_mode_transition(PetFocusMode::Hidden, t0 + Duration::from_secs(3)));
+        assert_eq!(rt.focus_mode, PetFocusMode::Hidden);
+        assert_eq!(rt.activity, PetActivity::Idle);
+        assert!(!rt.body.chasing_cursor);
+        assert!(rt.body.bubble_text.is_none());
+
+        // Hidden -> Normal restores activity tracking & mouse sample cadence
+        let t_restore = t0 + Duration::from_secs(30);
+        assert!(rt.apply_focus_mode_transition(PetFocusMode::Normal, t_restore));
+        assert_eq!(rt.focus_mode, PetFocusMode::Normal);
+        assert_eq!(rt.body.focus_mode, "normal");
+        assert_eq!(rt.mouse_sample_interval_secs, 2);
+        assert_eq!(rt.next_mouse_sample_at, t_restore + Duration::from_secs(2));
+    }
+
+    #[test]
+    fn adaptive_motion_pacing_matches_activities() {
         // Adaptive motion frame pacing
         let t = Instant::now();
         assert_eq!(

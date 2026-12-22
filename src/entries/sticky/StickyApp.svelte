@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getCurrentWindow } from '@tauri-apps/api/window';
   import RemindEditor from '../../lib/components/RemindEditor.svelte';
   import GroupPicker from '../../lib/components/GroupPicker.svelte';
   import RichNoteEditor from '../../lib/components/RichNoteEditor.svelte';
@@ -146,7 +147,6 @@
   // Local editable drafts for single-note sticky mode
   let draftTitle = $state('');
   let draftContent = $state('');
-  let noteEditing = $state(false);
   // Note id whose inline remind-time editor is open (single note, list & group rows)
   let remindEditingId = $state<string | null>(null);
   let nowTick = $state(Date.now());
@@ -165,7 +165,13 @@
   let spotlightRaf: number | null = null;
   let lastTypingSignalAt = 0;
   let singleDirty = false;
-  let singleSaveInFlight: Promise<void> | null = null;
+  let singleSaveInFlight: Promise<boolean> | null = null;
+  let singleSaving = $state(false);
+  let singleSaveError = $state<string | null>(null);
+  let singleSavePendingClose = $state(false);
+  let closingSticky = $state(false);
+  let closeCommitted = false;
+  let contentRefreshSeq = 0;
   let addingQuickNote = false;
   let compositionEndedAt = 0;
 
@@ -393,9 +399,20 @@
     return trackSurfaces(cardEl, isComposeMode && !composeChromeVisible);
   });
 
+  function syncDraftFromNote(note: NoteDto): void {
+    if (draftTitle !== note.title) {
+      draftTitle = note.title;
+    }
+    if (draftContent !== note.content) {
+      draftContent = note.content;
+    }
+  }
+
   async function refreshContent(): Promise<void> {
     if (!sticky) return;
+    const seq = ++contentRefreshSeq;
     const nextGroups = await listGroups();
+    if (seq !== contentRefreshSeq) return;
     groups = nextGroups;
 
     if (selectedGroupFilterId && !nextGroups.some((g) => g.id === selectedGroupFilterId)) {
@@ -407,17 +424,29 @@
 
     if (sticky.targetType === 'note') {
       const all = await listNotes({ includeArchived: true });
+      if (seq !== contentRefreshSeq) return;
       const found = all.find((n) => n.id === sticky?.targetId) ?? null;
-      noteItem = found;
-      if (found && !noteEditing && !singleDirty && !singleSaveInFlight) {
-        draftTitle = found.title;
-        draftContent = found.content;
+      const hasPendingLocalDraft =
+        singleDirty || singleSaveInFlight !== null || saveTimer !== null || singleSaveError !== null;
+      if (found) {
+        // Never overwrite a newer locally persisted note version with a stale in-flight refresh.
+        if (!noteItem || noteItem.id !== found.id || found.version >= noteItem.version) {
+          noteItem = found;
+          if (!hasPendingLocalDraft) {
+            // Keep unedited drafts synchronized with remote edits even when an input is merely focused.
+            syncDraftFromNote(found);
+          }
+        }
+      } else if (!hasPendingLocalDraft) {
+        noteItem = null;
       }
     } else if (sticky.targetType === 'group') {
-      listItems = await listNotes({
+      const items = await listNotes({
         groupId: sticky.targetId,
         includeArchived: false
       });
+      if (seq !== contentRefreshSeq) return;
+      listItems = items;
     } else if (sticky.targetType === 'list') {
       if (!listFilterInitialized) {
         listFilterInitialized = true;
@@ -427,7 +456,9 @@
             : null;
         }
       }
-      listItems = await listNotes({ includeArchived: false });
+      const items = await listNotes({ includeArchived: false });
+      if (seq !== contentRefreshSeq) return;
+      listItems = items;
     }
   }
 
@@ -450,7 +481,7 @@
       }
     };
     const onBeforeUnload = (): void => {
-      if (singleDirty || saveTimer) {
+      if (singleDirty || saveTimer || singleSaveInFlight) {
         void flushSingleNoteEdits();
       }
     };
@@ -473,6 +504,25 @@
         sticky = loadedSticky;
         if (initialPetHost) {
           inWindowPetHost = initialPetHost;
+        }
+        let uClose: UnlistenFn | null = null;
+        if (runtimeKind === 'tauri' && loadedSticky?.targetType === 'note') {
+          try {
+            uClose = await getCurrentWindow().onCloseRequested((event) => {
+              // Always prevent Tauri's JS wrapper from invoking unpermitted window.destroy();
+              // delegate single-note close (Alt+F4 / Cmd+W) to handleCloseSticky() so edits flush first.
+              event.preventDefault();
+              if (closingSticky || closeCommitted) return;
+              void handleCloseSticky();
+            });
+            if (!active) {
+              uClose();
+              return;
+            }
+            unlisteners.push(uClose);
+          } catch (err) {
+            console.warn('[ZMemo][sticky] failed to register onCloseRequested:', err);
+          }
         }
         if (loadedSticky) {
           await refreshContent();
@@ -639,57 +689,112 @@
     });
   }
 
-  async function flushSingleNoteEdits(): Promise<void> {
+  function formatStickyError(err: unknown): string {
+    if (err instanceof Error && err.message.trim()) return err.message.trim();
+    if (typeof err === 'string' && err.trim()) return err.trim();
+    return '请稍后重试';
+  }
+
+  function hasUnsavedSingleNoteChanges(): boolean {
+    if (!noteItem) return false;
+    const nextTitle = draftTitle.trim() || noteItem.title;
+    return nextTitle !== noteItem.title || draftContent !== noteItem.content;
+  }
+
+  // Serialized single-note save drain: prevents concurrent updateNote races and returns whether
+  // all local edits were persisted cleanly. Only writes when the user actually edited the draft.
+  async function flushSingleNoteEdits(): Promise<boolean> {
     if (saveTimer) {
       clearTimeout(saveTimer);
       saveTimer = null;
     }
+
     if (singleSaveInFlight) {
-      await singleSaveInFlight;
-    }
-    if (!noteItem) {
-      singleDirty = false;
-      return;
-    }
-    const targetId = noteItem.id;
-    const savedTitle = draftTitle.trim() || noteItem.title;
-    const savedContent = draftContent;
-    if (savedTitle === noteItem.title && savedContent === noteItem.content) {
-      singleDirty = false;
-      return;
+      const prevOk = await singleSaveInFlight;
+      if (!prevOk) {
+        return false;
+      }
+      if (!singleDirty && !singleSaveError && !saveTimer) {
+        return true;
+      }
+      if (!hasUnsavedSingleNoteChanges() && !saveTimer) {
+        singleDirty = false;
+        singleSaveError = null;
+        singleSavePendingClose = false;
+        return true;
+      }
+      return flushSingleNoteEdits();
     }
 
-    const run = (async () => {
+    if (!noteItem) {
+      singleDirty = false;
+      singleSaveError = null;
+      singleSavePendingClose = false;
+      return true;
+    }
+
+    // Never write back stale drafts when the user only focused/blurred without making local edits.
+    if (!singleDirty && !singleSaveError) {
+      syncDraftFromNote(noteItem);
+      singleSavePendingClose = false;
+      return true;
+    }
+
+    if (!hasUnsavedSingleNoteChanges()) {
+      singleDirty = false;
+      singleSaveError = null;
+      singleSavePendingClose = false;
+      return true;
+    }
+
+    let drain: Promise<boolean> | null = null;
+    drain = (async (): Promise<boolean> => {
+      singleSaving = true;
       try {
-        const updated = await updateNote({
-          id: targetId,
-          title: savedTitle,
-          content: savedContent
-        });
-        noteItem = updated;
-        if (
-          (draftTitle.trim() || updated.title) === savedTitle &&
-          draftContent === savedContent
-        ) {
-          singleDirty = false;
+        while (noteItem && (singleDirty || singleSaveError !== null) && hasUnsavedSingleNoteChanges()) {
+          if (saveTimer) {
+            clearTimeout(saveTimer);
+            saveTimer = null;
+          }
+          const targetId = noteItem.id;
+          const savedTitle = draftTitle.trim() || noteItem.title;
+          const savedContent = draftContent;
+
+          try {
+            const updated = await updateNote({
+              id: targetId,
+              title: savedTitle,
+              content: savedContent
+            });
+            noteItem = updated;
+            singleSaveError = null;
+            singleSavePendingClose = false;
+          } catch (err) {
+            // Preserve dirty flag and draft text so user sees the error and can retry without data loss.
+            singleDirty = true;
+            singleSaveError = formatStickyError(err);
+            return false;
+          }
         }
-      } catch {
-        // Keep singleDirty = true so next blur/timer/close retries saving
+        singleDirty = false;
+        singleSaveError = null;
+        singleSavePendingClose = false;
+        return true;
+      } finally {
+        singleSaving = false;
+        if (singleSaveInFlight === drain) {
+          singleSaveInFlight = null;
+        }
       }
     })();
 
-    singleSaveInFlight = run;
-    try {
-      await run;
-    } finally {
-      if (singleSaveInFlight === run) {
-        singleSaveInFlight = null;
-      }
-    }
+    singleSaveInFlight = drain;
+    return await drain;
   }
 
   function scheduleSingleNoteSave(): void {
     singleDirty = true;
+    singleSavePendingClose = false;
     notifyTyping();
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
@@ -727,10 +832,9 @@
     remindEditingId = null;
     if (next === note.remindAt) return;
     // Flush pending single-note title/content edits first so a refresh never clobbers drafts
-    if (noteItem && noteItem.id === note.id && saveTimer) {
-      clearTimeout(saveTimer);
-      saveTimer = null;
-      await flushSingleNoteEdits();
+    if (noteItem && noteItem.id === note.id && (saveTimer || singleDirty || singleSaveInFlight)) {
+      const saved = await flushSingleNoteEdits();
+      if (!saved) return;
     }
     const payload: UpdateNoteInput =
       next === null ? { id: note.id, clearRemind: true } : { id: note.id, remindAt: next };
@@ -744,10 +848,9 @@
 
   async function handleSetNoteGroup(note: NoteDto, groupId: string | null): Promise<void> {
     if (groupId === note.groupId) return;
-    if (noteItem && noteItem.id === note.id && saveTimer) {
-      clearTimeout(saveTimer);
-      saveTimer = null;
-      await flushSingleNoteEdits();
+    if (noteItem && noteItem.id === note.id && (saveTimer || singleDirty || singleSaveInFlight)) {
+      const saved = await flushSingleNoteEdits();
+      if (!saved) return;
     }
     const payload: UpdateNoteInput =
       groupId === null ? { id: note.id, clearGroup: true } : { id: note.id, groupId };
@@ -760,7 +863,8 @@
 
   async function handleToggle(note: NoteDto): Promise<void> {
     if (sticky?.targetType === 'note' && noteItem?.id === note.id) {
-      await flushSingleNoteEdits();
+      const saved = await flushSingleNoteEdits();
+      if (!saved) return;
     }
     const updated = await toggleNoteDone(note.id);
     if (updated.isDone) {
@@ -844,14 +948,55 @@
     sticky = await setStickyAlwaysOnTop(sticky.id, !sticky.alwaysOnTop);
   }
 
-  async function handleCloseSticky(): Promise<void> {
-    if (!sticky) return;
-    if (saveTimer) {
-      clearTimeout(saveTimer);
-      saveTimer = null;
+  async function handleRetrySingleNoteSave(): Promise<void> {
+    if (!sticky || closingSticky) return;
+    const shouldCloseAfterSave = singleSavePendingClose;
+    const saved = await flushSingleNoteEdits();
+    if (saved && shouldCloseAfterSave) {
+      await handleCloseSticky();
     }
-    await flushSingleNoteEdits();
-    await closeStickyWindow(sticky.id);
+  }
+
+  async function handleCloseSticky(): Promise<void> {
+    if (!sticky || closingSticky || closeCommitted) return;
+    closingSticky = true;
+    try {
+      if (sticky.targetType === 'note') {
+        const saved = await flushSingleNoteEdits();
+        if (!saved) {
+          singleSavePendingClose = true;
+          return;
+        }
+      }
+      closeCommitted = true;
+      await closeStickyWindow(sticky.id);
+    } catch (err) {
+      closeCommitted = false;
+      singleSaveError = `关闭失败：${formatStickyError(err)}`;
+    } finally {
+      closingSticky = false;
+    }
+  }
+
+  async function handleForceCloseSticky(): Promise<void> {
+    if (!sticky || closingSticky || closeCommitted) return;
+    closingSticky = true;
+    try {
+      if (saveTimer) {
+        clearTimeout(saveTimer);
+        saveTimer = null;
+      }
+      singleDirty = false;
+      singleSaveError = null;
+      singleSavePendingClose = false;
+      closeCommitted = true;
+      await closeStickyWindow(sticky.id);
+    } catch (err) {
+      closeCommitted = false;
+      singleSaveError = `关闭失败：${formatStickyError(err)}`;
+    } finally {
+      closingSticky = false;
+    }
   }
 </script>
 
@@ -1275,7 +1420,8 @@
           <button
             type="button"
             class="mini-tool is-close"
-            title="收回抽屉"
+            title={closingSticky ? '正在保存并关闭…' : '收回抽屉'}
+            disabled={closingSticky}
             onclick={() => void handleCloseSticky()}
           >
             <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
@@ -1346,12 +1492,8 @@
                   class:is-done={noteItem.isDone}
                   bind:value={draftTitle}
                   placeholder="输入标题…"
-                  onfocus={() => {
-                    noteEditing = true;
-                  }}
                   oninput={scheduleSingleNoteSave}
                   onblur={() => {
-                    noteEditing = false;
                     void flushSingleNoteEdits();
                   }}
                 />
@@ -1417,6 +1559,35 @@
                 />
               {/if}
 
+              {#if singleSaveError}
+                <div class="single-save-alert" role="alert">
+                  <div class="single-save-alert-text">
+                    <strong>{singleSavePendingClose ? '保存失败，已取消关闭并保留草稿' : '保存失败，草稿已保留'}</strong>
+                    <span>{singleSaveError}</span>
+                  </div>
+                  <div class="single-save-alert-actions">
+                    <button
+                      type="button"
+                      class="single-save-retry-btn"
+                      disabled={singleSaving || closingSticky}
+                      onclick={() => void handleRetrySingleNoteSave()}
+                    >
+                      {singleSaving ? '重试中…' : singleSavePendingClose ? '重试并关闭' : '重试保存'}
+                    </button>
+                    {#if singleSavePendingClose}
+                      <button
+                        type="button"
+                        class="single-save-discard-btn"
+                        disabled={singleSaving || closingSticky}
+                        onclick={() => void handleForceCloseSticky()}
+                      >
+                        放弃并关闭
+                      </button>
+                    {/if}
+                  </div>
+                </div>
+              {/if}
+
               <RichNoteEditor
                 value={draftContent}
                 placeholder="在这里随手记下细节、草稿或链接，自动同步回主抽屉…"
@@ -1426,7 +1597,6 @@
                   scheduleSingleNoteSave();
                 }}
                 onfocuschange={(focused) => {
-                  noteEditing = focused;
                   if (!focused) {
                     if (saveTimer) {
                       clearTimeout(saveTimer);
@@ -2231,6 +2401,78 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 6px;
+  }
+
+  .single-save-alert {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 7px 9px;
+    border-radius: 8px;
+    border: 1px solid rgba(229, 72, 77, 0.32);
+    background: rgba(229, 72, 77, 0.1);
+    color: var(--text-primary);
+    font-size: var(--zm-font-meta, 11px);
+    line-height: 1.4;
+    flex-shrink: 0;
+  }
+
+  .single-save-alert-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    word-break: break-word;
+  }
+
+  .single-save-alert-text strong {
+    color: var(--danger, #e5484d);
+    font-weight: 600;
+  }
+
+  .single-save-alert-text span {
+    color: var(--text-secondary);
+  }
+
+  .single-save-alert-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .single-save-retry-btn,
+  .single-save-discard-btn {
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: var(--zm-font-meta, 11px);
+    font-family: inherit;
+    line-height: 1.5;
+    cursor: pointer;
+  }
+
+  .single-save-retry-btn {
+    border: 1px solid rgba(229, 72, 77, 0.45);
+    background: var(--danger, #e5484d);
+    color: #ffffff;
+    font-weight: 600;
+  }
+
+  .single-save-retry-btn:disabled,
+  .single-save-discard-btn:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+
+  .single-save-discard-btn {
+    border: 1px solid var(--border-subtle);
+    background: transparent;
+    color: var(--text-secondary);
+  }
+
+  .single-save-discard-btn:hover:not(:disabled) {
+    background: var(--bg-chip);
+    color: var(--text-primary);
   }
 
   .single-remind-chip,

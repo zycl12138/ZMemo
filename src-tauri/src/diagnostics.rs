@@ -8,7 +8,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tauri::{AppHandle, Manager};
 
-use crate::db::{AppSettingsDto, DesktopPetStateDto, DiagnosticsExportDto, DrawerStateDto};
+use crate::db::{
+    normalize_pet_ghost_opacity, normalize_pet_opacity, AppSettingsDto, DesktopPetStateDto,
+    DiagnosticsExportDto, DrawerStateDto,
+};
 use crate::state::AppState;
 use crate::window::drawer::{collect_monitors, read_current_window_rect, DRAWER_LABEL};
 use crate::window::geometry::{MonitorRect, WindowRect};
@@ -20,10 +23,11 @@ const MAX_MESSAGE_CHARS: usize = 600;
 const MAX_SOURCE_CHARS: usize = 48;
 const CRASH_TAIL_ENTRIES: usize = 80;
 const CRASH_FILE_NAME: &str = "crash-latest.log";
+const DIAGNOSTICS_TZ_OFFSET_MS: u128 = 8 * 3_600 * 1_000;
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
-    pub timestamp_utc: String,
+    pub timestamp: String,
     pub level: String,
     pub source: String,
     pub message: String,
@@ -36,11 +40,15 @@ struct LogRingBuffer {
 
 impl LogRingBuffer {
     fn push(&mut self, level: &str, source: &str, message: &str) {
+        self.push_at(level, source, message, unix_now_ms());
+    }
+
+    fn push_at(&mut self, level: &str, source: &str, message: &str, now_ms: u128) {
         if self.entries.len() >= MAX_LOG_ENTRIES {
             self.entries.pop_front();
         }
         self.entries.push_back(LogEntry {
-            timestamp_utc: format_utc_now_millis(),
+            timestamp: format_utc8_millis_from_unix_ms(now_ms),
             level: normalize_level(level).to_string(),
             source: sanitize_inline(source, MAX_SOURCE_CHARS),
             message: sanitize_inline(message, MAX_MESSAGE_CHARS),
@@ -117,7 +125,13 @@ pub fn record_log(level: &str, source: &str, message: impl AsRef<str>) {
 const ANOMALY_WINDOW_MS: u64 = 60_000;
 const ANOMALY_WARN_COOLDOWN_MS: u64 = 300_000;
 const ANOMALY_DB_WRITE_THRESHOLD_PER_MIN: u64 = 20;
-const ANOMALY_WINDOW_ENUM_THRESHOLD_PER_MIN: u64 = 40;
+// Normal pet climbing/window-top activity refreshes perches every 250ms (~4/s), so a single
+// ~10-14s active burst legitimately produces ~41-55 calls inside one 60s window followed by quiet.
+// Distinguish isolated activity peaks from abnormal sustained polling (>= 3 consecutive elevated
+// minutes) or runaway unthrottled bursts (> 180 calls within a single 60s window).
+const ANOMALY_WINDOW_ENUM_SUSTAINED_THRESHOLD_PER_MIN: u64 = 40;
+const ANOMALY_WINDOW_ENUM_SUSTAINED_WINDOWS: u32 = 3;
+const ANOMALY_WINDOW_ENUM_BURST_THRESHOLD_PER_MIN: u64 = 180;
 
 #[derive(Debug, Default, Clone, Copy)]
 struct SlidingWindowLimiter {
@@ -151,10 +165,91 @@ impl SlidingWindowLimiter {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct WindowEnumAnomalyDetector {
+    window_start_ms: u64,
+    count_in_window: u64,
+    peak_per_min: u64,
+    consecutive_elevated_windows: u32,
+    recent_elevated_sum: u64,
+    last_warn_ms: Option<u64>,
+}
+
+impl WindowEnumAnomalyDetector {
+    fn record(&mut self, now_ms: u64) -> (u64, Option<String>) {
+        if self.window_start_ms == 0 {
+            self.window_start_ms = now_ms;
+            self.count_in_window = 1;
+        } else {
+            let elapsed = now_ms.saturating_sub(self.window_start_ms);
+            if elapsed >= ANOMALY_WINDOW_MS {
+                let skipped_windows = elapsed / ANOMALY_WINDOW_MS;
+                if skipped_windows == 1
+                    && self.count_in_window > ANOMALY_WINDOW_ENUM_SUSTAINED_THRESHOLD_PER_MIN
+                {
+                    self.consecutive_elevated_windows =
+                        self.consecutive_elevated_windows.saturating_add(1);
+                    self.recent_elevated_sum =
+                        self.recent_elevated_sum.saturating_add(self.count_in_window);
+                } else {
+                    // Either the previous window was quiet or at least one full silent minute passed.
+                    self.consecutive_elevated_windows = 0;
+                    self.recent_elevated_sum = 0;
+                }
+                self.window_start_ms = now_ms;
+                self.count_in_window = 1;
+            } else {
+                self.count_in_window = self.count_in_window.saturating_add(1);
+            }
+        }
+
+        if self.count_in_window > self.peak_per_min {
+            self.peak_per_min = self.count_in_window;
+        }
+
+        let cooldown_ok = self
+            .last_warn_ms
+            .map(|last| now_ms.saturating_sub(last) >= ANOMALY_WARN_COOLDOWN_MS)
+            .unwrap_or(true);
+        if !cooldown_ok {
+            return (self.peak_per_min, None);
+        }
+
+        if self.count_in_window > ANOMALY_WINDOW_ENUM_BURST_THRESHOLD_PER_MIN {
+            self.last_warn_ms = Some(now_ms);
+            return (
+                self.peak_per_min,
+                Some(format!(
+                    "runaway OS window enumeration burst detected: {} calls in 60s window (peak={}/min)",
+                    self.count_in_window, self.peak_per_min
+                )),
+            );
+        }
+
+        if self.count_in_window > ANOMALY_WINDOW_ENUM_SUSTAINED_THRESHOLD_PER_MIN
+            && self.consecutive_elevated_windows.saturating_add(1)
+                >= ANOMALY_WINDOW_ENUM_SUSTAINED_WINDOWS
+        {
+            self.last_warn_ms = Some(now_ms);
+            let streak = self.consecutive_elevated_windows.saturating_add(1);
+            let streak_total = self.recent_elevated_sum.saturating_add(self.count_in_window);
+            return (
+                self.peak_per_min,
+                Some(format!(
+                    "sustained high OS window enumeration rate detected: {} calls in current 60s window across {} consecutive elevated minutes (streakTotal={})",
+                    self.count_in_window, streak, streak_total
+                )),
+            );
+        }
+
+        (self.peak_per_min, None)
+    }
+}
+
 #[derive(Debug, Default)]
 struct AnomalyState {
     db_writes: SlidingWindowLimiter,
-    window_enums: SlidingWindowLimiter,
+    window_enums: WindowEnumAnomalyDetector,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -166,6 +261,7 @@ pub struct PerfTelemetrySnapshot {
     pub db_writes_settings: u64,
     pub db_writes_other: u64,
     pub window_enum_calls: u64,
+    pub window_enum_peak_per_min: u64,
     pub pet_window_moves: u64,
     pub pet_state_emits: u64,
     pub pet_deep_sleep_entries: u64,
@@ -190,6 +286,7 @@ pub struct PerfTelemetry {
     db_writes_settings: AtomicU64,
     db_writes_other: AtomicU64,
     window_enum_calls: AtomicU64,
+    window_enum_peak_per_min: AtomicU64,
     pet_window_moves: AtomicU64,
     pet_state_emits: AtomicU64,
     pet_deep_sleep_entries: AtomicU64,
@@ -207,6 +304,7 @@ impl PerfTelemetry {
             db_writes_settings: AtomicU64::new(0),
             db_writes_other: AtomicU64::new(0),
             window_enum_calls: AtomicU64::new(0),
+            window_enum_peak_per_min: AtomicU64::new(0),
             pet_window_moves: AtomicU64::new(0),
             pet_state_emits: AtomicU64::new(0),
             pet_deep_sleep_entries: AtomicU64::new(0),
@@ -237,11 +335,18 @@ impl PerfTelemetry {
 
     fn record_window_enum_at(&self, now_ms: u64) -> Option<String> {
         self.window_enum_calls.fetch_add(1, Ordering::Relaxed);
-        let count = self.anomaly.lock().ok().and_then(|mut st| {
-            st.window_enums
-                .record(now_ms, ANOMALY_WINDOW_ENUM_THRESHOLD_PER_MIN)
-        });
-        count.map(|c| format!("high OS window enumeration rate detected: {c} calls in 60s window"))
+        let outcome = self
+            .anomaly
+            .lock()
+            .ok()
+            .map(|mut st| st.window_enums.record(now_ms));
+        if let Some((peak, warning)) = outcome {
+            self.window_enum_peak_per_min
+                .fetch_max(peak, Ordering::Relaxed);
+            warning
+        } else {
+            None
+        }
     }
 
     fn record_pet_move(&self) {
@@ -270,6 +375,7 @@ impl PerfTelemetry {
             db_writes_settings: self.db_writes_settings.load(Ordering::Relaxed),
             db_writes_other: self.db_writes_other.load(Ordering::Relaxed),
             window_enum_calls: self.window_enum_calls.load(Ordering::Relaxed),
+            window_enum_peak_per_min: self.window_enum_peak_per_min.load(Ordering::Relaxed),
             pet_window_moves: self.pet_window_moves.load(Ordering::Relaxed),
             pet_state_emits: self.pet_state_emits.load(Ordering::Relaxed),
             pet_deep_sleep_entries: self.pet_deep_sleep_entries.load(Ordering::Relaxed),
@@ -315,6 +421,34 @@ pub fn perf_telemetry_snapshot() -> PerfTelemetrySnapshot {
     perf_telemetry().snapshot_at(unix_now_ms() as u64)
 }
 
+fn format_panic_crash_report(
+    now_ms: u128,
+    thread_name: &str,
+    location: &str,
+    payload: &str,
+    tail_entries: &[LogEntry],
+) -> String {
+    let mut crash_report = String::new();
+    crash_report.push_str(&format!(
+        "ZMemo Panic Crash Report\nTimestamp (UTC+08:00): {}\nVersion: {}\nPlatform: {} ({})\nThread: {}\nLocation: {}\nMessage: {}\n\n--- Last {} In-Memory Events (UTC+08:00) ---\n",
+        format_utc8_millis_from_unix_ms(now_ms),
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        thread_name,
+        location,
+        payload,
+        tail_entries.len(),
+    ));
+    for entry in tail_entries {
+        crash_report.push_str(&format!(
+            "[{}] [{}] [{}] {}\n",
+            entry.timestamp, entry.level, entry.source, entry.message
+        ));
+    }
+    crash_report
+}
+
 /// Install a chained panic hook that writes a single `crash-latest.log` file ONLY if Rust panics.
 /// During normal operation, zero bytes are ever written to disk.
 pub fn install_panic_hook(crash_dir: PathBuf) {
@@ -345,24 +479,13 @@ pub fn install_panic_hook(crash_dir: PathBuf) {
                 .map(|g| g.tail(CRASH_TAIL_ENTRIES))
                 .unwrap_or_default();
 
-            let mut crash_report = String::new();
-            crash_report.push_str(&format!(
-                "ZMemo Panic Crash Report\nTimestamp (UTC): {}\nVersion: {}\nPlatform: {} ({})\nThread: {}\nLocation: {}\nMessage: {}\n\n--- Last {} In-Memory Events ---\n",
-                format_utc_now_millis(),
-                env!("CARGO_PKG_VERSION"),
-                std::env::consts::OS,
-                std::env::consts::ARCH,
-                thread_name,
-                location,
-                payload,
-                tail_entries.len(),
-            ));
-            for entry in &tail_entries {
-                crash_report.push_str(&format!(
-                    "[{}] [{}] [{}] {}\n",
-                    entry.timestamp_utc, entry.level, entry.source, entry.message
-                ));
-            }
+            let crash_report = format_panic_crash_report(
+                unix_now_ms(),
+                &thread_name,
+                &location,
+                &payload,
+                &tail_entries,
+            );
 
             if let Some(parent) = crash_path.parent() {
                 let _ = fs::create_dir_all(parent);
@@ -384,21 +507,217 @@ pub struct StickySummary {
     pub always_on_top: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PetWindowDiagnostics {
+    pub window_exists: bool,
+    /// Actual OS window visibility read via `WebviewWindow::is_visible()`.
+    pub actual_visible: Option<bool>,
+    /// Native OS click-through state (`NSWindow::ignoresMouseEvents` on macOS,
+    /// `WS_EX_TRANSPARENT` on Windows). `None` indicates unreadable/unknown (never guessed).
+    pub native_click_through: Option<bool>,
+    /// Expected click-through state inferred from active/configured desktop pet focus mode.
+    pub expected_click_through: Option<bool>,
+    /// Configured normal pet opacity percentage (`pet_opacity`) read directly from settings.
+    pub pet_opacity_pct: Option<u8>,
+    /// Configured ghost-mode pet opacity percentage (`pet_ghost_opacity`) read directly from settings.
+    pub pet_ghost_opacity_pct: Option<u8>,
+    /// Effective opacity percentage for the current focus mode (if determinable).
+    pub effective_opacity_pct: Option<u8>,
+}
+
 #[derive(Debug, Clone)]
 pub struct DiagnosticsSnapshot {
     pub app_version: String,
     pub os: String,
     pub arch: String,
-    pub exported_utc: String,
+    pub exported_at: String,
     pub monitors: Vec<MonitorRect>,
     pub drawer_state: Option<DrawerStateDto>,
     pub drawer_rect: Option<WindowRect>,
     pub open_stickies: Vec<StickySummary>,
     pub settings: Option<AppSettingsDto>,
     pub pet_state: Option<DesktopPetStateDto>,
+    pub pet_window: PetWindowDiagnostics,
     pub perf: PerfTelemetrySnapshot,
     pub crash_log: Option<String>,
     pub logs: Vec<LogEntry>,
+}
+
+fn extract_pet_opacity_settings(settings: Option<&AppSettingsDto>) -> (Option<u8>, Option<u8>) {
+    let Some(cfg) = settings else {
+        return (None, None);
+    };
+    let normal = u8::try_from(normalize_pet_opacity(cfg.pet_opacity)).ok();
+    let ghost = u8::try_from(normalize_pet_ghost_opacity(cfg.pet_ghost_opacity)).ok();
+    (normal, ghost)
+}
+
+fn compute_expected_pet_click_through(
+    pet_mode: Option<&str>,
+    effective_focus_mode: Option<&str>,
+    window_exists: bool,
+) -> Option<bool> {
+    let is_desktop = matches!(pet_mode, Some("desktop")) || window_exists;
+    if !is_desktop {
+        return None;
+    }
+    match effective_focus_mode.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("ghost") => Some(true),
+        Some("normal") | Some("muted") | Some("hidden") => Some(false),
+        _ => None,
+    }
+}
+
+fn compute_effective_pet_opacity(
+    effective_focus_mode: Option<&str>,
+    normal_pct: Option<u8>,
+    ghost_pct: Option<u8>,
+) -> Option<u8> {
+    match effective_focus_mode.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("hidden") => None,
+        Some("ghost") => ghost_pct,
+        Some("normal") | Some("muted") => normal_pct,
+        _ => normal_pct,
+    }
+}
+
+fn format_opt_pct(pct: Option<u8>) -> String {
+    pct.map(|v| format!("{v}%"))
+        .unwrap_or_else(|| "unset".to_string())
+}
+
+fn format_opt_bool(val: Option<bool>, none_label: &str) -> &'static str {
+    match val {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => match none_label {
+            "absent" => "absent",
+            "n/a" => "n/a",
+            _ => "unknown",
+        },
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_native_window_click_through(window: &tauri::WebviewWindow) -> Option<bool> {
+    use objc2_app_kit::NSWindow;
+    use objc2_foundation::MainThreadMarker;
+    use std::time::Duration;
+
+    fn read_on_main(win: &tauri::WebviewWindow) -> Option<bool> {
+        let raw_ptr = win.ns_window().ok()?;
+        if raw_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `raw_ptr` is a live `NSWindow *` owned by Tauri and we are on the macOS main thread.
+        unsafe {
+            let ns_window = &*(raw_ptr as *const NSWindow);
+            Some(ns_window.ignoresMouseEvents())
+        }
+    }
+
+    if MainThreadMarker::new().is_some() {
+        return read_on_main(window);
+    }
+
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let win = window.clone();
+    if window
+        .run_on_main_thread(move || {
+            let result = MainThreadMarker::new().and_then(|_| read_on_main(&win));
+            let _ = tx.send(result);
+        })
+        .is_err()
+    {
+        return None;
+    }
+    rx.recv_timeout(Duration::from_millis(250)).ok().flatten()
+}
+
+#[cfg(target_os = "windows")]
+fn read_native_window_click_through(window: &tauri::WebviewWindow) -> Option<bool> {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError, HWND};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_TRANSPARENT,
+    };
+
+    let raw_hwnd = window.hwnd().ok()?;
+    let hwnd = raw_hwnd.0 as HWND;
+    if hwnd.is_null() {
+        return None;
+    }
+    // SAFETY: `hwnd` is a live Win32 window handle managed by Tauri; read-only style query.
+    unsafe {
+        SetLastError(0);
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if ex_style == 0 && GetLastError() != 0 {
+            return None;
+        }
+        Some(((ex_style as u32) & WS_EX_TRANSPARENT) != 0)
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn read_native_window_click_through(_window: &tauri::WebviewWindow) -> Option<bool> {
+    None
+}
+
+fn resolve_pet_window_diagnostics(
+    settings: Option<&AppSettingsDto>,
+    pet_state: Option<&DesktopPetStateDto>,
+    window_exists: bool,
+    actual_visible: Option<bool>,
+    native_click_through: Option<bool>,
+) -> PetWindowDiagnostics {
+    let (pet_opacity_pct, pet_ghost_opacity_pct) = extract_pet_opacity_settings(settings);
+
+    // Only trust runtime engine DTO when the desktop-pet window actually exists; otherwise
+    // compute focus/opacity from settings (e.g. in-window mode) so default engine state never
+    // masquerades as an active desktop pet.
+    let active_pet_state = if window_exists { pet_state } else { None };
+
+    let pet_mode = settings.map(|cfg| cfg.pet_mode.as_str());
+    let effective_focus_mode = active_pet_state
+        .map(|p| p.focus_mode.as_str())
+        .or_else(|| settings.map(|cfg| cfg.pet_focus_mode.as_str()));
+
+    let expected_click_through =
+        compute_expected_pet_click_through(pet_mode, effective_focus_mode, window_exists);
+    let effective_opacity_pct =
+        compute_effective_pet_opacity(effective_focus_mode, pet_opacity_pct, pet_ghost_opacity_pct);
+
+    PetWindowDiagnostics {
+        window_exists,
+        actual_visible: if window_exists { actual_visible } else { None },
+        native_click_through: if window_exists {
+            native_click_through
+        } else {
+            None
+        },
+        expected_click_through,
+        pet_opacity_pct,
+        pet_ghost_opacity_pct,
+        effective_opacity_pct,
+    }
+}
+
+fn collect_pet_window_diagnostics(
+    pet_win: Option<&tauri::WebviewWindow>,
+    settings: Option<&AppSettingsDto>,
+    pet_state: Option<&DesktopPetStateDto>,
+) -> PetWindowDiagnostics {
+    let (window_exists, actual_visible, native_click_through) = if let Some(win) = pet_win {
+        (true, win.is_visible().ok(), read_native_window_click_through(win))
+    } else {
+        (false, None, None)
+    };
+    resolve_pet_window_diagnostics(
+        settings,
+        pet_state,
+        window_exists,
+        actual_visible,
+        native_click_through,
+    )
 }
 
 /// Build a strictly sanitized human-readable diagnostics report.
@@ -411,11 +730,11 @@ pub fn format_diagnostics_report(snap: &DiagnosticsSnapshot) -> String {
     out.push_str("[隐私说明] 本报告仅包含运行状态、显示器布局与系统错误日志，绝不包含任何便签标题、正文、分组名称或自定义贴纸图片。\n\n");
 
     out.push_str(&format!(
-        "App Version : {}\nPlatform    : {} ({})\nExported UTC: {}\nMemory Logs : {} / {} max\n\n",
+        "App Version : {}\nPlatform    : {} ({})\nExported    : {} (UTC+08:00)\nMemory Logs : {} / {} max\n\n",
         snap.app_version,
         snap.os,
         snap.arch,
-        snap.exported_utc,
+        snap.exported_at,
         snap.logs.len(),
         MAX_LOG_ENTRIES
     ));
@@ -484,12 +803,15 @@ pub fn format_diagnostics_report(snap: &DiagnosticsSnapshot) -> String {
             cfg.show_in_dock_or_taskbar
         ));
         out.push_str(&format!(
-            "  petId={} petMode={} petInteractive={} petMischiefEnabled={} petActivityLevel={}\n",
+            "  petId={} petMode={} petFocusMode={} petInteractive={} petMischiefEnabled={} petActivityLevel={} petOpacity={} petGhostOpacity={}\n",
             cfg.pet_id,
             cfg.pet_mode,
+            cfg.pet_focus_mode,
             cfg.pet_interactive,
             cfg.pet_mischief_enabled,
-            cfg.pet_activity_level
+            cfg.pet_activity_level,
+            format_opt_pct(snap.pet_window.pet_opacity_pct),
+            format_opt_pct(snap.pet_window.pet_ghost_opacity_pct),
         ));
         out.push_str(&format!(
             "  autoCheckUpdates={} updateCheckIntervalMinutes={} autoInstallUpdates={} launchAtLogin={} hasCustomSticker={}\n",
@@ -505,13 +827,71 @@ pub fn format_diagnostics_report(snap: &DiagnosticsSnapshot) -> String {
     out.push('\n');
 
     out.push_str("--- Desktop Pet Runtime ---\n");
-    if let Some(ref p) = snap.pet_state {
+    let pw = &snap.pet_window;
+    // Never treat a default/stale engine DTO as active runtime when the desktop-pet window is absent.
+    let active_pet_state = if pw.window_exists {
+        snap.pet_state.as_ref()
+    } else {
+        None
+    };
+    let pet_mode_str = snap
+        .settings
+        .as_ref()
+        .map(|s| s.pet_mode.as_str())
+        .unwrap_or("unknown");
+    let settings_focus_str = snap
+        .settings
+        .as_ref()
+        .map(|s| s.pet_focus_mode.as_str())
+        .unwrap_or("unknown");
+    let runtime_focus_str = active_pet_state
+        .map(|p| p.focus_mode.as_str())
+        .unwrap_or("inactive");
+    out.push_str(&format!(
+        "  petMode={} settingsFocusMode={} runtimeFocusMode={}\n",
+        pet_mode_str, settings_focus_str, runtime_focus_str
+    ));
+
+    let visible_str = if !pw.window_exists {
+        "absent"
+    } else {
+        format_opt_bool(pw.actual_visible, "unknown")
+    };
+    let (click_through_str, click_through_source) = if !pw.window_exists {
+        ("absent", "window-absent")
+    } else if let Some(native) = pw.native_click_through {
+        (if native { "true" } else { "false" }, "native")
+    } else {
+        ("unknown", "unreadable")
+    };
+    let expected_ct_str = format_opt_bool(pw.expected_click_through, "n/a");
+    out.push_str(&format!(
+        "  windowExists={} actualVisible={} clickThrough={} (source={}, expected={})\n",
+        pw.window_exists, visible_str, click_through_str, click_through_source, expected_ct_str
+    ));
+
+    let effective_focus = active_pet_state
+        .map(|p| p.focus_mode.as_str())
+        .or_else(|| snap.settings.as_ref().map(|s| s.pet_focus_mode.as_str()));
+    let effective_opacity_str = if effective_focus == Some("hidden") {
+        "hidden".to_string()
+    } else {
+        format_opt_pct(pw.effective_opacity_pct)
+    };
+    out.push_str(&format!(
+        "  opacity: effective={} normal={} ghost={}\n",
+        effective_opacity_str,
+        format_opt_pct(pw.pet_opacity_pct),
+        format_opt_pct(pw.pet_ghost_opacity_pct),
+    ));
+
+    if let Some(p) = active_pet_state {
         out.push_str(&format!(
             "  pos=({:.1},{:.1}) surface={} facing={} pose={} anim={} mood={} affection={} chasing={} sleeping={} anchoredZmemo={:?}\n",
             p.x, p.y, p.surface, p.facing, p.pose, p.anim, p.mood, p.affection, p.chasing_cursor, p.sleeping, p.anchored_zmemo_type
         ));
     } else {
-        out.push_str("  (inactive)\n");
+        out.push_str("  runtime=(inactive)\n");
     }
     out.push('\n');
 
@@ -520,6 +900,7 @@ pub fn format_diagnostics_report(snap: &DiagnosticsSnapshot) -> String {
     let uptime_mins = (uptime_secs / 60.0).max(1.0 / 60.0);
     let total_writes = snap.perf.total_db_writes();
     let writes_per_min = total_writes as f64 / uptime_mins;
+    let window_enums_per_min = snap.perf.window_enum_calls as f64 / uptime_mins;
     out.push_str(&format!(
         "  uptime={:.1}s ({:.2} min) dbWritesTotal={} ({:.2}/min)\n",
         uptime_secs,
@@ -536,12 +917,16 @@ pub fn format_diagnostics_report(snap: &DiagnosticsSnapshot) -> String {
         snap.perf.db_writes_other
     ));
     out.push_str(&format!(
-        "  windowEnumCalls={} petWindowMoves={} petStateEmits={} petDeepSleepEntries={} stickyHoverRpcs={}\n\n",
+        "  windowEnumCalls={} petWindowMoves={} petStateEmits={} petDeepSleepEntries={} stickyHoverRpcs={}\n",
         snap.perf.window_enum_calls,
         snap.perf.pet_window_moves,
         snap.perf.pet_state_emits,
         snap.perf.pet_deep_sleep_entries,
         snap.perf.sticky_hover_rpcs
+    ));
+    out.push_str(&format!(
+        "  windowEnumRate: avg={:.2}/min peak60s={}/min\n\n",
+        window_enums_per_min, snap.perf.window_enum_peak_per_min
     ));
 
     if let Some(ref crash) = snap.crash_log {
@@ -554,7 +939,7 @@ pub fn format_diagnostics_report(snap: &DiagnosticsSnapshot) -> String {
     }
 
     out.push_str(&format!(
-        "--- In-Memory Ring Buffer ({} entries) ---\n",
+        "--- In-Memory Ring Buffer ({} entries, UTC+08:00) ---\n",
         snap.logs.len()
     ));
     if snap.logs.is_empty() {
@@ -563,12 +948,28 @@ pub fn format_diagnostics_report(snap: &DiagnosticsSnapshot) -> String {
         for entry in &snap.logs {
             out.push_str(&format!(
                 "[{}] [{}] [{}] {}\n",
-                entry.timestamp_utc, entry.level, entry.source, entry.message
+                entry.timestamp, entry.level, entry.source, entry.message
             ));
         }
     }
 
     out
+}
+
+fn write_diagnostics_report_in_dir(
+    target_dir: &Path,
+    snap: &DiagnosticsSnapshot,
+    export_now_ms: u128,
+) -> Result<(PathBuf, String), String> {
+    let content = format_diagnostics_report(snap);
+    let filename_ts = format_utc8_filename_from_unix_ms(export_now_ms);
+    write_unique_file_in_dir(
+        target_dir,
+        "zmemo-diagnostics",
+        &filename_ts,
+        "txt",
+        &content,
+    )
 }
 
 /// Export a single sanitized diagnostics text file to Downloads (fallback app log/data dir)
@@ -603,7 +1004,15 @@ pub fn export_diagnostics_report(app: &AppHandle) -> Result<DiagnosticsExportDto
         (None, None, Vec::new())
     };
 
-    let pet_state = pet::get_desktop_pet_state(app).ok();
+    let pet_win = app.get_webview_window(pet::DESKTOP_PET_LABEL);
+    // Only query runtime engine DTO when the desktop-pet window exists; otherwise report inactive.
+    let pet_state = if pet_win.is_some() {
+        pet::get_desktop_pet_state(app).ok()
+    } else {
+        None
+    };
+    let pet_window =
+        collect_pet_window_diagnostics(pet_win.as_ref(), settings.as_ref(), pet_state.as_ref());
     let crash_log = CRASH_LOG_PATH
         .get()
         .and_then(|p| fs::read_to_string(p).ok())
@@ -616,31 +1025,27 @@ pub fn export_diagnostics_report(app: &AppHandle) -> Result<DiagnosticsExportDto
         .unwrap_or_default();
     let entry_count = logs.len();
 
+    // Capture a single timestamp so the report header and filename always match exactly in UTC+08:00.
+    let export_now_ms = unix_now_ms();
     let snap = DiagnosticsSnapshot {
         app_version: app.package_info().version.to_string(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
-        exported_utc: format_utc_now_millis(),
+        exported_at: format_utc8_millis_from_unix_ms(export_now_ms),
         monitors,
         drawer_state,
         drawer_rect,
         open_stickies,
         settings,
         pet_state,
+        pet_window,
         perf: perf_telemetry_snapshot(),
         crash_log,
         logs,
     };
 
-    let content = format_diagnostics_report(&snap);
     let target_dir = resolve_export_directory(app)?;
-    fs::create_dir_all(&target_dir)
-        .map_err(|e| format!("failed to prepare diagnostics export directory: {e}"))?;
-
-    let filename = format!("zmemo-diagnostics-{}.txt", format_utc_now_filename());
-    let file_path = target_dir.join(filename);
-    fs::write(&file_path, content)
-        .map_err(|e| format!("failed to write diagnostics report: {e}"))?;
+    let (file_path, _file_name) = write_diagnostics_report_in_dir(&target_dir, &snap, export_now_ms)?;
 
     reveal_in_file_manager(&file_path);
 
@@ -784,6 +1189,20 @@ pub fn format_utc_now_filename() -> String {
     format!("{y:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}")
 }
 
+fn utc8_parts_from_unix_ms(ms: u128) -> (i64, u32, u32, u32, u32, u32, u32) {
+    utc_parts_from_unix_ms(ms.saturating_add(DIAGNOSTICS_TZ_OFFSET_MS))
+}
+
+pub fn format_utc8_millis_from_unix_ms(ms: u128) -> String {
+    let (y, m, d, hh, mm, ss, frac_ms) = utc8_parts_from_unix_ms(ms);
+    format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}.{frac_ms:03}+08:00")
+}
+
+pub fn format_utc8_filename_from_unix_ms(ms: u128) -> String {
+    let (y, m, d, hh, mm, ss, _) = utc8_parts_from_unix_ms(ms);
+    format!("{y:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}+0800")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -838,7 +1257,7 @@ mod tests {
             app_version: "0.1.0".to_string(),
             os: "windows".to_string(),
             arch: "x86_64".to_string(),
-            exported_utc: "2026-06-01 12:00:00.000Z".to_string(),
+            exported_at: "2026-06-01 20:00:00.000+08:00".to_string(),
             monitors: vec![MonitorRect::simple(0.0, 0.0, 1920.0, 1080.0, true)],
             drawer_state: Some(DrawerStateDto {
                 collapsed: false,
@@ -863,10 +1282,11 @@ mod tests {
             }],
             settings: Some(settings),
             pet_state: None,
+            pet_window: PetWindowDiagnostics::default(),
             perf: PerfTelemetrySnapshot::default(),
             crash_log: Some("simulated previous panic".to_string()),
             logs: vec![LogEntry {
-                timestamp_utc: "2026-06-01 11:59:59.000Z".to_string(),
+                timestamp: "2026-06-01 19:59:59.000+08:00".to_string(),
                 level: "INFO".to_string(),
                 source: "boot".to_string(),
                 message: "ZMemo started".to_string(),
@@ -874,18 +1294,320 @@ mod tests {
         };
 
         let report = format_diagnostics_report(&snap);
+        assert!(report.contains("Exported    : 2026-06-01 20:00:00.000+08:00 (UTC+08:00)"));
         assert!(report.contains("hasCustomSticker=true"));
         assert!(report.contains("simulated previous panic"));
-        assert!(report.contains("ZMemo started"));
+        assert!(report.contains("[2026-06-01 19:59:59.000+08:00] [INFO] [boot] ZMemo started"));
         assert!(!report.contains("TOP_SECRET_STICKER_PAYLOAD"));
         assert!(!report.contains("secret-label"));
     }
 
     #[test]
-    fn utc_civil_conversion_handles_known_epoch_timestamp() {
-        // 2026-01-01 00:00:00.123 UTC == 1767225600123 ms
+    fn utc_and_utc8_conversion_handles_cross_day_cross_year_and_leap_year() {
+        // 2026-01-01 00:00:00.123 UTC == 1767225600123 ms -> 2026-01-01 08:00:00.123+08:00
         let (y, m, d, hh, mm, ss, ms) = utc_parts_from_unix_ms(1_767_225_600_123);
         assert_eq!((y, m, d, hh, mm, ss, ms), (2026, 1, 1, 0, 0, 0, 123));
+        assert_eq!(
+            format_utc8_millis_from_unix_ms(1_767_225_600_123),
+            "2026-01-01 08:00:00.123+08:00"
+        );
+        assert_eq!(
+            format_utc8_filename_from_unix_ms(1_767_225_600_123),
+            "20260101-080000+0800"
+        );
+
+        // Cross-day: 2026-06-01 16:30:45.678 UTC (1780331445678 ms) -> 2026-06-02 00:30:45.678+08:00
+        let cross_day_ms: u128 = 1_780_331_445_678;
+        assert_eq!(
+            format_utc8_millis_from_unix_ms(cross_day_ms),
+            "2026-06-02 00:30:45.678+08:00"
+        );
+        assert_eq!(
+            format_utc8_filename_from_unix_ms(cross_day_ms),
+            "20260602-003045+0800"
+        );
+
+        // Cross-year: 2026-12-31 15:59:59.999 UTC -> still 2026-12-31 23:59:59.999+08:00;
+        //             2026-12-31 16:00:00.000 UTC -> 2027-01-01 00:00:00.000+08:00
+        let before_new_year_ms: u128 = 1_798_732_799_999;
+        let at_new_year_ms: u128 = 1_798_732_800_000;
+        assert_eq!(
+            format_utc8_millis_from_unix_ms(before_new_year_ms),
+            "2026-12-31 23:59:59.999+08:00"
+        );
+        assert_eq!(
+            format_utc8_filename_from_unix_ms(before_new_year_ms),
+            "20261231-235959+0800"
+        );
+        assert_eq!(
+            format_utc8_millis_from_unix_ms(at_new_year_ms),
+            "2027-01-01 00:00:00.000+08:00"
+        );
+        assert_eq!(
+            format_utc8_filename_from_unix_ms(at_new_year_ms),
+            "20270101-000000+0800"
+        );
+
+        // Leap year cross-day: 2024-02-28 18:00:00.000 UTC (1709143200000 ms) -> 2024-02-29 02:00:00.000+08:00
+        let leap_ms: u128 = 1_709_143_200_000;
+        assert_eq!(
+            format_utc8_millis_from_unix_ms(leap_ms),
+            "2024-02-29 02:00:00.000+08:00"
+        );
+        assert_eq!(
+            format_utc8_filename_from_unix_ms(leap_ms),
+            "20240229-020000+0800"
+        );
+
+        // Ring buffer log entries & panic crash report both format timestamps in UTC+08:00
+        let mut ring = LogRingBuffer::default();
+        ring.push_at("info", "diag", "cross-year event", at_new_year_ms);
+        assert_eq!(
+            ring.entries.back().unwrap().timestamp,
+            "2027-01-01 00:00:00.000+08:00"
+        );
+        let crash = format_panic_crash_report(
+            at_new_year_ms,
+            "main",
+            "src/lib.rs:1:1",
+            "boom",
+            &ring.snapshot(),
+        );
+        assert!(crash.contains("Timestamp (UTC+08:00): 2027-01-01 00:00:00.000+08:00"));
+        assert!(crash.contains("[2027-01-01 00:00:00.000+08:00] [INFO] [diag] cross-year event"));
+    }
+
+    #[test]
+    fn diagnostics_export_uses_single_utc8_timestamp_and_never_overwrites_same_second() {
+        let base =
+            std::env::temp_dir().join(format!("zmemo-diag-export-test-{}", ulid::Ulid::new()));
+        let export_ms: u128 = 1_798_732_800_456; // 2027-01-01 00:00:00.456+08:00
+
+        let snap1 = DiagnosticsSnapshot {
+            app_version: "0.2.2".to_string(),
+            os: "macos".to_string(),
+            arch: "aarch64".to_string(),
+            exported_at: format_utc8_millis_from_unix_ms(export_ms),
+            monitors: Vec::new(),
+            drawer_state: None,
+            drawer_rect: None,
+            open_stickies: Vec::new(),
+            settings: Some(AppSettingsDto::default()),
+            pet_state: None,
+            pet_window: PetWindowDiagnostics::default(),
+            perf: PerfTelemetrySnapshot::default(),
+            crash_log: None,
+            logs: Vec::new(),
+        };
+        let mut snap2 = snap1.clone();
+        snap2.logs.push(LogEntry {
+            timestamp: format_utc8_millis_from_unix_ms(export_ms),
+            level: "INFO".to_string(),
+            source: "test".to_string(),
+            message: "second export in same second".to_string(),
+        });
+
+        let (p1, n1) =
+            write_diagnostics_report_in_dir(&base, &snap1, export_ms).expect("first diag export");
+        let (p2, n2) = write_diagnostics_report_in_dir(&base, &snap2, export_ms + 200)
+            .expect("second diag export in same second");
+
+        assert_eq!(n1, "zmemo-diagnostics-20270101-000000+0800.txt");
+        assert_eq!(n2, "zmemo-diagnostics-20270101-000000+0800-1.txt");
+        let c1 = fs::read_to_string(&p1).unwrap();
+        let c2 = fs::read_to_string(&p2).unwrap();
+        assert!(c1.contains("Exported    : 2027-01-01 00:00:00.456+08:00 (UTC+08:00)"));
+        assert!(!c1.contains("second export in same second"));
+        assert!(c2.contains("second export in same second"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn diagnostics_report_includes_pet_mode_visibility_click_through_and_sanitized_opacity() {
+        use crate::db::schema::META_APP_SETTINGS_JSON;
+        use crate::db::{NoteRepository, UpdateSettingsInput};
+
+        let repo = NoteRepository::open_in_memory().expect("open in-memory repo");
+
+        // 1. Custom normalized opacity values + sensitive fields must never leak into report.
+        let custom_settings = repo
+            .update_settings(UpdateSettingsInput {
+                pet_mode: Some("desktop".to_string()),
+                pet_focus_mode: Some("ghost".to_string()),
+                pet_opacity: Some(85),
+                pet_ghost_opacity: Some(35),
+                custom_sticker_data_url: Some(Some(
+                    "data:image/png;base64,TOP_SECRET_STICKER_IMG".to_string(),
+                )),
+                custom_sticker_label: Some(Some("secret-sticker-name".to_string())),
+                pet_hook_token: Some("SUPER_SECRET_HOOK_TOKEN_1234".to_string()),
+                ..Default::default()
+            })
+            .expect("update custom settings");
+        assert_eq!(custom_settings.pet_opacity, 85);
+        assert_eq!(custom_settings.pet_ghost_opacity, 35);
+        assert_eq!(
+            extract_pet_opacity_settings(Some(&custom_settings)),
+            (Some(85), Some(35))
+        );
+
+        let snap_native = DiagnosticsSnapshot {
+            app_version: "0.2.2".to_string(),
+            os: "macos".to_string(),
+            arch: "aarch64".to_string(),
+            exported_at: "2026-06-02 00:30:45.000+08:00".to_string(),
+            monitors: Vec::new(),
+            drawer_state: None,
+            drawer_rect: None,
+            open_stickies: Vec::new(),
+            settings: Some(custom_settings.clone()),
+            pet_state: None,
+            pet_window: resolve_pet_window_diagnostics(
+                Some(&custom_settings),
+                None,
+                true,
+                Some(true),
+                Some(true),
+            ),
+            perf: PerfTelemetrySnapshot::default(),
+            crash_log: None,
+            logs: Vec::new(),
+        };
+        let report_native = format_diagnostics_report(&snap_native);
+        assert!(report_native
+            .contains("petMode=desktop settingsFocusMode=ghost runtimeFocusMode=inactive"));
+        assert!(report_native.contains(
+            "windowExists=true actualVisible=true clickThrough=true (source=native, expected=true)"
+        ));
+        assert!(report_native.contains("opacity: effective=35% normal=85% ghost=35%"));
+        assert!(!report_native.contains("TOP_SECRET_STICKER_IMG"));
+        assert!(!report_native.contains("secret-sticker-name"));
+        assert!(!report_native.contains("SUPER_SECRET_HOOK_TOKEN_1234"));
+
+        // 2. Unreadable native click-through explicitly distinguishes `unknown` from `expected`.
+        let mut snap_unreadable = snap_native.clone();
+        snap_unreadable.pet_window =
+            resolve_pet_window_diagnostics(Some(&custom_settings), None, true, None, None);
+        let report_unreadable = format_diagnostics_report(&snap_unreadable);
+        assert!(report_unreadable.contains(
+            "windowExists=true actualVisible=unknown clickThrough=unknown (source=unreadable, expected=true)"
+        ));
+
+        // 3. Hidden focus mode reports effective opacity as hidden and expected click-through as false.
+        let mut hidden_settings = custom_settings;
+        hidden_settings.pet_focus_mode = "hidden".to_string();
+        let mut snap_hidden = snap_native.clone();
+        snap_hidden.settings = Some(hidden_settings.clone());
+        snap_hidden.pet_window = resolve_pet_window_diagnostics(
+            Some(&hidden_settings),
+            None,
+            true,
+            Some(false),
+            Some(false),
+        );
+        let report_hidden = format_diagnostics_report(&snap_hidden);
+        assert!(report_hidden.contains(
+            "windowExists=true actualVisible=false clickThrough=false (source=native, expected=false)"
+        ));
+        assert!(report_hidden.contains("opacity: effective=hidden normal=85% ghost=35%"));
+
+        // 4. Legacy JSON missing opacity fields resolves to actual normalized defaults (100% / 42%),
+        //    and out-of-range values clamp cleanly via repository normalization.
+        repo.set_meta(
+            META_APP_SETTINGS_JSON,
+            r#"{"petMode":"in-window","petFocusMode":"ghost","customStickerDataUrl":"LEGACY_SECRET","petHookToken":"LEGACY_TOKEN"}"#,
+        )
+        .expect("seed legacy json without opacity");
+        let legacy_in_window = repo.get_settings().expect("read normalized legacy settings");
+        assert_eq!(legacy_in_window.pet_opacity, 100);
+        assert_eq!(legacy_in_window.pet_ghost_opacity, 42);
+
+        // Even if a default/stale engine DTO is attached while window_exists == false,
+        // diagnostics must show `inactive` and compute in-window opacity from settings.
+        let fake_default_engine_dto = DesktopPetStateDto {
+            x: 200.0,
+            y: 200.0,
+            move_speed: 0.0,
+            facing: "right".to_string(),
+            surface: "floor".to_string(),
+            pose: "sit".to_string(),
+            anim: "none".to_string(),
+            chasing_cursor: false,
+            sleeping: false,
+            bubble_text: Some("PRIVATE_BUBBLE_SHOULD_NEVER_LEAK".to_string()),
+            ball_active: false,
+            ball_x: 0.0,
+            ball_y: 0.0,
+            mood: "cozy".to_string(),
+            affection: 20,
+            bubble_kind: "chat".to_string(),
+            anchored_zmemo_type: None,
+            sprite_width: 68.0,
+            window_size: 180.0,
+            drag_tilt_deg: 0.0,
+            landing_impact: 0.0,
+            typing_pace: "normal".to_string(),
+            bowl_state: "none".to_string(),
+            companion_days: 1,
+            focus_mode: "normal".to_string(),
+            pending_boxes: 0,
+            pomodoro_active: false,
+            pomodoro_ends_at_ms: 0,
+            pomodoro_note_id: None,
+            pomodoro_note_title: None,
+            active_props: Vec::new(),
+            expedition_active: false,
+            hook_state: None,
+            hook_summary: None,
+            active_micro_event: None,
+        };
+        let snap_in_window = DiagnosticsSnapshot {
+            app_version: "0.2.2".to_string(),
+            os: "macos".to_string(),
+            arch: "aarch64".to_string(),
+            exported_at: "2026-06-02 00:30:45.000+08:00".to_string(),
+            monitors: Vec::new(),
+            drawer_state: None,
+            drawer_rect: None,
+            open_stickies: Vec::new(),
+            settings: Some(legacy_in_window.clone()),
+            pet_window: resolve_pet_window_diagnostics(
+                Some(&legacy_in_window),
+                Some(&fake_default_engine_dto),
+                false,
+                None,
+                None,
+            ),
+            pet_state: Some(fake_default_engine_dto),
+            perf: PerfTelemetrySnapshot::default(),
+            crash_log: None,
+            logs: Vec::new(),
+        };
+        let report_in_window = format_diagnostics_report(&snap_in_window);
+        assert!(report_in_window
+            .contains("petMode=in-window settingsFocusMode=ghost runtimeFocusMode=inactive"));
+        assert!(report_in_window.contains(
+            "windowExists=false actualVisible=absent clickThrough=absent (source=window-absent, expected=n/a)"
+        ));
+        assert!(report_in_window.contains("opacity: effective=42% normal=100% ghost=42%"));
+        assert!(report_in_window.contains("runtime=(inactive)"));
+        assert!(!report_in_window.contains("pos=(200.0,200.0)"));
+        assert!(!report_in_window.contains("LEGACY_SECRET"));
+        assert!(!report_in_window.contains("LEGACY_TOKEN"));
+        assert!(!report_in_window.contains("PRIVATE_BUBBLE_SHOULD_NEVER_LEAK"));
+
+        // Clamped out-of-range values from persisted JSON normalize to 10% / 100%
+        repo.set_meta(
+            META_APP_SETTINGS_JSON,
+            r#"{"petOpacity":3,"petGhostOpacity":250}"#,
+        )
+        .expect("seed out-of-range opacity");
+        let clamped_cfg = repo.get_settings().expect("read clamped settings");
+        assert_eq!(
+            extract_pet_opacity_settings(Some(&clamped_cfg)),
+            (Some(10), Some(100))
+        );
     }
 
     #[test]
@@ -934,12 +1656,23 @@ mod tests {
             .record_db_write_at("notes", t_after_cooldown + 1_500)
             .is_some());
 
-        // Window enum rate limit (> 40 in 60s window, 5-min cooldown)
-        for i in 0..40 {
-            assert!(telemetry.record_window_enum_at(t0 + i * 50).is_none());
+        // Single normal activity peak (41 calls in 60s + 7 calls over next 5 mins = 48 total in 6m)
+        // must NOT trigger false window-enumeration warnings while keeping exact memory counts.
+        for i in 0..41 {
+            assert!(
+                telemetry.record_window_enum_at(t0 + i * 250).is_none(),
+                "isolated climb burst call #{i} must not warn"
+            );
         }
-        assert!(telemetry.record_window_enum_at(t0 + 2_500).is_some());
-        assert!(telemetry.record_window_enum_at(t0 + 2_600).is_none());
+        for (idx, offset_ms) in [65_000_u64, 130_000, 195_000, 260_000, 325_000, 340_000, 355_000]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(
+                telemetry.record_window_enum_at(t0 + offset_ms).is_none(),
+                "quiet follow-up call #{idx} must not warn"
+            );
+        }
 
         telemetry.record_pet_move();
         telemetry.record_pet_move();
@@ -947,15 +1680,16 @@ mod tests {
         telemetry.record_pet_deep_sleep();
         telemetry.record_sticky_hover_rpc();
 
-        let snap = telemetry.snapshot_at(t0 + 120_000);
-        assert_eq!(snap.uptime_ms, 120_000);
+        let snap = telemetry.snapshot_at(t0 + 360_000);
+        assert_eq!(snap.uptime_ms, 360_000);
         assert_eq!(snap.db_writes_notes, 25);
         assert_eq!(snap.db_writes_sticky, 35);
         assert_eq!(snap.db_writes_pet, 4);
         assert_eq!(snap.db_writes_settings, 4);
         assert_eq!(snap.db_writes_other, 4);
         assert_eq!(snap.total_db_writes(), 72);
-        assert_eq!(snap.window_enum_calls, 42);
+        assert_eq!(snap.window_enum_calls, 48);
+        assert_eq!(snap.window_enum_peak_per_min, 41);
         assert_eq!(snap.pet_window_moves, 2);
         assert_eq!(snap.pet_state_emits, 1);
         assert_eq!(snap.pet_deep_sleep_entries, 1);
@@ -965,13 +1699,14 @@ mod tests {
             app_version: "0.1.2".to_string(),
             os: "macos".to_string(),
             arch: "aarch64".to_string(),
-            exported_utc: "2026-06-01 12:00:00.000Z".to_string(),
+            exported_at: "2026-06-01 20:00:00.000+08:00".to_string(),
             monitors: Vec::new(),
             drawer_state: None,
             drawer_rect: None,
             open_stickies: Vec::new(),
             settings: Some(AppSettingsDto::default()),
             pet_state: None,
+            pet_window: PetWindowDiagnostics::default(),
             perf: snap,
             crash_log: None,
             logs: Vec::new(),
@@ -981,9 +1716,78 @@ mod tests {
         assert!(report.contains("dbWritesTotal=72"));
         assert!(report.contains("notes=25 sticky=35 pet=4 settings=4 other=4"));
         assert!(report.contains(
-            "windowEnumCalls=42 petWindowMoves=2 petStateEmits=1 petDeepSleepEntries=1 stickyHoverRpcs=1"
+            "windowEnumCalls=48 petWindowMoves=2 petStateEmits=1 petDeepSleepEntries=1 stickyHoverRpcs=1"
         ));
+        assert!(report.contains("windowEnumRate: avg=8.00/min peak60s=41/min"));
         assert!(report.contains("petActivityLevel=balanced"));
+    }
+
+    #[test]
+    fn window_enum_anomaly_distinguishes_isolated_peaks_from_sustained_and_runaway_calls() {
+        let t0 = 5_000_000_u64;
+
+        // 1. Isolated peaks separated by a quiet minute or silent gap must NOT warn.
+        let isolated = PerfTelemetry::new_at(t0);
+        for i in 0..55 {
+            assert!(isolated.record_window_enum_at(t0 + i * 250).is_none());
+        }
+        // Minute 2 is quiet (3 calls) -> resets elevated streak
+        for i in 0..3 {
+            assert!(isolated.record_window_enum_at(t0 + 65_000 + i * 1_000).is_none());
+        }
+        // Minute 3 has another 55-call climb peak -> still isolated, no warn
+        for i in 0..55 {
+            assert!(isolated.record_window_enum_at(t0 + 130_000 + i * 250).is_none());
+        }
+        // 2-minute silent gap followed by a 55-call peak -> gap resets streak, no warn
+        for i in 0..55 {
+            assert!(isolated.record_window_enum_at(t0 + 310_000 + i * 250).is_none());
+        }
+        let isolated_snap = isolated.snapshot_at(t0 + 360_000);
+        assert_eq!(isolated_snap.window_enum_calls, 168);
+        assert_eq!(isolated_snap.window_enum_peak_per_min, 55);
+
+        // 2. Sustained elevated polling (> 40 calls/min for 3 consecutive 60s windows) MUST warn.
+        let sustained = PerfTelemetry::new_at(t0);
+        // Minute 1: 45 calls -> elevated streak = 1 (no warn yet)
+        for i in 0..45 {
+            assert!(sustained.record_window_enum_at(t0 + i * 500).is_none());
+        }
+        // Minute 2: 45 calls -> elevated streak = 2 (no warn yet)
+        for i in 0..45 {
+            assert!(sustained.record_window_enum_at(t0 + 60_000 + i * 500).is_none());
+        }
+        // Minute 3: first 40 calls do not warn, 41st call triggers sustained anomaly WARN
+        for i in 0..40 {
+            assert!(sustained.record_window_enum_at(t0 + 120_000 + i * 500).is_none());
+        }
+        let sustained_warn = sustained.record_window_enum_at(t0 + 120_000 + 40 * 500);
+        assert!(
+            sustained_warn
+                .as_deref()
+                .map(|m| m.contains("sustained high OS window enumeration rate"))
+                .unwrap_or(false),
+            "3rd consecutive elevated minute must trigger sustained WARN, got {sustained_warn:?}"
+        );
+        // Subsequent calls during 5-minute cooldown are suppressed
+        assert!(sustained.record_window_enum_at(t0 + 120_000 + 41 * 500).is_none());
+        assert_eq!(sustained.snapshot_at(t0 + 180_000).window_enum_calls, 132);
+
+        // 3. Single-window runaway burst (> 180 calls in 60s) MUST warn immediately.
+        let runaway = PerfTelemetry::new_at(t0);
+        for i in 0..180 {
+            assert!(runaway.record_window_enum_at(t0 + i * 100).is_none());
+        }
+        let burst_warn = runaway.record_window_enum_at(t0 + 18_000);
+        assert!(
+            burst_warn
+                .as_deref()
+                .map(|m| m.contains("runaway OS window enumeration burst"))
+                .unwrap_or(false),
+            "181st call in 60s must trigger runaway burst WARN, got {burst_warn:?}"
+        );
+        assert!(runaway.record_window_enum_at(t0 + 18_100).is_none());
+        assert_eq!(runaway.snapshot_at(t0 + 20_000).window_enum_peak_per_min, 182);
     }
 
     #[test]

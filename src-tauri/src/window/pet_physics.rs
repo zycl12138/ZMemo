@@ -26,6 +26,13 @@ pub const WINDOW_TOP_CLEARANCE: f64 = 44.0;
 pub const CLIMB_GRIP_INSET: f64 = 10.0;
 /// Maximum horizontal distance (logical px) from a visible edge to attach directly without walking first.
 pub const MAX_DIRECT_CLIMB_ATTACH_DIST: f64 = 36.0;
+/// Logical padding below monitor `work_y` when climbing a desktop outer screen edge.
+const SCREEN_EDGE_TOP_PAD: f64 = 16.0;
+/// Logical distance from the screen-edge climb top within which re-attaching climbs down instead of up.
+const SCREEN_EDGE_NEAR_TOP_THRESHOLD: f64 = 48.0;
+/// Brief occlusion grace window (seconds) during active window-edge climbing to absorb a single
+/// stale 250ms window-cache snapshot without dropping mid-climb.
+const CLIMB_OCCLUSION_GRACE_SECS: f64 = 0.30;
 /// Seam tolerance for matching adjacent monitors.
 const MONITOR_SEAM_TOLERANCE: f64 = 28.0;
 
@@ -220,6 +227,7 @@ pub struct PetBody {
     pub companion_days: u32,
     pub climb_phase: f64,
     pub climb_dir: ClimbDirection,
+    pub climb_occluded_secs: f64,
     pub mantle: Option<MantleState>,
     pub focus_mode: String,
     pub pending_boxes: u32,
@@ -269,6 +277,7 @@ impl Default for PetBody {
             companion_days: 1,
             climb_phase: 0.0,
             climb_dir: ClimbDirection::Up,
+            climb_occluded_secs: 0.0,
             mantle: None,
             focus_mode: "normal".to_string(),
             pending_boxes: 0,
@@ -847,19 +856,12 @@ pub fn is_window_side_occluded(
     blocked >= 2
 }
 
-/// Returns `true` if `external_windows[index]` has a genuinely visible, unoccluded, climbable
-/// vertical side edge at `sample_y` (not hidden behind a front window and not on an inter-monitor seam).
-pub fn is_window_side_climbable(
-    external_windows: &[ExternalWindowRect],
-    index: usize,
+fn is_window_side_geometrically_climbable(
+    win: &ExternalWindowRect,
     monitors: &[MonitorRect],
     side: DockSide,
     sample_y: f64,
-    pet_size: f64,
 ) -> bool {
-    let Some(win) = external_windows.get(index) else {
-        return false;
-    };
     let cx = win.x + win.width * 0.5;
     let scale = monitor_scale_at(monitors, cx, win.y + win.height * 0.5);
     let min_h = if win.zmemo_type.is_some() {
@@ -903,7 +905,187 @@ pub fn is_window_side_climbable(
             return false;
         }
     }
-    !is_window_side_occluded(external_windows, index, side, sample_y, pet_size * 0.3)
+    true
+}
+
+/// Returns `true` if `external_windows[index]` has a genuinely visible, unoccluded, climbable
+/// vertical side edge at `sample_y` (not hidden behind a front window and not on an inter-monitor seam).
+pub fn is_window_side_climbable(
+    external_windows: &[ExternalWindowRect],
+    index: usize,
+    monitors: &[MonitorRect],
+    side: DockSide,
+    sample_y: f64,
+    pet_size: f64,
+) -> bool {
+    let Some(win) = external_windows.get(index) else {
+        return false;
+    };
+    is_window_side_geometrically_climbable(win, monitors, side, sample_y)
+        && !is_window_side_occluded(external_windows, index, side, sample_y, pet_size * 0.3)
+}
+
+#[inline]
+fn mantle_window_top_end_x(
+    win: &ExternalWindowRect,
+    side: DockSide,
+    sprite_width: f64,
+    pet_size: f64,
+    scale: f64,
+) -> f64 {
+    let corner_pad = (sprite_width * 0.45).max(28.0) * scale;
+    let min_x = win.x + corner_pad - pet_size * 0.5;
+    let max_x = (win.right() - corner_pad - pet_size * 0.5).max(min_x);
+    match side {
+        DockSide::Left => (win.x + (corner_pad + 8.0 * scale) - pet_size * 0.5).clamp(min_x, max_x),
+        DockSide::Right => (win.right() - (corner_pad + 8.0 * scale) - pet_size * 0.5).clamp(min_x, max_x),
+    }
+}
+
+fn is_approach_x_reachable_on_floor(
+    monitors: &[MonitorRect],
+    approach_x: f64,
+    edge_x: f64,
+    sample_y: f64,
+    pet_size: f64,
+    scale: f64,
+) -> bool {
+    let Some(mon_idx) = find_nearest_monitor_index(monitors, edge_x, sample_y) else {
+        return true;
+    };
+    let mon = &monitors[mon_idx];
+    // Matches `step_walk_toward_x` arrival tolerance (14 logical px) when stopped at an outer edge.
+    let tol = 14.0 * scale;
+    if approach_x < mon.work_x - tol
+        && !has_horizontal_neighbor(monitors, mon_idx, DockSide::Left)
+    {
+        return false;
+    }
+    let max_x = (mon.work_x + mon.work_width - pet_size).max(mon.work_x);
+    if approach_x > max_x + tol
+        && !has_horizontal_neighbor(monitors, mon_idx, DockSide::Right)
+    {
+        return false;
+    }
+    true
+}
+
+fn find_window_index_by_key_or_origin(
+    external_windows: &[ExternalWindowRect],
+    target: &ExternalWindowRect,
+    pos_tol: f64,
+) -> Option<usize> {
+    if target.window_key != 0 {
+        external_windows
+            .iter()
+            .position(|w| w.window_key == target.window_key)
+    } else {
+        external_windows
+            .iter()
+            .position(|w| (w.x - target.x).abs() <= pos_tol && (w.y - target.y).abs() <= pos_tol)
+    }
+}
+
+fn is_window_side_climb_path_clear(
+    external_windows: &[ExternalWindowRect],
+    index: usize,
+    side: DockSide,
+    start_body_y: f64,
+    pet_size: f64,
+    scale: f64,
+) -> bool {
+    let Some(win) = external_windows.get(index) else {
+        return false;
+    };
+    let edge_x = match side {
+        DockSide::Left => win.x,
+        DockSide::Right => win.right(),
+    };
+    let inward_x = match side {
+        DockSide::Left => (win.x + 4.0).min(win.right()),
+        DockSide::Right => (win.right() - 4.0).max(win.x),
+    };
+    let min_y_edge = (win.y + 4.0).min(win.bottom());
+    let max_y_edge = (win.bottom() - 4.0).max(min_y_edge);
+    let min_body_y = win.y - pet_size + 18.0 * scale;
+    let max_body_y = (win.bottom() - pet_size * 0.45).max(min_body_y);
+    let clamped_start = start_body_y.clamp(min_body_y, max_body_y);
+    let low_y = (min_body_y + pet_size * 0.5).clamp(min_y_edge, max_y_edge);
+    let high_y = (clamped_start + pet_size * 0.5).clamp(low_y, max_y_edge);
+
+    !external_windows[..index].iter().any(|front| {
+        let covers_x = (edge_x >= front.x - 2.0 && edge_x <= front.right() + 2.0)
+            || (inward_x >= front.x - 2.0 && inward_x <= front.right() + 2.0);
+        covers_x && front.bottom() + 2.0 >= low_y && front.y - 2.0 <= high_y
+    })
+}
+
+fn can_mantle_window_top_from_side(
+    external_windows: &[ExternalWindowRect],
+    index: usize,
+    monitors: &[MonitorRect],
+    side: DockSide,
+    sprite_width: f64,
+    pet_size: f64,
+    scale: f64,
+) -> bool {
+    let Some(win) = external_windows.get(index) else {
+        return false;
+    };
+    if !is_window_perchable(monitors, win) {
+        return false;
+    }
+    let end_x = mantle_window_top_end_x(win, side, sprite_width, pet_size, scale);
+    let end_cx = end_x + pet_size * 0.5;
+    !is_window_top_occluded(external_windows, index, end_cx, win.y)
+}
+
+fn window_side_climb_tier(
+    external_windows: &[ExternalWindowRect],
+    index: usize,
+    monitors: &[MonitorRect],
+    side: DockSide,
+    start_body_y: f64,
+    sprite_width: f64,
+    pet_size: f64,
+    scale: f64,
+) -> u8 {
+    let path_clear = is_window_side_climb_path_clear(
+        external_windows,
+        index,
+        side,
+        start_body_y,
+        pet_size,
+        scale,
+    );
+    let can_perch = can_mantle_window_top_from_side(
+        external_windows,
+        index,
+        monitors,
+        side,
+        sprite_width,
+        pet_size,
+        scale,
+    );
+    match (path_clear, can_perch) {
+        (true, true) => 0,
+        (true, false) => 1,
+        (false, true) => 2,
+        (false, false) => 3,
+    }
+}
+
+#[inline]
+fn is_window_vertically_reachable_for_climb(
+    body: &PetBody,
+    win: &ExternalWindowRect,
+    scale: f64,
+) -> bool {
+    let cy = body.center_y();
+    let feet_y = body.feet_y();
+    feet_y >= win.y + 16.0 * scale
+        && cy >= win.y - 8.0 * scale
+        && cy <= win.bottom() + 8.0 * scale
 }
 
 /// Compute release velocity `(vx, vy)` from recent drag position samples (~90ms window),
@@ -1331,83 +1513,114 @@ pub fn validate_supporting_surface(
                 return true;
             }
 
-            let side = match body.surface {
-                PetSurface::ClimbLeft => DockSide::Left,
-                _ => DockSide::Right,
-            };
-
-            // 1. Track anchored climbing window by stable `window_key`
-            if let Some(prev) = body.anchored_window {
-                if prev.window_key != 0 {
-                    if let Some((idx, win)) = external_windows
-                        .iter()
-                        .enumerate()
-                        .find(|(_, w)| w.window_key == prev.window_key)
-                    {
-                        let win_scale = monitor_scale_at(monitors, win.x + win.width * 0.5, win.y);
-                        let win_pet_size = body.window_size * win_scale;
-                        let dx = win.x - prev.x;
-                        let dy = win.y - prev.y;
-                        let candidate_y = body.y + dy;
-                        let sample_y = candidate_y + win_pet_size * 0.5;
-                        if dx.hypot(dy) <= 180.0 * win_scale
-                            && candidate_y + win_pet_size >= win.y - 16.0 * win_scale
-                            && candidate_y <= win.bottom() + 16.0 * win_scale
-                            && is_window_side_climbable(
-                                external_windows,
-                                idx,
-                                monitors,
-                                side,
-                                sample_y,
-                                win_pet_size,
-                            )
-                        {
-                            body.current_scale = win_scale;
-                            body.anchored_window = Some(*win);
-                            body.y = candidate_y;
-                            body.x = window_climb_x(win, side, win_pet_size, win_scale);
-                            return false;
-                        }
-                    }
+            match validate_window_climb_support(body, monitors, external_windows) {
+                ClimbSupportCheck::Supported => {
+                    body.climb_occluded_secs = 0.0;
+                    false
+                }
+                ClimbSupportCheck::Occluded | ClimbSupportCheck::Lost => {
+                    drop_to_air(body, scale);
+                    true
                 }
             }
-
-            // 2. Fallback geometry match (only visible, unoccluded edges!)
-            let grip_x = match side {
-                DockSide::Left => body.x + pet_size - CLIMB_GRIP_INSET * scale,
-                DockSide::Right => body.x + CLIMB_GRIP_INSET * scale,
-            };
-            let sample_y = body.y + pet_size * 0.5;
-            let feet_y = body.y + pet_size;
-            for (idx, win) in external_windows.iter().enumerate() {
-                let edge_x = match side {
-                    DockSide::Left => win.x,
-                    DockSide::Right => win.right(),
-                };
-                if (edge_x - grip_x).abs() <= 24.0 * scale
-                    && feet_y >= win.y - 16.0 * scale
-                    && body.y <= win.bottom() + 20.0 * scale
-                    && is_window_side_climbable(
-                        external_windows,
-                        idx,
-                        monitors,
-                        side,
-                        sample_y,
-                        pet_size,
-                    )
-                {
-                    let win_scale = monitor_scale_at(monitors, win.x + win.width * 0.5, win.y);
-                    let win_pet_size = body.window_size * win_scale;
-                    body.current_scale = win_scale;
-                    body.anchored_window = Some(*win);
-                    body.x = window_climb_x(win, side, win_pet_size, win_scale);
-                    return false;
-                }
-            }
-            drop_to_air(body, scale);
-            true
         }
         _ => false,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClimbSupportCheck {
+    Supported,
+    Occluded,
+    Lost,
+}
+
+fn validate_window_climb_support(
+    body: &mut PetBody,
+    monitors: &[MonitorRect],
+    external_windows: &[ExternalWindowRect],
+) -> ClimbSupportCheck {
+    let scale = body_scale(body, monitors);
+    let pet_size = body.effective_window_size();
+    let side = match body.surface {
+        PetSurface::ClimbLeft => DockSide::Left,
+        PetSurface::ClimbRight => DockSide::Right,
+        _ => return ClimbSupportCheck::Lost,
+    };
+
+    // 1. Track anchored climbing window by stable `window_key`
+    if let Some(prev) = body.anchored_window {
+        if prev.window_key != 0 {
+            if let Some((idx, win)) = external_windows
+                .iter()
+                .enumerate()
+                .find(|(_, w)| w.window_key == prev.window_key)
+            {
+                let win_scale = monitor_scale_at(monitors, win.x + win.width * 0.5, win.y);
+                let win_pet_size = body.window_size * win_scale;
+                let dx = win.x - prev.x;
+                let dy = win.y - prev.y;
+                let candidate_y = body.y + dy;
+                let sample_y = candidate_y + win_pet_size * 0.5;
+                if dx.hypot(dy) <= 180.0 * win_scale
+                    && candidate_y + win_pet_size >= win.y - 16.0 * win_scale
+                    && candidate_y <= win.bottom() + 16.0 * win_scale
+                    && is_window_side_geometrically_climbable(win, monitors, side, sample_y)
+                {
+                    body.current_scale = win_scale;
+                    body.anchored_window = Some(*win);
+                    body.y = candidate_y;
+                    body.x = window_climb_x(win, side, win_pet_size, win_scale);
+                    if !is_window_side_occluded(
+                        external_windows,
+                        idx,
+                        side,
+                        sample_y,
+                        win_pet_size * 0.3,
+                    ) {
+                        return ClimbSupportCheck::Supported;
+                    }
+                    return ClimbSupportCheck::Occluded;
+                }
+            }
+            // Keyed window disappeared or became non-climbable -> detach immediately instead of latching onto another window!
+            return ClimbSupportCheck::Lost;
+        }
+    }
+
+    // 2. Fallback geometry match for unkeyed anchors only
+    let grip_x = match side {
+        DockSide::Left => body.x + pet_size - CLIMB_GRIP_INSET * scale,
+        DockSide::Right => body.x + CLIMB_GRIP_INSET * scale,
+    };
+    let sample_y = body.y + pet_size * 0.5;
+    let feet_y = body.y + pet_size;
+    let mut saw_occluded_unkeyed = false;
+    for (idx, win) in external_windows.iter().enumerate() {
+        let edge_x = match side {
+            DockSide::Left => win.x,
+            DockSide::Right => win.right(),
+        };
+        if (edge_x - grip_x).abs() <= 24.0 * scale
+            && feet_y >= win.y - 16.0 * scale
+            && body.y <= win.bottom() + 20.0 * scale
+            && is_window_side_geometrically_climbable(win, monitors, side, sample_y)
+        {
+            if !is_window_side_occluded(external_windows, idx, side, sample_y, pet_size * 0.3) {
+                let win_scale = monitor_scale_at(monitors, win.x + win.width * 0.5, win.y);
+                let win_pet_size = body.window_size * win_scale;
+                body.current_scale = win_scale;
+                body.anchored_window = Some(*win);
+                body.x = window_climb_x(win, side, win_pet_size, win_scale);
+                return ClimbSupportCheck::Supported;
+            }
+            saw_occluded_unkeyed = true;
+        }
+    }
+    if saw_occluded_unkeyed {
+        ClimbSupportCheck::Occluded
+    } else {
+        ClimbSupportCheck::Lost
     }
 }
 
@@ -1415,6 +1628,7 @@ fn drop_to_air(body: &mut PetBody, scale: f64) {
     body.surface = PetSurface::Air;
     body.anchored_window = None;
     body.screen_edge_climb = None;
+    body.climb_occluded_secs = 0.0;
     body.mantle = None;
     body.vy = 40.0 * scale;
     body.pose = "fall".to_string();
@@ -1847,24 +2061,22 @@ pub fn step_window_top_walk(
 }
 
 /// Find the nearest **visible, unoccluded** climbable window edge for walking to and climbing.
+/// Prefers sides with a clear full-height climb path and a perchable, unoccluded top landing.
 pub fn find_nearest_visible_window_climb_target(
     body: &PetBody,
     monitors: &[MonitorRect],
     external_windows: &[ExternalWindowRect],
 ) -> Option<ClimbTarget> {
     let scale = body_scale(body, monitors);
-    let pet_size = body.effective_window_size();
-    let cx = body.center_x();
     let cur_cy = body.center_y();
-    let mut best: Option<(ClimbTarget, f64)> = None;
+    let mut best: Option<(ClimbTarget, u8, f64)> = None;
 
     for (idx, win) in external_windows.iter().enumerate() {
-        let sample_y = cur_cy.clamp(win.y + 16.0 * scale, (win.bottom() - 16.0 * scale).max(win.y));
-        // Require the window's bottom to reach down near pet's current height (so walking to it can actually grab it!)
-        if body.feet_y() < win.y - 20.0 * scale || body.y > win.bottom() + 24.0 * scale {
+        // Use the exact same vertical reachability check as actual attach so planned edges stay attachable.
+        if !is_window_vertically_reachable_for_climb(body, win, scale) {
             continue;
         }
-        let win_scale = monitor_scale_at(monitors, win.x + win.width * 0.5, sample_y);
+        let win_scale = monitor_scale_at(monitors, win.x + win.width * 0.5, cur_cy);
         let win_pet_size = body.window_size * win_scale;
 
         for side in [DockSide::Left, DockSide::Right] {
@@ -1873,7 +2085,7 @@ pub fn find_nearest_visible_window_climb_target(
                 idx,
                 monitors,
                 side,
-                sample_y,
+                cur_cy,
                 win_pet_size,
             ) {
                 continue;
@@ -1883,22 +2095,47 @@ pub fn find_nearest_visible_window_climb_target(
                 DockSide::Right => win.right(),
             };
             let approach_x = window_climb_x(win, side, win_pet_size, win_scale);
-            let dist = (cx - edge_x).abs();
-            if best.map(|(_, d)| dist < d).unwrap_or(true) {
+            if !is_approach_x_reachable_on_floor(
+                monitors,
+                approach_x,
+                edge_x,
+                cur_cy,
+                win_pet_size,
+                win_scale,
+            ) {
+                continue;
+            }
+            let tier = window_side_climb_tier(
+                external_windows,
+                idx,
+                monitors,
+                side,
+                body.y,
+                body.sprite_width,
+                win_pet_size,
+                win_scale,
+            );
+            let dist = (body.x - approach_x).abs();
+            let better = best
+                .map(|(_, best_tier, best_dist)| {
+                    tier < best_tier || (tier == best_tier && dist < best_dist)
+                })
+                .unwrap_or(true);
+            if better {
                 best = Some((
                     ClimbTarget {
                         kind: ClimbTargetKind::WindowEdge { window: *win, side },
                         edge_x,
                         approach_x,
                     },
+                    tier,
                     dist,
                 ));
             }
         }
     }
 
-    let _ = pet_size;
-    best.map(|(t, _)| t)
+    best.map(|(t, _, _)| t)
 }
 
 /// Find the nearest **desktop outermost** screen edge for walking to and climbing.
@@ -1960,6 +2197,41 @@ pub fn find_nearest_screen_outer_edge_target(
     best.map(|(t, _)| t)
 }
 
+fn attach_body_to_window_side(
+    body: &mut PetBody,
+    win: ExternalWindowRect,
+    side: DockSide,
+    win_scale: f64,
+) {
+    let win_pet_size = body.window_size * win_scale;
+    // Start strictly from current height (tiny safety clamp only within window span; never teleport!)
+    let min_y = win.y - win_pet_size + 18.0 * win_scale;
+    let max_y = (win.bottom() - win_pet_size * 0.45).max(min_y);
+    body.current_scale = win_scale;
+    body.y = body.y.clamp(min_y, max_y);
+    body.vx = 0.0;
+    body.vy = 0.0;
+    body.climb_phase = 0.0;
+    body.climb_dir = ClimbDirection::Up;
+    body.climb_occluded_secs = 0.0;
+    body.anchored_window = Some(win);
+    body.screen_edge_climb = None;
+    body.mantle = None;
+    body.x = window_climb_x(&win, side, win_pet_size, win_scale);
+    match side {
+        DockSide::Left => {
+            body.surface = PetSurface::ClimbLeft;
+            body.facing = PetFacing::Right;
+        }
+        DockSide::Right => {
+            body.surface = PetSurface::ClimbRight;
+            body.facing = PetFacing::Left;
+        }
+    }
+    body.pose = "climb".to_string();
+    body.anim = "climb".to_string();
+}
+
 /// Attach the pet to an immediately adjacent, **visible, unoccluded** window vertical edge.
 /// NEVER teleports across the screen: horizontal distance is strictly capped by `max_horizontal_dist`
 /// (and clamped at most to `MAX_DIRECT_CLIMB_ATTACH_DIST`), and vertical position starts from current `body.y`.
@@ -1979,12 +2251,12 @@ pub fn try_attach_window_climb(
     let clamped_dist = max_horizontal_dist.min(MAX_DIRECT_CLIMB_ATTACH_DIST);
     let eff_max_dist = clamped_dist * cur_scale;
 
-    let mut best: Option<(usize, ExternalWindowRect, DockSide, f64)> = None;
+    let mut best: Option<(ExternalWindowRect, DockSide, u8, f64)> = None;
 
     for (idx, win) in external_windows.iter().enumerate() {
         // Must vertically overlap the window's wall span so pet never climbs empty air above/below it
         if require_vertical_overlap {
-            if cy < win.y - 8.0 * cur_scale || cy > win.bottom() + 8.0 * cur_scale {
+            if !is_window_vertically_reachable_for_climb(body, win, cur_scale) {
                 continue;
             }
         } else if feet_y < win.y || body.y > win.bottom() {
@@ -1995,7 +2267,14 @@ pub fn try_attach_window_climb(
         let win_pet_size = body.window_size * win_scale;
 
         for side in [DockSide::Left, DockSide::Right] {
-            if !is_window_side_climbable(external_windows, idx, monitors, side, cy, win_pet_size) {
+            if !is_window_side_climbable(
+                external_windows,
+                idx,
+                monitors,
+                side,
+                cy,
+                win_pet_size,
+            ) {
                 continue;
             }
             let target_x = window_climb_x(win, side, win_pet_size, win_scale);
@@ -2009,45 +2288,105 @@ pub fn try_attach_window_climb(
             let effective_dist = dist.min(center_dist);
             if effective_dist <= eff_max_dist
                 && dist <= (MAX_DIRECT_CLIMB_ATTACH_DIST + body.window_size * 0.5) * cur_scale
-                && best.map(|(_, _, _, d)| effective_dist < d).unwrap_or(true)
             {
-                best = Some((idx, *win, side, effective_dist));
+                let tier = window_side_climb_tier(
+                    external_windows,
+                    idx,
+                    monitors,
+                    side,
+                    body.y,
+                    body.sprite_width,
+                    win_pet_size,
+                    win_scale,
+                );
+                let better = best
+                    .map(|(_, _, best_tier, best_dist)| {
+                        tier < best_tier || (tier == best_tier && effective_dist < best_dist)
+                    })
+                    .unwrap_or(true);
+                if better {
+                    best = Some((*win, side, tier, effective_dist));
+                }
             }
         }
     }
 
-    let Some((_, win, side, _)) = best else {
+    let Some((win, side, _, _)) = best else {
         return false;
     };
 
     let win_scale = monitor_scale_at(monitors, win.x + win.width * 0.5, cy);
-    let win_pet_size = body.window_size * win_scale;
-    // Start strictly from current height (tiny safety clamp only within window span; never teleport!)
-    let min_y = win.y - win_pet_size + 18.0 * win_scale;
-    let max_y = (win.bottom() - win_pet_size * 0.45).max(min_y);
-    body.current_scale = win_scale;
-    body.y = body.y.clamp(min_y, max_y);
-    body.vx = 0.0;
-    body.vy = 0.0;
-    body.climb_phase = 0.0;
-    body.climb_dir = ClimbDirection::Up;
-    body.anchored_window = Some(win);
-    body.screen_edge_climb = None;
-    body.mantle = None;
-    body.x = window_climb_x(&win, side, win_pet_size, win_scale);
-    match side {
-        DockSide::Left => {
-            body.surface = PetSurface::ClimbLeft;
-            body.facing = PetFacing::Right;
+    attach_body_to_window_side(body, win, side, win_scale);
+    true
+}
+
+/// Attach strictly to a previously planned `ClimbTarget` when the pet is within `max_horizontal_dist`
+/// logical px of that target edge, keeping planned and actual wall-grabs consistent without teleporting.
+pub fn try_attach_climb_target(
+    body: &mut PetBody,
+    target: &ClimbTarget,
+    monitors: &[MonitorRect],
+    external_windows: &[ExternalWindowRect],
+    max_horizontal_dist: f64,
+) -> bool {
+    let cur_scale = body_scale(body, monitors);
+    let clamped_dist = max_horizontal_dist.min(MAX_DIRECT_CLIMB_ATTACH_DIST);
+    match target.kind {
+        ClimbTargetKind::WindowEdge {
+            window: planned,
+            side,
+        } => {
+            let Some(idx) =
+                find_window_index_by_key_or_origin(external_windows, &planned, 24.0 * cur_scale)
+            else {
+                return false;
+            };
+            let win = &external_windows[idx];
+            if !is_window_vertically_reachable_for_climb(body, win, cur_scale) {
+                return false;
+            }
+            let cy = body.center_y();
+            let win_scale = monitor_scale_at(monitors, win.x + win.width * 0.5, cy);
+            let win_pet_size = body.window_size * win_scale;
+            if !is_window_side_climbable(
+                external_windows,
+                idx,
+                monitors,
+                side,
+                cy,
+                win_pet_size,
+            ) {
+                return false;
+            }
+            let target_x = window_climb_x(win, side, win_pet_size, win_scale);
+            if (body.x - target_x).abs() > clamped_dist * cur_scale {
+                return false;
+            }
+            attach_body_to_window_side(body, *win, side, win_scale);
+            true
         }
-        DockSide::Right => {
-            body.surface = PetSurface::ClimbRight;
-            body.facing = PetFacing::Left;
+        ClimbTargetKind::ScreenOuterEdge {
+            monitor_index,
+            side,
+        } => {
+            let Some(mon) = monitors.get(monitor_index) else {
+                return false;
+            };
+            if !is_outer_edge(monitors, monitor_index, side) {
+                return false;
+            }
+            let mon_scale = sanitize_scale(mon.scale_factor);
+            let mon_pet_size = body.window_size * mon_scale;
+            let target_x = match side {
+                DockSide::Left => mon.work_x,
+                DockSide::Right => (mon.work_x + mon.work_width - mon_pet_size).max(mon.work_x),
+            };
+            if (body.x - target_x).abs() > clamped_dist * mon_scale {
+                return false;
+            }
+            attach_body_to_screen_outer_edge(body, monitors, monitor_index, side)
         }
     }
-    body.pose = "climb".to_string();
-    body.anim = "climb".to_string();
-    true
 }
 
 /// Start climbing DOWN a visible side edge from a perched `WindowTop` corner!
@@ -2062,12 +2401,10 @@ pub fn try_start_window_climb_down(
     let Some(prev) = body.anchored_window else {
         return false;
     };
-    let Some((idx, win)) = external_windows.iter().enumerate().find(|(_, w)| {
-        (prev.window_key != 0 && w.window_key == prev.window_key)
-            || ((w.x - prev.x).abs() < 4.0 && (w.y - prev.y).abs() < 4.0)
-    }) else {
+    let Some(idx) = find_window_index_by_key_or_origin(external_windows, &prev, 4.0) else {
         return false;
     };
+    let win = &external_windows[idx];
     let scale = monitor_scale_at(monitors, win.x + win.width * 0.5, win.y);
     let pet_size = body.window_size * scale;
     let cx = body.center_x();
@@ -2101,6 +2438,7 @@ pub fn try_start_window_climb_down(
     body.vy = 0.0;
     body.climb_phase = 0.0;
     body.climb_dir = ClimbDirection::Down;
+    body.climb_occluded_secs = 0.0;
     body.anchored_window = Some(*win);
     body.screen_edge_climb = None;
     body.mantle = Some(MantleState {
@@ -2117,6 +2455,64 @@ pub fn try_start_window_climb_down(
     });
     body.pose = "climb".to_string();
     body.anim = "mantle".to_string();
+    true
+}
+
+fn attach_body_to_screen_outer_edge(
+    body: &mut PetBody,
+    monitors: &[MonitorRect],
+    cur_idx: usize,
+    side: DockSide,
+) -> bool {
+    let Some(mon) = monitors.get(cur_idx) else {
+        return false;
+    };
+    let mon_scale = sanitize_scale(mon.scale_factor);
+    let mon_pet_size = body.window_size * mon_scale;
+    let top_pad = SCREEN_EDGE_TOP_PAD * mon_scale;
+    let floor_top_y = (mon.work_y + mon.work_height - mon_pet_size).max(mon.work_y);
+    let top_target_y = (mon.work_y + top_pad).min(floor_top_y);
+    let start_y = body.y.clamp(top_target_y, floor_top_y);
+    let near_top_threshold =
+        (top_target_y + SCREEN_EDGE_NEAR_TOP_THRESHOLD * mon_scale).min(floor_top_y);
+
+    // Climb all the way to work_y + 16 logical px; only climb DOWN when already near that top!
+    let (direction, target_y) =
+        if start_y <= near_top_threshold && floor_top_y > top_target_y + 4.0 * mon_scale {
+            (ClimbDirection::Down, floor_top_y)
+        } else {
+            (ClimbDirection::Up, top_target_y)
+        };
+
+    body.current_scale = mon_scale;
+    body.y = start_y;
+    body.vx = 0.0;
+    body.vy = 0.0;
+    body.climb_phase = 0.0;
+    body.climb_dir = direction;
+    body.climb_occluded_secs = 0.0;
+    body.anchored_window = None;
+    body.mantle = None;
+    body.screen_edge_climb = Some(ScreenEdgeClimb {
+        monitor_index: cur_idx,
+        side,
+        target_y,
+        direction,
+    });
+    match side {
+        DockSide::Left => {
+            body.surface = PetSurface::ClimbLeft;
+            body.x = mon.work_x;
+            body.facing = PetFacing::Left;
+        }
+        DockSide::Right => {
+            body.surface = PetSurface::ClimbRight;
+            body.x = (mon.work_x + mon.work_width - mon_pet_size).max(mon.work_x);
+            body.facing = PetFacing::Right;
+        }
+    }
+    body.pose = "climb".to_string();
+    body.anim = "climb".to_string();
     true
 }
 
@@ -2158,50 +2554,7 @@ pub fn try_attach_screen_edge_climb_within(
         return false;
     };
 
-    let top_pad = 16.0 * mon_scale;
-    let floor_top_y = (mon.work_y + mon.work_height - mon_pet_size).max(mon.work_y);
-    let start_y = body.y.clamp(mon.work_y + top_pad, floor_top_y);
-    let high_threshold = mon.work_y + mon.work_height * 0.34;
-
-    // Never teleport start_y! If already high on the wall, climb DOWN instead of warping to 0.68 height.
-    let (direction, target_y) = if start_y <= high_threshold {
-        (ClimbDirection::Down, floor_top_y)
-    } else {
-        let up_target = (mon.work_y + mon.work_height * 0.28)
-            .min(start_y - 110.0 * mon_scale)
-            .clamp(mon.work_y + top_pad, start_y);
-        (ClimbDirection::Up, up_target)
-    };
-
-    body.current_scale = mon_scale;
-    body.y = start_y;
-    body.vx = 0.0;
-    body.vy = 0.0;
-    body.climb_phase = 0.0;
-    body.climb_dir = direction;
-    body.anchored_window = None;
-    body.mantle = None;
-    body.screen_edge_climb = Some(ScreenEdgeClimb {
-        monitor_index: cur_idx,
-        side,
-        target_y,
-        direction,
-    });
-    match side {
-        DockSide::Left => {
-            body.surface = PetSurface::ClimbLeft;
-            body.x = mon.work_x;
-            body.facing = PetFacing::Left;
-        }
-        DockSide::Right => {
-            body.surface = PetSurface::ClimbRight;
-            body.x = (mon.work_x + mon.work_width - mon_pet_size).max(mon.work_x);
-            body.facing = PetFacing::Right;
-        }
-    }
-    body.pose = "climb".to_string();
-    body.anim = "climb".to_string();
-    true
+    attach_body_to_screen_outer_edge(body, monitors, cur_idx, side)
 }
 
 /// Latch onto the desktop outer edge only when already near it (`<= MAX_DIRECT_CLIMB_ATTACH_DIST`).
@@ -2217,11 +2570,33 @@ pub fn step_climb(
     monitors: &[MonitorRect],
     external_windows: &[ExternalWindowRect],
 ) -> bool {
-    if validate_supporting_surface(body, monitors, external_windows) {
+    let dt = dt.clamp(0.001, 0.05);
+    if matches!(body.surface, PetSurface::ClimbLeft | PetSurface::ClimbRight)
+        && body.screen_edge_climb.is_none()
+    {
+        match validate_window_climb_support(body, monitors, external_windows) {
+            ClimbSupportCheck::Supported => {}
+            ClimbSupportCheck::Occluded => {
+                body.climb_occluded_secs += dt;
+                if body.climb_occluded_secs + 1e-6 >= CLIMB_OCCLUSION_GRACE_SECS {
+                    let scale = body_scale(body, monitors);
+                    drop_to_air(body, scale);
+                    return true;
+                }
+                body.pose = "climb".to_string();
+                body.anim = "climb".to_string();
+                return false;
+            }
+            ClimbSupportCheck::Lost => {
+                let scale = body_scale(body, monitors);
+                drop_to_air(body, scale);
+                return true;
+            }
+        }
+    } else if validate_supporting_surface(body, monitors, external_windows) {
         return true;
     }
 
-    let dt = dt.clamp(0.001, 0.05);
     let scale = body_scale(body, monitors);
     let pet_size = body.effective_window_size();
 
@@ -2271,36 +2646,50 @@ pub fn step_climb(
 
     match body.climb_dir {
         ClimbDirection::Up => {
-            body.y -= step_dy;
+            let next_y = body.y - step_dy;
             // Reached the top lip of the window -> vault smoothly onto WindowTop via Mantle!
-            if body.y + pet_size <= win.y + 18.0 * scale {
-                let corner_pad = (body.sprite_width * 0.45).max(28.0) * scale;
-                let min_x = win.x + corner_pad - pet_size * 0.5;
-                let max_x = (win.right() - corner_pad - pet_size * 0.5).max(min_x);
+            if next_y + pet_size <= win.y + 18.0 * scale {
                 let (end_x, target_facing) = match prev_surface {
                     PetSurface::ClimbLeft => (
-                        (win.x + (corner_pad + 8.0 * scale) - pet_size * 0.5).clamp(min_x, max_x),
+                        mantle_window_top_end_x(
+                            &win,
+                            DockSide::Left,
+                            body.sprite_width,
+                            pet_size,
+                            scale,
+                        ),
                         PetFacing::Right,
                     ),
                     PetSurface::ClimbRight => (
-                        (win.right() - (corner_pad + 8.0 * scale) - pet_size * 0.5)
-                            .clamp(min_x, max_x),
+                        mantle_window_top_end_x(
+                            &win,
+                            DockSide::Right,
+                            body.sprite_width,
+                            pet_size,
+                            scale,
+                        ),
                         PetFacing::Left,
                     ),
                     _ => (body.x, body.facing),
                 };
                 let end_cx = end_x + pet_size * 0.5;
-                let win_idx = external_windows
-                    .iter()
-                    .position(|w| {
-                        (win.window_key != 0 && w.window_key == win.window_key)
-                            || ((w.x - win.x).abs() < 2.0 && (w.y - win.y).abs() < 2.0)
-                    })
-                    .unwrap_or(0);
+                let Some(win_idx) = find_window_index_by_key_or_origin(external_windows, &win, 2.0)
+                else {
+                    drop_to_air(body, scale);
+                    return true;
+                };
 
-                if is_window_perchable(monitors, &win)
-                    && !is_window_top_occluded(external_windows, win_idx, end_cx, win.y)
-                {
+                if !is_window_perchable(monitors, &win) {
+                    // Unperchable top (e.g. flush with top of screen) -> reverse smoothly and climb DOWN!
+                    body.climb_occluded_secs = 0.0;
+                    body.y = win.y - pet_size + 18.0 * scale;
+                    body.climb_dir = ClimbDirection::Down;
+                    return false;
+                }
+
+                if !is_window_top_occluded(external_windows, win_idx, end_cx, win.y) {
+                    body.climb_occluded_secs = 0.0;
+                    body.y = next_y;
                     body.mantle = Some(MantleState {
                         start_x: body.x,
                         start_y: body.y,
@@ -2317,13 +2706,22 @@ pub fn step_climb(
                     body.anim = "mantle".to_string();
                     return true;
                 }
-                // Top is occluded or flush with top of screen -> reverse smoothly and climb DOWN!
+
+                // Perchable top is occluded at landing spot -> hold briefly (~300ms) for transient
+                // stale snapshot recovery before reversing to climb DOWN.
                 body.y = win.y - pet_size + 18.0 * scale;
-                body.climb_dir = ClimbDirection::Down;
+                body.climb_occluded_secs += dt;
+                if body.climb_occluded_secs + 1e-6 >= CLIMB_OCCLUSION_GRACE_SECS {
+                    body.climb_occluded_secs = 0.0;
+                    body.climb_dir = ClimbDirection::Down;
+                }
                 return false;
             }
+            body.y = next_y;
+            body.climb_occluded_secs = 0.0;
         }
         ClimbDirection::Down => {
+            body.climb_occluded_secs = 0.0;
             body.y += step_dy * 1.08;
             let cx = body.center_x();
             if let Some(mon_idx) = find_nearest_monitor_index(monitors, cx, body.feet_y()) {
@@ -2403,6 +2801,7 @@ pub fn step_mantle(
         body.surface = m.target_surface;
         body.climb_dir = m.target_climb_dir;
         body.climb_phase = 0.0;
+        body.climb_occluded_secs = 0.0;
         body.anchored_window = Some(m.window);
         body.screen_edge_climb = None;
         body.mantle = None;
@@ -3958,7 +4357,7 @@ mod tests {
         }
         assert!(detached && body.y > start_down_y + 200.0);
 
-        // Occluding window appears mid-climb -> drops naturally to Air!
+        // A single stale window snapshot must not end the climb.
         let mut mid = PetBody {
             x: 420.0 - PET_WINDOW_SIZE + CLIMB_GRIP_INSET,
             y: 500.0,
@@ -3967,8 +4366,58 @@ mod tests {
         };
         assert!(try_attach_window_climb(&mut mid, &monitors, &[ide], 36.0, true));
         let front_blocker = ExternalWindowRect::external_with_key(300.0, 200.0, 500.0, 600.0, 99);
-        assert!(step_climb(&mut mid, 1.0 / 60.0, &monitors, &[front_blocker, ide]));
+        let y = mid.y;
+        for _ in 0..15 {
+            assert!(!step_climb(&mut mid, 1.0 / 60.0, &monitors, &[front_blocker, ide]));
+        }
+        assert_eq!(mid.y, y);
+        assert!(!step_climb(&mut mid, 1.0 / 60.0, &monitors, &[ide]));
+        assert!(mid.y < y);
+        let mut closed = mid.clone();
+        assert!(step_climb(&mut closed, 0.02, &monitors, &[]));
+        assert_eq!(closed.surface, PetSurface::Air);
+        for _ in 0..14 {
+            assert!(!step_climb(&mut mid, 0.02, &monitors, &[front_blocker, ide]));
+        }
+        assert!(step_climb(&mut mid, 0.02, &monitors, &[front_blocker, ide]));
         assert_eq!(mid.surface, PetSurface::Air);
+    }
+
+    #[test]
+    fn screen_edge_climb_uses_scaled_work_area_on_windows() {
+        let mut mon = MonitorRect::simple(0.0, 0.0, 2560.0, 1440.0, true);
+        mon.work_y = 60.0;
+        mon.work_height = 1380.0;
+        mon.scale_factor = 1.5;
+        let mut body = PetBody {
+            x: 0.0,
+            y: 320.0,
+            window_size: 244.0,
+            current_scale: 1.5,
+            ..Default::default()
+        };
+        assert!(try_attach_screen_edge_climb(&mut body, &[mon]));
+        assert_eq!(body.climb_dir, ClimbDirection::Up);
+        assert!((0..600).any(|_| step_climb(&mut body, 0.02, &[mon], &[])));
+        assert_eq!(body.y, 84.0);
+    }
+
+    #[test]
+    fn climb_target_prefers_clear_path_and_perch_over_nearest_side() {
+        let monitors = [MonitorRect::simple(0.0, 0.0, 1920.0, 1080.0, true)];
+        let body = PetBody {
+            x: 420.0 - PET_WINDOW_SIZE + CLIMB_GRIP_INSET,
+            y: 1080.0 - PET_WINDOW_SIZE,
+            ..Default::default()
+        };
+        let win = ExternalWindowRect::external_with_key(420.0, 240.0, 500.0, 840.0, 1);
+        for front in [
+            ExternalWindowRect::external_with_key(360.0, 512.0, 160.0, 100.0, 2),
+            ExternalWindowRect::external_with_key(426.0, 180.0, 160.0, 100.0, 3),
+        ] {
+            let target = find_nearest_visible_window_climb_target(&body, &monitors, &[front, win]).unwrap();
+            assert_eq!(target.kind, ClimbTargetKind::WindowEdge { window: win, side: DockSide::Right });
+        }
     }
 
     #[test]
@@ -3999,13 +4448,14 @@ mod tests {
         assert_eq!(body.climb_dir, ClimbDirection::Up);
 
         let mut reached = false;
-        for _ in 0..900 {
+        for _ in 0..1800 {
             if step_climb(&mut body, 1.0 / 60.0, &monitors, &[]) {
                 reached = true;
                 break;
             }
         }
-        assert!(reached && body.y < initial_y - 100.0);
+        assert!(reached);
+        assert_eq!(body.y, monitors[0].work_y + 16.0);
 
         // Already high on outer edge -> re-attaching chooses ClimbDirection::Down (no warp to 0.68!)
         let high_y = body.y;
@@ -4013,7 +4463,7 @@ mod tests {
         assert_eq!(body.y, high_y);
         assert_eq!(body.climb_dir, ClimbDirection::Down);
         let mut back_on_floor = false;
-        for _ in 0..1200 {
+        for _ in 0..1800 {
             if step_climb(&mut body, 1.0 / 60.0, &monitors, &[]) {
                 back_on_floor = true;
                 break;
@@ -4021,6 +4471,236 @@ mod tests {
         }
         assert!(back_on_floor);
         assert_eq!(body.surface, PetSurface::Floor);
+    }
+
+    #[test]
+    fn screen_edge_climb_secondary_monitor_reaches_work_top_plus_16_and_climbs_down_only_near_top() {
+        let monitors = user_dual_monitors();
+        // Left secondary DELL monitor: work_x=-2560, work_y=-303, work_height=1410, scale=1.0
+        let mut mid_height = PetBody {
+            x: -2560.0,
+            y: 120.0,
+            surface: PetSurface::Floor,
+            ..Default::default()
+        };
+        assert!(try_attach_screen_edge_climb(&mut mid_height, &monitors));
+        assert_eq!(mid_height.surface, PetSurface::ClimbLeft);
+        assert_eq!(mid_height.climb_dir, ClimbDirection::Up);
+        assert!((0..1800).any(|_| step_climb(&mut mid_height, 1.0 / 60.0, &monitors, &[])));
+        assert_eq!(mid_height.y, monitors[1].work_y + 16.0);
+
+        // Within 48 logical px of top_target -> climbs DOWN
+        let mut near_top = mid_height.clone();
+        near_top.y = monitors[1].work_y + 16.0 + 36.0;
+        assert!(try_attach_screen_edge_climb(&mut near_top, &monitors));
+        assert_eq!(near_top.climb_dir, ClimbDirection::Down);
+    }
+
+    #[test]
+    fn planned_climb_target_attaches_consistently_without_teleport_and_rejects_closed_window() {
+        let monitors = [MonitorRect::simple(0.0, 0.0, 1920.0, 1080.0, true)];
+        let win = ExternalWindowRect::external_with_key(420.0, 240.0, 500.0, 840.0, 11);
+        let front_left_blocker =
+            ExternalWindowRect::external_with_key(360.0, 512.0, 160.0, 100.0, 12);
+        let windows = [front_left_blocker, win];
+
+        let mut body = PetBody {
+            x: 420.0 - PET_WINDOW_SIZE + CLIMB_GRIP_INSET,
+            y: 1080.0 - PET_WINDOW_SIZE,
+            surface: PetSurface::Floor,
+            ..Default::default()
+        };
+
+        let target = find_nearest_visible_window_climb_target(&body, &monitors, &windows).unwrap();
+        assert_eq!(
+            target.kind,
+            ClimbTargetKind::WindowEdge {
+                window: win,
+                side: DockSide::Right,
+            }
+        );
+
+        // Far from planned Right side -> must refuse attach instead of teleporting or grabbing Left
+        assert!(!try_attach_climb_target(
+            &mut body,
+            &target,
+            &monitors,
+            &windows,
+            MAX_DIRECT_CLIMB_ATTACH_DIST,
+        ));
+        assert_eq!(body.surface, PetSurface::Floor);
+
+        // After walking to planned approach_x -> attaches to the exact planned Right side
+        body.x = target.approach_x - 8.0;
+        let mut closed_body = body.clone();
+        assert!(!try_attach_climb_target(
+            &mut closed_body,
+            &target,
+            &monitors,
+            &[front_left_blocker],
+            MAX_DIRECT_CLIMB_ATTACH_DIST,
+        ));
+        assert!(try_attach_climb_target(
+            &mut body,
+            &target,
+            &monitors,
+            &windows,
+            MAX_DIRECT_CLIMB_ATTACH_DIST,
+        ));
+        assert_eq!(body.surface, PetSurface::ClimbRight);
+        assert_eq!(body.anchored_window, Some(win));
+    }
+
+    #[test]
+    fn climb_target_skips_unreachable_outer_edge_but_preserves_adjacent_monitor_and_handles_tiny_windows()
+    {
+        // 1. Single monitor: window at x=50 has Left approach_x=-120 (unreachable on floor) -> picks Right
+        let single = [MonitorRect::simple(0.0, 0.0, 1920.0, 1080.0, true)];
+        let near_left_win = ExternalWindowRect::external_with_key(50.0, 240.0, 500.0, 840.0, 21);
+        let mut pet = PetBody {
+            x: 0.0,
+            y: 1080.0 - PET_WINDOW_SIZE,
+            surface: PetSurface::Floor,
+            ..Default::default()
+        };
+        let target = find_nearest_visible_window_climb_target(&pet, &single, &[near_left_win])
+            .expect("right side should remain reachable");
+        assert_eq!(
+            target.kind,
+            ClimbTargetKind::WindowEdge {
+                window: near_left_win,
+                side: DockSide::Right,
+            }
+        );
+
+        // 2. Dual monitors: Primary (0..1710) has left neighbor DELL (-2560..0), so Left approach_x=-120 IS reachable!
+        let dual = user_dual_monitors();
+        pet.y = 1107.0 - PET_WINDOW_SIZE;
+        let dual_win = ExternalWindowRect::external_with_key(50.0, 240.0, 500.0, 867.0, 22);
+        let dual_target = find_nearest_visible_window_climb_target(&pet, &dual, &[dual_win])
+            .expect("adjacent monitor allows walking past seam to Left side");
+        assert_eq!(
+            dual_target.kind,
+            ClimbTargetKind::WindowEdge {
+                window: dual_win,
+                side: DockSide::Left,
+            }
+        );
+
+        // 3. Extremely short window on HiDPI display must never panic on sample_y clamping,
+        // and a thin 12px mid-path front blocker must be detected without 32px sampling misses.
+        let mut hidpi = MonitorRect::simple(0.0, 0.0, 2560.0, 1440.0, true);
+        hidpi.scale_factor = 1.5;
+        let tiny_win = ExternalWindowRect::external_with_key(420.0, 1100.0, 300.0, 4.0, 23);
+        let thin_blocker = ExternalWindowRect::external_with_key(360.0, 520.0, 160.0, 12.0, 24);
+        let main_win = ExternalWindowRect::external_with_key(420.0, 240.0, 500.0, 840.0, 25);
+        let mut hidpi_pet = PetBody {
+            x: 420.0 - PET_WINDOW_SIZE * 1.5 + CLIMB_GRIP_INSET * 1.5,
+            y: 1440.0 - PET_WINDOW_SIZE * 1.5,
+            current_scale: 1.5,
+            surface: PetSurface::Floor,
+            ..Default::default()
+        };
+        assert!(!try_attach_window_climb(&mut hidpi_pet, &[hidpi], &[tiny_win], 36.0, true));
+        assert!(find_nearest_visible_window_climb_target(&hidpi_pet, &[hidpi], &[tiny_win]).is_none());
+
+        let thin_pet = PetBody {
+            x: 420.0 - PET_WINDOW_SIZE + CLIMB_GRIP_INSET,
+            y: 1080.0 - PET_WINDOW_SIZE,
+            surface: PetSurface::Floor,
+            ..Default::default()
+        };
+        let thin_target = find_nearest_visible_window_climb_target(
+            &thin_pet,
+            &single,
+            &[thin_blocker, main_win],
+        )
+        .unwrap();
+        assert_eq!(
+            thin_target.kind,
+            ClimbTargetKind::WindowEdge {
+                window: main_win,
+                side: DockSide::Right,
+            }
+        );
+    }
+
+    #[test]
+    fn keyed_window_loss_detaches_immediately_and_top_landing_occlusion_uses_grace_and_exact_key() {
+        let monitors = [MonitorRect::simple(0.0, 0.0, 1920.0, 1080.0, true)];
+        let ide = ExternalWindowRect::external_with_key(420.0, 260.0, 800.0, 620.0, 88);
+        let same_origin_other =
+            ExternalWindowRect::external_with_key(420.0, 260.0, 800.0, 620.0, 99);
+
+        // 1. Keyed window disappears -> MUST detach immediately even if another window shares exact bounds
+        let mut vanished = PetBody {
+            x: 420.0 - PET_WINDOW_SIZE + CLIMB_GRIP_INSET,
+            y: 500.0,
+            surface: PetSurface::Floor,
+            ..Default::default()
+        };
+        assert!(try_attach_window_climb(&mut vanished, &monitors, &[ide], 36.0, true));
+        assert!(step_climb(&mut vanished, 0.02, &monitors, &[same_origin_other]));
+        assert_eq!(vanished.surface, PetSurface::Air);
+
+        // 2. Only the top landing spot is occluded (side edge x=420/424 stays clear; blocker starts at x=430):
+        // brief (~280ms) occlusion holds and recovers into Mantle; sustained (300ms) reverses to Down.
+        let top_only_blocker = ExternalWindowRect::external_with_key(430.0, 180.0, 160.0, 100.0, 91);
+        let mut at_lip = PetBody {
+            x: 420.0 - PET_WINDOW_SIZE + CLIMB_GRIP_INSET,
+            y: ide.y + 40.0,
+            surface: PetSurface::Floor,
+            ..Default::default()
+        };
+        assert!(try_attach_window_climb(&mut at_lip, &monitors, &[ide], 36.0, true));
+        at_lip.y = ide.y - PET_WINDOW_SIZE + 18.2;
+        for _ in 0..14 {
+            assert!(!step_climb(&mut at_lip, 0.02, &monitors, &[top_only_blocker, ide]));
+            assert_eq!(at_lip.climb_dir, ClimbDirection::Up);
+            assert!(at_lip.mantle.is_none());
+        }
+        let mut sustained = at_lip.clone();
+        // Clearing transient top occlusion recovers into Mantle
+        assert!(step_climb(&mut at_lip, 0.02, &monitors, &[ide]));
+        assert!(at_lip.mantle.is_some());
+        // Sustaining occlusion to 300ms reverses to Down without dropping to Air
+        assert!(!step_climb(&mut sustained, 0.02, &monitors, &[top_only_blocker, ide]));
+        assert_eq!(sustained.climb_dir, ClimbDirection::Down);
+        assert_eq!(sustained.surface, PetSurface::ClimbLeft);
+
+        // 3. Same-origin front window ahead of keyed `ide` must NOT steal `win_idx` at top check
+        // (pet climbs Right edge at x=1220; front strip at (420, 260, 780, 30) covers Right landing cx=1181.4
+        // while leaving Right edge x=1220/1216 completely unoccluded).
+        let same_origin_top_strip =
+            ExternalWindowRect::external_with_key(420.0, 260.0, 780.0, 30.0, 92);
+        let mut right_lip = PetBody {
+            x: ide.right() - CLIMB_GRIP_INSET,
+            y: ide.y + 40.0,
+            surface: PetSurface::Floor,
+            ..Default::default()
+        };
+        assert!(try_attach_window_climb(&mut right_lip, &monitors, &[ide], 36.0, true));
+        assert_eq!(right_lip.surface, PetSurface::ClimbRight);
+        right_lip.y = ide.y - PET_WINDOW_SIZE + 18.2;
+        for _ in 0..14 {
+            assert!(!step_climb(&mut right_lip, 0.02, &monitors, &[same_origin_top_strip, ide]));
+            assert!(right_lip.mantle.is_none(), "front same-origin window must block mantle");
+        }
+        assert!(!step_climb(&mut right_lip, 0.02, &monitors, &[same_origin_top_strip, ide]));
+        assert_eq!(right_lip.climb_dir, ClimbDirection::Down);
+
+        // 4. Unperchable window top (flush with screen work_y) reverses immediately without 300ms hold
+        let flush_top_win = ExternalWindowRect::external_with_key(420.0, 10.0, 800.0, 620.0, 93);
+        let mut unperchable = PetBody {
+            x: 420.0 - PET_WINDOW_SIZE + CLIMB_GRIP_INSET,
+            y: flush_top_win.y + 40.0,
+            surface: PetSurface::Floor,
+            ..Default::default()
+        };
+        assert!(try_attach_window_climb(&mut unperchable, &monitors, &[flush_top_win], 36.0, true));
+        unperchable.y = flush_top_win.y - PET_WINDOW_SIZE + 18.2;
+        assert!(!step_climb(&mut unperchable, 0.02, &monitors, &[flush_top_win]));
+        assert_eq!(unperchable.climb_dir, ClimbDirection::Down);
     }
 
     #[test]

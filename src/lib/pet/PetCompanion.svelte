@@ -8,7 +8,9 @@
     getPetRpgState,
     getSettings,
     isTauriRuntime,
+    onPetFocusChanged,
     onPetMemoryChanged,
+    onPetOpacityPreview,
     onPetRpgChanged,
     onPetSignal,
     onSettingsChanged,
@@ -74,12 +76,17 @@
   } from './lines';
   import { getDialogueProvider } from './dialogueProvider';
   import {
+    DEFAULT_PET_GHOST_OPACITY,
+    DEFAULT_PET_OPACITY,
     PET_SIZE_OPTIONS,
     isLateNight,
     normalizePetAnim,
+    normalizePetGhostOpacity,
+    normalizePetOpacity,
     normalizePetSize,
     resolveHabitProfile,
     resolveInWindowPetWidth,
+    resolvePetEffectiveOpacity,
     resolvePetSpecies,
     type PetAnim,
     type PetContext,
@@ -156,6 +163,10 @@
   let instanceId = `pet-${Math.random().toString(36).slice(2, 10)}`;
 
   let petSize = $state<PetSize>('auto');
+  let petOpacity = $state<number>(DEFAULT_PET_OPACITY);
+  let petGhostOpacity = $state<number>(DEFAULT_PET_GHOST_OPACITY);
+  let previewPetOpacity = $state<number | null>(null);
+  let previewPetGhostOpacity = $state<number | null>(null);
   let petMischiefEnabled = $state(true);
   let petRoutineEnabled = $state(true);
   let petRpgEnabled = $state(true);
@@ -188,7 +199,29 @@
 
   let docHidden = $state(typeof document !== 'undefined' ? document.hidden : false);
   let menuOpen = $state(false);
-  const effectiveSleeping = $derived((sleeping && !menuOpen) || docHidden);
+  const isHiddenFocus = $derived(context !== 'empty' && petFocusMode === 'hidden');
+  const isGhostFocus = $derived(context !== 'empty' && petFocusMode === 'ghost');
+  const isMutedFocus = $derived(context !== 'empty' && petFocusMode === 'muted');
+  const effectivePetOpacity = $derived(
+    normalizePetOpacity(previewPetOpacity ?? petOpacity, DEFAULT_PET_OPACITY)
+  );
+  const effectivePetGhostOpacity = $derived(
+    normalizePetGhostOpacity(
+      previewPetGhostOpacity ?? petGhostOpacity,
+      DEFAULT_PET_GHOST_OPACITY
+    )
+  );
+  const isOpacityPreviewing = $derived(
+    previewPetOpacity !== null || previewPetGhostOpacity !== null
+  );
+  const petVisualOpacity = $derived(
+    resolvePetEffectiveOpacity(
+      context === 'empty' ? 'normal' : petFocusMode,
+      effectivePetOpacity,
+      effectivePetGhostOpacity
+    )
+  );
+  const effectiveSleeping = $derived((sleeping && !menuOpen) || docHidden || isHiddenFocus);
 
   // Core presentation state
   let pose = $state<PetPose>('sit');
@@ -282,6 +315,8 @@
   const showInWindowMysteryBox = $derived(
     isStageContext &&
       pendingBoxesCount > 0 &&
+      !isGhostFocus &&
+      !isHiddenFocus &&
       !effectiveSleeping &&
       !petAsleep &&
       !menuOpen &&
@@ -292,6 +327,8 @@
   const showComposeMysteryBox = $derived(
     context === 'compose' &&
       pendingBoxesCount > 0 &&
+      !isGhostFocus &&
+      !isHiddenFocus &&
       !effectiveSleeping &&
       !petAsleep &&
       !menuOpen &&
@@ -737,7 +774,63 @@
     }, 170);
   }
 
+  function applyFocusMode(nextRaw: unknown): void {
+    const nextFocus = normalizeFocusMode(nextRaw);
+    petFocusMode = nextFocus;
+    if (context === 'empty') return;
+    if (nextFocus === 'ghost' || nextFocus === 'hidden') {
+      menuOpen = false;
+      isDropTarget = false;
+      isBeingPetted = false;
+      dblClickBallTimer = cancelTimer(dblClickBallTimer);
+      strokeLastX = null;
+      strokeDir = 0;
+      strokeSegDist = 0;
+      strokeTotalDist = 0;
+      strokeReversals = 0;
+      if (isDragging || pointerDownActive) {
+        if (pointerIdActive >= 0) {
+          try {
+            actorEl?.releasePointerCapture(pointerIdActive);
+          } catch {
+            // Ignore capture release errors
+          }
+        }
+        pointerDownActive = false;
+        pointerIdActive = -1;
+        didDragThisPointer = false;
+        isDragging = false;
+        dangleTilt = 0;
+        if (isStageContext && stageEl) {
+          const { width, floorBottom } = measurePromenade();
+          petBottom = floorBottom;
+          petX = clampPromenadeX(petX, width);
+        }
+        if (pose === 'dangle') {
+          pose = lastRestPose;
+          anim = 'none';
+        }
+      }
+    }
+    if (nextFocus === 'muted' || nextFocus === 'hidden') {
+      dismissSpeechBubble(true);
+      overdueLeaving = false;
+      overdueVisible = false;
+    }
+    if (nextFocus === 'hidden') {
+      clearAllTimers();
+      clearPetInstanceActive(instanceId);
+      showHearts = false;
+      showSnackCrumbs = false;
+      showPatPuff = false;
+      zzzVisible = false;
+      zzzLeaving = false;
+      mischiefActive = false;
+    }
+  }
+
   function showSpeechBubble(text: string, durationMs = 3400): void {
+    if (isMutedFocus || isHiddenFocus) return;
     bubbleTimer = cancelTimer(bubbleTimer);
     bubbleLeaveTimer = cancelTimer(bubbleLeaveTimer);
     bubbleLeaving = false;
@@ -1279,7 +1372,9 @@
 
   async function handleMysteryBoxClick(event: MouseEvent): Promise<void> {
     event.stopPropagation();
-    if (openingMysteryBox || effectiveSleeping || !petRpgEnabled) return;
+    if (openingMysteryBox || effectiveSleeping || isGhostFocus || isHiddenFocus || !petRpgEnabled) {
+      return;
+    }
     openingMysteryBox = true;
     try {
       const reward = await petOpenMysteryBox();
@@ -1301,7 +1396,7 @@
   }
 
   function handleActorDragOver(event: DragEvent): void {
-    if (!interactive || effectiveSleeping) return;
+    if (!interactive || effectiveSleeping || isGhostFocus || isHiddenFocus) return;
     event.preventDefault();
     if (event.dataTransfer) {
       event.dataTransfer.dropEffect = 'copy';
@@ -1317,7 +1412,7 @@
     event.preventDefault();
     event.stopPropagation();
     isDropTarget = false;
-    if (!interactive || effectiveSleeping) return;
+    if (!interactive || effectiveSleeping || isGhostFocus || isHiddenFocus) return;
     const rawText = event.dataTransfer?.getData('text/plain') ?? '';
     const trimmed = rawText.trim();
     if (!trimmed) return;
@@ -1631,7 +1726,7 @@
   }
 
   function handleActorContextMenu(event: MouseEvent): void {
-    if (!interactive || docHidden || context === 'empty') return;
+    if (!interactive || docHidden || context === 'empty' || isGhostFocus || isHiddenFocus) return;
     event.preventDefault();
     event.stopPropagation();
     dblClickBallTimer = cancelTimer(dblClickBallTimer);
@@ -2324,18 +2419,17 @@
       const nextMode: PetFocusMode = petFocusMode === 'ghost' ? 'normal' : 'ghost';
       void petSetFocusMode(nextMode)
         .then((cfg) => {
-          petFocusMode = normalizeFocusMode(cfg.petFocusMode ?? nextMode);
-          showSpeechBubble(
-            petFocusMode === 'ghost' ? '已切换半透明穿透模式～' : '已恢复正常陪伴模式～',
-            2600
-          );
+          applyFocusMode(cfg.petFocusMode ?? nextMode);
+          if (petFocusMode === 'normal') {
+            showSpeechBubble('已恢复正常陪伴模式～', 2600);
+          }
         })
         .catch(() => {});
     }
   }
 
   function handleActorClick(): void {
-    if (!interactive || effectiveSleeping || didDragThisPointer) {
+    if (!interactive || effectiveSleeping || isGhostFocus || isHiddenFocus || didDragThisPointer) {
       didDragThisPointer = false;
       return;
     }
@@ -2378,7 +2472,16 @@
 
   // Shimeji in-window pointer drag + dangle + throw parabolic physics
   function handleActorPointerDown(event: PointerEvent): void {
-    if (event.button !== 0 || !interactive || effectiveSleeping || !isStageContext) return;
+    if (
+      event.button !== 0 ||
+      !interactive ||
+      effectiveSleeping ||
+      isGhostFocus ||
+      isHiddenFocus ||
+      !isStageContext
+    ) {
+      return;
+    }
     if (context === 'drawer') {
       markUserActivity();
     } else {
@@ -2402,7 +2505,7 @@
   }
 
   function handleActorPointerMove(event: PointerEvent): void {
-    if (!interactive || effectiveSleeping) return;
+    if (!interactive || effectiveSleeping || isGhostFocus || isHiddenFocus) return;
 
     // 1. Active drag -> lift & dangle with horizontal velocity tilt
     if (pointerDownActive && event.pointerId === pointerIdActive && isStageContext) {
@@ -2892,11 +2995,13 @@
     };
   });
 
-  // Load persisted affection & live petSize / petMischiefEnabled / petRoutineEnabled settings
+  // Load persisted affection & live petSize / opacity / focusMode / routine settings
   $effect(() => {
     if (context === 'empty') return;
     let alive = true;
     let unlistenSettings: UnlistenFn | null = null;
+    let unlistenFocus: UnlistenFn | null = null;
+    let unlistenOpacityPreview: UnlistenFn | null = null;
     void Promise.all([getPetAffection(), getSettings()])
       .then(([score, cfg]) => {
         if (!alive) return;
@@ -2904,21 +3009,27 @@
           affection = Math.max(0, Math.min(100, Math.round(score)));
         }
         petSize = normalizePetSize(cfg.petSize);
+        petOpacity = normalizePetOpacity(cfg.petOpacity, DEFAULT_PET_OPACITY);
+        petGhostOpacity = normalizePetGhostOpacity(cfg.petGhostOpacity, DEFAULT_PET_GHOST_OPACITY);
         petMischiefEnabled = cfg.petMischiefEnabled !== false;
         petRoutineEnabled = cfg.petRoutineEnabled !== false;
         petRpgEnabled = cfg.petRpgEnabled !== false;
         petDoubleClickAction = normalizeDoubleClickAction(cfg.petDoubleClickAction);
-        petFocusMode = normalizeFocusMode(cfg.petFocusMode);
+        applyFocusMode(cfg.petFocusMode);
         if (!petRoutineEnabled) clearMealBowl();
       })
       .catch(() => {});
     void onSettingsChanged((cfg) => {
       if (!alive) return;
       petSize = normalizePetSize(cfg.petSize);
+      petOpacity = normalizePetOpacity(cfg.petOpacity, DEFAULT_PET_OPACITY);
+      petGhostOpacity = normalizePetGhostOpacity(cfg.petGhostOpacity, DEFAULT_PET_GHOST_OPACITY);
+      previewPetOpacity = null;
+      previewPetGhostOpacity = null;
       petMischiefEnabled = cfg.petMischiefEnabled !== false;
       petRpgEnabled = cfg.petRpgEnabled !== false;
       petDoubleClickAction = normalizeDoubleClickAction(cfg.petDoubleClickAction);
-      petFocusMode = normalizeFocusMode(cfg.petFocusMode);
+      applyFocusMode(cfg.petFocusMode);
       const nextRoutine = cfg.petRoutineEnabled !== false;
       petRoutineEnabled = nextRoutine;
       if (!nextRoutine) {
@@ -2935,9 +3046,48 @@
         }
       })
       .catch(() => {});
+    void onPetFocusChanged((payload) => {
+      if (!alive) return;
+      applyFocusMode(payload.focusMode);
+    })
+      .then((fn) => {
+        if (!alive) {
+          fn();
+        } else {
+          unlistenFocus = fn;
+        }
+      })
+      .catch(() => {});
+    void onPetOpacityPreview((payload) => {
+      if (!alive) return;
+      if (payload.petOpacity === undefined && payload.petGhostOpacity === undefined) {
+        previewPetOpacity = null;
+        previewPetGhostOpacity = null;
+        return;
+      }
+      if (payload.petOpacity !== undefined) {
+        previewPetOpacity = normalizePetOpacity(payload.petOpacity, DEFAULT_PET_OPACITY);
+      }
+      if (payload.petGhostOpacity !== undefined) {
+        previewPetGhostOpacity = normalizePetGhostOpacity(
+          payload.petGhostOpacity,
+          DEFAULT_PET_GHOST_OPACITY
+        );
+      }
+    })
+      .then((fn) => {
+        if (!alive) {
+          fn();
+        } else {
+          unlistenOpacityPreview = fn;
+        }
+      })
+      .catch(() => {});
     return () => {
       alive = false;
       unlistenSettings?.();
+      unlistenFocus?.();
+      unlistenOpacityPreview?.();
     };
   });
 
@@ -3509,7 +3659,7 @@
   });
 </script>
 
-{#if species}
+{#if species && !isHiddenFocus}
   {#if context === 'empty'}
     <div
       class="pet-empty-box"
@@ -3526,29 +3676,20 @@
     <div
       class="pet-compose-stage"
       class:is-compose-compact={composeCompact}
+      class:is-focus-ghost={isGhostFocus}
+      class:is-focus-muted={isMutedFocus}
       style={`width:${petWidth}px;height:${petHeight}px;top:${-(petHeight - 9)}px;`}
       data-pet={petId}
       data-species={species}
       data-ctx="compose"
       data-pose={pose}
       data-anim={anim}
+      data-focus-mode={petFocusMode}
       data-sleeping={effectiveSleeping ? 'true' : 'false'}
       data-active-timers={activeTimerCount}
+      aria-hidden={isGhostFocus ? 'true' : undefined}
     >
-      {#if bubbleText && !menuOpen}
-        <div
-          class="pet-bubble is-compose-bubble"
-          class:is-leaving={bubbleLeaving}
-          role="status"
-          aria-live="polite"
-        >
-          {#key bubbleKey}
-            <span class="pet-bubble-text">{bubbleText}</span>
-          {/key}
-        </div>
-      {/if}
-
-      {#if menuOpen}
+      {#if menuOpen && !isGhostFocus}
         <div
           bind:this={menuEl}
           class="pet-compose-menu"
@@ -3610,88 +3751,107 @@
         </div>
       {/if}
 
-      {#if showComposeMysteryBox}
-        <button
-          type="button"
-          class="pet-mystery-box is-compose-box"
-          title={`待开启惊喜盲盒 ×${pendingBoxesCount} · 点击拆开`}
-          aria-label={`有 ${pendingBoxesCount} 个惊喜盲盒，点击开启`}
-          onclick={handleMysteryBoxClick}
-        >
-          <svg class="pet-mystery-svg" viewBox="0 0 22 22" width="14" height="14" fill="none" aria-hidden="true">
-            <rect x="3" y="9" width="16" height="10" rx="2.5" fill="#FDE68A" stroke="#D97706" stroke-width="1.5" />
-            <rect x="2" y="6" width="18" height="4" rx="1.6" fill="#FBBF24" stroke="#D97706" stroke-width="1.4" />
-            <path d="M11 6 V19" stroke="#F43F5E" stroke-width="2.2" />
-            <path d="M11 6 C9.5 3.2 6.5 3.2 7.2 5.4 C7.7 6.3 9.5 6.2 11 6 Z" fill="#F43F5E" />
-            <path d="M11 6 C12.5 3.2 15.5 3.2 14.8 5.4 C14.3 6.3 12.5 6.2 11 6 Z" fill="#FB7185" />
-          </svg>
-          {#if pendingBoxesCount > 1}
-            <span class="pet-mystery-count">{pendingBoxesCount}</span>
-          {/if}
-        </button>
-      {/if}
-
-      {#if showSnackCrumbs}
-        {#key snackBurstKey}
-          <div class="pet-snacks is-compose-snacks" aria-hidden="true">
-            <span class="pet-crumb is-c1"></span>
-            <span class="pet-crumb is-c2"></span>
-            <span class="pet-crumb is-c3"></span>
-          </div>
-        {/key}
-      {/if}
-
-      {#if showHearts}
-        {#key heartsKey}
-          <div class="pet-hearts is-compose-hearts" aria-hidden="true">
-            <svg class="pet-heart-item is-h1" viewBox="0 0 14 12" width="11" height="10">
-              <path
-                d="M7 11.2 C7 11.2 1 7.6 1 3.8 C1 1.8 2.6 0.5 4.4 0.5 C5.6 0.5 6.5 1.1 7 2.1 C7.5 1.1 8.4 0.5 9.6 0.5 C11.4 0.5 13 1.8 13 3.8 C13 7.6 7 11.2 7 11.2 Z"
-                fill="#FF6B93"
-              />
-            </svg>
-            <svg class="pet-heart-item is-h2" viewBox="0 0 14 12" width="9" height="8">
-              <path
-                d="M7 11.2 C7 11.2 1 7.6 1 3.8 C1 1.8 2.6 0.5 4.4 0.5 C5.6 0.5 6.5 1.1 7 2.1 C7.5 1.1 8.4 0.5 9.6 0.5 C11.4 0.5 13 1.8 13 3.8 C13 7.6 7 11.2 7 11.2 Z"
-                fill="var(--accent, #ff84aa)"
-              />
-            </svg>
-          </div>
-        {/key}
-      {/if}
-
-      <button
-        bind:this={actorEl}
-        type="button"
-        class="pet-actor is-compose-actor"
-        style={`width:${petWidth}px;height:${petHeight}px;`}
-        class:is-noninteractive={!interactive}
-        class:is-drop-target={isDropTarget}
-        class:is-departing={isShuttleDeparting}
-        class:is-arriving={isShuttleArriving}
-        class:is-anim-hop={anim === 'hop' && species === 'xiaoman'}
-        class:is-anim-celebrate={anim === 'celebrate' && species === 'xiaoman'}
-        aria-label="桌面宠物，单击互动、摸头撒娇、拖入文本快记、右键打开互动菜单"
-        tabindex={interactive ? 0 : -1}
-        onpointermove={handleActorPointerMove}
-        onpointerleave={handleActorPointerLeave}
-        ondragover={handleActorDragOver}
-        ondragleave={handleActorDragLeave}
-        ondrop={handleActorDrop}
-        onclick={handleActorClick}
-        oncontextmenu={handleActorContextMenu}
+      <div
+        class="pet-visual-layer"
+        class:is-previewing={isOpacityPreviewing}
+        style={`opacity:${petVisualOpacity};`}
       >
-        <PetSprite
-          {species}
-          {pose}
-          {anim}
-          size={petWidth}
-          {typingPace}
-          compact={true}
-          sleeping={effectiveSleeping || petAsleep}
-          peek={true}
-        />
-      </button>
+        {#if bubbleText && !menuOpen && !isMutedFocus}
+          <div
+            class="pet-bubble is-compose-bubble"
+            class:is-leaving={bubbleLeaving}
+            role="status"
+            aria-live="polite"
+          >
+            {#key bubbleKey}
+              <span class="pet-bubble-text">{bubbleText}</span>
+            {/key}
+          </div>
+        {/if}
+
+        {#if showComposeMysteryBox}
+          <button
+            type="button"
+            class="pet-mystery-box is-compose-box"
+            title={`待开启惊喜盲盒 ×${pendingBoxesCount} · 点击拆开`}
+            aria-label={`有 ${pendingBoxesCount} 个惊喜盲盒，点击开启`}
+            onclick={handleMysteryBoxClick}
+          >
+            <svg class="pet-mystery-svg" viewBox="0 0 22 22" width="14" height="14" fill="none" aria-hidden="true">
+              <rect x="3" y="9" width="16" height="10" rx="2.5" fill="#FDE68A" stroke="#D97706" stroke-width="1.5" />
+              <rect x="2" y="6" width="18" height="4" rx="1.6" fill="#FBBF24" stroke="#D97706" stroke-width="1.4" />
+              <path d="M11 6 V19" stroke="#F43F5E" stroke-width="2.2" />
+              <path d="M11 6 C9.5 3.2 6.5 3.2 7.2 5.4 C7.7 6.3 9.5 6.2 11 6 Z" fill="#F43F5E" />
+              <path d="M11 6 C12.5 3.2 15.5 3.2 14.8 5.4 C14.3 6.3 12.5 6.2 11 6 Z" fill="#FB7185" />
+            </svg>
+            {#if pendingBoxesCount > 1}
+              <span class="pet-mystery-count">{pendingBoxesCount}</span>
+            {/if}
+          </button>
+        {/if}
+
+        {#if showSnackCrumbs}
+          {#key snackBurstKey}
+            <div class="pet-snacks is-compose-snacks" aria-hidden="true">
+              <span class="pet-crumb is-c1"></span>
+              <span class="pet-crumb is-c2"></span>
+              <span class="pet-crumb is-c3"></span>
+            </div>
+          {/key}
+        {/if}
+
+        {#if showHearts}
+          {#key heartsKey}
+            <div class="pet-hearts is-compose-hearts" aria-hidden="true">
+              <svg class="pet-heart-item is-h1" viewBox="0 0 14 12" width="11" height="10">
+                <path
+                  d="M7 11.2 C7 11.2 1 7.6 1 3.8 C1 1.8 2.6 0.5 4.4 0.5 C5.6 0.5 6.5 1.1 7 2.1 C7.5 1.1 8.4 0.5 9.6 0.5 C11.4 0.5 13 1.8 13 3.8 C13 7.6 7 11.2 7 11.2 Z"
+                  fill="#FF6B93"
+                />
+              </svg>
+              <svg class="pet-heart-item is-h2" viewBox="0 0 14 12" width="9" height="8">
+                <path
+                  d="M7 11.2 C7 11.2 1 7.6 1 3.8 C1 1.8 2.6 0.5 4.4 0.5 C5.6 0.5 6.5 1.1 7 2.1 C7.5 1.1 8.4 0.5 9.6 0.5 C11.4 0.5 13 1.8 13 3.8 C13 7.6 7 11.2 7 11.2 Z"
+                  fill="var(--accent, #ff84aa)"
+                />
+              </svg>
+            </div>
+          {/key}
+        {/if}
+
+        <button
+          bind:this={actorEl}
+          type="button"
+          class="pet-actor is-compose-actor"
+          style={`width:${petWidth}px;height:${petHeight}px;`}
+          class:is-noninteractive={!interactive || isGhostFocus}
+          class:is-drop-target={isDropTarget}
+          class:is-departing={isShuttleDeparting}
+          class:is-arriving={isShuttleArriving}
+          class:is-anim-hop={anim === 'hop' && species === 'xiaoman'}
+          class:is-anim-celebrate={anim === 'celebrate' && species === 'xiaoman'}
+          aria-label="桌面宠物，单击互动、摸头撒娇、拖入文本快记、右键打开互动菜单"
+          tabindex={interactive && !isGhostFocus ? 0 : -1}
+          onpointermove={handleActorPointerMove}
+          onpointerleave={handleActorPointerLeave}
+          ondragover={handleActorDragOver}
+          ondragleave={handleActorDragLeave}
+          ondrop={handleActorDrop}
+          onclick={handleActorClick}
+          oncontextmenu={handleActorContextMenu}
+        >
+          <PetSprite
+            {species}
+            {pose}
+            {anim}
+            size={petWidth}
+            {typingPace}
+            compact={true}
+            sleeping={effectiveSleeping || petAsleep}
+            peek={true}
+          />
+        </button>
+      </div>
     </div>
   {:else}
     <!-- Full interactive promenade stage for both 'drawer' and 'sticky' -->
@@ -3699,20 +3859,24 @@
       bind:this={stageEl}
       class="pet-drawer-stage"
       class:is-sticky-stage={context === 'sticky'}
+      class:is-focus-ghost={isGhostFocus}
+      class:is-focus-muted={isMutedFocus}
       data-pet={petId}
       data-species={species}
       data-ctx={context}
       data-pose={pose}
       data-anim={anim}
+      data-focus-mode={petFocusMode}
       data-sleeping={effectiveSleeping ? 'true' : 'false'}
-      data-interactive={interactive ? 'true' : 'false'}
+      data-interactive={interactive && !isGhostFocus ? 'true' : 'false'}
       data-active-timers={activeTimerCount}
+      aria-hidden={isGhostFocus ? 'true' : undefined}
     >
       {#if (ballActive || ballLeaving) && anim !== 'push-ball' && anim !== 'fetch-ball'}
         <div
           class="pet-wool-ball"
           class:is-leaving={ballLeaving}
-          style={`transform:translate3d(${ballX}px, ${-ballBottom}px, 0) rotate(${ballRot}deg);`}
+          style={`transform:translate3d(${ballX}px, ${-ballBottom}px, 0) rotate(${ballRot}deg);opacity:${petVisualOpacity};`}
           aria-hidden="true"
         >
           <svg class="pet-wool-ball-svg" viewBox="0 0 16 16" width="14" height="14" fill="none">
@@ -3732,8 +3896,8 @@
         class:is-pose-lie={visualPose === 'lie'}
         style={`width:${petWidth}px;height:${petHeight}px;transform:translate3d(${petX}px, ${-petBottom}px, 0);transition-duration:${moveDurationMs}ms, 180ms, 180ms;`}
       >
-        <!-- Speech bubble or interactive context menu (outside flipped container so text stays readable) -->
-        {#if menuOpen}
+        <!-- Interactive context menu (outside opacity layer so menu never dims!) -->
+        {#if menuOpen && !isGhostFocus}
           <div
             bind:this={menuEl}
             class="pet-menu"
@@ -3876,7 +4040,14 @@
               <span class="pet-menu-label">{petAsleep ? '叫醒宠物' : '打个小盹'}</span>
             </button>
           </div>
-        {:else if bubbleText}
+        {/if}
+
+        <div
+          class="pet-visual-layer"
+          class:is-previewing={isOpacityPreviewing}
+          style={`opacity:${petVisualOpacity};`}
+        >
+        {#if !menuOpen && bubbleText && !isMutedFocus}
           <div
             class="pet-bubble"
             class:is-sticky-bubble={context === 'sticky'}
@@ -3891,7 +4062,7 @@
               <span class="pet-bubble-text">{bubbleText}</span>
             {/key}
           </div>
-        {:else if overdueVisible}
+        {:else if !menuOpen && overdueVisible && !isMutedFocus}
           <div
             class="pet-overdue-sign"
             class:is-leaving={overdueLeaving}
@@ -3991,7 +4162,7 @@
           class="pet-actor"
           style={`width:${petWidth}px;height:${petHeight}px;`}
           class:is-sticky-actor={context === 'sticky'}
-          class:is-noninteractive={!interactive}
+          class:is-noninteractive={!interactive || isGhostFocus}
           class:is-dragging={isDragging}
           class:is-drop-target={isDropTarget}
           class:is-departing={isShuttleDeparting}
@@ -4001,7 +4172,7 @@
           class:is-anim-land={anim === 'land' && !isShuttleArriving}
           class:is-anim-yawn={anim === 'yawn'}
           aria-label="桌面宠物，单击互动、双击快捷动作、拖动拎起、摸头撒娇、拖入文本快记、右键打开菜单"
-          tabindex={interactive ? 0 : -1}
+          tabindex={interactive && !isGhostFocus ? 0 : -1}
           onpointerdown={handleActorPointerDown}
           onpointermove={handleActorPointerMove}
           onpointerup={handleActorPointerUp}
@@ -4039,6 +4210,7 @@
             </span>
           </span>
         </button>
+        </div>
       </div>
     </div>
   {/if}
@@ -4055,6 +4227,30 @@
     z-index: 12;
     pointer-events: none;
     overflow: hidden;
+  }
+
+  .pet-visual-layer {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    transition: opacity 160ms ease;
+  }
+
+  .pet-visual-layer.is-previewing {
+    transition-duration: 0ms;
+  }
+
+  .pet-drawer-stage.is-focus-ghost,
+  .pet-drawer-stage.is-focus-ghost .pet-mover,
+  .pet-drawer-stage.is-focus-ghost .pet-actor,
+  .pet-drawer-stage.is-focus-ghost .pet-mystery-box,
+  .pet-drawer-stage.is-focus-ghost .pet-menu,
+  .pet-compose-stage.is-focus-ghost,
+  .pet-compose-stage.is-focus-ghost .pet-actor,
+  .pet-compose-stage.is-focus-ghost .pet-mystery-box,
+  .pet-compose-stage.is-focus-ghost .pet-compose-menu {
+    pointer-events: none !important;
   }
 
   .pet-drawer-stage.is-sticky-stage {

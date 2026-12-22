@@ -1,4 +1,4 @@
-import type { DesktopPetPose, PetId, PetSize } from '../ipc/types';
+import type { DesktopPetPose, PetFocusMode, PetId, PetSize } from '../ipc/types';
 import type { ConcreteSkinId } from '../skins/types';
 
 export type { PetId, PetSize };
@@ -262,6 +262,41 @@ export function normalizePetAnim(raw: string | null | undefined): PetAnim {
     default:
       return 'none';
   }
+}
+
+export const DEFAULT_PET_OPACITY = 100;
+export const DEFAULT_PET_GHOST_OPACITY = 42;
+export const MIN_PET_OPACITY = 10;
+export const MAX_PET_OPACITY = 100;
+
+export function normalizePetOpacity(raw: unknown, fallback = DEFAULT_PET_OPACITY): number {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return Math.min(MAX_PET_OPACITY, Math.max(MIN_PET_OPACITY, Math.round(raw)));
+  }
+  return fallback;
+}
+
+export function normalizePetGhostOpacity(
+  raw: unknown,
+  fallback = DEFAULT_PET_GHOST_OPACITY
+): number {
+  return normalizePetOpacity(raw, fallback);
+}
+
+/**
+ * Resolve effective CSS opacity (0.0 | 0.10..=1.00) for any pet surface given its focus mode
+ * and percentage settings (`petOpacity` for normal/muted, `petGhostOpacity` for ghost, 0 for hidden).
+ */
+export function resolvePetEffectiveOpacity(
+  focusMode: PetFocusMode,
+  petOpacity: unknown,
+  petGhostOpacity: unknown
+): number {
+  if (focusMode === 'hidden') return 0;
+  if (focusMode === 'ghost') {
+    return normalizePetGhostOpacity(petGhostOpacity) / 100;
+  }
+  return normalizePetOpacity(petOpacity) / 100;
 }
 
 export function isLateNight(date: Date = new Date()): boolean {

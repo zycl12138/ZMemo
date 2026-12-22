@@ -74,6 +74,8 @@ export interface AppSettingsDto {
   petInteractive: boolean;
   petMode: PetMode;
   petSize?: PetSize;
+  petOpacity?: number;
+  petGhostOpacity?: number;
   petMischiefEnabled: boolean;
   petRoutineEnabled?: boolean;
   petActivityLevel?: PetActivityLevel;
@@ -558,6 +560,11 @@ export interface PetFocusChangedPayload {
   focusMode: PetFocusMode;
 }
 
+export interface PetOpacityPreviewPayload {
+  petOpacity?: number;
+  petGhostOpacity?: number;
+}
+
 export const EVENT_NOTES_CHANGED = 'zmemo://notes-changed' as const;
 export const EVENT_DRAWER_STATE = 'zmemo://drawer-state' as const;
 export const EVENT_DRAWER_FOCUS = 'zmemo://drawer-focus' as const;
@@ -574,6 +581,7 @@ export const EVENT_REMINDER_STATE = 'zmemo://reminder-state' as const;
 export const EVENT_PET_MEMORY_CHANGED = 'zmemo://pet-memory-changed' as const;
 export const EVENT_PET_RPG_CHANGED = 'zmemo://pet-rpg-changed' as const;
 export const EVENT_PET_FOCUS_CHANGED = 'zmemo://pet-focus-changed' as const;
+export const EVENT_PET_OPACITY_PREVIEW = 'zmemo://pet-opacity-preview' as const;
 export const EVENT_PET_HOOK_CHANGED = 'zmemo://pet-hook-changed' as const;
 
 export type UnlistenFn = () => void;

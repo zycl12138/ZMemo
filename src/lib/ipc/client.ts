@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { LogicalSize } from '@tauri-apps/api/dpi';
-import { listen } from '@tauri-apps/api/event';
+import { emit, listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
   mockBumpPetAffection,
@@ -23,6 +23,7 @@ import {
   mockDrawerSetDockSide,
   mockDrawerSetPeek,
   mockDrawerSetPinned,
+  mockEmitPetOpacityPreview,
   mockEmitPetSignal,
   mockExportDiagnostics,
   mockExportNotes,
@@ -76,6 +77,7 @@ import {
   EVENT_PET_FOCUS_CHANGED,
   EVENT_PET_HOOK_CHANGED,
   EVENT_PET_MEMORY_CHANGED,
+  EVENT_PET_OPACITY_PREVIEW,
   EVENT_PET_RPG_CHANGED,
   EVENT_PET_SIGNAL,
   EVENT_REMINDER_STATE,
@@ -116,6 +118,7 @@ import {
   type PetLifePollResultDto,
   type PetMealFeedResultDto,
   type PetMemorySummaryDto,
+  type PetOpacityPreviewPayload,
   type PetRpgStateDto,
   type PetSignalEvent,
   type PetSignalKind,
@@ -551,6 +554,14 @@ export async function petSetFocusMode(mode: PetFocusMode): Promise<AppSettingsDt
   return invoke<AppSettingsDto>('pet_set_focus_mode', { mode });
 }
 
+export async function emitPetOpacityPreview(payload: PetOpacityPreviewPayload): Promise<void> {
+  if (!isTauriRuntime()) {
+    mockEmitPetOpacityPreview(payload);
+    return;
+  }
+  await emit(EVENT_PET_OPACITY_PREVIEW, payload);
+}
+
 export async function petFeedItem(itemId?: string | null): Promise<PetRpgStateDto> {
   if (!isTauriRuntime()) return (await import('./mockRpg')).mockPetFeedItem(itemId ?? null);
   return invoke<PetRpgStateDto>('pet_feed_item', { itemId: itemId ?? null });
@@ -850,6 +861,17 @@ export async function onPetFocusChanged(
     return mockListen<PetFocusChangedPayload>(EVENT_PET_FOCUS_CHANGED, handler);
   }
   return listen<PetFocusChangedPayload>(EVENT_PET_FOCUS_CHANGED, (event) =>
+    handler(event.payload)
+  );
+}
+
+export async function onPetOpacityPreview(
+  handler: (payload: PetOpacityPreviewPayload) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return mockListen<PetOpacityPreviewPayload>(EVENT_PET_OPACITY_PREVIEW, handler);
+  }
+  return listen<PetOpacityPreviewPayload>(EVENT_PET_OPACITY_PREVIEW, (event) =>
     handler(event.payload)
   );
 }

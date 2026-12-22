@@ -2,6 +2,7 @@
   import { ICONS } from '../../../lib/components/icons';
   import {
     checkForUpdate,
+    emitPetOpacityPreview,
     exportDiagnostics,
     exportNotes,
     exportNotesToFile,
@@ -24,6 +25,7 @@
     PetFocusMode,
     PetId,
     PetMode,
+    PetOpacityPreviewPayload,
     PetSize,
     PetStripAlign,
     SyncStatusDto,
@@ -32,9 +34,15 @@
     UpdateProgressEvent
   } from '../../../lib/ipc/types';
   import {
+    DEFAULT_PET_GHOST_OPACITY,
+    DEFAULT_PET_OPACITY,
+    MAX_PET_OPACITY,
+    MIN_PET_OPACITY,
     PET_OPTIONS,
     PET_SIZE_OPTIONS,
+    normalizePetGhostOpacity,
     normalizePetId,
+    normalizePetOpacity,
     normalizePetSize
   } from '../../../lib/pet/species';
   import {
@@ -263,6 +271,8 @@
   ];
 
   let stripWidthInput = $state(60);
+  let petOpacityInput = $state(DEFAULT_PET_OPACITY);
+  let petGhostOpacityInput = $state(DEFAULT_PET_GHOST_OPACITY);
   let drawerWidthInput = $state(348);
   let drawerHeightInput = $state(580);
   let drawerOpacityInput = $state(100);
@@ -304,6 +314,10 @@
   const currentPetId = $derived<PetId>(normalizePetId(settings.petId));
   const currentPetMode = $derived<PetMode>(settings.petMode === 'desktop' ? 'desktop' : 'in-window');
   const currentPetSize = $derived<PetSize>(normalizePetSize(settings.petSize));
+  const currentPetOpacity = $derived(normalizePetOpacity(settings.petOpacity, DEFAULT_PET_OPACITY));
+  const currentPetGhostOpacity = $derived(
+    normalizePetGhostOpacity(settings.petGhostOpacity, DEFAULT_PET_GHOST_OPACITY)
+  );
   const currentPetFocusMode = $derived<PetFocusMode>(settings.petFocusMode ?? 'normal');
   const currentPetActivityLevel = $derived<PetActivityLevel>(settings.petActivityLevel ?? 'balanced');
   const currentPetZoneMode = $derived<PetDesktopZoneMode>(settings.petDesktopZoneMode ?? 'free');
@@ -385,6 +399,135 @@
       hoverExpandDelayMs: opt.hoverExpandDelayMs,
       leaveCollapseDelayMs: opt.leaveCollapseDelayMs
     });
+  }
+
+  let petOpacityPreviewRaf: number | null = null;
+  let pendingPetOpacityPreview: { seq: number; payload: PetOpacityPreviewPayload } | null = null;
+  let petOpacityPreviewSeq = 0;
+  let petOpacityFieldSeq = 0;
+  let petGhostOpacityFieldSeq = 0;
+  let previewEmitChain: Promise<void> = Promise.resolve();
+
+  function cancelPendingPetOpacityPreview(): void {
+    if (petOpacityPreviewRaf !== null && typeof cancelAnimationFrame !== 'undefined') {
+      cancelAnimationFrame(petOpacityPreviewRaf);
+      petOpacityPreviewRaf = null;
+    }
+    pendingPetOpacityPreview = null;
+  }
+
+  function enqueuePetOpacityPreview(
+    seq: number,
+    payload: PetOpacityPreviewPayload,
+    allowWhenStale = false
+  ): Promise<void> {
+    previewEmitChain = previewEmitChain
+      .catch(() => {})
+      .then(() => {
+        if (!allowWhenStale && seq !== petOpacityPreviewSeq) return;
+        return emitPetOpacityPreview(payload);
+      })
+      .catch(() => {});
+    return previewEmitChain;
+  }
+
+  function schedulePetOpacityPreview(seq: number, payload: PetOpacityPreviewPayload): void {
+    pendingPetOpacityPreview = { seq, payload };
+    if (typeof requestAnimationFrame === 'undefined') {
+      const toSend = pendingPetOpacityPreview;
+      pendingPetOpacityPreview = null;
+      if (toSend && toSend.seq === petOpacityPreviewSeq) {
+        void enqueuePetOpacityPreview(toSend.seq, toSend.payload);
+      }
+      return;
+    }
+    if (petOpacityPreviewRaf !== null) return;
+    petOpacityPreviewRaf = requestAnimationFrame(() => {
+      petOpacityPreviewRaf = null;
+      const toSend = pendingPetOpacityPreview;
+      pendingPetOpacityPreview = null;
+      if (toSend && toSend.seq === petOpacityPreviewSeq) {
+        void enqueuePetOpacityPreview(toSend.seq, toSend.payload);
+      }
+    });
+  }
+
+  function clearAllPetOpacityPreview(): void {
+    cancelPendingPetOpacityPreview();
+    petOpacityFieldSeq += 1;
+    petGhostOpacityFieldSeq += 1;
+    const seq = ++petOpacityPreviewSeq;
+    void enqueuePetOpacityPreview(seq, {});
+  }
+
+  function handlePetOpacityInput(raw: number): void {
+    const val = clampInt(raw, MIN_PET_OPACITY, MAX_PET_OPACITY, DEFAULT_PET_OPACITY);
+    petOpacityInput = val;
+    petOpacityFieldSeq += 1;
+    const seq = ++petOpacityPreviewSeq;
+    schedulePetOpacityPreview(seq, { petOpacity: val });
+  }
+
+  async function handlePetOpacityCommit(raw: number): Promise<void> {
+    const val = clampInt(raw, MIN_PET_OPACITY, MAX_PET_OPACITY, DEFAULT_PET_OPACITY);
+    petOpacityInput = val;
+    cancelPendingPetOpacityPreview();
+    const fieldSeq = ++petOpacityFieldSeq;
+    const seq = ++petOpacityPreviewSeq;
+    if (val === currentPetOpacity) {
+      void enqueuePetOpacityPreview(seq, {});
+      return;
+    }
+    void enqueuePetOpacityPreview(seq, { petOpacity: val });
+    try {
+      await onupdatesettings({ petOpacity: val });
+    } finally {
+      if (fieldSeq === petOpacityFieldSeq) {
+        const persisted = currentPetOpacity;
+        petOpacityInput = persisted;
+        if (seq === petOpacityPreviewSeq) {
+          const clearSeq = ++petOpacityPreviewSeq;
+          void enqueuePetOpacityPreview(clearSeq, {});
+        } else if (persisted !== val) {
+          void enqueuePetOpacityPreview(seq, { petOpacity: persisted }, true);
+        }
+      }
+    }
+  }
+
+  function handlePetGhostOpacityInput(raw: number): void {
+    const val = clampInt(raw, MIN_PET_OPACITY, MAX_PET_OPACITY, DEFAULT_PET_GHOST_OPACITY);
+    petGhostOpacityInput = val;
+    petGhostOpacityFieldSeq += 1;
+    const seq = ++petOpacityPreviewSeq;
+    schedulePetOpacityPreview(seq, { petGhostOpacity: val });
+  }
+
+  async function handlePetGhostOpacityCommit(raw: number): Promise<void> {
+    const val = clampInt(raw, MIN_PET_OPACITY, MAX_PET_OPACITY, DEFAULT_PET_GHOST_OPACITY);
+    petGhostOpacityInput = val;
+    cancelPendingPetOpacityPreview();
+    const fieldSeq = ++petGhostOpacityFieldSeq;
+    const seq = ++petOpacityPreviewSeq;
+    if (val === currentPetGhostOpacity) {
+      void enqueuePetOpacityPreview(seq, {});
+      return;
+    }
+    void enqueuePetOpacityPreview(seq, { petGhostOpacity: val });
+    try {
+      await onupdatesettings({ petGhostOpacity: val });
+    } finally {
+      if (fieldSeq === petGhostOpacityFieldSeq) {
+        const persisted = currentPetGhostOpacity;
+        petGhostOpacityInput = persisted;
+        if (seq === petOpacityPreviewSeq) {
+          const clearSeq = ++petOpacityPreviewSeq;
+          void enqueuePetOpacityPreview(clearSeq, {});
+        } else if (persisted !== val) {
+          void enqueuePetOpacityPreview(seq, { petGhostOpacity: persisted }, true);
+        }
+      }
+    }
   }
 
   async function handleSelectPetSize(petSize: PetSize): Promise<void> {
@@ -532,6 +675,8 @@
   let prevArchiveHours: number | undefined;
   let prevShortcut: string | undefined;
   let prevStripWidth: number | undefined;
+  let prevPetOpacity: number | undefined;
+  let prevPetGhostOpacity: number | undefined;
   let prevDrawerWidth: number | undefined;
   let prevDrawerHeight: number | undefined;
   let prevDrawerOpacity: number | undefined;
@@ -558,6 +703,21 @@
     if (nextStripWidth !== prevStripWidth) {
       prevStripWidth = nextStripWidth;
       stripWidthInput = nextStripWidth;
+    }
+
+    const nextPetOpacity = normalizePetOpacity(settings.petOpacity, DEFAULT_PET_OPACITY);
+    if (nextPetOpacity !== prevPetOpacity) {
+      prevPetOpacity = nextPetOpacity;
+      petOpacityInput = nextPetOpacity;
+    }
+
+    const nextPetGhostOpacity = normalizePetGhostOpacity(
+      settings.petGhostOpacity,
+      DEFAULT_PET_GHOST_OPACITY
+    );
+    if (nextPetGhostOpacity !== prevPetGhostOpacity) {
+      prevPetGhostOpacity = nextPetGhostOpacity;
+      petGhostOpacityInput = nextPetGhostOpacity;
     }
 
     const nextDrawerWidth = clampInt(settings.drawerWidth ?? 348, 300, 640, 348);
@@ -621,6 +781,7 @@
     return () => {
       alive = false;
       if (unlisten) unlisten();
+      clearAllPetOpacityPreview();
     };
   });
 
@@ -1301,7 +1462,7 @@
           {/if}
         </div>
 
-        <!-- Block 3: Pet Size -->
+        <!-- Block 3: Pet Size & Opacity -->
         <div class="pet-mode-box">
           <div class="pet-mode-head">宠物大小</div>
           <div class="pet-size-segment" role="radiogroup" aria-label="宠物大小">
@@ -1319,6 +1480,50 @@
               </button>
             {/each}
           </div>
+
+          <div class="slider-control">
+            <div class="pet-strip-head">
+              <label for="zm-pet-opacity">正常 / 静音不透明度</label>
+              <output for="zm-pet-opacity" class="slider-output">{petOpacityInput}%</output>
+            </div>
+            <input
+              id="zm-pet-opacity"
+              type="range"
+              class="pet-strip-range"
+              min="10"
+              max="100"
+              step="1"
+              value={petOpacityInput}
+              oninput={(e) =>
+                handlePetOpacityInput(Number((e.currentTarget as HTMLInputElement).value))}
+              onchange={(e) =>
+                void handlePetOpacityCommit(Number((e.currentTarget as HTMLInputElement).value))}
+            />
+          </div>
+
+          <div class="slider-control">
+            <div class="pet-strip-head">
+              <label for="zm-pet-ghost-opacity">半透明防误触不透明度</label>
+              <output for="zm-pet-ghost-opacity" class="slider-output">{petGhostOpacityInput}%</output>
+            </div>
+            <input
+              id="zm-pet-ghost-opacity"
+              type="range"
+              class="pet-strip-range"
+              min="10"
+              max="100"
+              step="1"
+              value={petGhostOpacityInput}
+              oninput={(e) =>
+                handlePetGhostOpacityInput(Number((e.currentTarget as HTMLInputElement).value))}
+              onchange={(e) =>
+                void handlePetGhostOpacityCommit(Number((e.currentTarget as HTMLInputElement).value))}
+            />
+          </div>
+
+          <p class="pet-mode-note">
+            拖动实时预览、松手保存；专注隐身时完全不显示，右键菜单保持清晰。
+          </p>
         </div>
 
         <!-- Block 4: Companion Activity Tier (Merged 5-in-1) -->

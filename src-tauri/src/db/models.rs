@@ -154,6 +154,19 @@ pub fn normalize_default_sticky_opacity(opacity: i32) -> i32 {
     opacity.clamp(40, 100)
 }
 
+pub const DEFAULT_PET_OPACITY: i32 = 100;
+pub const DEFAULT_PET_GHOST_OPACITY: i32 = 42;
+pub const PET_OPACITY_MIN: i32 = 10;
+pub const PET_OPACITY_MAX: i32 = 100;
+
+pub fn normalize_pet_opacity(opacity: i32) -> i32 {
+    opacity.clamp(PET_OPACITY_MIN, PET_OPACITY_MAX)
+}
+
+pub fn normalize_pet_ghost_opacity(opacity: i32) -> i32 {
+    opacity.clamp(PET_OPACITY_MIN, PET_OPACITY_MAX)
+}
+
 pub const DEFAULT_PET_HOOK_PORT: u16 = 47891;
 pub const PET_HOOK_PORT_MIN: u16 = 1024;
 pub const PET_HOOK_PORT_MAX: u16 = 65535;
@@ -314,6 +327,10 @@ pub struct AppSettingsDto {
     pub pet_mode: String,
     #[serde(default = "default_pet_size")]
     pub pet_size: String,
+    #[serde(default = "default_pet_opacity")]
+    pub pet_opacity: i32,
+    #[serde(default = "default_pet_ghost_opacity")]
+    pub pet_ghost_opacity: i32,
     #[serde(default = "default_true")]
     pub pet_mischief_enabled: bool,
     #[serde(default = "default_true")]
@@ -424,6 +441,14 @@ fn default_pet_size() -> String {
     "auto".to_string()
 }
 
+fn default_pet_opacity() -> i32 {
+    DEFAULT_PET_OPACITY
+}
+
+fn default_pet_ghost_opacity() -> i32 {
+    DEFAULT_PET_GHOST_OPACITY
+}
+
 fn default_pet_activity_level() -> String {
     "balanced".to_string()
 }
@@ -515,6 +540,8 @@ impl Default for AppSettingsDto {
             pet_interactive: true,
             pet_mode: default_pet_mode(),
             pet_size: default_pet_size(),
+            pet_opacity: default_pet_opacity(),
+            pet_ghost_opacity: default_pet_ghost_opacity(),
             pet_mischief_enabled: true,
             pet_routine_enabled: true,
             pet_activity_level: default_pet_activity_level(),
@@ -676,6 +703,10 @@ pub struct UpdateSettingsInput {
     pub pet_mode: Option<String>,
     #[serde(default)]
     pub pet_size: Option<String>,
+    #[serde(default)]
+    pub pet_opacity: Option<i32>,
+    #[serde(default)]
+    pub pet_ghost_opacity: Option<i32>,
     #[serde(default)]
     pub pet_mischief_enabled: Option<bool>,
     #[serde(default)]

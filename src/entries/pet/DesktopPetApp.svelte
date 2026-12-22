@@ -10,6 +10,7 @@
     onDesktopPetState,
     onPetFocusChanged,
     onPetMemoryChanged,
+    onPetOpacityPreview,
     onPetRpgChanged,
     onPetSignal,
     onSettingsChanged,
@@ -55,9 +56,14 @@
     getZmemoPerchLabel
   } from '../../lib/pet/lines';
   import {
+    DEFAULT_PET_GHOST_OPACITY,
+    DEFAULT_PET_OPACITY,
     PET_SIZE_OPTIONS,
     normalizePetAnim,
+    normalizePetGhostOpacity,
+    normalizePetOpacity,
     normalizePetSize,
+    resolvePetEffectiveOpacity,
     resolvePetSpecies,
     resolvePetSpriteWidth,
     resolvePetWindowSize,
@@ -69,6 +75,12 @@
   import { applySkinAttributes, resolveSkinId } from '../../lib/skins/registry';
 
   const STROKE_TRIGGER_PX = 24;
+  const PET_ACTOR_VERTICAL_PADDING_PX = 5;
+  const PET_CLIMB_BOTTOM_OFFSET_PX = 24;
+  const TOP_PILLS_TOP_PX = 4;
+  const DEFAULT_TOP_PILLS_HEIGHT_PX = 20;
+  const BUBBLE_SHIFT_DEFAULT_PX = 16;
+  const BUBBLE_SHIFT_WITH_TOP_PILL_PX = 8;
   const SPECIES_CYCLE: readonly PetSpecies[] = ['puppy', 'cat', 'pixel', 'xiaoman'];
   const HEART_SLOTS = [1, 2, 3, 4, 5] as const;
 
@@ -112,6 +124,21 @@
     return trimmed.length > maxChars ? `${trimmed.slice(0, maxChars)}…` : trimmed;
   }
 
+  function resolveAdaptiveOverlayTop(params: {
+    minTop: number;
+    desiredShift: number;
+    overlayHeight: number;
+    fallbackHeight: number;
+    safeGap: number;
+    petTop: number;
+  }): number {
+    const effectiveHeight =
+      params.overlayHeight > 0 ? params.overlayHeight : params.fallbackHeight;
+    const desiredTop = params.minTop + params.desiredShift;
+    const maxSafeTop = params.petTop - params.safeGap - effectiveHeight;
+    return Math.round(Math.max(params.minTop, Math.min(desiredTop, maxSafeTop)));
+  }
+
   type MenuActionId =
     | DesktopPetAction
     | 'toggle-chase'
@@ -140,6 +167,8 @@
     petMischiefEnabled: true,
     petRoutineEnabled: true,
     petSize: 'auto',
+    petOpacity: DEFAULT_PET_OPACITY,
+    petGhostOpacity: DEFAULT_PET_GHOST_OPACITY,
     petFocusMode: 'normal',
     petDoubleClickAction: 'ball',
     petRpgEnabled: true,
@@ -185,6 +214,8 @@
   });
   let companionDaysOverride = $state<number | null>(null);
   let focusMode = $state<PetFocusMode>('normal');
+  let previewPetOpacity = $state<number | null>(null);
+  let previewPetGhostOpacity = $state<number | null>(null);
   let rpgState = $state<PetRpgStateDto | null>(null);
   let purchasableSnacks = $state<PetCatalogItemDto[]>([]);
   let snackCatalogLoaded = false;
@@ -229,6 +260,11 @@
 
   let actorEl = $state<HTMLButtonElement | null>(null);
   let menuEl = $state<HTMLDivElement | null>(null);
+  let topPillsHeight = $state(0);
+  let bubbleHeight = $state(0);
+  let hookBadgeHeight = $state(0);
+  let pomoDoneHeight = $state(0);
+  let perchTipHeight = $state(0);
 
   // Non-reactive timers & rAF handles
   let dragRaf: number | null = null;
@@ -338,6 +374,22 @@
   );
   const isGhostFocus = $derived(focusMode === 'ghost');
   const isMutedFocus = $derived(focusMode === 'muted');
+  const isHiddenFocus = $derived(focusMode === 'hidden');
+  const effectivePetOpacity = $derived(
+    normalizePetOpacity(previewPetOpacity ?? settings.petOpacity, DEFAULT_PET_OPACITY)
+  );
+  const effectivePetGhostOpacity = $derived(
+    normalizePetGhostOpacity(
+      previewPetGhostOpacity ?? settings.petGhostOpacity,
+      DEFAULT_PET_GHOST_OPACITY
+    )
+  );
+  const isOpacityPreviewing = $derived(
+    previewPetOpacity !== null || previewPetGhostOpacity !== null
+  );
+  const petVisualOpacity = $derived(
+    resolvePetEffectiveOpacity(focusMode, effectivePetOpacity, effectivePetGhostOpacity)
+  );
   const focusMeta = $derived(FOCUS_MODE_META[focusMode]);
   const showPomodoroCompletePrompt = $derived(
     completedPomodoroNote !== null &&
@@ -545,6 +597,60 @@
     Math.max(10, Math.min(stageSize - 18, Math.round(petState.ballY)))
   );
   const bubbleMaxWidth = $derived(Math.max(142, stageSize - 12));
+  const petSpriteHeight = $derived(Math.round((spriteWidth * 52) / 60));
+  const petHeadTop = $derived(
+    stageSize -
+      (isClimbingSurface ? PET_CLIMB_BOTTOM_OFFSET_PX : 0) -
+      (petSpriteHeight + PET_ACTOR_VERTICAL_PADDING_PX)
+  );
+  const topPillsBottom = $derived(
+    hasTopStatusPill
+      ? TOP_PILLS_TOP_PX + (topPillsHeight > 0 ? topPillsHeight : DEFAULT_TOP_PILLS_HEIGHT_PX)
+      : 0
+  );
+  const bubbleTop = $derived.by(() => {
+    const isNote = renderedBubbleKind === 'note';
+    const hasTail = renderedBubbleKind === 'chat' || renderedBubbleKind === 'mischief';
+    const minTop = hasTopStatusPill ? topPillsBottom + (isNote ? 7 : 4) : isNote ? 8 : 6;
+    return resolveAdaptiveOverlayTop({
+      minTop,
+      desiredShift: hasTopStatusPill ? BUBBLE_SHIFT_WITH_TOP_PILL_PX : BUBBLE_SHIFT_DEFAULT_PX,
+      overlayHeight: bubbleHeight,
+      fallbackHeight: isNote ? 48 : 40,
+      safeGap: hasTail ? 14 : isNote ? 12 : 10,
+      petTop: petHeadTop
+    });
+  });
+  const hookBadgeTop = $derived(
+    resolveAdaptiveOverlayTop({
+      minTop: hasTopStatusPill ? topPillsBottom + 4 : 6,
+      desiredShift: hasTopStatusPill ? BUBBLE_SHIFT_WITH_TOP_PILL_PX : BUBBLE_SHIFT_DEFAULT_PX,
+      overlayHeight: hookBadgeHeight,
+      fallbackHeight: 36,
+      safeGap: 10,
+      petTop: petHeadTop
+    })
+  );
+  const pomoDoneTop = $derived(
+    resolveAdaptiveOverlayTop({
+      minTop: 6,
+      desiredShift: BUBBLE_SHIFT_DEFAULT_PX,
+      overlayHeight: pomoDoneHeight,
+      fallbackHeight: 40,
+      safeGap: 10,
+      petTop: petHeadTop
+    })
+  );
+  const perchTipTop = $derived(
+    resolveAdaptiveOverlayTop({
+      minTop: hasTopStatusPill ? topPillsBottom + 6 : 22,
+      desiredShift: hasTopStatusPill ? 6 : 0,
+      overlayHeight: perchTipHeight,
+      fallbackHeight: 22,
+      safeGap: 10,
+      petTop: petHeadTop
+    })
+  );
 
   function clearTransientTimers(): void {
     if (dragRaf !== null) {
@@ -625,12 +731,70 @@
     }, 900);
   }
 
+  function resetTransientPointerState(): void {
+    menuOpen = false;
+    actorHovered = false;
+    isDropTarget = false;
+    isDragging = false;
+    pointerDownActive = false;
+    pointerIdActive = -1;
+    didDragThisPointer = false;
+    dangleTilt = 0;
+    strokeLastX = null;
+    strokeDir = 0;
+    strokeSegDist = 0;
+    strokeTotalDist = 0;
+    strokeReversals = 0;
+    if (dragRaf !== null) {
+      cancelAnimationFrame(dragRaf);
+      dragRaf = null;
+    }
+    if (dblClickBallTimer !== null) {
+      clearTimeout(dblClickBallTimer);
+      dblClickBallTimer = null;
+    }
+  }
+
+  function applyFocusMode(nextRaw: unknown): void {
+    const nextFocus = normalizeFocusMode(nextRaw);
+    focusMode = nextFocus;
+    if (nextFocus === 'ghost' || nextFocus === 'hidden') {
+      resetTransientPointerState();
+    }
+    if (nextFocus === 'muted' || nextFocus === 'hidden') {
+      if (localBubbleTimer !== null) {
+        clearTimeout(localBubbleTimer);
+        localBubbleTimer = null;
+      }
+      if (bubbleLeaveTimer !== null) {
+        clearTimeout(bubbleLeaveTimer);
+        bubbleLeaveTimer = null;
+      }
+      localBubbleText = null;
+      renderedBubbleText = null;
+      bubbleHeight = 0;
+      bubbleLeaving = false;
+      prevBubbleRaw = null;
+    }
+    if (nextFocus === 'hidden') {
+      clearTransientTimers();
+      showHearts = false;
+      showSnackBurst = false;
+      emoteVisible = false;
+      emoteLeaving = false;
+      ballVisible = false;
+      ballLeaving = false;
+      zzzVisible = false;
+      zzzLeaving = false;
+    }
+  }
+
   function showLocalBubble(
     text: string,
     kind: PetBubbleKind = 'care',
     durationMs = 3600
   ): void {
-    if (docHidden || isSleeping || isMutedFocus) return;
+    if (docHidden || isSleeping || isMutedFocus || isHiddenFocus) return;
     if (localBubbleTimer !== null) {
       clearTimeout(localBubbleTimer);
       localBubbleTimer = null;
@@ -704,13 +868,7 @@
     }
 
     if (nextState.focusMode !== undefined) {
-      const nextFocus = normalizeFocusMode(nextState.focusMode);
-      focusMode = nextFocus;
-      if (nextFocus === 'ghost' || nextFocus === 'hidden') {
-        menuOpen = false;
-        actorHovered = false;
-        isDropTarget = false;
-      }
+      applyFocusMode(nextState.focusMode);
     }
     if (typeof nextState.pendingBoxes === 'number' && Number.isFinite(nextState.pendingBoxes)) {
       pendingBoxesCount = Math.max(0, Math.round(nextState.pendingBoxes));
@@ -839,6 +997,7 @@
         if (renderedBubbleText && !bubbleLeaving) {
           if (docHidden || isSleeping || isMutedFocus) {
             renderedBubbleText = null;
+            bubbleHeight = 0;
             bubbleLeaving = false;
           } else {
             bubbleLeaving = true;
@@ -846,6 +1005,7 @@
             bubbleLeaveTimer = setTimeout(() => {
               bubbleLeaveTimer = null;
               renderedBubbleText = null;
+              bubbleHeight = 0;
               bubbleLeaving = false;
             }, 170);
           }
@@ -1010,7 +1170,7 @@
         ]);
         if (!active) return;
         settings = initialSettings;
-        focusMode = normalizeFocusMode(initialPetState.focusMode ?? initialSettings.petFocusMode);
+        applyFocusMode(initialPetState.focusMode ?? initialSettings.petFocusMode);
         if (initialMem) {
           companionDaysOverride = initialMem.companionDays;
         }
@@ -1028,14 +1188,10 @@
         });
         const u2 = await onSettingsChanged((nextSettings) => {
           settings = nextSettings;
+          previewPetOpacity = null;
+          previewPetGhostOpacity = null;
           if (nextSettings.petFocusMode !== undefined) {
-            const nextFocus = normalizeFocusMode(nextSettings.petFocusMode);
-            focusMode = nextFocus;
-            if (nextFocus === 'ghost' || nextFocus === 'hidden') {
-              menuOpen = false;
-              actorHovered = false;
-              isDropTarget = false;
-            }
+            applyFocusMode(nextSettings.petFocusMode);
           }
           if (nextSettings.petInteractive === false) {
             actorHovered = false;
@@ -1064,12 +1220,22 @@
           applyIncomingRpgState(nextRpg);
         });
         const u6 = await onPetFocusChanged((payload) => {
-          const nextFocus = normalizeFocusMode(payload.focusMode);
-          focusMode = nextFocus;
-          if (nextFocus === 'ghost' || nextFocus === 'hidden') {
-            menuOpen = false;
-            actorHovered = false;
-            isDropTarget = false;
+          applyFocusMode(payload.focusMode);
+        });
+        const u7 = await onPetOpacityPreview((payload) => {
+          if (payload.petOpacity === undefined && payload.petGhostOpacity === undefined) {
+            previewPetOpacity = null;
+            previewPetGhostOpacity = null;
+            return;
+          }
+          if (payload.petOpacity !== undefined) {
+            previewPetOpacity = normalizePetOpacity(payload.petOpacity, DEFAULT_PET_OPACITY);
+          }
+          if (payload.petGhostOpacity !== undefined) {
+            previewPetGhostOpacity = normalizePetGhostOpacity(
+              payload.petGhostOpacity,
+              DEFAULT_PET_GHOST_OPACITY
+            );
           }
         });
 
@@ -1080,8 +1246,9 @@
           u4();
           u5();
           u6();
+          u7();
         } else {
-          unlisteners.push(u1, u2, u3, u4, u5, u6);
+          unlisteners.push(u1, u2, u3, u4, u5, u6, u7);
         }
       } catch (err) {
         console.error('[ZMemo] desktop-pet init failed:', err);
@@ -1102,13 +1269,13 @@
   }
 
   function handleActorPointerEnter(): void {
-    if (!petInteractive) return;
+    if (!petInteractive || isGhostFocus || isHiddenFocus) return;
     actorHovered = true;
   }
 
   function handleActorPointerDown(event: PointerEvent): void {
     // Dragging stays available with interaction off so the pet can always be moved out of the way.
-    if (event.button !== 0) return;
+    if (event.button !== 0 || isGhostFocus || isHiddenFocus) return;
     if (menuOpen) {
       menuOpen = false;
       return;
@@ -1129,6 +1296,7 @@
   }
 
   function handleActorPointerMove(event: PointerEvent): void {
+    if (isGhostFocus || isHiddenFocus) return;
     // 1. Cross-screen Shimeji drag streaming via rAF
     if (pointerDownActive && event.pointerId === pointerIdActive) {
       const dx = event.clientX - downClientX;
@@ -1310,7 +1478,7 @@
       void petSetFocusMode(nextMode)
         .then((updated) => {
           settings = updated;
-          focusMode = normalizeFocusMode(updated.petFocusMode ?? nextMode);
+          applyFocusMode(updated.petFocusMode ?? nextMode);
           if (focusMode === 'normal') {
             showLocalBubble('已恢复正常陪伴模式～', 'care', 2400);
           }
@@ -1322,7 +1490,7 @@
   }
 
   function handleActorClick(): void {
-    if (!petInteractive || isGhostFocus) return;
+    if (!petInteractive || isGhostFocus || isHiddenFocus) return;
     if (menuOpen) {
       menuOpen = false;
       return;
@@ -1566,7 +1734,7 @@
     try {
       const updated = await petSetFocusMode(nextMode);
       settings = updated;
-      focusMode = normalizeFocusMode(updated.petFocusMode ?? nextMode);
+      applyFocusMode(updated.petFocusMode ?? nextMode);
       if (focusMode === 'normal') {
         showLocalBubble('已恢复正常陪伴模式～', 'care', 2400);
       }
@@ -1593,7 +1761,7 @@
   function handleContextMenu(event: MouseEvent): void {
     event.preventDefault();
     // The right-click menu stays available with interaction off (explicit user commands).
-    if (isDragging || isGhostFocus) return;
+    if (isDragging || isGhostFocus || isHiddenFocus) return;
     const nextOpen = !menuOpen;
     menuOpen = nextOpen;
     if (nextOpen && rpgEnabled) {
@@ -1663,9 +1831,10 @@
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
   class="desktop-pet-stage"
-  class:is-menu-open={menuOpen}
+  class:is-menu-open={menuOpen && !isGhostFocus && !isHiddenFocus}
   class:is-focus-ghost={isGhostFocus}
   class:is-focus-muted={isMutedFocus}
+  class:is-focus-hidden={isHiddenFocus}
   style={`width:${stageSize}px;height:${stageSize}px;`}
   data-surface={petState.surface}
   data-pose={effectivePose}
@@ -1677,7 +1846,12 @@
   onmousedown={handleStageMouseDown}
   oncontextmenu={handleContextMenu}
 >
-  {#if species}
+  {#if species && !isHiddenFocus}
+    <div
+      class="desktop-pet-visual"
+      class:is-previewing={isOpacityPreviewing}
+      style={`opacity:${petVisualOpacity};`}
+    >
     <!-- Bouncing Wool Ball (smooth pop-in & fade-out, hidden when sprite renders bespoke ball habit) -->
     {#if ballVisible}
       <div
@@ -1719,7 +1893,7 @@
 
     <!-- Calm Static Top Status Pills (Pomodoro & Expedition, zero ticking timers, 0% idle CPU/GPU) -->
     {#if hasTopStatusPill}
-      <div class="desktop-top-pills">
+      <div class="desktop-top-pills" bind:offsetHeight={topPillsHeight}>
         {#if showPomodoroPill}
           <button
             type="button"
@@ -1758,7 +1932,8 @@
         class:is-hook-error={hookBadgeTone === 'error'}
         class:is-hook-success={hookBadgeTone === 'success'}
         class:is-hook-working={hookBadgeTone === 'working'}
-        style={`max-width:${bubbleMaxWidth}px;`}
+        bind:offsetHeight={hookBadgeHeight}
+        style={`max-width:${bubbleMaxWidth}px;top:${hookBadgeTop}px;`}
         title={`${trimmedHookSummary} · 点击打开多 Agent 联动面板`}
         aria-label={`外部 Agent 状态：${trimmedHookSummary}，点击打开联动面板`}
         onclick={handleHookBadgeClick}
@@ -1772,7 +1947,8 @@
     {#if showPomodoroCompletePrompt && completedPomodoroNote}
       <div
         class="desktop-pomo-done-wrap"
-        style={`max-width:${bubbleMaxWidth}px;`}
+        bind:offsetHeight={pomoDoneHeight}
+        style={`max-width:${bubbleMaxWidth}px;top:${pomoDoneTop}px;`}
         role="status"
         aria-live="polite"
       >
@@ -1809,7 +1985,8 @@
             class:is-note={renderedBubbleKind === 'note'}
             class:is-mischief={renderedBubbleKind === 'mischief'}
             class:is-leaving={bubbleLeaving}
-            style={`max-width:${bubbleMaxWidth}px;`}
+            bind:offsetHeight={bubbleHeight}
+            style={`max-width:${bubbleMaxWidth}px;top:${bubbleTop}px;`}
             title={renderedBubbleKind === 'note' ? '点一下收起小纸条并摸摸头' : '点一下安抚并摸摸头'}
             aria-label={renderedBubbleKind === 'note'
               ? `小纸条：${renderedBubbleText}，点击收起并摸摸头`
@@ -1831,7 +2008,8 @@
             class:is-chat={renderedBubbleKind === 'chat'}
             class:is-care={renderedBubbleKind === 'care'}
             class:is-leaving={bubbleLeaving}
-            style={`max-width:${bubbleMaxWidth}px;`}
+            bind:offsetHeight={bubbleHeight}
+            style={`max-width:${bubbleMaxWidth}px;top:${bubbleTop}px;`}
             role="status"
             aria-live="polite"
           >
@@ -1848,7 +2026,8 @@
       <div
         class="desktop-perch-tip"
         class:has-pomo-pill={hasTopStatusPill}
-        style={`max-width:${bubbleMaxWidth}px;`}
+        bind:offsetHeight={perchTipHeight}
+        style={`max-width:${bubbleMaxWidth}px;top:${perchTipTop}px;`}
         role="status"
       >
         <span class="perch-tip-dot" aria-hidden="true"></span>
@@ -2035,9 +2214,10 @@
         </span>
       </button>
     </div>
+    </div>
 
-    <!-- Compact Scrollable Right-Click Mini Menu (scales dynamically with petSize!) -->
-    {#if menuOpen}
+    <!-- Compact Scrollable Right-Click Mini Menu (outside opacity layer so menu never dims!) -->
+    {#if menuOpen && !isGhostFocus}
       <div
         bind:this={menuEl}
         class="pet-mini-menu"
@@ -2304,7 +2484,23 @@
     color: var(--text-primary);
     pointer-events: none;
     opacity: 1;
-    transition: opacity 220ms ease;
+  }
+
+  .desktop-pet-stage.is-focus-hidden {
+    display: none;
+  }
+
+  .desktop-pet-visual {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    opacity: 1;
+    transition: opacity 180ms ease;
+  }
+
+  .desktop-pet-visual.is-previewing {
+    transition-duration: 0ms;
   }
 
   .desktop-pet-stage.is-menu-open {
@@ -2312,13 +2508,13 @@
   }
 
   .desktop-pet-stage.is-focus-ghost {
-    opacity: 0.42;
     pointer-events: none;
   }
 
   .desktop-pet-stage.is-focus-ghost .desktop-actor,
   .desktop-pet-stage.is-focus-ghost .desktop-bubble.is-interactive,
   .desktop-pet-stage.is-focus-ghost .desktop-mystery-box,
+  .desktop-pet-stage.is-focus-ghost .desktop-coin-badge,
   .desktop-pet-stage.is-focus-ghost .desktop-pomo-pill,
   .desktop-pet-stage.is-focus-ghost .desktop-expedition-pill,
   .desktop-pet-stage.is-focus-ghost .desktop-hook-badge,
@@ -2408,7 +2604,7 @@
 
   .desktop-hook-badge {
     position: absolute;
-    top: 6px;
+    top: 22px;
     left: 50%;
     transform: translateX(-50%);
     width: max-content;
@@ -2436,7 +2632,7 @@
   }
 
   .desktop-hook-badge.has-top-pill {
-    top: 28px;
+    top: 36px;
   }
 
   .desktop-hook-badge:hover {
@@ -2511,7 +2707,7 @@
 
   .desktop-pomo-done-wrap {
     position: absolute;
-    top: 6px;
+    top: 22px;
     left: 50%;
     transform: translateX(-50%);
     width: max-content;
@@ -2574,7 +2770,7 @@
    * ============================================================ */
   .desktop-bubble {
     position: absolute;
-    top: 6px;
+    top: 22px;
     left: 50%;
     transform: translateX(-50%);
     max-width: 146px;
@@ -2598,7 +2794,7 @@
   }
 
   .desktop-bubble.has-pomo-pill {
-    top: 28px;
+    top: 36px;
   }
 
   .desktop-bubble.is-interactive {
@@ -2672,7 +2868,7 @@
 
   /* 3. Note bubble: Desktop Goose-inspired mini cream sticky note */
   .desktop-bubble.is-note {
-    top: 8px;
+    top: 24px;
     transform: translateX(-50%) rotate(-1.6deg);
     padding: 9px 10px 8px;
     border-radius: 4px 4px 10px 4px;
@@ -2682,6 +2878,10 @@
     font-weight: 600;
     box-shadow: 0 5px 14px rgba(82, 58, 20, 0.24), 0 1px 0 rgba(255, 255, 255, 0.85) inset;
     animation: zm-dp-note-in 240ms cubic-bezier(0.22, 1, 0.36, 1) 1 backwards;
+  }
+
+  .desktop-bubble.is-note.has-pomo-pill {
+    top: 39px;
   }
 
   .desktop-bubble.is-note:hover {
@@ -2773,7 +2973,7 @@
   }
 
   .desktop-perch-tip.has-pomo-pill {
-    top: 30px;
+    top: 36px;
   }
 
   .perch-tip-dot {

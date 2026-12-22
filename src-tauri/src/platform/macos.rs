@@ -363,11 +363,79 @@ pub fn is_foreground_fullscreen_with_max_age(
         monotonic_ms(),
         max_age,
         current_pid,
-        || scan_macos_foreground_fullscreen(monitors),
+        || scan_macos_foreground_fullscreen(monitors, current_pid),
     )
 }
 
-fn scan_macos_foreground_fullscreen(monitors: &[MonitorRect]) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MacWindowCandidate {
+    owner_pid: i32,
+    layer: i64,
+    alpha: f64,
+    is_onscreen: bool,
+    memory_usage: Option<i64>,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    is_ignored_owner: bool,
+}
+
+/// Evaluate whether the foreground application's topmost real layer-0 window covers any monitor
+/// fullscreen. Windows MUST be ordered front-to-back (matching `CGWindowListCopyWindowInfo`).
+///
+/// Filtering strictly by `frontmost_pid` and stopping at its first substantial layer-0 window
+/// prevents background apps and inactive secondary-display fullscreen windows from false-positiving.
+fn evaluate_macos_foreground_fullscreen(
+    frontmost_pid: i32,
+    self_pid: i32,
+    monitors: &[MonitorRect],
+    windows_front_to_back: &[MacWindowCandidate],
+) -> bool {
+    if monitors.is_empty() || frontmost_pid <= 0 || frontmost_pid == self_pid {
+        return false;
+    }
+
+    for win in windows_front_to_back {
+        if win.layer != 0 || win.owner_pid != frontmost_pid {
+            continue;
+        }
+        if win.alpha < 0.85 || !win.is_onscreen {
+            continue;
+        }
+        if matches!(win.memory_usage, Some(mem) if mem <= 0) {
+            continue;
+        }
+        if win.is_ignored_owner {
+            return false;
+        }
+        if !win.x.is_finite()
+            || !win.y.is_finite()
+            || !win.width.is_finite()
+            || !win.height.is_finite()
+            || win.width < 180.0
+            || win.height < 100.0
+        {
+            continue;
+        }
+        return rect_covers_any_monitor_fullscreen(
+            win.x,
+            win.y,
+            win.width,
+            win.height,
+            monitors,
+        );
+    }
+
+    false
+}
+
+fn scan_macos_foreground_fullscreen(monitors: &[MonitorRect], frontmost_pid: i32) -> bool {
+    let self_pid = std::process::id() as i32;
+    if monitors.is_empty() || frontmost_pid <= 0 || frontmost_pid == self_pid {
+        return false;
+    }
+
     crate::diagnostics::record_window_enum();
     let options =
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
@@ -375,12 +443,15 @@ fn scan_macos_foreground_fullscreen(monitors: &[MonitorRect]) -> bool {
         return false;
     };
 
-    let self_pid = std::process::id() as i64;
     let count = array.count();
     let now = Instant::now();
+    let frontmost_pid_i64 = frontmost_pid as i64;
+    let mut candidates = Vec::new();
+    let mut frontmost_ignored: Option<bool> = None;
 
     for idx in 0..count {
-        // SAFETY: `array` comes from `CGWindowListCopyWindowInfo`, containing `CFDictionary` entries.
+        // SAFETY: `array` comes from `CGWindowListCopyWindowInfo`, containing `CFDictionary` entries
+        // ordered front-to-back in Z-order.
         unsafe {
             let entry_ptr = array.value_at_index(idx);
             if entry_ptr.is_null() {
@@ -397,50 +468,46 @@ fn scan_macos_foreground_fullscreen(monitors: &[MonitorRect]) -> bool {
             let Some(owner_pid) = cf_dict_i64(dict, kCGWindowOwnerPID) else {
                 continue;
             };
-            if owner_pid == self_pid || owner_pid <= 0 {
+            if owner_pid != frontmost_pid_i64 {
                 continue;
             }
             let alpha = cf_dict_f64(dict, kCGWindowAlpha).unwrap_or(1.0);
-            if alpha < 0.85 {
-                continue;
-            }
-            if matches!(cf_dict_bool(dict, kCGWindowIsOnscreen), Some(false)) {
-                continue;
-            }
-            if let Some(mem) = cf_dict_i64(dict, kCGWindowMemoryUsage) {
-                if mem <= 0 {
-                    continue;
-                }
-            }
+            let is_onscreen = !matches!(cf_dict_bool(dict, kCGWindowIsOnscreen), Some(false));
+            let memory_usage = cf_dict_i64(dict, kCGWindowMemoryUsage);
 
-            let pid = owner_pid as i32;
-            let compute_ignored = || {
-                let owner_name = cf_dict_string(dict, kCGWindowOwnerName);
-                let running_app =
-                    NSRunningApplication::runningApplicationWithProcessIdentifier(pid);
-                let (bundle_id, is_regular) = match running_app {
-                    Some(app) => {
-                        let bid = app.bundleIdentifier().map(|s| s.to_string());
-                        let regular =
-                            app.activationPolicy() == NSApplicationActivationPolicy::Regular;
-                        (bid, Some(regular))
-                    }
-                    None => (None, None),
+            let is_ignored_owner = *frontmost_ignored.get_or_insert_with(|| {
+                let compute_ignored = || {
+                    let owner_name = cf_dict_string(dict, kCGWindowOwnerName);
+                    let running_app = NSRunningApplication::runningApplicationWithProcessIdentifier(
+                        frontmost_pid,
+                    );
+                    let (bundle_id, is_regular) = match running_app {
+                        Some(app) => {
+                            let bid = app.bundleIdentifier().map(|s| s.to_string());
+                            let regular =
+                                app.activationPolicy() == NSApplicationActivationPolicy::Regular;
+                            (bid, Some(regular))
+                        }
+                        None => (None, None),
+                    };
+                    is_ignored_macos_window_process(
+                        bundle_id.as_deref(),
+                        is_regular,
+                        owner_name.as_deref(),
+                    )
                 };
-                is_ignored_macos_window_process(
-                    bundle_id.as_deref(),
-                    is_regular,
-                    owner_name.as_deref(),
-                )
-            };
-            let ignored = match pid_ignored_cache().lock() {
-                Ok(mut global_cache) => {
-                    lookup_or_insert_pid_ignored(&mut global_cache, pid, now, compute_ignored)
+                match pid_ignored_cache().lock() {
+                    Ok(mut global_cache) => lookup_or_insert_pid_ignored(
+                        &mut global_cache,
+                        frontmost_pid,
+                        now,
+                        compute_ignored,
+                    ),
+                    Err(_) => compute_ignored(),
                 }
-                Err(_) => compute_ignored(),
-            };
-            if ignored {
-                continue;
+            });
+            if is_ignored_owner {
+                return false;
             }
 
             let bounds_ptr = dict.value((kCGWindowBounds as *const CFString).cast());
@@ -452,23 +519,36 @@ fn scan_macos_foreground_fullscreen(monitors: &[MonitorRect]) -> bool {
             if !CGRectMakeWithDictionaryRepresentation(Some(bounds_dict), &mut rect) {
                 continue;
             }
-            if rect.origin.x.is_finite()
+
+            candidates.push(MacWindowCandidate {
+                owner_pid: frontmost_pid,
+                layer,
+                alpha,
+                is_onscreen,
+                memory_usage,
+                x: rect.origin.x,
+                y: rect.origin.y,
+                width: rect.size.width,
+                height: rect.size.height,
+                is_ignored_owner,
+            });
+            // Stop collecting once we have the first substantial onscreen window of the foreground PID.
+            if alpha >= 0.85
+                && is_onscreen
+                && !matches!(memory_usage, Some(mem) if mem <= 0)
+                && rect.origin.x.is_finite()
                 && rect.origin.y.is_finite()
                 && rect.size.width.is_finite()
                 && rect.size.height.is_finite()
-                && rect_covers_any_monitor_fullscreen(
-                    rect.origin.x,
-                    rect.origin.y,
-                    rect.size.width,
-                    rect.size.height,
-                    monitors,
-                )
+                && rect.size.width >= 180.0
+                && rect.size.height >= 100.0
             {
-                return true;
+                break;
             }
         }
     }
-    false
+
+    evaluate_macos_foreground_fullscreen(frontmost_pid, self_pid, monitors, &candidates)
 }
 
 const MACH_HOST_CPU_LOAD_INFO: i32 = 3;
@@ -1539,5 +1619,95 @@ mod tests {
         );
         assert!(!r_pid);
         assert_eq!(scans, 5);
+    }
+
+    fn candidate(
+        owner_pid: i32,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    ) -> MacWindowCandidate {
+        MacWindowCandidate {
+            owner_pid,
+            layer: 0,
+            alpha: 1.0,
+            is_onscreen: true,
+            memory_usage: Some(1024),
+            x,
+            y,
+            width,
+            height,
+            is_ignored_owner: false,
+        }
+    }
+
+    #[test]
+    fn foreground_fullscreen_ignores_background_app_and_secondary_display_windows() {
+        let primary = MonitorRect::simple(0.0, 0.0, 1920.0, 1080.0, true);
+        let secondary = MonitorRect::simple(1920.0, 0.0, 2560.0, 1440.0, false);
+        let monitors = [primary, secondary];
+        let self_pid = 9999;
+
+        // 1. Background app (PID 200) is fullscreen on secondary monitor while user works in
+        //    windowed foreground app (PID 100) on primary monitor -> MUST NOT trigger fullscreen.
+        let windows_bg_fs = [
+            candidate(100, 120.0, 80.0, 1200.0, 800.0),
+            candidate(200, 1920.0, 0.0, 2560.0, 1440.0),
+        ];
+        assert!(!evaluate_macos_foreground_fullscreen(
+            100,
+            self_pid,
+            &monitors,
+            &windows_bg_fs
+        ));
+
+        // 2. ZMemo itself is frontmost while a background app is fullscreen -> false.
+        assert!(!evaluate_macos_foreground_fullscreen(
+            self_pid,
+            self_pid,
+            &monitors,
+            &windows_bg_fs
+        ));
+
+        // 3. Same app (PID 200) has active normal window on primary monitor in front of an older
+        //    fullscreen window on secondary monitor -> MUST inspect only the frontmost window -> false.
+        let windows_same_pid_secondary_fs = [
+            candidate(200, 100.0, 100.0, 1100.0, 760.0),
+            candidate(200, 1920.0, 0.0, 2560.0, 1440.0),
+        ];
+        assert!(!evaluate_macos_foreground_fullscreen(
+            200,
+            self_pid,
+            &monitors,
+            &windows_same_pid_secondary_fs
+        ));
+
+        // 4. Tiny helper / transparent overlay window in front of foreground app's real fullscreen
+        //    window is skipped, so genuine foreground fullscreen is still detected -> true.
+        let tiny_helper = candidate(200, 1920.0, 0.0, 10.0, 10.0);
+        let mut transparent_curtain = candidate(200, 1920.0, 0.0, 1200.0, 800.0);
+        transparent_curtain.alpha = 0.0;
+        let windows_real_fg_fs = [
+            tiny_helper,
+            transparent_curtain,
+            candidate(200, 1920.0, 0.0, 2560.0, 1440.0),
+        ];
+        assert!(evaluate_macos_foreground_fullscreen(
+            200,
+            self_pid,
+            &monitors,
+            &windows_real_fg_fs
+        ));
+
+        // 5. Ignored system process (e.g. Dock/Spotlight/Wallpaper) covering full monitor -> false.
+        let mut ignored_fs = candidate(300, 0.0, 0.0, 1920.0, 1080.0);
+        ignored_fs.is_ignored_owner = true;
+        assert!(!evaluate_macos_foreground_fullscreen(
+            300,
+            self_pid,
+            &monitors,
+            &[ignored_fs]
+        ));
     }
 }

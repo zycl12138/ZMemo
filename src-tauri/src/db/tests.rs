@@ -988,6 +988,66 @@ fn pet_size_setting_defaults_persists_validates_and_resolves_auto_by_pet_id() {
 }
 
 #[test]
+fn pet_opacity_settings_default_clamp_persist_and_fallback_for_legacy_json() {
+    let repo = NoteRepository::open_in_memory().expect("in-memory repo");
+    let defaults = repo.get_settings().expect("defaults");
+    assert_eq!(defaults.pet_opacity, 100);
+    assert_eq!(defaults.pet_ghost_opacity, 42);
+
+    // Valid values persist across reload and deserialize from camelCase JSON
+    let patch: UpdateSettingsInput =
+        serde_json::from_str(r#"{"petOpacity":78,"petGhostOpacity":28}"#).expect("deserialize");
+    let updated = repo.update_settings(patch).expect("update pet opacities");
+    assert_eq!(updated.pet_opacity, 78);
+    assert_eq!(updated.pet_ghost_opacity, 28);
+    let reloaded = repo.get_settings().expect("reload");
+    assert_eq!(reloaded.pet_opacity, 78);
+    assert_eq!(reloaded.pet_ghost_opacity, 28);
+
+    // Out-of-range inputs clamp cleanly to 10..=100
+    let clamped_low = repo
+        .update_settings(UpdateSettingsInput {
+            pet_opacity: Some(0),
+            pet_ghost_opacity: Some(-15),
+            ..Default::default()
+        })
+        .expect("clamp low");
+    assert_eq!(clamped_low.pet_opacity, 10);
+    assert_eq!(clamped_low.pet_ghost_opacity, 10);
+
+    let clamped_high = repo
+        .update_settings(UpdateSettingsInput {
+            pet_opacity: Some(180),
+            pet_ghost_opacity: Some(120),
+            ..Default::default()
+        })
+        .expect("clamp high");
+    assert_eq!(clamped_high.pet_opacity, 100);
+    assert_eq!(clamped_high.pet_ghost_opacity, 100);
+
+    // Legacy settings JSON missing petOpacity / petGhostOpacity falls back to 100 / 42
+    repo.set_meta(
+        META_APP_SETTINGS_JSON,
+        r#"{"skinId":"cloud-cat","petId":"xiaoman","petMode":"desktop","petFocusMode":"ghost"}"#,
+    )
+    .expect("seed legacy json");
+    let legacy = repo.get_settings().expect("read legacy");
+    assert_eq!(legacy.pet_opacity, 100);
+    assert_eq!(legacy.pet_ghost_opacity, 42);
+    assert_eq!(legacy.pet_focus_mode, "ghost");
+
+    // Corrupted out-of-range stored values also normalize safely on read
+    repo.set_meta(
+        META_APP_SETTINGS_JSON,
+        r#"{"petOpacity":3,"petGhostOpacity":250}"#,
+    )
+    .expect("seed out-of-range json");
+    let normalized = repo.get_settings().expect("read normalized");
+    assert_eq!(normalized.pet_opacity, 10);
+    assert_eq!(normalized.pet_ghost_opacity, 100);
+}
+
+#[test]
 fn restore_note_clears_group_if_referenced_group_was_deleted() {
     let repo = NoteRepository::open_in_memory().expect("in-memory repo");
     let group = repo
@@ -1728,4 +1788,133 @@ fn wave5_drawer_and_appearance_settings_backward_compat_clamping_and_validation(
     assert_eq!(empty_dto.list_density, "comfortable");
     assert_eq!(empty_dto.default_sticky_opacity, 100);
     assert_eq!(empty_dto.reminder_auto_dismiss_seconds, 0);
+}
+
+#[test]
+fn concurrent_update_settings_from_multiple_threads_preserves_all_patches_without_deadlock() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let repo = Arc::new(NoteRepository::open_in_memory().expect("open in-memory repo"));
+
+    // Run several concurrent rounds with distinct field updates, readers, and invalid patches.
+    for round in 0..8 {
+        let thread_count = 9;
+        let barrier = Arc::new(Barrier::new(thread_count));
+        let mut handles = Vec::with_capacity(thread_count);
+
+        let patches: Vec<UpdateSettingsInput> = vec![
+            UpdateSettingsInput {
+                skin_id: Some(if round % 2 == 0 {
+                    "cloud-cat".to_string()
+                } else {
+                    "aurora-glass".to_string()
+                }),
+                ..Default::default()
+            },
+            UpdateSettingsInput {
+                dock_side: Some(if round % 2 == 0 {
+                    "left".to_string()
+                } else {
+                    "right".to_string()
+                }),
+                ..Default::default()
+            },
+            UpdateSettingsInput {
+                sound_enabled: Some(round % 2 == 0),
+                ..Default::default()
+            },
+            UpdateSettingsInput {
+                pet_mode: Some(if round % 2 == 0 {
+                    "desktop".to_string()
+                } else {
+                    "in-window".to_string()
+                }),
+                ..Default::default()
+            },
+            UpdateSettingsInput {
+                font_size_px: Some(12 + (round % 6) as i32),
+                ..Default::default()
+            },
+            UpdateSettingsInput {
+                drawer_opacity: Some(60 + (round % 4) as i32 * 10),
+                ..Default::default()
+            },
+            UpdateSettingsInput {
+                onboarding_done: Some(true),
+                ..Default::default()
+            },
+        ];
+
+        for patch in patches {
+            let r = Arc::clone(&repo);
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                r.update_settings(patch).expect("valid concurrent patch must succeed");
+            }));
+        }
+
+        // Thread 8: invalid patch must fail cleanly without poisoning or holding locks.
+        {
+            let r = Arc::clone(&repo);
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                let res = r.update_settings(UpdateSettingsInput {
+                    skin_id: Some("definitely-invalid-skin".to_string()),
+                    ..Default::default()
+                });
+                assert!(res.is_err());
+            }));
+        }
+
+        // Thread 9: concurrent reader must never deadlock while writers commit.
+        {
+            let r = Arc::clone(&repo);
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                for _ in 0..10 {
+                    let loaded = r.get_settings().expect("concurrent get_settings must succeed");
+                    assert!(!loaded.resolved_platform.is_empty());
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("worker thread must not panic");
+        }
+
+        let final_cfg = repo.get_settings().expect("read merged settings");
+        assert_eq!(
+            final_cfg.skin_id,
+            if round % 2 == 0 {
+                "cloud-cat"
+            } else {
+                "aurora-glass"
+            }
+        );
+        assert_eq!(
+            final_cfg.dock_side,
+            if round % 2 == 0 { "left" } else { "right" }
+        );
+        assert_eq!(final_cfg.sound_enabled, round % 2 == 0);
+        assert_eq!(
+            final_cfg.pet_mode,
+            if round % 2 == 0 {
+                "desktop"
+            } else {
+                "in-window"
+            }
+        );
+        assert_eq!(final_cfg.font_size_px, 12 + (round % 6) as i32);
+        assert_eq!(final_cfg.drawer_opacity, 60 + (round % 4) as i32 * 10);
+        assert!(final_cfg.onboarding_done);
+        assert_eq!(
+            repo.get_meta(META_ONBOARDING_PENDING)
+                .expect("read onboarding_pending"),
+            None
+        );
+    }
 }

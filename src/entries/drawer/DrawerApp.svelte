@@ -216,6 +216,8 @@
     petInteractive: true,
     petMode: 'in-window',
     petSize: 'auto',
+    petOpacity: 100,
+    petGhostOpacity: 42,
     petMischiefEnabled: true,
     petRoutineEnabled: true,
     petActivityLevel: 'balanced',
@@ -430,12 +432,15 @@
   const isDrawerPetHost = $derived(
     isInWindowPetEnabled && inWindowPetHost.hostLabel === 'drawer'
   );
-  const showSummonPetBtn = $derived(
-    isInWindowPetEnabled && !isDrawerPetHost && inWindowPetHost.availableTargets.length > 0
-  );
   const isPetStealthMode = $derived(
     settings.petId !== 'none' &&
       (settings.petFocusMode === 'ghost' || settings.petFocusMode === 'hidden')
+  );
+  const showSummonPetBtn = $derived(
+    isInWindowPetEnabled &&
+      !isDrawerPetHost &&
+      !isPetStealthMode &&
+      inWindowPetHost.availableTargets.length > 0
   );
   const hideSkinMascot = $derived(settings.petId !== 'none');
   const isSleeping = $derived(

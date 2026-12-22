@@ -24,6 +24,14 @@ pub const REMINDER_CARD_WIDTH: f64 = 344.0;
 pub const REMINDER_CARD_MIN_HEIGHT: f64 = 132.0;
 pub const REMINDER_CARD_MAX_HEIGHT: f64 = 388.0;
 pub const MAX_VISIBLE_REMINDER_ITEMS: usize = 4;
+const MAX_SNAPSHOT_CAS_RETRIES: usize = 16;
+
+#[derive(Debug, Clone, PartialEq)]
+enum ReconcileCardOutcome {
+    SkippedEmpty,
+    BecameEmpty { revision: u64 },
+    Updated(ReminderCardStateDto),
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveReminderEntry {
@@ -415,32 +423,158 @@ pub fn on_notes_changed(app: &AppHandle) {
     }
 }
 
+fn get_reminder_state_on_runtime<F>(
+    runtime: &Mutex<ReminderRuntime>,
+    repo: &NoteRepository,
+    mut after_resolve_hook: F,
+) -> Result<ReminderCardStateDto, String>
+where
+    F: FnMut(usize, &Mutex<ReminderRuntime>),
+{
+    for attempt in 0..MAX_SNAPSHOT_CAS_RETRIES {
+        let (mut entries, snapshot_rev) = {
+            let rt = runtime
+                .lock()
+                .map_err(|e| format!("reminder state lock poisoned: {e}"))?;
+            if rt.active_entries.is_empty() {
+                return Ok(ReminderCardStateDto {
+                    items: Vec::new(),
+                    revision: rt.revision,
+                });
+            }
+            (rt.active_entries.clone(), rt.revision)
+        };
+
+        let items = resolve_active_card_items(repo, &mut entries)?;
+        after_resolve_hook(attempt, runtime);
+
+        let mut rt = runtime
+            .lock()
+            .map_err(|e| format!("reminder state lock poisoned: {e}"))?;
+        if rt.revision != snapshot_rev {
+            // Runtime changed while querying SQLite (dismiss/remove or new due batch);
+            // retry from the latest state rather than writing back a stale snapshot.
+            continue;
+        }
+        if rt.active_entries != entries {
+            rt.active_entries = entries;
+            rt.revision = rt.revision.wrapping_add(1);
+        }
+        return Ok(ReminderCardStateDto {
+            items,
+            revision: rt.revision,
+        });
+    }
+
+    // Contention fallback: return resolved current snapshot without mutating shared runtime.
+    let (mut entries, revision) = {
+        let rt = runtime
+            .lock()
+            .map_err(|e| format!("reminder state lock poisoned: {e}"))?;
+        (rt.active_entries.clone(), rt.revision)
+    };
+    let items = resolve_active_card_items(repo, &mut entries)?;
+    Ok(ReminderCardStateDto { items, revision })
+}
+
+fn reconcile_open_card_on_runtime<F>(
+    runtime: &Mutex<ReminderRuntime>,
+    repo: &NoteRepository,
+    mut after_resolve_hook: F,
+) -> Result<ReconcileCardOutcome, String>
+where
+    F: FnMut(usize, &Mutex<ReminderRuntime>),
+{
+    for attempt in 0..MAX_SNAPSHOT_CAS_RETRIES {
+        let (mut entries, snapshot_rev) = {
+            let rt = runtime
+                .lock()
+                .map_err(|e| format!("reminder state lock poisoned: {e}"))?;
+            if rt.active_entries.is_empty() {
+                return Ok(ReconcileCardOutcome::SkippedEmpty);
+            }
+            (rt.active_entries.clone(), rt.revision)
+        };
+
+        let items = resolve_active_card_items(repo, &mut entries)?;
+        after_resolve_hook(attempt, runtime);
+
+        let mut rt = runtime
+            .lock()
+            .map_err(|e| format!("reminder state lock poisoned: {e}"))?;
+        if rt.revision != snapshot_rev {
+            // Another mutation arrived during DB reconciliation; re-snapshot to avoid
+            // dropping newly arrived reminders or resurrecting dismissed/completed ones.
+            continue;
+        }
+        rt.active_entries = entries;
+        rt.revision = rt.revision.wrapping_add(1);
+        let revision = rt.revision;
+        if items.is_empty() {
+            return Ok(ReconcileCardOutcome::BecameEmpty { revision });
+        }
+        return Ok(ReconcileCardOutcome::Updated(ReminderCardStateDto {
+            items,
+            revision,
+        }));
+    }
+
+    Ok(ReconcileCardOutcome::SkippedEmpty)
+}
+
+fn merge_due_batch_on_runtime<F>(
+    runtime: &Mutex<ReminderRuntime>,
+    repo: &NoteRepository,
+    due_notes: &[NoteDto],
+    mut after_resolve_hook: F,
+) -> Result<Option<ReminderCardStateDto>, String>
+where
+    F: FnMut(usize, &Mutex<ReminderRuntime>),
+{
+    for attempt in 0..MAX_SNAPSHOT_CAS_RETRIES {
+        let (mut entries, snapshot_rev) = {
+            let rt = runtime
+                .lock()
+                .map_err(|e| format!("reminder state lock poisoned: {e}"))?;
+            (rt.active_entries.clone(), rt.revision)
+        };
+
+        merge_due_entries(&mut entries, due_notes);
+        let items = resolve_active_card_items(repo, &mut entries)?;
+        after_resolve_hook(attempt, runtime);
+
+        let mut rt = runtime
+            .lock()
+            .map_err(|e| format!("reminder state lock poisoned: {e}"))?;
+        if rt.revision != snapshot_rev {
+            // Concurrent dismiss/remove/update occurred while resolving due batch;
+            // re-merge onto the latest active list so old dismissed entries never resurrect.
+            continue;
+        }
+        if items.is_empty() {
+            if rt.active_entries != entries {
+                rt.active_entries = entries;
+                rt.revision = rt.revision.wrapping_add(1);
+            }
+            return Ok(None);
+        }
+        rt.active_entries = entries;
+        rt.revision = rt.revision.wrapping_add(1);
+        return Ok(Some(ReminderCardStateDto {
+            items,
+            revision: rt.revision,
+        }));
+    }
+
+    Err("reminder state contended during due batch merge".to_string())
+}
+
 /// Fetch the current active reminder card items (used by `ReminderApp` on initial mount).
 pub fn get_reminder_state(app: &AppHandle) -> Result<ReminderCardStateDto, String> {
     let state = app
         .try_state::<AppState>()
         .ok_or_else(|| "application state unavailable".to_string())?;
-
-    let mut entries = {
-        let rt = engine()
-            .inner
-            .lock()
-            .map_err(|e| format!("reminder state lock poisoned: {e}"))?;
-        rt.active_entries.clone()
-    };
-
-    let items = resolve_active_card_items(&state.repo, &mut entries)?;
-
-    let revision = {
-        let mut rt = engine()
-            .inner
-            .lock()
-            .map_err(|e| format!("reminder state lock poisoned: {e}"))?;
-        rt.active_entries = entries;
-        rt.revision
-    };
-
-    Ok(ReminderCardStateDto { items, revision })
+    get_reminder_state_on_runtime(&engine().inner, &state.repo, |_, _| {})
 }
 
 /// Idempotently mark a reminder note as done (never toggles an already-done note back to undone).
@@ -511,7 +645,7 @@ pub fn resize_reminder_window(app: &AppHandle, logical_height: f64) -> Result<()
 }
 
 fn remove_active_note(app: &AppHandle, note_id: &str) {
-    let empty_now = {
+    let (empty_now, revision) = {
         let Ok(mut rt) = engine().inner.lock() else {
             return;
         };
@@ -520,12 +654,19 @@ fn remove_active_note(app: &AppHandle, note_id: &str) {
         if rt.active_entries.len() != before {
             rt.revision = rt.revision.wrapping_add(1);
         }
-        rt.active_entries.is_empty()
+        (rt.active_entries.is_empty(), rt.revision)
     };
 
     if empty_now {
-        pet::clear_pending_reminder();
-        close_reminder_window(app);
+        let still_empty = engine()
+            .inner
+            .lock()
+            .map(|rt| rt.active_entries.is_empty() && rt.revision == revision)
+            .unwrap_or(false);
+        if still_empty {
+            pet::clear_pending_reminder();
+            close_reminder_window(app);
+        }
     } else {
         reconcile_open_card(app);
     }
@@ -536,49 +677,40 @@ fn reconcile_open_card(app: &AppHandle) {
         return;
     };
 
-    let mut entries = {
-        let Ok(rt) = engine().inner.lock() else {
-            return;
-        };
-        if rt.active_entries.is_empty() {
-            return;
+    let Ok(outcome) = reconcile_open_card_on_runtime(&engine().inner, &state.repo, |_, _| {}) else {
+        return;
+    };
+
+    match outcome {
+        ReconcileCardOutcome::SkippedEmpty => {}
+        ReconcileCardOutcome::BecameEmpty { revision } => {
+            // Re-verify no new reminder arrived after reconciliation before closing the window.
+            let still_empty = engine()
+                .inner
+                .lock()
+                .map(|rt| rt.active_entries.is_empty() && rt.revision == revision)
+                .unwrap_or(false);
+            if still_empty {
+                pet::clear_pending_reminder();
+                close_reminder_window(app);
+            }
         }
-        rt.active_entries.clone()
-    };
-
-    let Ok(items) = resolve_active_card_items(&state.repo, &mut entries) else {
-        return;
-    };
-
-    let revision = {
-        let Ok(mut rt) = engine().inner.lock() else {
-            return;
-        };
-        rt.active_entries = entries;
-        rt.revision = rt.revision.wrapping_add(1);
-        rt.revision
-    };
-
-    if items.is_empty() {
-        pet::clear_pending_reminder();
-        close_reminder_window(app);
-        return;
-    }
-
-    let dto = ReminderCardStateDto { items, revision };
-    let _ = app.emit(EVENT_REMINDER_STATE, &dto);
-    if let Some(win) = app.get_webview_window(REMINDER_LABEL) {
-        let est_h = estimate_reminder_card_height(dto.items.len());
-        let monitors = collect_app_monitors(app);
-        if let Some(current) = read_current_window_rect(&win) {
-            let (nx, ny, nw, nh) = compute_reminder_resize_frame(
-                &monitors,
-                current,
-                REMINDER_CARD_WIDTH,
-                est_h,
-                reminder_anchor_bottom(),
-            );
-            let _ = platform::set_window_frame_desktop(&win, nx, ny, nw, nh, None);
+        ReconcileCardOutcome::Updated(dto) => {
+            let _ = app.emit(EVENT_REMINDER_STATE, &dto);
+            if let Some(win) = app.get_webview_window(REMINDER_LABEL) {
+                let est_h = estimate_reminder_card_height(dto.items.len());
+                let monitors = collect_app_monitors(app);
+                if let Some(current) = read_current_window_rect(&win) {
+                    let (nx, ny, nw, nh) = compute_reminder_resize_frame(
+                        &monitors,
+                        current,
+                        REMINDER_CARD_WIDTH,
+                        est_h,
+                        reminder_anchor_bottom(),
+                    );
+                    let _ = platform::set_window_frame_desktop(&win, nx, ny, nw, nh, None);
+                }
+            }
         }
     }
 }
@@ -660,31 +792,11 @@ fn handle_due_batch(app: &AppHandle, due_notes: &[NoteDto]) -> Result<(), String
         .try_state::<AppState>()
         .ok_or_else(|| "application state unavailable".to_string())?;
 
-    let mut entries = {
-        let rt = engine()
-            .inner
-            .lock()
-            .map_err(|e| format!("reminder state lock poisoned: {e}"))?;
-        rt.active_entries.clone()
-    };
-
-    merge_due_entries(&mut entries, due_notes);
-    let items = resolve_active_card_items(&state.repo, &mut entries)?;
-    if items.is_empty() {
+    let Some(dto) =
+        merge_due_batch_on_runtime(&engine().inner, &state.repo, due_notes, |_, _| {})?
+    else {
         return Ok(());
-    }
-
-    let revision = {
-        let mut rt = engine()
-            .inner
-            .lock()
-            .map_err(|e| format!("reminder state lock poisoned: {e}"))?;
-        rt.active_entries = entries;
-        rt.revision = rt.revision.wrapping_add(1);
-        rt.revision
     };
-
-    let dto = ReminderCardStateDto { items, revision };
     let count = dto.items.len() as i64;
 
     present_reminder_window(app, &dto)?;
@@ -1275,5 +1387,203 @@ mod tests {
         assert_eq!(mx, 1560.0);
         assert_eq!(my, 20.0);
         assert_eq!(mh, 280.0);
+    }
+
+    fn make_runtime(entries: Vec<ActiveReminderEntry>, revision: u64) -> Mutex<ReminderRuntime> {
+        Mutex::new(ReminderRuntime {
+            wake_seq: 0,
+            revision,
+            active_entries: entries,
+            mem_watermark_floor: None,
+        })
+    }
+
+    #[test]
+    fn get_reminder_state_does_not_drop_new_reminder_or_resurrect_dismissed_one() {
+        let repo = NoteRepository::open_in_memory().expect("open in-memory db");
+        let t0 = 1_700_000_000_000_i64;
+        let a = make_note(&repo, "旧提醒 A", Some(t0));
+        let b = make_note(&repo, "新提醒 B", Some(t0 + 1_000));
+
+        // Case 1: New reminder B arrives while get_reminder_state is resolving [A]
+        let rt_add = make_runtime(
+            vec![ActiveReminderEntry {
+                note_id: a.id.clone(),
+                triggered_remind_at: t0,
+            }],
+            1,
+        );
+        let state_after_add = get_reminder_state_on_runtime(&rt_add, &repo, |attempt, runtime| {
+            if attempt == 0 {
+                let mut g = runtime.lock().unwrap();
+                merge_due_entries(&mut g.active_entries, std::slice::from_ref(&b));
+                g.revision = g.revision.wrapping_add(1);
+            }
+        })
+        .expect("get_reminder_state with concurrent add");
+        let ids: Vec<&str> = state_after_add.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, vec![a.id.as_str(), b.id.as_str()]);
+        assert_eq!(rt_add.lock().unwrap().active_entries.len(), 2);
+
+        // Case 2: User dismisses [A] while get_reminder_state is resolving [A]
+        let rt_dismiss = make_runtime(
+            vec![ActiveReminderEntry {
+                note_id: a.id.clone(),
+                triggered_remind_at: t0,
+            }],
+            1,
+        );
+        let state_after_dismiss =
+            get_reminder_state_on_runtime(&rt_dismiss, &repo, |attempt, runtime| {
+                if attempt == 0 {
+                    let mut g = runtime.lock().unwrap();
+                    g.active_entries.clear();
+                    g.revision = g.revision.wrapping_add(1);
+                }
+            })
+            .expect("get_reminder_state with concurrent dismiss");
+        assert!(state_after_dismiss.items.is_empty());
+        assert!(
+            rt_dismiss.lock().unwrap().active_entries.is_empty(),
+            "dismissed reminder must never be resurrected by stale snapshot"
+        );
+    }
+
+    #[test]
+    fn reconcile_open_card_does_not_drop_new_batch_or_resurrect_dismissed_entries() {
+        let repo = NoteRepository::open_in_memory().expect("open in-memory db");
+        let t0 = 1_700_000_000_000_i64;
+        let a = make_note(&repo, "已完成的 A", Some(t0));
+        let b = make_note(&repo, "并发到达的 B", Some(t0 + 2_000));
+        // Mark A done in DB so reconcile's first pass sees [A] -> []
+        repo.toggle_note_done(&a.id).unwrap();
+
+        // Case 1: While reconcile resolves [A] -> [], handle_due_batch adds [B]
+        let rt_new = make_runtime(
+            vec![ActiveReminderEntry {
+                note_id: a.id.clone(),
+                triggered_remind_at: t0,
+            }],
+            1,
+        );
+        let outcome = reconcile_open_card_on_runtime(&rt_new, &repo, |attempt, runtime| {
+            if attempt == 0 {
+                let mut g = runtime.lock().unwrap();
+                g.active_entries = vec![ActiveReminderEntry {
+                    note_id: b.id.clone(),
+                    triggered_remind_at: t0 + 2_000,
+                }];
+                g.revision = g.revision.wrapping_add(1);
+            }
+        })
+        .expect("reconcile with concurrent due batch");
+        match outcome {
+            ReconcileCardOutcome::Updated(dto) => {
+                assert_eq!(dto.items.len(), 1);
+                assert_eq!(dto.items[0].id, b.id);
+            }
+            other => panic!("expected Updated with B, got {other:?}"),
+        }
+        let remaining = &rt_new.lock().unwrap().active_entries;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].note_id, b.id);
+
+        // Case 2: While reconcile resolves active [B], user dismisses the card
+        let rt_dismiss = make_runtime(
+            vec![ActiveReminderEntry {
+                note_id: b.id.clone(),
+                triggered_remind_at: t0 + 2_000,
+            }],
+            1,
+        );
+        let outcome_dismiss =
+            reconcile_open_card_on_runtime(&rt_dismiss, &repo, |attempt, runtime| {
+                if attempt == 0 {
+                    let mut g = runtime.lock().unwrap();
+                    g.active_entries.clear();
+                    g.revision = g.revision.wrapping_add(1);
+                }
+            })
+            .expect("reconcile with concurrent dismiss");
+        assert_eq!(outcome_dismiss, ReconcileCardOutcome::SkippedEmpty);
+        assert!(rt_dismiss.lock().unwrap().active_entries.is_empty());
+    }
+
+    #[test]
+    fn handle_due_batch_does_not_resurrect_dismissed_or_removed_old_reminders() {
+        let repo = NoteRepository::open_in_memory().expect("open in-memory db");
+        let t0 = 1_700_000_000_000_i64;
+        let old_a = make_note(&repo, "旧提醒 A", Some(t0));
+        let old_c = make_note(&repo, "旧提醒 C", Some(t0 + 500));
+        let new_b = make_note(&repo, "新提醒 B", Some(t0 + 1_000));
+
+        // Case 1: User dismisses [old_a] while handle_due_batch is resolving [old_a, new_b]
+        let rt_dismiss = make_runtime(
+            vec![ActiveReminderEntry {
+                note_id: old_a.id.clone(),
+                triggered_remind_at: t0,
+            }],
+            1,
+        );
+        let dto = merge_due_batch_on_runtime(
+            &rt_dismiss,
+            &repo,
+            std::slice::from_ref(&new_b),
+            |attempt, runtime| {
+                if attempt == 0 {
+                    let mut g = runtime.lock().unwrap();
+                    g.active_entries.clear();
+                    g.revision = g.revision.wrapping_add(1);
+                }
+            },
+        )
+        .expect("merge due batch with concurrent dismiss")
+        .expect("new_b must still be presented");
+
+        assert_eq!(dto.items.len(), 1);
+        assert_eq!(dto.items[0].id, new_b.id);
+        let final_entries = &rt_dismiss.lock().unwrap().active_entries;
+        assert_eq!(final_entries.len(), 1);
+        assert_eq!(final_entries[0].note_id, new_b.id);
+
+        // Case 2: User completes/removes [old_a] while [old_c] stays active and [new_b] arrives
+        let rt_remove = make_runtime(
+            vec![
+                ActiveReminderEntry {
+                    note_id: old_a.id.clone(),
+                    triggered_remind_at: t0,
+                },
+                ActiveReminderEntry {
+                    note_id: old_c.id.clone(),
+                    triggered_remind_at: t0 + 500,
+                },
+            ],
+            1,
+        );
+        let dto2 = merge_due_batch_on_runtime(
+            &rt_remove,
+            &repo,
+            std::slice::from_ref(&new_b),
+            |attempt, runtime| {
+                if attempt == 0 {
+                    let mut g = runtime.lock().unwrap();
+                    g.active_entries.retain(|e| e.note_id != old_a.id);
+                    g.revision = g.revision.wrapping_add(1);
+                }
+            },
+        )
+        .expect("merge due batch with concurrent note removal")
+        .expect("old_c and new_b must both be presented");
+
+        let ids2: Vec<&str> = dto2.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids2, vec![old_c.id.as_str(), new_b.id.as_str()]);
+        let final_ids: Vec<String> = rt_remove
+            .lock()
+            .unwrap()
+            .active_entries
+            .iter()
+            .map(|e| e.note_id.clone())
+            .collect();
+        assert_eq!(final_ids, vec![old_c.id, new_b.id]);
     }
 }
