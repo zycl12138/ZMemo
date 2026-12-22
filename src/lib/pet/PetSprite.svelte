@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick, untrack } from 'svelte';
+  import { untrack } from 'svelte';
   import type { PetAnim, PetPose, PetSpecies } from './species';
   import PetSvgLayer from './PetSvgLayer.svelte';
   import {
@@ -616,29 +616,6 @@
         ? `${species}:empty`
         : resolveSvgBranchKey(shown.species, shown.pose, shown.anim)
   );
-
-  let svgStage = $state<HTMLSpanElement | null>(null);
-  $effect(() => {
-    if (!svgStage || sleeping || walkCycles !== 'infinite' || moveSpeed === undefined) return;
-    const running = shown.anim === 'run';
-    if (shown.pose !== 'walk' && shown.anim !== 'walk' && !running) return;
-
-    // Keep the current step phase as speed changes. Changing CSS duration
-    // directly would retime all elapsed cycles and jerk the feet backwards.
-    const referenceSpeed = running ? 185 : 88;
-    const rate = Math.min(1.35, Math.max(0, moveSpeed / referenceSpeed * (68 / renderWidth)));
-    // Walk -> run replaces the CSS animations in the child SVG.
-    const stage = svgStage;
-    void tick().then(() => {
-      const parts = stage.querySelectorAll('.is-walking :is(.pet-leg-a, .pet-leg-b, .pet-body-group, .pet-tail)');
-      parts.forEach((part) => {
-        for (const animation of part.getAnimations()) {
-          if (typeof animation.updatePlaybackRate === 'function') animation.updatePlaybackRate(rate);
-          else animation.playbackRate = rate;
-        }
-      });
-    });
-  });
 </script>
 
 {#if species === 'xiaoman'}
@@ -662,7 +639,6 @@
   <PetSvgLayer {species} {pose} {anim} mode="empty" {sleeping} />
 {:else}
   <span
-    bind:this={svgStage}
     class={`pet-sprite-stage ${speciesFadeClass}`}
     style={`width:${renderWidth}px;height:${renderHeight}px;`}
     data-visual-branch={displayedBranchKey}
@@ -682,6 +658,7 @@
         {sleeping}
         {walkCycles}
         {typingPace}
+        {moveSpeed}
       />
     </span>
   </span>

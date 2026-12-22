@@ -265,6 +265,7 @@
 
   const PET_HIT_REGION_SELECTOR = [
     '.desktop-actor',
+    '.pet-xiaoman-wrap canvas',
     '.desktop-bubble',
     '.desktop-perch-tip',
     '.desktop-zzz',
@@ -281,7 +282,7 @@
     '.pet-prop-slot',
     '.pet-bowl-wrap'
   ].join(', ');
-  const PET_HIT_PAD_PX = 4;
+  const PET_HIT_PAD_PX = 8;
   const PET_HIT_EPSILON = 0.5;
 
   let stageEl = $state<HTMLDivElement | null>(null);
@@ -2795,8 +2796,6 @@
     height: 15px;
     pointer-events: none;
     z-index: 6;
-    will-change: transform;
-    filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.28));
   }
 
   .desktop-ball-svg {
@@ -3326,7 +3325,9 @@
 
   .desktop-actor.is-drop-target {
     transform: scale(1.06);
-    filter: drop-shadow(0 0 6px var(--drop-ring));
+    outline: 2px solid var(--drop-ring);
+    outline-offset: 2px;
+    border-radius: 16px;
   }
 
   /* Static Clickable Desktop Mystery Box (strictly finite 2s entrance pop, 0 infinite animations!) */
