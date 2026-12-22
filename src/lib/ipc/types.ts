@@ -556,6 +556,14 @@ export interface MysteryBoxRewardDto {
   state: PetRpgStateDto;
 }
 
+export interface PetHitRegion {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  radius: number;
+}
+
 export interface PetFocusChangedPayload {
   focusMode: PetFocusMode;
 }
@@ -583,5 +591,6 @@ export const EVENT_PET_RPG_CHANGED = 'zmemo://pet-rpg-changed' as const;
 export const EVENT_PET_FOCUS_CHANGED = 'zmemo://pet-focus-changed' as const;
 export const EVENT_PET_OPACITY_PREVIEW = 'zmemo://pet-opacity-preview' as const;
 export const EVENT_PET_HOOK_CHANGED = 'zmemo://pet-hook-changed' as const;
+export const EVENT_PET_MENU_DISMISS = 'zmemo://pet-menu-dismiss' as const;
 
 export type UnlistenFn = () => void;

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import {
+    detectInitialPlatform,
     getDesktopPetState,
     getPetCatalog,
     getPetMemorySummary,
@@ -10,6 +11,7 @@
     onDesktopPetState,
     onPetFocusChanged,
     onPetMemoryChanged,
+    onPetMenuDismiss,
     onPetOpacityPreview,
     onPetRpgChanged,
     onPetSignal,
@@ -25,6 +27,8 @@
     petQuickNoteFromDrop,
     petSetChaseCursor,
     petSetFocusMode,
+    petSetHitRegions,
+    petSetMenuOpen,
     petStartPomodoro,
     petTriggerAction,
     updateSettings
@@ -37,6 +41,7 @@
     PetCatalogItemDto,
     PetDoubleClickAction,
     PetFocusMode,
+    PetHitRegion,
     PetId,
     PetMoodKind,
     PetRpgStateDto,
@@ -149,12 +154,12 @@
 
   let settings = $state<AppSettingsDto>({
     skinId: 'auto',
-    resolvedPlatform: 'macos',
+    resolvedPlatform: detectInitialPlatform(),
     dockSide: 'right',
     hoverExpandDelayMs: 180,
     leaveCollapseDelayMs: 450,
     autoArchiveDoneHours: 24,
-    globalShortcut: 'Alt+Space',
+    globalShortcut: 'Alt+`',
     soundEnabled: false,
     contentProtected: false,
     showInDockOrTaskbar: true,
@@ -258,6 +263,23 @@
   let zzzVisible = $state(false);
   let zzzLeaving = $state(false);
 
+  const PET_HIT_REGION_SELECTOR = [
+    '.desktop-actor',
+    '.desktop-bubble:not(.is-leaving)',
+    '.pet-mini-menu',
+    '.desktop-mystery-box',
+    '.desktop-pomo-pill',
+    '.desktop-expedition-pill',
+    '.desktop-pomo-done-wrap',
+    '.desktop-hook-badge',
+    '.desktop-coin-badge',
+    '.pet-prop-slot',
+    '.pet-bowl-wrap'
+  ].join(', ');
+  const PET_HIT_PAD_PX = 4;
+  const PET_HIT_EPSILON = 0.5;
+
+  let stageEl = $state<HTMLDivElement | null>(null);
   let actorEl = $state<HTMLButtonElement | null>(null);
   let menuEl = $state<HTMLDivElement | null>(null);
   let topPillsHeight = $state(0);
@@ -311,6 +333,16 @@
   let strokeWindowStart = 0;
   let lastPettedSentAt = 0;
 
+  let reportedMenuOpen = false;
+  let lastReportedHitRegions: PetHitRegion[] | null = null;
+  let lastReportedHitDpr = 0;
+  let scheduleHitRegionsImpl: (() => void) | null = null;
+  let cancelPendingHitRegionsImpl: (() => void) | null = null;
+
+  const isDesktopPetMode = $derived(settings.petMode === 'desktop');
+  const isWindowsPetRegionsActive = $derived(
+    runtimeKind === 'tauri' && settings.resolvedPlatform === 'windows'
+  );
   const resolvedSkin = $derived(resolveSkinId(settings.skinId, settings.resolvedPlatform));
   const species = $derived.by((): PetSpecies | null => {
     if (settings.petId === 'none') return null;
@@ -1119,7 +1151,8 @@
     applySkinAttributes(document.documentElement, {
       skinId: resolvedSkin,
       sleeping: isSleeping,
-      runtime: runtimeKind
+      runtime: runtimeKind,
+      platform: settings.resolvedPlatform
     });
     if (isSleeping) {
       clearTransientTimers();
@@ -1137,6 +1170,176 @@
       emoteLeaving = false;
       ballVisible = false;
       ballLeaving = false;
+    }
+  });
+
+  function hitRegionsEqual(
+    prevDpr: number,
+    prev: PetHitRegion[] | null,
+    nextDpr: number,
+    next: PetHitRegion[]
+  ): boolean {
+    if (!prev || prev.length !== next.length) return false;
+    if (Math.abs(prevDpr - nextDpr) > 0.001) return false;
+    for (let i = 0; i < next.length; i++) {
+      const a = prev[i];
+      const b = next[i];
+      if (
+        Math.abs(a.x - b.x) > PET_HIT_EPSILON ||
+        Math.abs(a.y - b.y) > PET_HIT_EPSILON ||
+        Math.abs(a.width - b.width) > PET_HIT_EPSILON ||
+        Math.abs(a.height - b.height) > PET_HIT_EPSILON ||
+        Math.abs(a.radius - b.radius) > PET_HIT_EPSILON
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function pushPetHitRegions(regions: PetHitRegion[]): void {
+    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+    if (hitRegionsEqual(lastReportedHitDpr, lastReportedHitRegions, dpr, regions)) {
+      return;
+    }
+    lastReportedHitDpr = dpr;
+    lastReportedHitRegions = regions;
+    void petSetHitRegions(regions).catch((err) => {
+      lastReportedHitRegions = null;
+      console.warn('[ZMemo] desktop-pet hit regions sync failed:', err);
+    });
+  }
+
+  // Notify Rust whenever the right-click mini menu opens or closes (Windows outside-click dismiss)
+  $effect(() => {
+    const nextOpen = menuOpen && isDesktopPetMode && !isGhostFocus && !isHiddenFocus;
+    if (nextOpen === reportedMenuOpen) return;
+    reportedMenuOpen = nextOpen;
+    void petSetMenuOpen(nextOpen).catch(() => {});
+  });
+
+  // Windows desktop pet hit-region observers (rAF-coalesced, deduped, zero idle CPU)
+  $effect(() => {
+    const root = stageEl;
+    if (!isWindowsPetRegionsActive || !root) {
+      scheduleHitRegionsImpl = null;
+      cancelPendingHitRegionsImpl = null;
+      lastReportedHitRegions = null;
+      return;
+    }
+
+    let rafId = 0;
+    const cancelPending = (): void => {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    };
+
+    const measureAndPush = (): void => {
+      rafId = 0;
+      if (effectiveDragging || isGhostFocus || isHiddenFocus || !isDesktopPetMode || !species) {
+        pushPetHitRegions([]);
+        return;
+      }
+      const stageRect = root.getBoundingClientRect();
+      const maxW = stageRect.width > 0 ? stageRect.width : stageSize;
+      const maxH = stageRect.height > 0 ? stageRect.height : stageSize;
+      const nodes = Array.from(root.querySelectorAll<HTMLElement>(PET_HIT_REGION_SELECTOR));
+      const regions: PetHitRegion[] = [];
+      for (const el of nodes) {
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) continue;
+        const x = Math.max(0, rect.x - stageRect.x - PET_HIT_PAD_PX);
+        const y = Math.max(0, rect.y - stageRect.y - PET_HIT_PAD_PX);
+        const right = Math.min(maxW, rect.x - stageRect.x + rect.width + PET_HIT_PAD_PX);
+        const bottom = Math.min(maxH, rect.y - stageRect.y + rect.height + PET_HIT_PAD_PX);
+        const width = right - x;
+        const height = bottom - y;
+        if (width <= 0 || height <= 0) continue;
+        const rawRadius = parseFloat(getComputedStyle(el).borderTopLeftRadius) || 0;
+        const radius = Math.min(
+          rawRadius > 0 ? rawRadius + PET_HIT_PAD_PX : 0,
+          width * 0.5,
+          height * 0.5
+        );
+        regions.push({ x, y, width, height, radius });
+      }
+      pushPetHitRegions(regions);
+    };
+
+    const schedule = (): void => {
+      if (!rafId) {
+        rafId = requestAnimationFrame(measureAndPush);
+      }
+    };
+
+    scheduleHitRegionsImpl = schedule;
+    cancelPendingHitRegionsImpl = cancelPending;
+
+    const resizeObserver =
+      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(schedule) : null;
+    resizeObserver?.observe(root);
+
+    const mutationObserver =
+      typeof MutationObserver !== 'undefined' ? new MutationObserver(schedule) : null;
+    mutationObserver?.observe(root, { childList: true, subtree: true });
+
+    root.addEventListener('transitionend', schedule);
+    root.addEventListener('animationend', schedule);
+    window.addEventListener('resize', schedule);
+    schedule();
+
+    return () => {
+      cancelPending();
+      scheduleHitRegionsImpl = null;
+      cancelPendingHitRegionsImpl = null;
+      lastReportedHitRegions = null;
+      resizeObserver?.disconnect();
+      mutationObserver?.disconnect();
+      root.removeEventListener('transitionend', schedule);
+      root.removeEventListener('animationend', schedule);
+      window.removeEventListener('resize', schedule);
+    };
+  });
+
+  // Re-sync Windows desktop pet hit regions on reactive state changes; unclip immediately during drag/ghost
+  $effect(() => {
+    if (!isWindowsPetRegionsActive || !stageEl) return;
+    const unclipNow =
+      effectiveDragging || isGhostFocus || isHiddenFocus || !isDesktopPetMode || !species;
+    void [
+      stageSize,
+      spriteWidth,
+      menuOpen,
+      isSleeping,
+      focusMode,
+      renderedBubbleText,
+      renderedBubbleKind,
+      bubbleLeaving,
+      bubbleHeight,
+      topPillsHeight,
+      hookBadgeHeight,
+      pomoDoneHeight,
+      showMysteryBox,
+      showPomodoroPill,
+      showExpeditionPill,
+      showPomodoroCompletePrompt,
+      showHookBadge,
+      showMicroEventCoinBadge,
+      showPropOverlay,
+      effectiveBowlState,
+      isClimbingSurface,
+      wallOnLeft,
+      wallOnRight,
+      facingLeft,
+      visualPose
+    ];
+    if (unclipNow) {
+      cancelPendingHitRegionsImpl?.();
+      pushPetHitRegions([]);
+    } else {
+      scheduleHitRegionsImpl?.();
     }
   });
 
@@ -1163,81 +1366,84 @@
 
     void (async () => {
       try {
-        const [initialSettings, initialPetState, initialMem] = await Promise.all([
-          getSettings(),
-          getDesktopPetState(),
-          getPetMemorySummary().catch(() => null)
-        ]);
-        if (!active) return;
-        settings = initialSettings;
-        applyFocusMode(initialPetState.focusMode ?? initialSettings.petFocusMode);
-        if (initialMem) {
-          companionDaysOverride = initialMem.companionDays;
-        }
-        applyIncomingPetState(initialPetState);
-        if (
-          !isTauriRuntime() &&
-          initialSettings.petRpgEnabled !== false &&
-          initialPetState.pendingBoxes === undefined
-        ) {
-          void refreshRpgState();
-        }
+        let gotSettingsEvent = false;
+        let gotPetStateEvent = false;
 
-        const u1 = await onDesktopPetState((nextState) => {
-          applyIncomingPetState(nextState);
-        });
-        const u2 = await onSettingsChanged((nextSettings) => {
-          settings = nextSettings;
-          previewPetOpacity = null;
-          previewPetGhostOpacity = null;
-          if (nextSettings.petFocusMode !== undefined) {
-            applyFocusMode(nextSettings.petFocusMode);
-          }
-          if (nextSettings.petInteractive === false) {
-            actorHovered = false;
-          }
-          if (nextSettings.petRpgEnabled === false && petState.activeMicroEvent?.kind === 'coin') {
-            const coinBubble = petState.activeMicroEvent.bubbleText;
-            petState = {
-              ...petState,
-              activeMicroEvent: null,
-              bubbleText:
-                petState.bubbleText && coinBubble && petState.bubbleText === coinBubble
-                  ? null
-                  : petState.bubbleText
-            };
-          }
-        });
-        const u3 = await onPetSignal((evt) => {
-          handleIncomingSignal(evt);
-        });
-        const u4 = await onPetMemoryChanged((summary) => {
-          if (species && summary.species === species) {
-            companionDaysOverride = summary.companionDays;
-          }
-        });
-        const u5 = await onPetRpgChanged((nextRpg) => {
-          applyIncomingRpgState(nextRpg);
-        });
-        const u6 = await onPetFocusChanged((payload) => {
-          applyFocusMode(payload.focusMode);
-        });
-        const u7 = await onPetOpacityPreview((payload) => {
-          if (payload.petOpacity === undefined && payload.petGhostOpacity === undefined) {
+        // Subscribe BEFORE initial fetches so startup settings / pet-state / dismiss events are never missed.
+        const [u1, u2, u3, u4, u5, u6, u7, u8] = await Promise.all([
+          onDesktopPetState((nextState) => {
+            if (!active) return;
+            gotPetStateEvent = true;
+            applyIncomingPetState(nextState);
+          }),
+          onSettingsChanged((nextSettings) => {
+            if (!active) return;
+            gotSettingsEvent = true;
+            settings = nextSettings;
             previewPetOpacity = null;
             previewPetGhostOpacity = null;
-            return;
-          }
-          if (payload.petOpacity !== undefined) {
-            previewPetOpacity = normalizePetOpacity(payload.petOpacity, DEFAULT_PET_OPACITY);
-          }
-          if (payload.petGhostOpacity !== undefined) {
-            previewPetGhostOpacity = normalizePetGhostOpacity(
-              payload.petGhostOpacity,
-              DEFAULT_PET_GHOST_OPACITY
-            );
-          }
-        });
+            if (nextSettings.petMode !== 'desktop') {
+              resetTransientPointerState();
+              clearTransientTimers();
+            }
+            if (nextSettings.petFocusMode !== undefined) {
+              applyFocusMode(nextSettings.petFocusMode);
+            }
+            if (nextSettings.petInteractive === false) {
+              actorHovered = false;
+            }
+            if (nextSettings.petRpgEnabled === false && petState.activeMicroEvent?.kind === 'coin') {
+              const coinBubble = petState.activeMicroEvent.bubbleText;
+              petState = {
+                ...petState,
+                activeMicroEvent: null,
+                bubbleText:
+                  petState.bubbleText && coinBubble && petState.bubbleText === coinBubble
+                    ? null
+                    : petState.bubbleText
+              };
+            }
+          }),
+          onPetSignal((evt) => {
+            if (!active) return;
+            handleIncomingSignal(evt);
+          }),
+          onPetMemoryChanged((summary) => {
+            if (!active) return;
+            if (species && summary.species === species) {
+              companionDaysOverride = summary.companionDays;
+            }
+          }),
+          onPetRpgChanged((nextRpg) => {
+            if (!active) return;
+            applyIncomingRpgState(nextRpg);
+          }),
+          onPetFocusChanged((payload) => {
+            if (!active) return;
+            applyFocusMode(payload.focusMode);
+          }),
+          onPetOpacityPreview((payload) => {
+            if (!active) return;
+            if (payload.petOpacity === undefined && payload.petGhostOpacity === undefined) {
+              previewPetOpacity = null;
+              previewPetGhostOpacity = null;
+              return;
+            }
+            if (payload.petOpacity !== undefined) {
+              previewPetOpacity = normalizePetOpacity(payload.petOpacity, DEFAULT_PET_OPACITY);
+            }
+            if (payload.petGhostOpacity !== undefined) {
+              previewPetGhostOpacity = normalizePetGhostOpacity(
+                payload.petGhostOpacity,
+                DEFAULT_PET_GHOST_OPACITY
+              );
+            }
+          }),
+          onPetMenuDismiss(() => {
+            if (!active) return;
+            menuOpen = false;
+          })
+        ]);
 
         if (!active) {
           u1();
@@ -1247,8 +1453,37 @@
           u5();
           u6();
           u7();
-        } else {
-          unlisteners.push(u1, u2, u3, u4, u5, u6, u7);
+          u8();
+          return;
+        }
+        unlisteners.push(u1, u2, u3, u4, u5, u6, u7, u8);
+
+        const [initialSettings, initialPetState, initialMem] = await Promise.all([
+          getSettings(),
+          getDesktopPetState(),
+          getPetMemorySummary().catch(() => null)
+        ]);
+        if (!active) return;
+        if (!gotSettingsEvent) {
+          settings = initialSettings;
+          if (initialSettings.petMode !== 'desktop') {
+            resetTransientPointerState();
+            clearTransientTimers();
+          }
+        }
+        if (initialMem) {
+          companionDaysOverride = initialMem.companionDays;
+        }
+        if (!gotPetStateEvent) {
+          applyFocusMode(initialPetState.focusMode ?? settings.petFocusMode);
+          applyIncomingPetState(initialPetState);
+        }
+        if (
+          !isTauriRuntime() &&
+          settings.petRpgEnabled !== false &&
+          initialPetState.pendingBoxes === undefined
+        ) {
+          void refreshRpgState();
         }
       } catch (err) {
         console.error('[ZMemo] desktop-pet init failed:', err);
@@ -1261,6 +1496,10 @@
       window.removeEventListener('blur', onBlur);
       unlisteners.forEach((fn) => fn());
       clearTransientTimers();
+      if (reportedMenuOpen) {
+        reportedMenuOpen = false;
+        void petSetMenuOpen(false).catch(() => {});
+      }
     };
   });
 
@@ -1269,13 +1508,13 @@
   }
 
   function handleActorPointerEnter(): void {
-    if (!petInteractive || isGhostFocus || isHiddenFocus) return;
+    if (!isDesktopPetMode || !petInteractive || isGhostFocus || isHiddenFocus) return;
     actorHovered = true;
   }
 
   function handleActorPointerDown(event: PointerEvent): void {
     // Dragging stays available with interaction off so the pet can always be moved out of the way.
-    if (event.button !== 0 || isGhostFocus || isHiddenFocus) return;
+    if (!isDesktopPetMode || event.button !== 0 || isGhostFocus || isHiddenFocus) return;
     if (menuOpen) {
       menuOpen = false;
       return;
@@ -1296,7 +1535,7 @@
   }
 
   function handleActorPointerMove(event: PointerEvent): void {
-    if (isGhostFocus || isHiddenFocus) return;
+    if (!isDesktopPetMode || isGhostFocus || isHiddenFocus) return;
     // 1. Cross-screen Shimeji drag streaming via rAF
     if (pointerDownActive && event.pointerId === pointerIdActive) {
       const dx = event.clientX - downClientX;
@@ -1490,7 +1729,7 @@
   }
 
   function handleActorClick(): void {
-    if (!petInteractive || isGhostFocus || isHiddenFocus) return;
+    if (!isDesktopPetMode || !petInteractive || isGhostFocus || isHiddenFocus) return;
     if (menuOpen) {
       menuOpen = false;
       return;
@@ -1538,7 +1777,7 @@
   }
 
   function handleActorDragOver(event: DragEvent): void {
-    if (isGhostFocus || isSleeping) return;
+    if (!isDesktopPetMode || isGhostFocus || isSleeping) return;
     event.preventDefault();
     if (event.dataTransfer) {
       event.dataTransfer.dropEffect = 'copy';
@@ -1554,7 +1793,7 @@
     event.preventDefault();
     event.stopPropagation();
     isDropTarget = false;
-    if (isGhostFocus || isSleeping) return;
+    if (!isDesktopPetMode || isGhostFocus || isSleeping) return;
     const rawText = event.dataTransfer?.getData('text/plain') ?? '';
     const trimmed = rawText.trim();
     if (!trimmed) return;
@@ -1761,7 +2000,7 @@
   function handleContextMenu(event: MouseEvent): void {
     event.preventDefault();
     // The right-click menu stays available with interaction off (explicit user commands).
-    if (isDragging || isGhostFocus || isHiddenFocus) return;
+    if (!isDesktopPetMode || isDragging || isGhostFocus || isHiddenFocus) return;
     const nextOpen = !menuOpen;
     menuOpen = nextOpen;
     if (nextOpen && rpgEnabled) {
@@ -1830,11 +2069,12 @@
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
+  bind:this={stageEl}
   class="desktop-pet-stage"
-  class:is-menu-open={menuOpen && !isGhostFocus && !isHiddenFocus}
+  class:is-menu-open={menuOpen && isDesktopPetMode && !isGhostFocus && !isHiddenFocus}
   class:is-focus-ghost={isGhostFocus}
   class:is-focus-muted={isMutedFocus}
-  class:is-focus-hidden={isHiddenFocus}
+  class:is-focus-hidden={isHiddenFocus || !isDesktopPetMode}
   style={`width:${stageSize}px;height:${stageSize}px;`}
   data-surface={petState.surface}
   data-pose={effectivePose}
@@ -1846,7 +2086,7 @@
   onmousedown={handleStageMouseDown}
   oncontextmenu={handleContextMenu}
 >
-  {#if species && !isHiddenFocus}
+  {#if isDesktopPetMode && species && !isHiddenFocus}
     <div
       class="desktop-pet-visual"
       class:is-previewing={isOpacityPreviewing}

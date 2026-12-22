@@ -66,7 +66,7 @@
       event.preventDefault();
       event.stopPropagation();
       oncancel();
-    } else if (event.key === 'Enter' && !event.isComposing) {
+    } else if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) {
       event.preventDefault();
       event.stopPropagation();
       saveDraft();

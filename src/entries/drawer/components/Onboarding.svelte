@@ -69,13 +69,16 @@
   let creatingPractice = $state(false);
 
   function formatShortcutDisplay(rawShortcut: string, platform: PlatformKind): string {
-    const raw = (rawShortcut || 'Alt+Space').trim();
+    const raw = (rawShortcut ?? '').trim();
+    if (!raw) {
+      return '未设置';
+    }
     const tokens = raw
       .split('+')
       .map((t) => t.trim())
       .filter(Boolean);
     if (tokens.length === 0) {
-      return platform === 'macos' ? '⌥Space' : 'Alt+Space';
+      return '未设置';
     }
     if (platform === 'macos') {
       const mapped = tokens.map((token) => {

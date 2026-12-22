@@ -3,6 +3,7 @@
   import SkinDecorations from '../../lib/components/SkinDecorations.svelte';
   import {
     closeHubWindow,
+    detectInitialPlatform,
     getPetCatalog,
     getPetExpeditionRoutes,
     getPetHookStatus,
@@ -230,12 +231,12 @@
 
   let settings = $state<AppSettingsDto>({
     skinId: 'auto',
-    resolvedPlatform: 'macos',
+    resolvedPlatform: detectInitialPlatform(),
     dockSide: 'right',
     hoverExpandDelayMs: 180,
     leaveCollapseDelayMs: 450,
     autoArchiveDoneHours: 24,
-    globalShortcut: 'Alt+Space',
+    globalShortcut: 'Alt+`',
     soundEnabled: false,
     contentProtected: false,
     showInDockOrTaskbar: true,
@@ -616,7 +617,8 @@
     applySkinAttributes(document.documentElement, {
       skinId: resolvedSkin,
       sleeping: docHidden,
-      runtime: runtimeKind
+      runtime: runtimeKind,
+      platform: settings.resolvedPlatform
     });
   });
 
@@ -1194,7 +1196,10 @@
       showToast('请先开启本地 Hook 以生成 Token');
       return;
     }
-    const cmd = `curl -X POST ${hookEndpointUrl} -H "X-ZMemo-Token: ${hookStatus.token}" -H "Content-Type: application/json" -d '{"agentId":"demo-agent","label":"测试Agent","state":"coding","note":"正在运行构建"}'`;
+    const cmd =
+      settings.resolvedPlatform === 'windows'
+        ? `curl.exe -X POST ${hookEndpointUrl} -H "X-ZMemo-Token: ${hookStatus.token}" -H "Content-Type: application/json" -d "{\\"agentId\\":\\"demo-agent\\",\\"label\\":\\"测试Agent\\",\\"state\\":\\"coding\\",\\"note\\":\\"正在运行构建\\"}"`
+        : `curl -X POST ${hookEndpointUrl} -H "X-ZMemo-Token: ${hookStatus.token}" -H "Content-Type: application/json" -d '{"agentId":"demo-agent","label":"测试Agent","state":"coding","note":"正在运行构建"}'`;
     const ok = await copyPlainText(cmd);
     showToast(ok ? '已复制 curl 测试命令到剪贴板' : '复制失败，请检查剪贴板权限');
   }
@@ -1383,10 +1388,9 @@
     <header
       class="hub-header"
       class:has-washi={resolvedSkin === 'strawberry-journal'}
-      data-tauri-drag-region
       onmousedown={handleHeaderMouseDown}
     >
-      <div class="hub-identity" data-tauri-drag-region>
+      <div class="hub-identity">
         <div class="hub-avatar-ring" aria-hidden="true">
           {#if activePetSpecies === 'xiaoman'}
             <img src={xiaomanAvatar} width="28" height="28" alt="" draggable="false" />
@@ -1398,7 +1402,7 @@
             {@html PET_AVATAR_PUPPY_SVG}
           {/if}
         </div>
-        <div class="hub-title-block" data-tauri-drag-region>
+        <div class="hub-title-block">
           <div class="hub-title-row">
             <h1 class="hub-title">{SPECIES_NAMES[activePetSpecies]}</h1>
             <span class="hub-level-pill">Lv.{rpg.level}</span>

@@ -13,6 +13,7 @@
     createNote,
     deleteGroup,
     deleteNote,
+    detectInitialPlatform,
     drawerCollapse,
     drawerDragEnd,
     drawerDragMove,
@@ -200,12 +201,12 @@
 
   let settings = $state<AppSettingsDto>({
     skinId: 'auto',
-    resolvedPlatform: 'macos',
+    resolvedPlatform: detectInitialPlatform(),
     dockSide: 'right',
     hoverExpandDelayMs: 180,
     leaveCollapseDelayMs: 450,
     autoArchiveDoneHours: 24,
-    globalShortcut: 'Alt+Space',
+    globalShortcut: 'Alt+`',
     soundEnabled: false,
     contentProtected: false,
     showInDockOrTaskbar: true,
@@ -416,6 +417,9 @@
   let expandingFromFrontend = false;
   let collapsingFromFrontend = false;
   let nativeHoverInside = false;
+  let nativeHoverInitialized = false;
+  let stripDomHovered = false;
+  let stripExpandSeq = 0;
   let stripPeekEnteredAt = 0;
   let lastTypingSignalAt = 0;
   let lastEmittedOverdueCount = -1;
@@ -430,14 +434,15 @@
     settings.petMode !== 'desktop' && settings.petId !== 'none'
   );
   const isDrawerPetHost = $derived(
-    isInWindowPetEnabled && inWindowPetHost.hostLabel === 'drawer'
+    settingsLoaded && isInWindowPetEnabled && inWindowPetHost.hostLabel === 'drawer'
   );
   const isPetStealthMode = $derived(
     settings.petId !== 'none' &&
       (settings.petFocusMode === 'ghost' || settings.petFocusMode === 'hidden')
   );
   const showSummonPetBtn = $derived(
-    isInWindowPetEnabled &&
+    settingsLoaded &&
+      isInWindowPetEnabled &&
       !isDrawerPetHost &&
       !isPetStealthMode &&
       inWindowPetHost.availableTargets.length > 0
@@ -1096,7 +1101,9 @@
         !isResizing &&
         !onboardingActive &&
         !updateModalOpen &&
-        activePopover !== 'skins' &&
+        activePopover === 'none' &&
+        expandedNoteId === null &&
+        !quickGroupPickerOpen &&
         !isComposingInput &&
         !expandedNoteDirty &&
         expandPhase !== 'collapsing'
@@ -1114,7 +1121,9 @@
             isResizing ||
             onboardingActive ||
             updateModalOpen ||
-            activePopover === 'skins' ||
+            activePopover !== 'none' ||
+            expandedNoteId !== null ||
+            quickGroupPickerOpen ||
             isComposingInput ||
             expandedNoteDirty ||
             expandPhase === 'collapsing'
@@ -1147,82 +1156,73 @@
 
     void (async () => {
       try {
-        const [initialDrawer, initialSettings, initialPetHost] = await Promise.all([
-          getDrawerState(),
-          getSettings(),
-          getInWindowPetHost().catch(() => null)
+        let gotSettingsEvent = false;
+        let gotDrawerEvent = false;
+        let gotPetHostEvent = false;
+
+        // Subscribe BEFORE initial fetches so startup settings / pet-host / drawer-state events are never missed.
+        const [u1, u2, u3, u4, u5, u6, u7, u8, u9] = await Promise.all([
+          onNotesChanged(() => {
+            if (!active) return;
+            void refreshData();
+          }),
+          onDrawerState((nextState) => {
+            if (!active) return;
+            gotDrawerEvent = true;
+            drawerState = nextState;
+            if (!nextState.docked) {
+              if (leaveTimer) {
+                clearTimeout(leaveTimer);
+                leaveTimer = null;
+              }
+              if (dockSnapTimer) {
+                clearTimeout(dockSnapTimer);
+                dockSnapTimer = null;
+              }
+              dockProxStrength = 0;
+              dockProxSide = null;
+              dockSnapped = false;
+            }
+          }),
+          onSettingsChanged((nextSettings) => {
+            if (!active) return;
+            gotSettingsEvent = true;
+            settings = nextSettings;
+            settingsLoaded = true;
+          }),
+          onNativeHover((evt) => {
+            if (!active) return;
+            handleNativeHover(evt);
+          }),
+          onDockProximity((evt) => {
+            if (!active) return;
+            handleDockProximity(evt);
+          }),
+          onDrawerFocus((evt) => {
+            if (!active) return;
+            if (evt.focused) {
+              handleDrawerFocusGained();
+            } else {
+              handleDrawerFocusLost();
+            }
+          }),
+          onInWindowPetHost((host) => {
+            if (!active) return;
+            gotPetHostEvent = true;
+            inWindowPetHost = host;
+          }),
+          onPetFocusChanged((payload) => {
+            if (!active) return;
+            settings = { ...settings, petFocusMode: payload.focusMode };
+          }),
+          onPetSignal((evt) => {
+            if (!active) return;
+            if (evt.signal === 'reminder') {
+              nowTick = Date.now();
+            }
+          })
         ]);
-        if (!active) return;
-        drawerState = initialDrawer;
-        wasCollapsed = initialDrawer.collapsed;
-        settings = initialSettings;
-        settingsLoaded = true;
-        if (initialPetHost) {
-          inWindowPetHost = initialPetHost;
-        }
-        if (!initialDrawer.collapsed) {
-          heroDateText = formatHeroDate(new Date());
-        }
 
-        await refreshData();
-        const archivedCount = await runAutoArchive().catch(() => 0);
-        if (active && archivedCount > 0) {
-          await refreshData();
-        }
-        if (active && !initialDrawer.collapsed) {
-          emitPet({ type: 'drawer-opened' });
-          checkAndEmitOverdue();
-          if (initialSettings.onboardingDone) {
-            queueMicrotask(() => quickInputEl?.focus());
-          }
-        }
-
-        const u1 = await onNotesChanged(() => {
-          void refreshData();
-        });
-        const u2 = await onDrawerState((nextState) => {
-          drawerState = nextState;
-          if (!nextState.docked) {
-            if (leaveTimer) {
-              clearTimeout(leaveTimer);
-              leaveTimer = null;
-            }
-            if (dockSnapTimer) {
-              clearTimeout(dockSnapTimer);
-              dockSnapTimer = null;
-            }
-            dockProxStrength = 0;
-            dockProxSide = null;
-            dockSnapped = false;
-          }
-        });
-        const u3 = await onSettingsChanged((nextSettings) => {
-          settings = nextSettings;
-        });
-        const u4 = await onNativeHover((evt) => {
-          handleNativeHover(evt);
-        });
-        const u5 = await onDockProximity((evt) => {
-          handleDockProximity(evt);
-        });
-        const u6 = await onDrawerFocus((evt) => {
-          if (evt.focused) {
-            handleDrawerFocusGained();
-          } else {
-            handleDrawerFocusLost();
-          }
-        });
-        const u7 = await onInWindowPetHost((host) => {
-          inWindowPetHost = host;
-        });
-        const u8 = await onPetFocusChanged((payload) => {
-          settings = { ...settings, petFocusMode: payload.focusMode };
-        });
-        const u9 = await onPetSignal((evt) => {
-          if (evt.signal === 'reminder') {
-            nowTick = Date.now();
-          }
-        });
         if (!active) {
           u1();
           u2();
@@ -1233,8 +1233,46 @@
           u7();
           u8();
           u9();
-        } else {
-          unlisteners.push(u1, u2, u3, u4, u5, u6, u7, u8, u9);
+          return;
+        }
+        unlisteners.push(u1, u2, u3, u4, u5, u6, u7, u8, u9);
+
+        const [initialDrawer, initialSettings, initialPetHost] = await Promise.all([
+          getDrawerState(),
+          getSettings(),
+          getInWindowPetHost().catch(() => null)
+        ]);
+        if (!active) return;
+        if (!gotDrawerEvent) {
+          drawerState = initialDrawer;
+          wasCollapsed = initialDrawer.collapsed;
+        }
+        if (!gotSettingsEvent) {
+          settings = initialSettings;
+          settingsLoaded = true;
+        }
+        if (
+          initialPetHost &&
+          (!gotPetHostEvent || initialPetHost.transferSeq >= inWindowPetHost.transferSeq)
+        ) {
+          inWindowPetHost = initialPetHost;
+        }
+        const effectiveCollapsed = drawerState.collapsed;
+        if (!effectiveCollapsed) {
+          heroDateText = formatHeroDate(new Date());
+        }
+
+        await refreshData();
+        const archivedCount = await runAutoArchive().catch(() => 0);
+        if (active && archivedCount > 0) {
+          await refreshData();
+        }
+        if (active && !drawerState.collapsed) {
+          emitPet({ type: 'drawer-opened' });
+          checkAndEmitOverdue();
+          if (settings.onboardingDone) {
+            queueMicrotask(() => quickInputEl?.focus());
+          }
         }
       } catch (err) {
         console.error('[ZMemo] drawer init failed:', err);
@@ -1516,8 +1554,15 @@
     }, 950);
   }
 
+  function isEdgeStripHoverActive(): boolean {
+    if (nativeHoverInitialized) {
+      return nativeHoverInside;
+    }
+    return stripDomHovered;
+  }
+
   // Edge strip hover -> water-drop peek -> expand
-  async function expandFromDroplet(): Promise<void> {
+  async function expandFromDroplet(fromHover = false): Promise<void> {
     if (hoverTimer) {
       clearTimeout(hoverTimer);
       hoverTimer = null;
@@ -1530,6 +1575,12 @@
       clearTimeout(stripPopTimer);
       stripPopTimer = null;
     }
+    if (!drawerState.collapsed) return;
+    if (fromHover && !isEdgeStripHoverActive()) {
+      leaveStripPeek();
+      return;
+    }
+    const expandSeq = ++stripExpandSeq;
     const clampedY = Math.max(PEEK_MIN_Y, Math.min(PEEK_MAX_Y, dropletY));
     const dims = getEffectiveDrawerDimensions();
     const targetW = Math.max(dims.width, settings.drawerWidth ?? 348);
@@ -1544,6 +1595,16 @@
     stripHidden = true;
     try {
       await waitForPaint();
+      if (
+        fromHover &&
+        (!drawerState.collapsed || expandSeq !== stripExpandSeq || !isEdgeStripHoverActive())
+      ) {
+        expandingFromFrontend = false;
+        if (drawerState.collapsed) {
+          void drawerSetPeek(false);
+        }
+        return;
+      }
       drawerState = await drawerExpand();
     } catch (err) {
       expandingFromFrontend = false;
@@ -1602,7 +1663,7 @@
     const delay = Math.max(0, settings.hoverExpandDelayMs);
     hoverTimer = setTimeout(() => {
       hoverTimer = null;
-      void expandFromDroplet();
+      void expandFromDroplet(true);
     }, delay);
   }
 
@@ -1618,6 +1679,7 @@
   }
 
   function leaveStripPeek(): void {
+    stripExpandSeq += 1;
     if (hoverTimer) {
       clearTimeout(hoverTimer);
       hoverTimer = null;
@@ -1633,6 +1695,7 @@
   }
 
   function handleNativeHover(evt: NativeHoverEvent): void {
+    nativeHoverInitialized = true;
     nativeHoverInside = evt.inside;
     if (isDraggingDrawer || isResizing) {
       return;
@@ -1686,6 +1749,7 @@
   }
 
   function handleStripEnter(event: MouseEvent): void {
+    stripDomHovered = true;
     let mappedY = PEEK_CENTER_Y;
     if (!prefersReducedMotion() && peekZoneEl) {
       const rect = peekZoneEl.getBoundingClientRect();
@@ -1697,21 +1761,28 @@
   }
 
   function handleStripMove(event: MouseEvent): void {
+    stripDomHovered = true;
     if (!isPeeking || prefersReducedMotion() || !peekZoneEl) return;
     const rect = peekZoneEl.getBoundingClientRect();
     moveStripPeek(event.clientY - rect.top);
   }
 
   function handleStripLeave(): void {
-    // Guard against spurious DOM mouseleave during macOS 6px->36px peek resize while native hover is active
-    if (nativeHoverInside && Date.now() - stripPeekEnteredAt < 140) {
+    stripDomHovered = false;
+    // Authoritative native hover still reports cursor inside the strip/peek window; ignore spurious
+    // WebView2/WKWebView DOM mouseleave (e.g. during 6px->36px resize or over SVG gaps).
+    if (nativeHoverInside) {
+      return;
+    }
+    // Also guard right after entering peek in Tauri while HWND resize settles before native hover updates.
+    if (runtimeKind === 'tauri' && isPeeking && Date.now() - stripPeekEnteredAt < 220) {
       return;
     }
     leaveStripPeek();
   }
 
   function handleStripClick(): void {
-    void expandFromDroplet();
+    void expandFromDroplet(false);
   }
 
   // Expanded drawer hover/leave -> auto-collapse when unpinned & idle
@@ -2001,17 +2072,22 @@
     activeResizeTarget = null;
     resizeMoveQueued = false;
 
-    if (runtimeKind === 'tauri') {
+    if (runtimeKind === 'tauri' && nativeHoverInitialized) {
       drawerHovered = nativeHoverInside;
-    } else if (event && shellEl) {
+    } else if (
+      event &&
+      shellEl &&
+      Number.isFinite(event.clientX) &&
+      Number.isFinite(event.clientY)
+    ) {
       const rect = shellEl.getBoundingClientRect();
       drawerHovered =
         event.clientX >= rect.left &&
         event.clientX <= rect.right &&
         event.clientY >= rect.top &&
         event.clientY <= rect.bottom;
-    } else {
-      drawerHovered = false;
+    } else if (shellEl && typeof shellEl.matches === 'function') {
+      drawerHovered = shellEl.matches(':hover');
     }
 
     if (resizeRaf !== null) {
@@ -2047,7 +2123,7 @@
     } catch {
       // Ignore transient resize-end errors
     } finally {
-      if (!isResizing && runtimeKind === 'tauri') {
+      if (!isResizing && runtimeKind === 'tauri' && nativeHoverInitialized) {
         drawerHovered = nativeHoverInside;
       }
     }
@@ -3029,7 +3105,7 @@
               placeholder="新分组名称…"
               bind:value={newGroupName}
               onkeydown={(e) => {
-                if (e.key === 'Enter' && !e.isComposing) {
+                if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
                   e.preventDefault();
                   void handleCreateGroup();
                 } else if (e.key === 'Escape') {
@@ -3762,7 +3838,7 @@
     width: 36px;
     height: 100%;
     border-radius: 0;
-    background: transparent;
+    background: rgba(0, 0, 0, 0.004);
     box-shadow: none;
   }
 
