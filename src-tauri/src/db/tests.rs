@@ -327,7 +327,7 @@ fn settings_persistence_partial_updates_and_sync_status() {
     assert_eq!(defaults.hover_expand_delay_ms, 180);
     assert_eq!(defaults.leave_collapse_delay_ms, 450);
     assert_eq!(defaults.auto_archive_done_hours, 24);
-    assert_eq!(defaults.global_shortcut, "Alt+Space");
+    assert_eq!(defaults.global_shortcut, "Alt+`");
 
     // Partial update via JSON deserialization matching Tauri frontend payload
     let patch: UpdateSettingsInput = serde_json::from_str(

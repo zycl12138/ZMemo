@@ -18,6 +18,22 @@ use crate::window::{pet, pet_hook, pet_memory, pet_rpg, sticky};
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if args.iter().any(|a| a == "--autostart") {
+                diagnostics::record_log(
+                    "INFO",
+                    "boot",
+                    "secondary instance launched with --autostart; keeping existing instance undisturbed",
+                );
+                return;
+            }
+            diagnostics::record_log(
+                "INFO",
+                "boot",
+                "secondary instance detected; focusing existing ZMemo drawer",
+            );
+            let _ = drawer::focus_or_expand_drawer(app);
+        }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(

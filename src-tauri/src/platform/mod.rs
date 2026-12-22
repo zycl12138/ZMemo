@@ -398,6 +398,56 @@ pub fn compute_windows_pet_click_through_ex_style(
     }
 }
 
+/// Compute the next Win32 `GWL_EXSTYLE` for the drawer's taskbar & Win+D visibility:
+/// - `show_in_taskbar == false` (hidden from taskbar OR collapsed to edge strip): sets
+///   `WS_EX_TOOLWINDOW` and clears `WS_EX_APPWINDOW` so Win+D does not minimize the strip and
+///   `show()`/`hide()` never leak ZMemo back onto the taskbar.
+/// - `show_in_taskbar == true` (expanded and user enabled taskbar icon): restores
+///   `WS_EX_APPWINDOW` and clears `WS_EX_TOOLWINDOW`.
+pub fn compute_windows_drawer_taskbar_ex_style(
+    current_ex_style: isize,
+    show_in_taskbar: bool,
+) -> isize {
+    if show_in_taskbar {
+        (current_ex_style | WIN32_WS_EX_APPWINDOW) & !WIN32_WS_EX_TOOLWINDOW
+    } else {
+        (current_ex_style | WIN32_WS_EX_TOOLWINDOW) & !WIN32_WS_EX_APPWINDOW
+    }
+}
+
+/// Compute the Win32 `WindowFromPoint` probe coordinate for the drawer HWND.
+/// When `collapsed_docked` is true, allows a `2px` horizontal screen-edge tolerance so resting
+/// the cursor flush against `x == monitor.left` or `x == monitor.right - 1` still hits reliably,
+/// clamping the probe X inside the strip rect so top-level occlusion checks remain accurate.
+pub fn compute_drawer_hover_probe_point(
+    pt: (i32, i32),
+    rect: (i32, i32, i32, i32),
+    collapsed_docked: bool,
+) -> Option<(i32, i32)> {
+    const EDGE_TOLERANCE_PX: i32 = 2;
+    let (left, top, right, bottom) = rect;
+    if right <= left || bottom <= top {
+        return None;
+    }
+    if pt.1 < top || pt.1 >= bottom {
+        return None;
+    }
+    if collapsed_docked {
+        if pt.0 >= left.saturating_sub(EDGE_TOLERANCE_PX)
+            && pt.0 < right.saturating_add(EDGE_TOLERANCE_PX)
+        {
+            let clamped_x = pt.0.clamp(left, right - 1);
+            return Some((clamped_x, pt.1));
+        }
+        return None;
+    }
+    if pt.0 >= left && pt.0 < right {
+        Some(pt)
+    } else {
+        None
+    }
+}
+
 /// Toggle desktop-pet click-through reliably across platforms:
 /// - macOS: uses native `set_ignore_cursor_events`.
 /// - Windows: uses a local Win32 implementation that preserves extended styles and initializes
@@ -492,6 +542,69 @@ pub fn show_window_no_activate(window: &WebviewWindow) {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = window.show();
+    }
+}
+
+/// Show a tool window (sticky or collapsed edge strip) without stealing focus and without
+/// letting `tao` wipe `WS_EX_TOOLWINDOW` on Windows.
+pub fn show_tool_window_no_activate(window: &WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        windows::show_tool_window_no_activate(window);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        macos::show_window_no_activate(window);
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = window.show();
+    }
+}
+
+/// Toggle always-on-top on a tool window while preserving `WS_EX_TOOLWINDOW` on Windows.
+pub fn set_tool_window_always_on_top(window: &WebviewWindow, topmost: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        windows::set_tool_window_always_on_top(window, topmost);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window.set_always_on_top(topmost);
+        set_window_floating_level(window, topmost);
+    }
+}
+
+/// Toggle always-on-top without activating or stealing focus from the foreground app.
+/// On Windows this uses `SetWindowPos(..., SWP_NOACTIVATE)` instead of `tao`'s
+/// `set_always_on_top()`, which invokes `ShowWindow(SW_SHOW)` and steals focus on collapse.
+pub fn set_window_always_on_top_no_activate(window: &WebviewWindow, topmost: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        windows::set_window_always_on_top_no_activate(window, topmost);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window.set_always_on_top(topmost);
+    }
+}
+
+/// Raise a non-topmost window cleanly above the current foreground window on Windows
+/// (`HWND_TOPMOST` -> `HWND_NOTOPMOST` with `SWP_NOACTIVATE`) before focusing so Windows
+/// Foreground Lock never leaves an expanded drawer hidden behind maximized windows.
+pub fn raise_window_above_foreground(window: &WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        windows::raise_window_above_foreground(window);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
     }
 }
 
@@ -720,7 +833,7 @@ pub fn is_screen_locked() -> bool {
 }
 
 /// Install background-capable native hover tracking on the drawer window
-/// (`NSTrackingArea` on macOS, `SetWindowSubclass` + `WM_SETCURSOR` on Windows).
+/// (`NSTrackingArea` on macOS, on-demand `WM_TIMER` subclass on Windows).
 pub fn install_drawer_hover_tracking(app: &AppHandle, window: &WebviewWindow) {
     #[cfg(target_os = "macos")]
     {
@@ -735,6 +848,19 @@ pub fn install_drawer_hover_tracking(app: &AppHandle, window: &WebviewWindow) {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = (app, window);
+    }
+}
+
+/// Enable or disable the on-demand Windows drawer hover timer (0 wakeups when `needed == false`).
+pub fn sync_drawer_hover_tracking_active(window: &WebviewWindow, needed: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        windows::sync_drawer_hover_tracking_active(window, needed);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, needed);
     }
 }
 
@@ -787,6 +913,24 @@ pub fn on_drawer_drag_end(window: &WebviewWindow) {
     }
 }
 
+/// Sync the drawer window's taskbar / Win+D style on Windows based on both the user's
+/// `show_in_dock_or_taskbar` setting and whether the drawer is currently collapsed to an edge strip.
+pub fn sync_drawer_taskbar_style(
+    window: &WebviewWindow,
+    collapsed: bool,
+    show_in_dock_or_taskbar: bool,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        windows::apply_drawer_taskbar_style(window, show_in_dock_or_taskbar && !collapsed);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, collapsed, show_in_dock_or_taskbar);
+    }
+}
+
 pub fn set_dock_or_taskbar_visibility(app: &AppHandle, visible: bool) {
     #[cfg(target_os = "macos")]
     {
@@ -798,7 +942,18 @@ pub fn set_dock_or_taskbar_visibility(app: &AppHandle, visible: bool) {
         let _ = app.set_activation_policy(policy);
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let collapsed = app
+            .try_state::<AppState>()
+            .and_then(|s| s.drawer_state.lock().ok().map(|g| g.collapsed))
+            .unwrap_or(false);
+        if let Some(drawer) = app.get_webview_window("drawer") {
+            windows::apply_drawer_taskbar_style(&drawer, visible && !collapsed);
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         if let Some(drawer) = app.get_webview_window("drawer") {
             let _ = drawer.set_skip_taskbar(!visible);
@@ -997,5 +1152,71 @@ mod tests {
         assert!(is_content_protected_window_label("pet-hub"));
         assert!(is_content_protected_window_label("desktop-pet"));
         assert!(!is_content_protected_window_label("unknown-window"));
+    }
+
+    #[test]
+    fn windows_drawer_taskbar_ex_style_toggles_toolwindow_and_appwindow_cleanly() {
+        const WS_EX_TOPMOST_BIT: isize = 0x0000_0008;
+        let initial = WS_EX_TOPMOST_BIT | WIN32_WS_EX_APPWINDOW;
+
+        let hidden = compute_windows_drawer_taskbar_ex_style(initial, false);
+        assert_ne!(hidden & WS_EX_TOPMOST_BIT, 0);
+        assert_ne!(hidden & WIN32_WS_EX_TOOLWINDOW, 0);
+        assert_eq!(hidden & WIN32_WS_EX_APPWINDOW, 0);
+
+        let restored = compute_windows_drawer_taskbar_ex_style(hidden, true);
+        assert_ne!(restored & WS_EX_TOPMOST_BIT, 0);
+        assert_ne!(restored & WIN32_WS_EX_APPWINDOW, 0);
+        assert_eq!(restored & WIN32_WS_EX_TOOLWINDOW, 0);
+    }
+
+    #[test]
+    fn drawer_hover_probe_applies_2px_edge_tolerance_only_when_collapsed_docked() {
+        let right_strip = (1914, 200, 1920, 336);
+        // Inside strip
+        assert_eq!(
+            compute_drawer_hover_probe_point((1919, 250), right_strip, true),
+            Some((1919, 250))
+        );
+        // 1px and 2px outside right edge clamp back into strip for occlusion probing
+        assert_eq!(
+            compute_drawer_hover_probe_point((1920, 250), right_strip, true),
+            Some((1919, 250))
+        );
+        assert_eq!(
+            compute_drawer_hover_probe_point((1921, 250), right_strip, true),
+            Some((1919, 250))
+        );
+        // 3px outside rejected
+        assert_eq!(
+            compute_drawer_hover_probe_point((1922, 250), right_strip, true),
+            None
+        );
+
+        let left_strip = (1, 200, 7, 336);
+        // Flush at monitor.left (x=0) with 1px gap hits and clamps to strip.left (1)
+        assert_eq!(
+            compute_drawer_hover_probe_point((0, 250), left_strip, true),
+            Some((1, 250))
+        );
+        // Outside vertical bounds rejected
+        assert_eq!(
+            compute_drawer_hover_probe_point((0, 199), left_strip, true),
+            None
+        );
+        assert_eq!(
+            compute_drawer_hover_probe_point((0, 336), left_strip, true),
+            None
+        );
+
+        // Expanded (not collapsed_docked) uses strict rect without 2px tolerance
+        assert_eq!(
+            compute_drawer_hover_probe_point((0, 250), left_strip, false),
+            None
+        );
+        assert_eq!(
+            compute_drawer_hover_probe_point((1, 250), left_strip, false),
+            Some((1, 250))
+        );
     }
 }
