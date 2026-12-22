@@ -18,8 +18,9 @@ use crate::state::AppState;
 use crate::window::drawer::{collect_monitors, DRAWER_LABEL, EVENT_SETTINGS_CHANGED};
 use crate::window::geometry::{DockSide, MonitorRect};
 use crate::window::pet_events::{self, PetEventFrequency, MICRO_EVENT_LIFETIME};
+use crate::window::pet_input::{self, PetHitRegion};
 use crate::window::pet_memory::{self, CivilDate, MealSlot, PetLifeEventDto, PetMemorySummaryDto};
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(not(target_os = "macos"), test))]
 use crate::window::pet_physics::monitor_scale_at;
 use crate::window::pet_physics::habits::{
     resolve_habit_profile, select_habit, HabitContext, HabitEffect, HabitLocation, HabitProfile,
@@ -113,8 +114,27 @@ const WINDOW_TOP_CHECK_INTERVAL: Duration = Duration::from_millis(2500);
 const ZMEMO_MOVE_NOTIFY_DEBOUNCE: Duration = Duration::from_millis(200);
 const CHASING_SLEEP_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const LOCK_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+const CURSOR_MOVE_MIN_DISTANCE: f64 = 12.0;
 const MOUSE_CHARGE_MIN_DISTANCE: f64 = 24.0;
 const MOUSE_CHARGE_POINTS_PER_TICK: i64 = 4;
+
+fn scaled_cursor_move_threshold(scale: f64) -> f64 {
+    CURSOR_MOVE_MIN_DISTANCE * scale.clamp(0.5, 4.0)
+}
+
+fn scaled_mouse_charge_distance(scale: f64) -> f64 {
+    MOUSE_CHARGE_MIN_DISTANCE * scale.clamp(0.5, 4.0)
+}
+
+fn compute_climb_hop_off_velocity(target_approach_x: f64, body_x: f64, scale: f64) -> (f64, f64) {
+    let s = scale.clamp(0.5, 4.0);
+    let vx = if target_approach_x < body_x {
+        -140.0 * s
+    } else {
+        140.0 * s
+    };
+    (vx, -160.0 * s)
+}
 const FULLSCREEN_CHECK_INTERVAL: Duration = Duration::from_secs(15);
 const SYSTEM_METRICS_SAMPLE_INTERVAL: Duration = Duration::from_secs(15);
 const SYSTEM_HIGH_CPU_THRESHOLD_PCT: f32 = 75.0;
@@ -1392,12 +1412,23 @@ impl PetRuntime {
         }
     }
 
+    #[cfg(test)]
     fn update_cursor_presence(&mut self, cursor: Option<(f64, f64)>, now: Instant) -> bool {
+        self.update_cursor_presence_scaled(cursor, 1.0, now)
+    }
+
+    fn update_cursor_presence_scaled(
+        &mut self,
+        cursor: Option<(f64, f64)>,
+        scale: f64,
+        now: Instant,
+    ) -> bool {
         let Some(pos) = cursor else {
             return false;
         };
+        let min_dist = scaled_cursor_move_threshold(scale);
         if let Some(prev) = self.last_cursor_pos {
-            if (pos.0 - prev.0).hypot(pos.1 - prev.1) >= 12.0 {
+            if (pos.0 - prev.0).hypot(pos.1 - prev.1) >= min_dist {
                 if now.saturating_duration_since(self.last_cursor_active_at)
                     >= RETURN_ABSENCE_THRESHOLD
                 {
@@ -2762,16 +2793,21 @@ impl PetRuntime {
 
         if let Some(target) = target {
             if self.body.surface != PetSurface::Floor {
-                // Hop down first before walking to the edge
+                // Hop down first before walking to the edge (scaled to active monitor DPI on Windows).
+                let hop_scale = find_nearest_monitor_index(
+                    monitors,
+                    self.body.center_x(),
+                    self.body.center_y(),
+                )
+                .map(|i| monitors[i].scale_factor.clamp(0.5, 4.0))
+                .unwrap_or_else(|| self.body.current_scale.clamp(0.5, 4.0));
+                let (hop_vx, hop_vy) =
+                    compute_climb_hop_off_velocity(target.approach_x, self.body.x, hop_scale);
                 self.body.surface = PetSurface::Air;
                 self.body.anchored_window = None;
                 self.body.screen_edge_climb = None;
-                self.body.vx = if target.approach_x < self.body.x {
-                    -140.0
-                } else {
-                    140.0
-                };
-                self.body.vy = -160.0;
+                self.body.vx = hop_vx;
+                self.body.vy = hop_vy;
                 self.activity = PetActivity::Airborne {
                     allow_wall_catch: true,
                 };
@@ -2816,6 +2852,11 @@ impl PetRuntime {
 struct PetEngine {
     inner: Mutex<PetRuntime>,
     wake: Condvar,
+}
+
+fn lifecycle_sync_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
 }
 
 fn engine() -> &'static PetEngine {
@@ -3131,6 +3172,34 @@ fn move_pet_window(
     }
 }
 
+/// Move and size the desktop-pet window using an already-resolved drag scale factor so
+/// `x = cursor.x - anchor_x * scale` and `size = window_size * scale` NEVER diverge at mixed-DPI seams.
+fn move_pet_window_with_exact_scale(
+    win: &WebviewWindow,
+    x: f64,
+    y: f64,
+    logical_window_size: f64,
+    resolved_scale: f64,
+) {
+    crate::diagnostics::record_pet_move();
+    let base_size = logical_window_size.max(PET_WINDOW_SIZE);
+    #[cfg(target_os = "macos")]
+    {
+        let _ = resolved_scale;
+        let _ = platform::set_window_frame_logical(win, x, y, base_size, base_size, None);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let scale = if resolved_scale.is_finite() && resolved_scale > 0.1 {
+            resolved_scale.clamp(0.5, 4.0)
+        } else {
+            win.scale_factor().unwrap_or(1.0).max(0.5)
+        };
+        let size = base_size * scale;
+        let _ = platform::set_window_frame_desktop(win, x, y, size, size, None);
+    }
+}
+
 pub fn get_pet_affection(app: &AppHandle) -> i64 {
     pet_rpg::get_bond_mirrored_affection(app)
 }
@@ -3159,6 +3228,14 @@ fn sanitize_pet_log_reason(raw: &str) -> String {
     }
 }
 
+fn is_pet_dragging_now() -> bool {
+    engine()
+        .inner
+        .lock()
+        .map(|rt| rt.dragging)
+        .unwrap_or(false)
+}
+
 fn apply_desktop_pet_click_through(
     win: &WebviewWindow,
     enabled: bool,
@@ -3167,8 +3244,15 @@ fn apply_desktop_pet_click_through(
     if !force && PET_CLICK_THROUGH_CACHE.load(Ordering::Relaxed) == enabled {
         return Ok(());
     }
+    if enabled {
+        pet_input::clear_hit_regions(win);
+        let _ = pet_input::set_menu_open(win, false);
+    }
     platform::set_desktop_pet_click_through(win, enabled)?;
     PET_CLICK_THROUGH_CACHE.store(enabled, Ordering::Relaxed);
+    if !enabled && !is_pet_dragging_now() {
+        pet_input::reapply_for_scale_change(win);
+    }
     Ok(())
 }
 
@@ -3182,6 +3266,7 @@ fn apply_focus_mode_window(app: &AppHandle, mode: PetFocusMode) -> Result<bool, 
     let was_visible = win.is_visible().unwrap_or(false);
     match mode {
         PetFocusMode::Hidden => {
+            let _ = pet_input::set_menu_open(&win, false);
             if let Err(err) = apply_desktop_pet_click_through(&win, false, false) {
                 crate::diagnostics::record_log(
                     "WARN",
@@ -3207,6 +3292,9 @@ fn apply_focus_mode_window(app: &AppHandle, mode: PetFocusMode) -> Result<bool, 
             apply_desktop_pet_click_through(&win, false, !was_visible)?;
             if !was_visible {
                 platform::show_desktop_pet_window(&win)?;
+            }
+            if !is_pet_dragging_now() {
+                pet_input::reapply_for_scale_change(&win);
             }
         }
     }
@@ -4305,6 +4393,9 @@ pub fn sync_pet_mischief_setting(app: &AppHandle, enabled: bool) {
 
 /// Synchronize the standalone `desktop-pet` window lifecycle with current settings.
 pub fn sync_desktop_pet_window(app: &AppHandle) {
+    let _sync_guard = lifecycle_sync_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
@@ -4347,6 +4438,8 @@ fn destroy_desktop_pet(app: &AppHandle) {
     engine().wake.notify_all();
 
     if let Some(win) = app.get_webview_window(DESKTOP_PET_LABEL) {
+        pet_input::remove(&win);
+        let _ = platform::hide_desktop_pet_window(&win);
         if win.destroy().is_err() {
             let _ = win.close();
         }
@@ -4518,6 +4611,12 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
 
     if app.get_webview_window(DESKTOP_PET_LABEL).is_none() {
         let url = WebviewUrl::App("pet.html".into());
+        // On Windows, always build hidden first so WS_EX_NOACTIVATE / WS_EX_TOOLWINDOW and
+        // physical HiDPI placement take effect BEFORE showing (prevents off-screen flash & focus steal).
+        #[cfg(target_os = "windows")]
+        let build_visible = false;
+        #[cfg(not(target_os = "windows"))]
+        let build_visible = initial_focus_mode != PetFocusMode::Hidden;
         match WebviewWindowBuilder::new(app, DESKTOP_PET_LABEL, url)
             .title("ZMemo Pet")
             .inner_size(dto.window_size, dto.window_size)
@@ -4531,10 +4630,33 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
             .content_protected(settings.content_protected)
             // Clicking the pet from another app must reach it at once, not just activate ZMemo.
             .accept_first_mouse(true)
-            .visible(initial_focus_mode != PetFocusMode::Hidden)
+            .visible(build_visible)
             .build()
         {
             Ok(win) => {
+                // Re-verify runtime generation and live settings immediately after build() so
+                // a concurrent switch to in-window / pet_id="none" can never leave an orphan pet.
+                let still_active_gen = engine()
+                    .inner
+                    .lock()
+                    .map(|rt| rt.active && rt.generation == generation)
+                    .unwrap_or(false);
+                let still_wants_desktop = app
+                    .try_state::<AppState>()
+                    .and_then(|s| s.repo.get_settings().ok())
+                    .map(|s| s.pet_mode == "desktop" && s.pet_id != "none")
+                    .unwrap_or(false);
+                if !still_active_gen || !still_wants_desktop {
+                    pet_input::remove(&win);
+                    let _ = platform::hide_desktop_pet_window(&win);
+                    if win.destroy().is_err() {
+                        let _ = win.close();
+                    }
+                    PET_CLICK_THROUGH_CACHE.store(false, Ordering::Relaxed);
+                    platform::reset_desktop_pet_window_state();
+                    return;
+                }
+
                 PET_CLICK_THROUGH_CACHE.store(false, Ordering::Relaxed);
                 platform::reset_desktop_pet_window_state();
                 platform::configure_desktop_pet_window(&win);
@@ -4577,8 +4699,24 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
                     );
                 }
                 let destroyed_gen = generation;
-                win.on_window_event(move |event| {
-                    if let tauri::WindowEvent::Destroyed = event {
+                let event_win = win.clone();
+                win.on_window_event(move |event| match event {
+                    tauri::WindowEvent::ScaleFactorChanged { .. } => {
+                        let can_reapply = engine()
+                            .inner
+                            .lock()
+                            .map(|rt| {
+                                !rt.dragging
+                                    && rt.focus_mode != PetFocusMode::Ghost
+                                    && !PET_CLICK_THROUGH_CACHE.load(Ordering::Relaxed)
+                            })
+                            .unwrap_or(false);
+                        if can_reapply {
+                            pet_input::reapply_for_scale_change(&event_win);
+                        }
+                    }
+                    tauri::WindowEvent::Destroyed => {
+                        pet_input::remove(&event_win);
                         PET_CLICK_THROUGH_CACHE.store(false, Ordering::Relaxed);
                         platform::reset_desktop_pet_window_state();
                         if let Ok(mut rt) = engine().inner.lock() {
@@ -4590,6 +4728,7 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
                         }
                         engine().wake.notify_all();
                     }
+                    _ => {}
                 });
             }
             Err(err) => {
@@ -4684,13 +4823,57 @@ pub fn get_desktop_pet_state(_app: &AppHandle) -> Result<DesktopPetStateDto, Str
     Ok(rt.dto())
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
+fn resolve_drag_anchor_scale(
+    monitors: &[MonitorRect],
+    cursor: (f64, f64),
+    drag_anchor: (f64, f64),
+    logical_window_size: f64,
+    prev_scale: f64,
+) -> f64 {
+    let safe_prev = if prev_scale.is_finite() && prev_scale > 0.1 {
+        prev_scale.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    if monitors.is_empty() {
+        return safe_prev;
+    }
+    let win_size = logical_window_size.max(PET_WINDOW_SIZE);
+    let cursor_scale = monitor_scale_at(monitors, cursor.0, cursor.1).clamp(0.5, 4.0);
+    let scale_at_center = |s: f64| {
+        let cx = cursor.0 + (win_size * 0.5 - drag_anchor.0) * s;
+        let cy = cursor.1 + (win_size * 0.5 - drag_anchor.1) * s;
+        monitor_scale_at(monitors, cx, cy).clamp(0.5, 4.0)
+    };
+    let center_at_cursor_scale = scale_at_center(cursor_scale);
+    if (center_at_cursor_scale - cursor_scale).abs() < 0.01 {
+        return cursor_scale;
+    }
+    // Near a mixed-DPI seam where cursor and window center straddle monitors, hold `prev_scale`
+    // while it remains a stable fixed point (zero ping-pong), then switch cleanly to the center's monitor.
+    let center_at_prev_scale = scale_at_center(safe_prev);
+    if (center_at_prev_scale - safe_prev).abs() < 0.01 {
+        safe_prev
+    } else {
+        center_at_cursor_scale
+    }
+}
+
 pub fn pet_drag_start(
     app: &AppHandle,
     anchor_x: f64,
     anchor_y: f64,
 ) -> Result<DesktopPetStateDto, String> {
     let cursor = platform::get_cursor_logical_position();
-    let dto = {
+    #[cfg(not(target_os = "macos"))]
+    let monitors = collect_desktop_monitors(app);
+    #[cfg(not(target_os = "macos"))]
+    let win_scale = app
+        .get_webview_window(DESKTOP_PET_LABEL)
+        .and_then(|w| w.scale_factor().ok())
+        .map(|s| s.clamp(0.5, 4.0));
+    let (dto, started_drag) = {
         let mut rt = engine()
             .inner
             .lock()
@@ -4698,9 +4881,24 @@ pub fn pet_drag_start(
         if matches!(rt.focus_mode, PetFocusMode::Ghost | PetFocusMode::Hidden) {
             return Ok(rt.dto());
         }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let init_scale = if !monitors.is_empty() {
+                monitor_scale_at(&monitors, rt.body.center_x(), rt.body.center_y()).clamp(0.5, 4.0)
+            } else {
+                win_scale.unwrap_or_else(|| rt.body.current_scale.clamp(0.5, 4.0))
+            };
+            rt.body.current_scale = init_scale;
+        }
         rt.begin_drag(anchor_x, anchor_y, cursor, Instant::now());
-        rt.dto()
+        (rt.dto(), true)
     };
+    if started_drag {
+        if let Some(win) = app.get_webview_window(DESKTOP_PET_LABEL) {
+            pet_input::clear_hit_regions(&win);
+            let _ = pet_input::set_menu_open(&win, false);
+        }
+    }
     engine().wake.notify_all();
     emit_state(app, &dto);
     Ok(dto)
@@ -4814,18 +5012,10 @@ pub fn pet_drag_move(app: &AppHandle) -> Result<(), String> {
         return Ok(());
     };
 
-    #[cfg(target_os = "macos")]
-    let (monitors, anchor_scale) = (Vec::<MonitorRect>::new(), 1.0);
     #[cfg(not(target_os = "macos"))]
-    let (monitors, anchor_scale) = {
-        let mons = collect_desktop_monitors(app);
-        let scale = if !mons.is_empty() {
-            monitor_scale_at(&mons, cursor.0, cursor.1)
-        } else {
-            win.scale_factor().unwrap_or(1.0).max(0.5)
-        };
-        (mons, scale)
-    };
+    let monitors = collect_desktop_monitors(app);
+    #[cfg(not(target_os = "macos"))]
+    let fallback_win_scale = win.scale_factor().unwrap_or(1.0).clamp(0.5, 4.0);
 
     let now = Instant::now();
     let result = {
@@ -4833,11 +5023,26 @@ pub fn pet_drag_move(app: &AppHandle) -> Result<(), String> {
             .inner
             .lock()
             .map_err(|e| format!("pet engine lock poisoned: {e}"))?;
+        #[cfg(target_os = "macos")]
+        let anchor_scale = 1.0;
+        #[cfg(not(target_os = "macos"))]
+        let anchor_scale = if !monitors.is_empty() {
+            resolve_drag_anchor_scale(
+                &monitors,
+                cursor,
+                rt.drag_anchor,
+                rt.body.window_size,
+                rt.body.current_scale,
+            )
+        } else {
+            fallback_win_scale
+        };
         step_active_drag(&mut rt, cursor, anchor_scale, now)
+            .map(|(nx, ny, win_size, maybe_emit)| (nx, ny, win_size, anchor_scale, maybe_emit))
     };
 
-    if let Some((new_x, new_y, win_size, maybe_emit)) = result {
-        move_pet_window(&win, &monitors, new_x, new_y, win_size, anchor_scale);
+    if let Some((new_x, new_y, win_size, resolved_scale, maybe_emit)) = result {
+        move_pet_window_with_exact_scale(&win, new_x, new_y, win_size, resolved_scale);
         if let Some(dto) = maybe_emit {
             emit_state(app, &dto);
         }
@@ -4915,7 +5120,7 @@ pub fn pet_drag_end(app: &AppHandle) -> Result<DesktopPetStateDto, String> {
         all
     };
 
-    let (dto, snap_pos) = {
+    let (dto, snap_pos, restore_hit_regions) = {
         let mut rt = engine()
             .inner
             .lock()
@@ -4923,13 +5128,20 @@ pub fn pet_drag_end(app: &AppHandle) -> Result<DesktopPetStateDto, String> {
         if !rt.dragging {
             return Ok(rt.dto());
         }
-        finish_drag_inner(&mut rt, &monitors, &all_windows, Instant::now())
+        let (dto, snap_pos) = finish_drag_inner(&mut rt, &monitors, &all_windows, Instant::now());
+        let restore = rt.focus_mode != PetFocusMode::Ghost
+            && rt.focus_mode != PetFocusMode::Hidden
+            && !PET_CLICK_THROUGH_CACHE.load(Ordering::Relaxed);
+        (dto, snap_pos, restore)
     };
 
-    if let (Some(win), Some((x, y, win_size, cur_scale))) =
-        (app.get_webview_window(DESKTOP_PET_LABEL), snap_pos)
-    {
-        move_pet_window(&win, &monitors, x, y, win_size, cur_scale);
+    if let Some(win) = app.get_webview_window(DESKTOP_PET_LABEL) {
+        if let Some((x, y, win_size, cur_scale)) = snap_pos {
+            move_pet_window(&win, &monitors, x, y, win_size, cur_scale);
+        }
+        if restore_hit_regions {
+            pet_input::reapply_for_scale_change(&win);
+        }
     }
     engine().wake.notify_all();
     emit_state(app, &dto);
@@ -4995,16 +5207,21 @@ fn quiet_ignores_action(interactive_enabled: bool, action: &str) -> bool {
 pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetStateDto, String> {
     let normalized = action.trim().to_lowercase();
     if normalized == "return-to-window" {
-        if let Some(state) = app.try_state::<AppState>() {
-            if let Ok(updated) = state.repo.update_settings(UpdateSettingsInput {
-                pet_mode: Some("in-window".to_string()),
-                ..Default::default()
-            }) {
-                let _ = app.emit(EVENT_SETTINGS_CHANGED, &updated);
-            }
-        }
+        let updated_settings = app.try_state::<AppState>().and_then(|state| {
+            state
+                .repo
+                .update_settings(UpdateSettingsInput {
+                    pet_mode: Some("in-window".to_string()),
+                    ..Default::default()
+                })
+                .ok()
+        });
         let dto = get_desktop_pet_state(app)?;
         destroy_desktop_pet(app);
+        sync_inwindow_pet_host(app, "sync");
+        if let Some(ref updated) = updated_settings {
+            let _ = app.emit(EVENT_SETTINGS_CHANGED, updated);
+        }
         return Ok(dto);
     }
 
@@ -5243,6 +5460,34 @@ pub fn pet_set_click_through(app: &AppHandle, enabled: bool) -> Result<(), Strin
         apply_desktop_pet_click_through(&win, enabled, false)?;
     }
     Ok(())
+}
+
+pub fn pet_set_hit_regions(app: &AppHandle, regions: Vec<PetHitRegion>) -> Result<(), String> {
+    let sanitized = pet_input::sanitize_hit_regions(regions)?;
+    let Some(win) = app.get_webview_window(DESKTOP_PET_LABEL) else {
+        return Ok(());
+    };
+    let defer_apply = engine()
+        .inner
+        .lock()
+        .map(|rt| {
+            rt.dragging
+                || rt.focus_mode == PetFocusMode::Ghost
+                || PET_CLICK_THROUGH_CACHE.load(Ordering::Relaxed)
+        })
+        .unwrap_or(false);
+    if defer_apply {
+        pet_input::cache_hit_regions_deferred(&win, sanitized)
+    } else {
+        pet_input::set_hit_regions(&win, sanitized)
+    }
+}
+
+pub fn pet_set_menu_open(app: &AppHandle, open: bool) -> Result<(), String> {
+    let Some(win) = app.get_webview_window(DESKTOP_PET_LABEL) else {
+        return Ok(());
+    };
+    pet_input::set_menu_open(&win, open)
 }
 
 /// Clear any deferred reminder waiting for the desktop pet to become idle (e.g. card dismissed).
@@ -6085,16 +6330,24 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         Err(_) => return,
                     };
                     if rt.dragging && rt.active && rt.generation == my_gen {
-                        Some(finish_drag_inner(&mut rt, &cached_monitors, &all_wins, now))
+                        let (dto, snap_pos) =
+                            finish_drag_inner(&mut rt, &cached_monitors, &all_wins, now);
+                        let restore_hit_regions = rt.focus_mode != PetFocusMode::Ghost
+                            && rt.focus_mode != PetFocusMode::Hidden
+                            && !PET_CLICK_THROUGH_CACHE.load(Ordering::Relaxed);
+                        Some((dto, snap_pos, restore_hit_regions))
                     } else {
                         None
                     }
                 };
-                if let Some((dto, snap_pos)) = finished {
-                    if let (Some(win), Some((x, y, win_size, cur_scale))) =
-                        (app.get_webview_window(DESKTOP_PET_LABEL), snap_pos)
-                    {
-                        move_pet_window(&win, &cached_monitors, x, y, win_size, cur_scale);
+                if let Some((dto, snap_pos, restore_hit_regions)) = finished {
+                    if let Some(win) = app.get_webview_window(DESKTOP_PET_LABEL) {
+                        if let Some((x, y, win_size, cur_scale)) = snap_pos {
+                            move_pet_window(&win, &cached_monitors, x, y, win_size, cur_scale);
+                        }
+                        if restore_hit_regions {
+                            pet_input::reapply_for_scale_change(&win);
+                        }
                     }
                     emit_state(&app, &dto);
                     last_emit = Instant::now();
@@ -6103,15 +6356,6 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             }
 
             if let Some(cur) = cursor {
-                #[cfg(target_os = "macos")]
-                let anchor_scale = 1.0;
-                #[cfg(not(target_os = "macos"))]
-                let anchor_scale = if !cached_monitors.is_empty() {
-                    monitor_scale_at(&cached_monitors, cur.0, cur.1)
-                } else {
-                    1.0
-                };
-
                 let drag_step = {
                     let mut rt = match engine().inner.lock() {
                         Ok(g) => g,
@@ -6120,12 +6364,23 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     if !rt.active || rt.generation != my_gen || !rt.dragging {
                         None
                     } else {
+                        #[cfg(target_os = "macos")]
+                        let anchor_scale = 1.0;
+                        #[cfg(not(target_os = "macos"))]
+                        let anchor_scale = resolve_drag_anchor_scale(
+                            &cached_monitors,
+                            cur,
+                            rt.drag_anchor,
+                            rt.body.window_size,
+                            rt.body.current_scale,
+                        );
                         step_active_drag(&mut rt, cur, anchor_scale, now)
+                            .map(|(nx, ny, win_size, maybe_emit)| (nx, ny, win_size, anchor_scale, maybe_emit))
                     }
                 };
-                if let Some((nx, ny, win_size, maybe_emit)) = drag_step {
+                if let Some((nx, ny, win_size, resolved_scale, maybe_emit)) = drag_step {
                     if let Some(win) = app.get_webview_window(DESKTOP_PET_LABEL) {
-                        move_pet_window(&win, &cached_monitors, nx, ny, win_size, anchor_scale);
+                        move_pet_window_with_exact_scale(&win, nx, ny, win_size, resolved_scale);
                     }
                     if let Some(dto) = maybe_emit {
                         emit_state(&app, &dto);
@@ -6253,7 +6508,15 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                 emit_dto = Some(rt.dto());
             }
 
-            if rt.update_cursor_presence(cursor, now) {
+            #[cfg(target_os = "macos")]
+            let cursor_scale = 1.0;
+            #[cfg(not(target_os = "macos"))]
+            let cursor_scale = cursor
+                .filter(|_| !cached_monitors.is_empty())
+                .map(|pos| monitor_scale_at(&cached_monitors, pos.0, pos.1).clamp(0.5, 4.0))
+                .unwrap_or_else(|| rt.body.current_scale.clamp(0.5, 4.0));
+
+            if rt.update_cursor_presence_scaled(cursor, cursor_scale, now) {
                 cursor_moved_for_memory = true;
                 if rt.wake_from_deep_sleep_on_cursor_return(now, current_local_hour()) {
                     emit_dto = Some(rt.dto());
@@ -6271,9 +6534,10 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     && !is_fullscreen_now
                     && !screen_locked
                 {
+                    let min_charge_dist = scaled_mouse_charge_distance(cursor_scale);
                     let moved = match (rt.last_charge_cursor_pos, cursor) {
                         (Some(prev), Some(cur)) => {
-                            (cur.0 - prev.0).hypot(cur.1 - prev.1) >= MOUSE_CHARGE_MIN_DISTANCE
+                            (cur.0 - prev.0).hypot(cur.1 - prev.1) >= min_charge_dist
                         }
                         _ => false,
                     };
@@ -9082,5 +9346,78 @@ mod tests {
         assert!(rt.next_metrics_sample_at > now_paused);
         assert!(rt.next_micro_event_at.unwrap() > now_paused);
         assert!(rt.next_autonomy_at > now_paused);
+    }
+
+    #[test]
+    fn mixed_dpi_drag_scale_stays_consistent_and_oscillation_free_across_seam() {
+        let mut mon_1x = MonitorRect::simple(0.0, 0.0, 1920.0, 1080.0, true);
+        mon_1x.scale_factor = 1.0;
+        let mut mon_2x = MonitorRect::simple(1920.0, 0.0, 3840.0, 2160.0, false);
+        mon_2x.scale_factor = 2.0;
+        let monitors = vec![mon_1x, mon_2x];
+
+        // Grabbed near right edge of a 156px logical pet window (anchor_x = 120 -> center is 42*scale left of cursor).
+        let anchor = (120.0, 78.0);
+        let win_size = PET_WINDOW_SIZE;
+
+        // 1. Inside 1x monitor: scale is 1.0.
+        let s1 = resolve_drag_anchor_scale(&monitors, (1000.0, 500.0), anchor, win_size, 1.0);
+        assert_eq!(s1, 1.0);
+
+        // 2. Just across seam on 2x monitor (cx=1925): window center at 1x is 1883 (still on 1x),
+        // so holding prev_scale=1.0 stays a stable fixed point with ZERO seam jump or ping-pong!
+        let s2 = resolve_drag_anchor_scale(&monitors, (1925.0, 500.0), anchor, win_size, s1);
+        assert_eq!(s2, 1.0);
+        let x2 = 1925.0 - anchor.0 * s2;
+        assert!((x2 + anchor.0 * s2 - 1925.0).abs() < 1e-6);
+        assert_eq!(
+            monitor_scale_at(&monitors, x2 + win_size * s2 * 0.5, 500.0),
+            s2
+        );
+
+        // 3. Well into 2x monitor (cx=2100): both cursor and window center are on 2x -> switches cleanly to 2.0.
+        let s3 = resolve_drag_anchor_scale(&monitors, (2100.0, 500.0), anchor, win_size, s2);
+        assert_eq!(s3, 2.0);
+        let x3 = 2100.0 - anchor.0 * s3;
+        assert!((x3 + anchor.0 * s3 - 2100.0).abs() < 1e-6);
+        assert_eq!(
+            monitor_scale_at(&monitors, x3 + win_size * s3 * 0.5, 500.0),
+            s3
+        );
+
+        // 4. Dragging back into 1x monitor (cx=1800): both cursor and window center on 1x -> switches cleanly to 1.0.
+        let s4 = resolve_drag_anchor_scale(&monitors, (1800.0, 500.0), anchor, win_size, s3);
+        assert_eq!(s4, 1.0);
+    }
+
+    #[test]
+    fn windows_hidpi_velocity_and_cursor_thresholds_scale_while_macos_stays_1x() {
+        // Climb hop-off velocity
+        assert_eq!(compute_climb_hop_off_velocity(100.0, 300.0, 1.0), (-140.0, -160.0));
+        assert_eq!(compute_climb_hop_off_velocity(500.0, 300.0, 1.0), (140.0, -160.0));
+        assert_eq!(compute_climb_hop_off_velocity(100.0, 300.0, 2.0), (-280.0, -320.0));
+        assert_eq!(compute_climb_hop_off_velocity(500.0, 300.0, 1.5), (210.0, -240.0));
+
+        // Cursor movement & charge distance thresholds
+        assert_eq!(scaled_cursor_move_threshold(1.0), 12.0);
+        assert_eq!(scaled_cursor_move_threshold(2.0), 24.0);
+        assert_eq!(scaled_mouse_charge_distance(1.0), 24.0);
+        assert_eq!(scaled_mouse_charge_distance(1.5), 36.0);
+        assert_eq!(scaled_mouse_charge_distance(2.0), 48.0);
+
+        // Verify `update_cursor_presence_scaled` honors 2x DPI threshold (18px ignored at 2x, 24px accepted)
+        let t0 = Instant::now();
+        let mut rt = PetRuntime::new_at(t0);
+        assert!(!rt.update_cursor_presence_scaled(Some((100.0, 100.0)), 2.0, t0));
+        assert!(!rt.update_cursor_presence_scaled(
+            Some((118.0, 100.0)),
+            2.0,
+            t0 + Duration::from_secs(1)
+        ));
+        assert!(rt.update_cursor_presence_scaled(
+            Some((124.0, 100.0)),
+            2.0,
+            t0 + Duration::from_secs(2)
+        ));
     }
 }

@@ -1,3 +1,5 @@
+use std::sync::{Mutex, OnceLock};
+
 use tauri::{AppHandle, Emitter, Manager, State};
 #[cfg(not(debug_assertions))]
 use tauri_plugin_autostart::ManagerExt;
@@ -75,10 +77,18 @@ pub async fn update_settings(
         .map_err(|e| format!("failed to join update_settings task: {e}"))?
 }
 
+fn settings_update_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
 fn update_settings_inner(
     app: &AppHandle,
     input: UpdateSettingsInput,
 ) -> Result<AppSettingsDto, String> {
+    let _guard = settings_update_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let state = app.state::<AppState>();
     let previous = state.repo.get_settings()?;
     let autostart_changed = input
@@ -148,6 +158,9 @@ fn update_settings_inner(
 
     if updated.pet_mode != previous.pet_mode || updated.pet_id != previous.pet_id {
         pet::sync_desktop_pet_window(app);
+        if updated.pet_mode != "desktop" {
+            pet::sync_inwindow_pet_host(app, "sync");
+        }
     }
 
     if updated.pet_mischief_enabled != previous.pet_mischief_enabled
@@ -187,8 +200,9 @@ fn update_settings_inner(
         pet_hook::sync_from_settings(app, &updated);
     }
 
-    let _ = app.emit(EVENT_SETTINGS_CHANGED, &updated);
-    Ok(updated)
+    let final_settings = state.repo.get_settings().unwrap_or(updated);
+    let _ = app.emit(EVENT_SETTINGS_CHANGED, &final_settings);
+    Ok(final_settings)
 }
 
 #[tauri::command]

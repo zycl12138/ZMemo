@@ -198,6 +198,25 @@ pub fn current_local_datetime() -> LocalDateTime {
     local_datetime_from_epoch_ms(epoch_ms)
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn utc_components_from_epoch_ms(epoch_ms: i64) -> (CivilDate, u8, u8, u8, u16, u16) {
+    let total_secs = epoch_ms.div_euclid(1000);
+    let millis = epoch_ms.rem_euclid(1000) as u16;
+    let days = total_secs.div_euclid(86_400);
+    let rem = total_secs.rem_euclid(86_400);
+    let date = CivilDate::from_epoch_days(days);
+    // 1970-01-01 was Thursday (4, with Sunday = 0 matching Win32 SYSTEMTIME.wDayOfWeek).
+    let day_of_week = (days + 4).rem_euclid(7) as u16;
+    (
+        date,
+        (rem / 3600) as u8,
+        ((rem % 3600) / 60) as u8,
+        (rem % 60) as u8,
+        millis,
+        day_of_week,
+    )
+}
+
 /// Convert a Unix epoch timestamp (ms) into local `LocalDateTime`.
 pub fn local_datetime_from_epoch_ms(epoch_ms: i64) -> LocalDateTime {
     #[cfg(unix)]
@@ -275,47 +294,52 @@ pub fn local_datetime_from_epoch_ms(epoch_ms: i64) -> LocalDateTime {
         }
         #[link(name = "kernel32")]
         extern "system" {
-            fn GetLocalTime(lp_system_time: *mut WinSystemTime);
-            fn GetSystemTime(lp_system_time: *mut WinSystemTime);
+            fn SystemTimeToTzSpecificLocalTime(
+                lp_time_zone_information: *const std::ffi::c_void,
+                lp_universal_time: *const WinSystemTime,
+                lp_local_time: *mut WinSystemTime,
+            ) -> i32;
         }
-        let zero = WinSystemTime {
-            w_year: 1970,
-            w_month: 1,
-            w_day_of_week: 0,
-            w_day: 1,
-            w_hour: 0,
-            w_minute: 0,
-            w_second: 0,
-            w_milliseconds: 0,
-        };
-        let mut local_st = zero;
-        let mut utc_st = zero;
-        // SAFETY: Both pointers reference valid stack structs; Win32 kernel32 APIs are thread-safe.
-        unsafe {
-            GetLocalTime(&mut local_st);
-            GetSystemTime(&mut utc_st);
+        let (utc_date, utc_hour, utc_min, utc_sec, utc_ms, utc_dow) =
+            utc_components_from_epoch_ms(epoch_ms);
+        if (1601..=9999).contains(&utc_date.year) {
+            let utc_st = WinSystemTime {
+                w_year: utc_date.year as u16,
+                w_month: utc_date.month as u16,
+                w_day_of_week: utc_dow,
+                w_day: utc_date.day as u16,
+                w_hour: utc_hour as u16,
+                w_minute: utc_min as u16,
+                w_second: utc_sec as u16,
+                w_milliseconds: utc_ms,
+            };
+            let mut local_st = utc_st;
+            // SAFETY: Both pointers reference valid stack structs; null TZ info uses the active
+            // system time zone with accurate historical/future DST rules.
+            let ok = unsafe {
+                SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc_st, &mut local_st)
+            };
+            if ok != 0 {
+                if let Some(date) = CivilDate::new(
+                    local_st.w_year as i32,
+                    local_st.w_month.clamp(1, 12) as u8,
+                    local_st.w_day.clamp(1, 31) as u8,
+                ) {
+                    return LocalDateTime {
+                        date,
+                        hour: local_st.w_hour.min(23) as u8,
+                        minute: local_st.w_minute.min(59) as u8,
+                        second: local_st.w_second.min(59) as u8,
+                        epoch_ms,
+                    };
+                }
+            }
         }
-        let to_secs = |st: WinSystemTime| -> Option<i64> {
-            let d = CivilDate::new(st.w_year as i32, st.w_month as u8, st.w_day as u8)?;
-            Some(
-                d.to_epoch_days() * 86_400
-                    + (st.w_hour as i64) * 3600
-                    + (st.w_minute as i64) * 60
-                    + (st.w_second as i64),
-            )
-        };
-        let offset_secs = match (to_secs(local_st), to_secs(utc_st)) {
-            (Some(l), Some(u)) => l - u,
-            _ => 0,
-        };
-        let local_secs = epoch_ms.div_euclid(1000) + offset_secs;
-        let days = local_secs.div_euclid(86_400);
-        let rem = local_secs.rem_euclid(86_400);
         return LocalDateTime {
-            date: CivilDate::from_epoch_days(days),
-            hour: (rem / 3600) as u8,
-            minute: ((rem % 3600) / 60) as u8,
-            second: (rem % 60) as u8,
+            date: utc_date,
+            hour: utc_hour,
+            minute: utc_min,
+            second: utc_sec,
             epoch_ms,
         };
     }
@@ -2477,5 +2501,25 @@ mod tests {
             assert_ne!(line, prev, "line repeated consecutively: {line}");
             prev = line;
         }
+    }
+
+    #[test]
+    fn utc_components_for_windows_systemtime_handles_epoch_leap_and_negative_ms() {
+        // 1970-01-01 00:00:00.000 (Thursday = 4)
+        let (d0, h0, m0, s0, ms0, dow0) = utc_components_from_epoch_ms(0);
+        assert_eq!(d0, CivilDate::new(1970, 1, 1).unwrap());
+        assert_eq!((h0, m0, s0, ms0, dow0), (0, 0, 0, 0, 4));
+
+        // 2024-02-29 23:59:58.765 UTC (Thursday = 4)
+        let leap_days = CivilDate::new(2024, 2, 29).unwrap().to_epoch_days();
+        let leap_ms = (leap_days * 86_400 + 23 * 3600 + 59 * 60 + 58) * 1000 + 765;
+        let (d1, h1, m1, s1, ms1, dow1) = utc_components_from_epoch_ms(leap_ms);
+        assert_eq!(d1, CivilDate::new(2024, 2, 29).unwrap());
+        assert_eq!((h1, m1, s1, ms1, dow1), (23, 59, 58, 765, 4));
+
+        // 1969-12-31 23:59:59.500 UTC (Wednesday = 3)
+        let (d2, h2, m2, s2, ms2, dow2) = utc_components_from_epoch_ms(-500);
+        assert_eq!(d2, CivilDate::new(1969, 12, 31).unwrap());
+        assert_eq!((h2, m2, s2, ms2, dow2), (23, 59, 59, 500, 3));
     }
 }
