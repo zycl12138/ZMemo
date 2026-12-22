@@ -2308,10 +2308,14 @@
     <!-- Pet Anchor Wrapper -->
     <div
       class="desktop-pet-anchor"
+      class:is-xiaoman={species === 'xiaoman'}
       class:is-climb-left={wallOnLeft}
       class:is-climb-right={wallOnRight}
       class:is-perched={isPerchedOnZmemo}
       class:is-pose-lie={visualPose === 'lie'}
+      style={species === 'xiaoman' && isClimbingSurface
+        ? `--xiaoman-climb-pad:${Math.max(5, Math.ceil(spriteWidth * 0.04))}px;`
+        : undefined}
     >
       {#if zzzVisible}
         <div class="desktop-zzz" class:is-leaving={zzzLeaving} aria-hidden="true">
@@ -3284,6 +3288,15 @@
 
   .desktop-pet-anchor.is-climb-left .desktop-actor {
     padding-left: 0;
+  }
+
+  /* Keep Xiaoman's 1.3x overscan front paw swing (~3.5px) strictly inside the climbing edge */
+  .desktop-pet-anchor.is-xiaoman.is-climb-right .desktop-actor {
+    padding-right: var(--xiaoman-climb-pad, 6px);
+  }
+
+  .desktop-pet-anchor.is-xiaoman.is-climb-left .desktop-actor {
+    padding-left: var(--xiaoman-climb-pad, 6px);
   }
 
   .desktop-pet-anchor.is-pose-lie .desktop-hearts {

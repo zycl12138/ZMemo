@@ -134,6 +134,9 @@ struct MenuInputState {
     primary_down: bool,
     secondary_down: bool,
     escape_down: bool,
+    primary_pressed: bool,
+    secondary_pressed: bool,
+    escape_pressed: bool,
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -163,11 +166,12 @@ fn should_dismiss_menu(
     now: MenuInputState,
     cursor_outside_window: bool,
 ) -> bool {
-    if !prev.escape_down && now.escape_down {
+    let fresh_escape = !prev.escape_down && (now.escape_down || now.escape_pressed);
+    if fresh_escape {
         return true;
     }
-    let fresh_primary = !prev.primary_down && now.primary_down;
-    let fresh_secondary = !prev.secondary_down && now.secondary_down;
+    let fresh_primary = !prev.primary_down && (now.primary_down || now.primary_pressed);
+    let fresh_secondary = !prev.secondary_down && (now.secondary_down || now.secondary_pressed);
     (fresh_primary || fresh_secondary) && cursor_outside_window
 }
 
@@ -308,7 +312,7 @@ mod windows {
 
     const PET_INPUT_SUBCLASS_ID: usize = 4;
     const PET_MENU_TIMER_ID: usize = 0x5A4F;
-    const PET_MENU_POLL_MS: u32 = 60;
+    const PET_MENU_POLL_MS: u32 = 16;
     const PET_HIT_TEST_TIMER_ID: usize = 0x5A50;
     const PET_HIT_TEST_FAST_POLL_MS: u32 = 80;
     const PET_HIT_TEST_IDLE_POLL_MS: u32 = 250;
@@ -398,10 +402,16 @@ mod windows {
         let swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
         let primary_vk = if swapped { VK_RBUTTON } else { VK_LBUTTON } as i32;
         let secondary_vk = if swapped { VK_LBUTTON } else { VK_RBUTTON } as i32;
+        let primary_raw = GetAsyncKeyState(primary_vk) as u16;
+        let secondary_raw = GetAsyncKeyState(secondary_vk) as u16;
+        let escape_raw = GetAsyncKeyState(VK_ESCAPE as i32) as u16;
         MenuInputState {
-            primary_down: (GetAsyncKeyState(primary_vk) as u16 & 0x8000) != 0,
-            secondary_down: (GetAsyncKeyState(secondary_vk) as u16 & 0x8000) != 0,
-            escape_down: (GetAsyncKeyState(VK_ESCAPE as i32) as u16 & 0x8000) != 0,
+            primary_down: (primary_raw & 0x8000) != 0,
+            secondary_down: (secondary_raw & 0x8000) != 0,
+            escape_down: (escape_raw & 0x8000) != 0,
+            primary_pressed: (primary_raw & 0x0001) != 0,
+            secondary_pressed: (secondary_raw & 0x0001) != 0,
+            escape_pressed: (escape_raw & 0x0001) != 0,
         }
     }
 
@@ -1117,6 +1127,9 @@ mod tests {
             primary_down: false,
             secondary_down: false,
             escape_down: false,
+            primary_pressed: false,
+            secondary_pressed: false,
+            escape_pressed: false,
         };
         let left_down = MenuInputState {
             primary_down: true,
@@ -1130,22 +1143,49 @@ mod tests {
             escape_down: true,
             ..idle
         };
+        let fast_left_tap = MenuInputState {
+            primary_pressed: true,
+            ..idle
+        };
+        let fast_right_tap = MenuInputState {
+            secondary_pressed: true,
+            ..idle
+        };
+        let fast_esc_tap = MenuInputState {
+            escape_pressed: true,
+            ..idle
+        };
 
         // Fresh click inside window does NOT dismiss
         assert!(!should_dismiss_menu(idle, left_down, false));
         assert!(!should_dismiss_menu(idle, right_down, false));
+        assert!(!should_dismiss_menu(idle, fast_left_tap, false));
+        assert!(!should_dismiss_menu(idle, fast_right_tap, false));
 
-        // Fresh click outside window DOES dismiss
+        // Fresh click outside window DOES dismiss (including sub-interval fast tap latched in bit 0)
         assert!(should_dismiss_menu(idle, left_down, true));
         assert!(should_dismiss_menu(idle, right_down, true));
+        assert!(should_dismiss_menu(idle, fast_left_tap, true));
+        assert!(should_dismiss_menu(idle, fast_right_tap, true));
 
-        // Held button from menu open does NOT dismiss
+        // Held button from menu open does NOT dismiss (even if bit 0 also set while held)
         assert!(!should_dismiss_menu(right_down, right_down, true));
         assert!(!should_dismiss_menu(left_down, left_down, true));
+        assert!(!should_dismiss_menu(
+            right_down,
+            MenuInputState {
+                secondary_down: true,
+                secondary_pressed: true,
+                ..idle
+            },
+            true
+        ));
 
-        // Fresh Escape dismisses regardless of cursor position; held Escape does not re-trigger
+        // Fresh Escape dismisses regardless of cursor position (including sub-interval fast tap); held does not
         assert!(should_dismiss_menu(idle, esc_down, false));
         assert!(should_dismiss_menu(idle, esc_down, true));
+        assert!(should_dismiss_menu(idle, fast_esc_tap, false));
+        assert!(should_dismiss_menu(idle, fast_esc_tap, true));
         assert!(!should_dismiss_menu(esc_down, esc_down, true));
 
         // Rect boundary check (Win32 RECT right/bottom are exclusive)
