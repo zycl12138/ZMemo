@@ -15,6 +15,7 @@
     sleeping?: boolean;
     walkCycles?: number | 'infinite';
     typingPace?: 'normal' | 'fast';
+    moveSpeed?: number;
   }
 
   let {
@@ -28,7 +29,8 @@
     size,
     sleeping = false,
     walkCycles = 8,
-    typingPace = 'normal'
+    typingPace = 'normal',
+    moveSpeed
   }: Props = $props();
 
   const renderWidth = $derived(size ?? (compact ? 42 : 52));
@@ -105,22 +107,229 @@
   const isPouting = $derived(!hasCustomHabitPose && anim === 'pout');
   const isRolling = $derived(!hasCustomHabitPose && anim === 'roll');
   const isWaving = $derived(!hasCustomHabitPose && anim === 'wave');
-  const isBreathing = $derived(
-    !sleeping &&
-      !hasCustomHabitPose &&
-      mode === 'normal' &&
-      (pose === 'sit' || pose === 'stand' || pose === 'lie') &&
-      anim === 'none'
-  );
-  const isBlinking = $derived(
+  const canIdleBlink = $derived(
     !sleeping &&
       !hasCustomHabitPose &&
       mode === 'normal' &&
       !isYawning &&
       !isEating &&
       !isRolling &&
-      (pose === 'sit' || pose === 'stand' || pose === 'lie' || pose === 'walk')
+      (pose === 'sit' || pose === 'stand' || pose === 'lie') &&
+      anim === 'none'
   );
+
+  type MotionMode = 'none' | 'run' | 'walk' | 'fall' | 'dangle' | 'climb' | 'petted';
+
+  const motionMode = $derived<MotionMode>(
+    sleeping || mode !== 'normal'
+      ? 'none'
+      : isRunning
+        ? 'run'
+        : isWalking
+          ? 'walk'
+          : isFalling
+            ? 'fall'
+            : isDangling
+              ? 'dangle'
+              : isClimbing
+                ? 'climb'
+                : isPetted
+                  ? 'petted'
+                  : 'none'
+  );
+
+  const isWalkPaused = $derived(
+    motionMode === 'walk' && moveSpeed !== undefined && moveSpeed <= 1
+  );
+
+  let blinkShut = $state(false);
+  let motionStep = $state<0 | 1 | 2 | 3>(0);
+
+  let latestMoveSpeed: number | undefined;
+  let latestRenderWidth = 52;
+
+  $effect(() => {
+    latestMoveSpeed = moveSpeed;
+    latestRenderWidth = renderWidth;
+  });
+
+  function prefersReducedMotion(): boolean {
+    if (typeof window === 'undefined' || !window.matchMedia) return false;
+    return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  }
+
+  function computeStepIntervalMs(
+    activeMode: MotionMode,
+    speed: number | undefined,
+    width: number
+  ): number {
+    const sizeFactor = 68 / Math.max(24, width);
+    if (activeMode === 'run') {
+      if (typeof speed === 'number' && Number.isFinite(speed) && speed > 1) {
+        const rate = Math.max(0.65, Math.min(1.25, (speed / 185) * sizeFactor));
+        return Math.max(50, Math.min(90, Math.round(60 / rate)));
+      }
+      return 60;
+    }
+    if (activeMode === 'walk') {
+      if (typeof speed === 'number' && Number.isFinite(speed) && speed > 1) {
+        const rate = Math.max(0.6, Math.min(1.35, (speed / 88) * sizeFactor));
+        return Math.max(60, Math.min(130, Math.round(80 / rate)));
+      }
+      return 80;
+    }
+    if (activeMode === 'fall') return 75;
+    if (activeMode === 'dangle') return 90;
+    if (activeMode === 'climb') return 105;
+    if (activeMode === 'petted') return 150;
+    return 80;
+  }
+
+  // Zero-keyframes, zero-CVDisplayLink discrete single blink on entering rest pose (0 timers once settled)
+  $effect(() => {
+    const eligible = canIdleBlink;
+    void pose;
+    void species;
+    void anim;
+
+    blinkShut = false;
+    if (!eligible || typeof document === 'undefined' || document.hidden || prefersReducedMotion()) {
+      return;
+    }
+
+    let startTimer: ReturnType<typeof setTimeout> | null = null;
+    let endTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (startTimer !== null) {
+        clearTimeout(startTimer);
+        startTimer = null;
+      }
+      if (endTimer !== null) {
+        clearTimeout(endTimer);
+        endTimer = null;
+      }
+      document.removeEventListener('visibilitychange', handleVisibility);
+      blinkShut = false;
+    };
+
+    const handleVisibility = () => {
+      if (document.hidden) {
+        cleanup();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    startTimer = setTimeout(() => {
+      startTimer = null;
+      if (document.hidden || prefersReducedMotion()) {
+        cleanup();
+        return;
+      }
+      blinkShut = true;
+      endTimer = setTimeout(() => {
+        endTimer = null;
+        blinkShut = false;
+        document.removeEventListener('visibilitychange', handleVisibility);
+      }, 130);
+    }, 1600);
+
+    return cleanup;
+  });
+
+  // Single ~12-16 FPS discrete setTimeout stepper for continuous SVG motion (zero CSS @keyframes / CVDisplayLink)
+  $effect(() => {
+    const activeMode = motionMode;
+    const paused = isWalkPaused;
+    const cycles = walkCycles;
+
+    if (
+      activeMode === 'none' ||
+      paused ||
+      typeof document === 'undefined' ||
+      prefersReducedMotion()
+    ) {
+      motionStep = 0;
+      return;
+    }
+
+    const maxSteps =
+      activeMode === 'walk' && typeof cycles === 'number' && Number.isFinite(cycles)
+        ? Math.max(0, Math.round(cycles) * 4)
+        : Number.POSITIVE_INFINITY;
+
+    if (maxSteps <= 0) {
+      motionStep = 0;
+      return;
+    }
+
+    let disposed = false;
+    let stepCount = 0;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const stopTimer = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      motionStep = 0;
+    };
+
+    const detachVisibility = () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+
+    const scheduleNext = () => {
+      if (disposed || document.hidden || prefersReducedMotion()) {
+        stopTimer();
+        return;
+      }
+      if (stepCount >= maxSteps) {
+        stopTimer();
+        detachVisibility();
+        return;
+      }
+      const intervalMs = computeStepIntervalMs(activeMode, latestMoveSpeed, latestRenderWidth);
+      timer = setTimeout(() => {
+        timer = null;
+        if (disposed || document.hidden || prefersReducedMotion()) {
+          motionStep = 0;
+          return;
+        }
+        stepCount += 1;
+        if (stepCount >= maxSteps) {
+          motionStep = 0;
+          detachVisibility();
+          return;
+        }
+        motionStep = ((motionStep + 1) % 4) as 0 | 1 | 2 | 3;
+        scheduleNext();
+      }, intervalMs);
+    };
+
+    const handleVisibility = () => {
+      if (document.hidden) {
+        stopTimer();
+      } else if (!disposed && timer === null && stepCount < maxSteps && !prefersReducedMotion()) {
+        motionStep = 1;
+        scheduleNext();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    if (!document.hidden) {
+      motionStep = 1;
+      scheduleNext();
+    } else {
+      motionStep = 0;
+    }
+
+    return () => {
+      disposed = true;
+      detachVisibility();
+      stopTimer();
+    };
+  });
   const hideShadow = $derived(
     pose === 'dangle' ||
       pose === 'climb' ||
@@ -354,9 +563,8 @@
     class:is-pouting={isPouting}
     class:is-rolling={isRolling}
     class:is-waving={isWaving}
-    class:is-breathing={isBreathing}
-    class:is-blinking={isBlinking}
-    style={`--pet-walk-cycles:${walkCycles}`}
+    class:is-blink-shut={blinkShut}
+    data-step={motionStep}
     viewBox="0 0 60 52"
     width={renderWidth}
     height={renderHeight}
@@ -1159,9 +1367,8 @@
     class:is-pouting={isPouting}
     class:is-rolling={isRolling}
     class:is-waving={isWaving}
-    class:is-breathing={isBreathing}
-    class:is-blinking={isBlinking}
-    style={`--pet-walk-cycles:${walkCycles}`}
+    class:is-blink-shut={blinkShut}
+    data-step={motionStep}
     viewBox="0 0 60 52"
     width={renderWidth}
     height={renderHeight}
@@ -2003,9 +2210,8 @@
     class:is-pouting={isPouting}
     class:is-rolling={isRolling}
     class:is-waving={isWaving}
-    class:is-breathing={isBreathing}
-    class:is-blinking={isBlinking}
-    style={`--pet-walk-cycles:${walkCycles}`}
+    class:is-blink-shut={blinkShut}
+    data-step={motionStep}
     viewBox="0 0 28 24"
     width={renderWidth}
     height={renderHeight}
@@ -2573,7 +2779,6 @@
   .pet-svg {
     display: block;
     overflow: visible;
-    filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.14));
   }
 
   .pet-svg:not(.pet-empty-svg) {
@@ -2585,68 +2790,95 @@
     transition: opacity 160ms ease-out;
   }
 
-  /* Single-pass crisp rim on dark skins so outlines & ears remain clear without multi-pass filter burn */
-  :global(html[data-skin="cyber-neon"]) .pet-svg,
-  :global(html[data-skin="aurora-glass"]) .pet-svg {
-    filter: drop-shadow(0 0 1.5px rgba(255, 255, 255, 0.68));
-  }
-
-  @media (prefers-color-scheme: dark) {
-    :global(html[data-skin="macos-native"]) .pet-svg,
-    :global(html[data-skin="windows-native"]) .pet-svg {
-      filter: drop-shadow(0 0 1.5px rgba(255, 255, 255, 0.62));
-    }
-  }
-
   .pet-eyes {
     transition: transform 75ms ease-out;
   }
 
-  /* Organic awake breathing & periodic natural blink (finite settle cycles so idle WebKit CPU drops to 0.0%) */
-  .pet-svg.is-breathing .pet-body-group {
-    animation: zm-pet-breathe 3.2s ease-in-out 2;
+  /* Discrete 2-frame single idle blink (zero @keyframes, zero CVDisplayLink, 0.0% idle CPU) */
+  .pet-svg.is-blink-shut .pet-blink-wrap {
+    transform: scaleY(0.12);
   }
 
-  .pet-svg.is-blinking .pet-blink-wrap {
-    animation: zm-pet-blink 4.2s ease-in-out 2;
+  /* Discrete ~12-16 FPS walking gait poses driven by data-step (zero CSS @keyframes / CVDisplayLink) */
+  .pet-svg.is-walking[data-step="1"] .pet-leg-a {
+    transform: rotate(16deg);
   }
 
-  /* Walking gait animations */
-  .pet-svg.is-walking .pet-leg-a {
-    animation: zm-pet-leg-a 310ms ease-in-out var(--pet-walk-cycles, 8);
+  .pet-svg.is-walking[data-step="1"] .pet-leg-b {
+    transform: rotate(-16deg);
   }
 
-  .pet-svg.is-walking .pet-leg-b {
-    animation: zm-pet-leg-b 310ms ease-in-out var(--pet-walk-cycles, 8);
+  .pet-svg.is-walking[data-step="1"] .pet-body-group {
+    transform: translate3d(0, -1.6px, 0);
   }
 
-  .pet-svg.is-walking .pet-body-group {
-    animation: zm-pet-walk-bob 310ms ease-in-out var(--pet-walk-cycles, 8);
+  .pet-svg.is-walking[data-step="1"] .pet-tail {
+    transform: rotate(14deg);
   }
 
-  .pet-svg.is-walking .pet-tail {
-    animation: zm-pet-tail-wag 400ms ease-in-out var(--pet-walk-cycles, 6);
+  .pet-svg.is-walking[data-step="3"] .pet-leg-a {
+    transform: rotate(-16deg);
   }
 
-  /* Fast sprint gait: reuses walking legs with quicker cadence, slight forward lean & springy bob */
-  .pet-svg.is-running .pet-leg-a {
-    animation: zm-pet-run-leg-a 170ms ease-in-out infinite;
+  .pet-svg.is-walking[data-step="3"] .pet-leg-b {
+    transform: rotate(16deg);
   }
 
-  .pet-svg.is-running .pet-leg-b {
-    animation: zm-pet-run-leg-b 170ms ease-in-out infinite;
+  .pet-svg.is-walking[data-step="3"] .pet-body-group {
+    transform: translate3d(0, -1.6px, 0);
   }
 
-  .pet-svg.is-running .pet-body-group {
-    animation: zm-pet-run-bob 170ms ease-in-out infinite;
+  .pet-svg.is-walking[data-step="3"] .pet-tail {
+    transform: rotate(-13deg);
   }
 
-  .pet-svg.is-running .pet-tail {
-    animation: zm-pet-tail-wag 210ms ease-in-out infinite;
+  /* Fast sprint discrete poses (overrides walking with quicker stride & forward lean) */
+  .pet-svg.is-running[data-step="1"] .pet-leg-a {
+    transform: rotate(27deg);
   }
 
-  .pet-pixel-svg.is-running .pet-body-group {
-    animation: zm-px-run-bob 170ms steps(2, end) infinite;
+  .pet-svg.is-running[data-step="1"] .pet-leg-b {
+    transform: rotate(-25deg);
+  }
+
+  .pet-svg.is-running[data-step="1"] .pet-body-group {
+    transform: translate3d(0, -2.8px, 0) rotate(7.5deg);
+  }
+
+  .pet-svg.is-running[data-step="1"] .pet-tail {
+    transform: rotate(15deg);
+  }
+
+  .pet-pixel-svg.is-running[data-step="1"] .pet-body-group {
+    transform: translate3d(0, -1.6px, 0) rotate(6deg);
+  }
+
+  .pet-svg.is-running[data-step="2"] .pet-body-group {
+    transform: translate3d(0, 0, 0) rotate(5.5deg);
+  }
+
+  .pet-pixel-svg.is-running[data-step="2"] .pet-body-group {
+    transform: translate3d(0, 0, 0) rotate(4deg);
+  }
+
+  .pet-svg.is-running[data-step="3"] .pet-leg-a {
+    transform: rotate(-25deg);
+  }
+
+  .pet-svg.is-running[data-step="3"] .pet-leg-b {
+    transform: rotate(27deg);
+  }
+
+  .pet-svg.is-running[data-step="3"] .pet-body-group {
+    transform: translate3d(0, -2.8px, 0) rotate(7.5deg);
+  }
+
+  .pet-svg.is-running[data-step="3"] .pet-tail {
+    transform: rotate(-13deg);
+  }
+
+  .pet-pixel-svg.is-running[data-step="3"] .pet-body-group {
+    transform: translate3d(0, -1.6px, 0) rotate(6deg);
   }
 
   /* Excited tail wag & in-place small reactions (stand / sit / lie, feet planted, strictly finite) */
@@ -2778,65 +3010,141 @@
     animation: zm-pet-tail-wag 180ms ease-in-out 6;
   }
 
-  /* Dangle kicking paws */
-  .pet-svg.is-dangling .pet-dangle-paw-a {
-    animation: zm-pet-dangle-a 320ms ease-in-out infinite;
+  /* Discrete dangle kicking paws (data-step driven, zero @keyframes) */
+  .pet-svg.is-dangling[data-step="1"] .pet-dangle-paw-a {
+    transform: rotate(-14deg);
   }
 
-  .pet-svg.is-dangling .pet-dangle-paw-b {
-    animation: zm-pet-dangle-b 320ms ease-in-out infinite;
+  .pet-svg.is-dangling[data-step="1"] .pet-dangle-paw-b {
+    transform: rotate(16deg);
   }
 
-  .pet-svg.is-dangling .pet-tail {
-    animation: zm-pet-tail-wag 360ms ease-in-out infinite;
+  .pet-svg.is-dangling[data-step="1"] .pet-tail {
+    transform: rotate(14deg);
   }
 
-  /* Shimeji side-wall climbing grip cycle */
-  .pet-svg.is-climbing .pet-climb-paw-a {
-    animation: zm-pet-climb-a 420ms ease-in-out infinite;
+  .pet-svg.is-dangling[data-step="2"] .pet-dangle-paw-a {
+    transform: rotate(2deg);
   }
 
-  .pet-svg.is-climbing .pet-climb-paw-b {
-    animation: zm-pet-climb-b 420ms ease-in-out infinite;
+  .pet-svg.is-dangling[data-step="2"] .pet-dangle-paw-b {
+    transform: rotate(-2deg);
   }
 
-  .pet-svg.is-climbing .pet-body-group {
-    animation: zm-pet-climb-shimmy 420ms ease-in-out infinite;
+  .pet-svg.is-dangling[data-step="3"] .pet-dangle-paw-a {
+    transform: rotate(16deg);
   }
 
-  .pet-pixel-svg.is-climbing .pet-climb-paw-a {
-    animation: zm-px-climb-a 420ms steps(2, end) infinite;
+  .pet-svg.is-dangling[data-step="3"] .pet-dangle-paw-b {
+    transform: rotate(-14deg);
   }
 
-  .pet-pixel-svg.is-climbing .pet-climb-paw-b {
-    animation: zm-px-climb-b 420ms steps(2, end) infinite;
+  .pet-svg.is-dangling[data-step="3"] .pet-tail {
+    transform: rotate(-13deg);
   }
 
-  .pet-pixel-svg.is-climbing .pet-body-group {
-    animation: zm-px-climb-shimmy 420ms steps(2, end) infinite;
+  /* Discrete Shimeji side-wall climbing grip cycle (data-step driven, zero @keyframes) */
+  .pet-svg.is-climbing[data-step="1"] .pet-climb-paw-a {
+    transform: translate3d(0, -3px, 0) rotate(-5deg);
   }
 
-  /* Airborne flailing fall */
-  .pet-svg.is-falling .pet-flail-a {
-    animation: zm-pet-flail-a 240ms ease-in-out infinite;
+  .pet-svg.is-climbing[data-step="1"] .pet-climb-paw-b {
+    transform: translate3d(0, 1.2px, 0) rotate(-4deg);
   }
 
-  .pet-svg.is-falling .pet-flail-b {
-    animation: zm-pet-flail-b 240ms ease-in-out infinite;
+  .pet-svg.is-climbing[data-step="1"] .pet-body-group {
+    transform: translate3d(0, -1.6px, 0);
   }
 
-  .pet-svg.is-falling .pet-ear-l,
-  .pet-svg.is-falling .pet-ear-r {
-    animation: zm-pet-ear-bounce 220ms ease-in-out infinite;
+  .pet-pixel-svg.is-climbing[data-step="1"] .pet-climb-paw-a {
+    transform: translate3d(0, -1px, 0);
   }
 
-  /* Blissful stroked petting purr sway */
-  .pet-svg.is-petted .pet-head {
-    animation: zm-pet-petted-sway 780ms ease-in-out infinite;
+  .pet-pixel-svg.is-climbing[data-step="1"] .pet-climb-paw-b {
+    transform: translate3d(0, 1px, 0);
   }
 
-  .pet-svg.is-petted .pet-tail {
-    animation: zm-pet-tail-wag 460ms ease-in-out infinite;
+  .pet-pixel-svg.is-climbing[data-step="1"] .pet-body-group {
+    transform: translate3d(0, -1px, 0);
+  }
+
+  .pet-svg.is-climbing[data-step="2"] .pet-climb-paw-a {
+    transform: translate3d(0, -1.5px, 0) rotate(-2deg);
+  }
+
+  .pet-svg.is-climbing[data-step="2"] .pet-climb-paw-b {
+    transform: translate3d(0, -0.5px, 0) rotate(0deg);
+  }
+
+  .pet-svg.is-climbing[data-step="2"] .pet-body-group {
+    transform: translate3d(0, -0.8px, 0);
+  }
+
+  .pet-pixel-svg.is-climbing[data-step="2"] .pet-climb-paw-a,
+  .pet-pixel-svg.is-climbing[data-step="2"] .pet-climb-paw-b,
+  .pet-pixel-svg.is-climbing[data-step="2"] .pet-body-group {
+    transform: translate3d(0, 0, 0);
+  }
+
+  .pet-svg.is-climbing[data-step="3"] .pet-climb-paw-b {
+    transform: translate3d(0, -2.2px, 0) rotate(4deg);
+  }
+
+  .pet-pixel-svg.is-climbing[data-step="3"] .pet-climb-paw-b {
+    transform: translate3d(0, -1px, 0);
+  }
+
+  /* Discrete airborne flailing fall (data-step driven, zero @keyframes) */
+  .pet-svg.is-falling[data-step="1"] .pet-flail-a {
+    transform: rotate(-18deg);
+  }
+
+  .pet-svg.is-falling[data-step="1"] .pet-flail-b {
+    transform: rotate(18deg);
+  }
+
+  .pet-svg.is-falling[data-step="1"] .pet-ear-l,
+  .pet-svg.is-falling[data-step="1"] .pet-ear-r {
+    transform: rotate(-12deg);
+  }
+
+  .pet-svg.is-falling[data-step="2"] .pet-ear-l,
+  .pet-svg.is-falling[data-step="2"] .pet-ear-r {
+    transform: rotate(6deg);
+  }
+
+  .pet-svg.is-falling[data-step="3"] .pet-flail-a {
+    transform: rotate(18deg);
+  }
+
+  .pet-svg.is-falling[data-step="3"] .pet-flail-b {
+    transform: rotate(-18deg);
+  }
+
+  .pet-svg.is-falling[data-step="3"] .pet-ear-l,
+  .pet-svg.is-falling[data-step="3"] .pet-ear-r {
+    transform: rotate(-12deg);
+  }
+
+  /* Discrete blissful stroked petting purr sway (data-step driven, zero @keyframes) */
+  .pet-svg.is-petted[data-step="1"] .pet-head {
+    transform: rotate(-2.5deg) scale(1.02, 0.98);
+  }
+
+  .pet-svg.is-petted[data-step="1"] .pet-tail {
+    transform: rotate(14deg);
+  }
+
+  .pet-svg.is-petted[data-step="2"] .pet-head {
+    transform: rotate(0deg) scale(1.025, 0.975);
+  }
+
+  .pet-svg.is-petted[data-step="3"] .pet-head {
+    transform: rotate(2.5deg) scale(1.03, 0.97);
+  }
+
+  .pet-svg.is-petted[data-step="3"] .pet-tail {
+    transform: rotate(-13deg);
   }
 
   /* V3 Finite Emotional Animations (strictly finite so idle WebKit CPU drops to 0.0%) */
@@ -2902,109 +3210,6 @@
 
   .pet-svg.is-waving .pet-tail {
     animation: zm-pet-tail-wag 280ms ease-in-out 3;
-  }
-
-  @keyframes zm-pet-breathe {
-    0%,
-    100% {
-      transform: scale(1, 1);
-    }
-    50% {
-      transform: scale(0.988, 1.028);
-    }
-  }
-
-  @keyframes zm-pet-blink {
-    0%,
-    93%,
-    100% {
-      transform: scaleY(1);
-    }
-    96.5% {
-      transform: scaleY(0.12);
-    }
-  }
-
-  @keyframes zm-pet-leg-a {
-    0%,
-    100% {
-      transform: rotate(0deg);
-    }
-    25% {
-      transform: rotate(16deg);
-    }
-    75% {
-      transform: rotate(-16deg);
-    }
-  }
-
-  @keyframes zm-pet-leg-b {
-    0%,
-    100% {
-      transform: rotate(0deg);
-    }
-    25% {
-      transform: rotate(-16deg);
-    }
-    75% {
-      transform: rotate(16deg);
-    }
-  }
-
-  @keyframes zm-pet-walk-bob {
-    0%,
-    100% {
-      transform: translate3d(0, 0, 0);
-    }
-    50% {
-      transform: translate3d(0, -1.6px, 0);
-    }
-  }
-
-  @keyframes zm-pet-run-leg-a {
-    0%,
-    100% {
-      transform: rotate(0deg);
-    }
-    25% {
-      transform: rotate(27deg);
-    }
-    75% {
-      transform: rotate(-25deg);
-    }
-  }
-
-  @keyframes zm-pet-run-leg-b {
-    0%,
-    100% {
-      transform: rotate(0deg);
-    }
-    25% {
-      transform: rotate(-25deg);
-    }
-    75% {
-      transform: rotate(27deg);
-    }
-  }
-
-  @keyframes zm-pet-run-bob {
-    0%,
-    100% {
-      transform: translate3d(0, 0, 0) rotate(5.5deg);
-    }
-    50% {
-      transform: translate3d(0, -2.8px, 0) rotate(7.5deg);
-    }
-  }
-
-  @keyframes zm-px-run-bob {
-    0%,
-    100% {
-      transform: translate3d(0, 0, 0) rotate(4deg);
-    }
-    50% {
-      transform: translate3d(0, -1.6px, 0) rotate(6deg);
-    }
   }
 
   @keyframes zm-pet-small-perk {
@@ -3204,116 +3409,6 @@
     }
     50% {
       transform: translate3d(0, 1.1px, 0) rotate(1.5deg);
-    }
-  }
-
-  @keyframes zm-pet-dangle-a {
-    0%,
-    100% {
-      transform: rotate(-14deg);
-    }
-    50% {
-      transform: rotate(16deg);
-    }
-  }
-
-  @keyframes zm-pet-dangle-b {
-    0%,
-    100% {
-      transform: rotate(16deg);
-    }
-    50% {
-      transform: rotate(-14deg);
-    }
-  }
-
-  @keyframes zm-pet-climb-a {
-    0%,
-    100% {
-      transform: translate3d(0, 0, 0) rotate(0deg);
-    }
-    50% {
-      transform: translate3d(0, -3px, 0) rotate(-5deg);
-    }
-  }
-
-  @keyframes zm-pet-climb-b {
-    0%,
-    100% {
-      transform: translate3d(0, -2.2px, 0) rotate(4deg);
-    }
-    50% {
-      transform: translate3d(0, 1.2px, 0) rotate(-4deg);
-    }
-  }
-
-  @keyframes zm-pet-climb-shimmy {
-    0%,
-    100% {
-      transform: translate3d(0, 0, 0);
-    }
-    50% {
-      transform: translate3d(0, -1.6px, 0);
-    }
-  }
-
-  @keyframes zm-px-climb-a {
-    0%,
-    100% {
-      transform: translate3d(0, 0, 0);
-    }
-    50% {
-      transform: translate3d(0, -1px, 0);
-    }
-  }
-
-  @keyframes zm-px-climb-b {
-    0%,
-    100% {
-      transform: translate3d(0, -1px, 0);
-    }
-    50% {
-      transform: translate3d(0, 1px, 0);
-    }
-  }
-
-  @keyframes zm-px-climb-shimmy {
-    0%,
-    100% {
-      transform: translate3d(0, 0, 0);
-    }
-    50% {
-      transform: translate3d(0, -1px, 0);
-    }
-  }
-
-  @keyframes zm-pet-flail-a {
-    0%,
-    100% {
-      transform: rotate(-18deg);
-    }
-    50% {
-      transform: rotate(18deg);
-    }
-  }
-
-  @keyframes zm-pet-flail-b {
-    0%,
-    100% {
-      transform: rotate(18deg);
-    }
-    50% {
-      transform: rotate(-18deg);
-    }
-  }
-
-  @keyframes zm-pet-petted-sway {
-    0%,
-    100% {
-      transform: rotate(-2.5deg) scale(1.02, 0.98);
-    }
-    50% {
-      transform: rotate(2.5deg) scale(1.03, 0.97);
     }
   }
 
@@ -4789,17 +4884,6 @@
       transition: none;
     }
 
-    .pet-svg.is-breathing .pet-body-group,
-    .pet-svg.is-blinking .pet-blink-wrap,
-    .pet-svg.is-walking .pet-leg-a,
-    .pet-svg.is-walking .pet-leg-b,
-    .pet-svg.is-walking .pet-body-group,
-    .pet-svg.is-walking .pet-tail,
-    .pet-svg.is-running .pet-leg-a,
-    .pet-svg.is-running .pet-leg-b,
-    .pet-svg.is-running .pet-body-group,
-    .pet-svg.is-running .pet-tail,
-    .pet-pixel-svg.is-running .pet-body-group,
     .pet-svg.is-wagging .pet-tail,
     .pet-svg.is-wagging .pet-ear-l,
     .pet-svg.is-wagging .pet-ear-r,
@@ -4831,14 +4915,6 @@
     .pet-svg.is-typing .pet-type-paw-r,
     .pet-svg.is-typing .pet-head,
     .pet-svg.is-typing .pet-tail,
-    .pet-svg.is-dangling .pet-dangle-paw-a,
-    .pet-svg.is-dangling .pet-dangle-paw-b,
-    .pet-svg.is-climbing .pet-climb-paw-a,
-    .pet-svg.is-climbing .pet-climb-paw-b,
-    .pet-svg.is-climbing .pet-body-group,
-    .pet-svg.is-falling .pet-flail-a,
-    .pet-svg.is-falling .pet-flail-b,
-    .pet-svg.is-petted .pet-head,
     .pet-svg.is-eating .pet-body-group,
     .pet-svg.is-eating .pet-head,
     .pet-svg.is-eating .pet-tail,

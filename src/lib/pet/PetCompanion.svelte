@@ -4264,8 +4264,6 @@
     width: 14px;
     height: 14px;
     pointer-events: none;
-    will-change: transform;
-    filter: drop-shadow(0 2px 3px rgba(0, 0, 0, 0.22));
   }
 
   .pet-wool-ball-svg {
@@ -4355,7 +4353,6 @@
 
   .pet-actor.is-drop-target {
     transform: scale(1.06);
-    filter: drop-shadow(0 0 6px rgba(238, 138, 155, 0.58));
   }
 
   /* Static Clickable Mystery Box Badge (strictly finite 2s entrance pop, 0 infinite animations) */
@@ -4601,8 +4598,6 @@
     color: var(--text-primary);
     border: 1px solid var(--border-subtle, rgba(0, 0, 0, 0.1));
     box-shadow: var(--shadow-popover, 0 10px 28px rgba(0, 0, 0, 0.16));
-    -webkit-backdrop-filter: blur(18px) saturate(150%);
-    backdrop-filter: blur(18px) saturate(150%);
     pointer-events: auto;
     display: flex;
     flex-direction: column;
@@ -4797,8 +4792,6 @@
     background: var(--bg-popover, rgba(255, 255, 255, 0.94));
     border: 1px solid var(--border-subtle, rgba(0, 0, 0, 0.1));
     box-shadow: var(--shadow-popover, 0 8px 20px rgba(0, 0, 0, 0.14));
-    -webkit-backdrop-filter: blur(16px) saturate(150%);
-    backdrop-filter: blur(16px) saturate(150%);
     pointer-events: auto;
     animation: zm-pet-bubble-in 150ms cubic-bezier(0.22, 1, 0.36, 1) 1 both;
   }
