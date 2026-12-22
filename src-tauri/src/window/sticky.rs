@@ -61,6 +61,10 @@ pub const EVENT_STICKY_SLEEP: &str = "zmemo://sticky-sleep";
 const EVENT_NOTES_CHANGED: &str = "zmemo://notes-changed";
 const STICKY_BOUNDS_DEBOUNCE: Duration = Duration::from_millis(500);
 
+/// Serializes concurrent `open_sticky_window` check-and-create calls across blocking threads
+/// so rapid double-clicks cannot spawn duplicate DB rows or duplicate-label WebView errors.
+static OPEN_STICKY_LOCK: Mutex<()> = Mutex::new(());
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct PendingStickyBounds {
     x: f64,
@@ -409,6 +413,10 @@ pub fn open_sticky_window(
         }
     }
 
+    let _open_guard = OPEN_STICKY_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
     let (default_w, default_h, _, _) = sticky_size_spec(&target_type);
     let state = app.state::<AppState>();
 
@@ -432,7 +440,14 @@ pub fn open_sticky_window(
         if let Some(win) = &window {
             win.unminimize().map_err(|e| e.to_string())?;
             reposition_sticky(win, &mut existing, &monitors)?;
-            win.show().map_err(|e| e.to_string())?;
+            #[cfg(target_os = "windows")]
+            {
+                platform::show_tool_window_no_activate(win);
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                win.show().map_err(|e| e.to_string())?;
+            }
             win.set_focus().map_err(|e| e.to_string())?;
         } else {
             clamp_sticky(&mut existing, &monitors);
@@ -577,8 +592,7 @@ pub fn set_sticky_always_on_top(
 
     let label = sticky_label(id);
     if let Some(win) = app.get_webview_window(&label) {
-        let _ = win.set_always_on_top(always_on_top);
-        platform::set_window_floating_level(&win, always_on_top);
+        platform::set_tool_window_always_on_top(&win, always_on_top);
     }
 
     Ok(updated)
@@ -612,13 +626,14 @@ fn spawn_sticky_webview(app: &AppHandle, dto: &StickyWindowDto) -> Result<Webvie
         // monitors never flash at wrong primary-DPI coordinates.
         builder = builder.visible(false);
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
-        // CSS renders crisp lightweight shadows; disable NSWindow alpha-shadow rasterization on
-        // all transparent WKWebView stickies to eliminate WindowServer shadow recalculation load.
+        // CSS renders crisp lightweight shadows; on macOS this eliminates WindowServer
+        // alpha-shadow rasterization and on Windows it eliminates tao's MARKER_UNDECORATED_SHADOW
+        // non-client inset (fixing the 16x9px reopen shrink loop and DWM shadow artifacts).
         builder = builder.shadow(false);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     if is_compose {
         builder = builder.shadow(false);
     }
@@ -665,7 +680,11 @@ fn spawn_sticky_webview(app: &AppHandle, dto: &StickyWindowDto) -> Result<Webvie
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        platform::show_tool_window_no_activate(&win);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = win.show();
     }
@@ -677,6 +696,11 @@ fn spawn_sticky_webview(app: &AppHandle, dto: &StickyWindowDto) -> Result<Webvie
 
     win.on_window_event(move |event| match event {
         WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+            persist_window_bounds(&app_handle, &win_for_events, &sticky_id, min_w, min_h);
+            crate::window::pet::notify_zmemo_window_moved();
+        }
+        WindowEvent::ScaleFactorChanged { .. } => {
+            super::sticky_input::reapply_for_scale_change(&win_for_events);
             persist_window_bounds(&app_handle, &win_for_events, &sticky_id, min_w, min_h);
             crate::window::pet::notify_zmemo_window_moved();
         }

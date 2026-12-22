@@ -39,6 +39,8 @@ struct DrawerRuntimePrefs {
     size_locked: bool,
     always_on_top: bool,
     edge_dock_enabled: bool,
+    drawer_opacity: i32,
+    show_in_dock_or_taskbar: bool,
 }
 
 impl Default for DrawerRuntimePrefs {
@@ -48,6 +50,8 @@ impl Default for DrawerRuntimePrefs {
             size_locked: false,
             always_on_top: true,
             edge_dock_enabled: true,
+            drawer_opacity: 100,
+            show_in_dock_or_taskbar: true,
         }
     }
 }
@@ -80,6 +84,8 @@ static DRAWER_PREFS: Mutex<DrawerRuntimePrefs> = Mutex::new(DrawerRuntimePrefs {
     size_locked: false,
     always_on_top: true,
     edge_dock_enabled: true,
+    drawer_opacity: 100,
+    show_in_dock_or_taskbar: true,
 });
 static RESIZE_STATE: Mutex<Option<ActiveDrawerResize>> = Mutex::new(None);
 
@@ -157,6 +163,8 @@ fn read_drawer_prefs(app: &AppHandle) -> DrawerRuntimePrefs {
                     size_locked: settings.drawer_size_locked,
                     always_on_top: settings.drawer_always_on_top,
                     edge_dock_enabled: settings.drawer_edge_dock_enabled,
+                    drawer_opacity: settings.drawer_opacity,
+                    show_in_dock_or_taskbar: settings.show_in_dock_or_taskbar,
                 };
                 if let Ok(mut guard) = DRAWER_PREFS.lock() {
                     *guard = prefs;
@@ -174,10 +182,40 @@ pub fn read_drawer_dims(app: &AppHandle) -> DrawerDimensions {
     read_drawer_prefs(app).dims
 }
 
+fn drawer_hover_tracking_needed(
+    hidden: bool,
+    collapsed: bool,
+    docked: bool,
+    peeking: bool,
+    drawer_opacity: i32,
+) -> bool {
+    if hidden {
+        return false;
+    }
+    collapsed || peeking || docked || drawer_opacity < 100
+}
+
+fn sync_drawer_hover_tracking(
+    window: &WebviewWindow,
+    snapshot: &DrawerStateDto,
+    prefs: DrawerRuntimePrefs,
+) {
+    let hidden = snapshot.collapsed && !prefs.edge_dock_enabled;
+    let peeking = DRAWER_PEEKING.load(Ordering::Relaxed);
+    let needed = drawer_hover_tracking_needed(
+        hidden,
+        snapshot.collapsed,
+        snapshot.docked,
+        peeking,
+        prefs.drawer_opacity,
+    );
+    platform::sync_drawer_hover_tracking_active(window, needed);
+}
+
 fn apply_drawer_always_on_top(window: &WebviewWindow, collapsed: bool, setting_always_on_top: bool) {
     // Keep the collapsed edge strip always on top so the user can always reach it.
     let effective = if collapsed { true } else { setting_always_on_top };
-    let _ = window.set_always_on_top(effective);
+    platform::set_window_always_on_top_no_activate(window, effective);
     platform::set_window_floating_level(window, effective);
 }
 
@@ -434,15 +472,49 @@ pub fn drawer_expand(app: &AppHandle) -> Result<DrawerStateDto, String> {
         } else {
             set_drawer_vibrancy_enabled(&window, true, &skin_id);
         }
-        apply_drawer_always_on_top(&window, false, prefs.always_on_top);
-        let _ = window.show();
+        if !prefs.show_in_dock_or_taskbar {
+            platform::sync_drawer_taskbar_style(&window, false, false);
+        }
         let _ = window.unminimize();
+        let _ = window.show();
+        platform::sync_drawer_taskbar_style(&window, false, prefs.show_in_dock_or_taskbar);
+        apply_drawer_always_on_top(&window, false, prefs.always_on_top);
+        if !prefs.always_on_top {
+            platform::raise_window_above_foreground(&window);
+        }
         let _ = window.set_focus();
+        sync_drawer_hover_tracking(&window, &snapshot, prefs);
     }
 
     let _ = app.emit(EVENT_DRAWER_STATE, &snapshot);
     crate::window::pet::sync_inwindow_pet_host(app, "sync");
     Ok(snapshot)
+}
+
+/// Focus the existing drawer window (or expand it if currently collapsed), used by single-instance
+/// handoff when a secondary launch occurs without `--autostart`.
+pub fn focus_or_expand_drawer(app: &AppHandle) -> Result<DrawerStateDto, String> {
+    let current = get_drawer_state(app)?;
+    if current.collapsed {
+        return drawer_expand(app);
+    }
+
+    let prefs = read_drawer_prefs(app);
+    if let Some(window) = app.get_webview_window(DRAWER_LABEL) {
+        if !prefs.show_in_dock_or_taskbar {
+            platform::sync_drawer_taskbar_style(&window, false, false);
+        }
+        let _ = window.unminimize();
+        let _ = window.show();
+        platform::sync_drawer_taskbar_style(&window, false, prefs.show_in_dock_or_taskbar);
+        apply_drawer_always_on_top(&window, false, prefs.always_on_top);
+        if !prefs.always_on_top {
+            platform::raise_window_above_foreground(&window);
+        }
+        let _ = window.set_focus();
+        sync_drawer_hover_tracking(&window, &current, prefs);
+    }
+    Ok(current)
 }
 
 /// Strategy A: expand the drawer onto the monitor currently containing the OS cursor
@@ -532,10 +604,18 @@ pub fn drawer_expand_at_cursor(app: &AppHandle) -> Result<DrawerStateDto, String
     } else {
         set_drawer_vibrancy_enabled(&window, true, &skin_id);
     }
-    apply_drawer_always_on_top(&window, false, prefs.always_on_top);
-    let _ = window.show();
+    if !prefs.show_in_dock_or_taskbar {
+        platform::sync_drawer_taskbar_style(&window, false, false);
+    }
     let _ = window.unminimize();
+    let _ = window.show();
+    platform::sync_drawer_taskbar_style(&window, false, prefs.show_in_dock_or_taskbar);
+    apply_drawer_always_on_top(&window, false, prefs.always_on_top);
+    if !prefs.always_on_top {
+        platform::raise_window_above_foreground(&window);
+    }
     let _ = window.set_focus();
+    sync_drawer_hover_tracking(&window, &snapshot, prefs);
 
     let _ = app.emit(EVENT_DRAWER_STATE, &snapshot);
     crate::window::pet::sync_inwindow_pet_host(app, "sync");
@@ -586,6 +666,7 @@ pub fn drawer_collapse(app: &AppHandle) -> Result<DrawerStateDto, String> {
         };
         if let Some(window) = app.get_webview_window(DRAWER_LABEL) {
             let _ = window.hide();
+            platform::sync_drawer_hover_tracking_active(&window, false);
         }
         let _ = app.emit(EVENT_DRAWER_STATE, &snapshot);
         crate::window::pet::notify_zmemo_window_changed();
@@ -619,9 +700,21 @@ pub fn drawer_collapse(app: &AppHandle) -> Result<DrawerStateDto, String> {
         } else {
             let _ = snap_drawer_window_mode(&window, resolved_side, DrawerSizeMode::Collapsed);
         }
-        apply_drawer_always_on_top(&window, true, prefs.always_on_top);
-        let _ = window.unminimize();
-        let _ = window.show();
+        #[cfg(target_os = "windows")]
+        {
+            if window.is_minimized().unwrap_or(false) {
+                let _ = window.unminimize();
+            }
+            platform::sync_drawer_taskbar_style(&window, true, prefs.show_in_dock_or_taskbar);
+            platform::show_tool_window_no_activate(&window);
+            apply_drawer_always_on_top(&window, true, prefs.always_on_top);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            apply_drawer_always_on_top(&window, true, prefs.always_on_top);
+            let _ = window.unminimize();
+            let _ = window.show();
+        }
     }
 
     let snapshot = {
@@ -632,6 +725,10 @@ pub fn drawer_collapse(app: &AppHandle) -> Result<DrawerStateDto, String> {
         let _ = apply_collapse_state_transition(&mut guard, true, resolved_side);
         guard.clone()
     };
+
+    if let Some(window) = app.get_webview_window(DRAWER_LABEL) {
+        sync_drawer_hover_tracking(&window, &snapshot, prefs);
+    }
 
     if resolved_side != previous_side {
         if let Ok(updated_settings) = state.repo.update_settings(UpdateSettingsInput {
@@ -670,6 +767,7 @@ pub fn drawer_set_peek(app: &AppHandle, peeking: bool) -> Result<(), String> {
     if let Some(window) = app.get_webview_window(DRAWER_LABEL) {
         set_drawer_vibrancy_enabled(&window, false, "");
         let _ = snap_drawer_window_mode(&window, side, mode);
+        sync_drawer_hover_tracking(&window, &snapshot, read_drawer_prefs(app));
     }
 
     Ok(())
@@ -727,6 +825,7 @@ pub fn drawer_set_dock_side(app: &AppHandle, side_str: &str) -> Result<DrawerSta
     DRAWER_PEEKING.store(false, Ordering::SeqCst);
     if let Some(window) = app.get_webview_window(DRAWER_LABEL) {
         let _ = snap_drawer_window(&window, side, snapshot.collapsed);
+        sync_drawer_hover_tracking(&window, &snapshot, prefs);
     }
 
     let _ = app.emit(EVENT_DRAWER_STATE, &snapshot);
@@ -1090,6 +1189,10 @@ pub fn drawer_drag_end(app: &AppHandle) -> Result<DrawerStateDto, String> {
         );
     }
 
+    if let Some(window) = app.get_webview_window(DRAWER_LABEL) {
+        sync_drawer_hover_tracking(&window, &snapshot, prefs);
+    }
+
     let _ = app.emit(EVENT_DRAWER_STATE, &snapshot);
     crate::window::pet::notify_zmemo_window_changed();
     Ok(snapshot)
@@ -1340,6 +1443,8 @@ pub fn sync_drawer_from_settings(app: &AppHandle, settings: &AppSettingsDto) {
         size_locked: settings.drawer_size_locked,
         always_on_top: settings.drawer_always_on_top,
         edge_dock_enabled: settings.drawer_edge_dock_enabled,
+        drawer_opacity: settings.drawer_opacity,
+        show_in_dock_or_taskbar: settings.show_in_dock_or_taskbar,
     };
 
     let was_initialized = DRAWER_PREFS_INITIALIZED.swap(true, Ordering::SeqCst);
@@ -1471,7 +1576,16 @@ pub fn sync_drawer_from_settings(app: &AppHandle, settings: &AppSettingsDto) {
             set_drawer_vibrancy_enabled(&window, true, &settings.skin_id);
         }
 
+        platform::sync_drawer_taskbar_style(
+            &window,
+            snapshot.collapsed,
+            settings.show_in_dock_or_taskbar,
+        );
         apply_drawer_always_on_top(&window, snapshot.collapsed, settings.drawer_always_on_top);
+        if auto_expanded_from_collapsed && !settings.drawer_always_on_top {
+            platform::raise_window_above_foreground(&window);
+        }
+        sync_drawer_hover_tracking(&window, &snapshot, new_prefs);
     }
 
     if state_changed {
@@ -1515,6 +1629,7 @@ pub fn sync_drawer_dock_side_from_settings(app: &AppHandle, side_str: &str) {
         DRAWER_PEEKING.store(false, Ordering::SeqCst);
         if let Some(window) = app.get_webview_window(DRAWER_LABEL) {
             let _ = snap_drawer_window(&window, side, snapshot.collapsed);
+            sync_drawer_hover_tracking(&window, &snapshot, cached_drawer_prefs());
         }
     }
     let _ = app.emit(EVENT_DRAWER_STATE, &snapshot);
@@ -1605,9 +1720,28 @@ mod tests {
     fn global_shortcut_parser_accepts_valid_and_empty_and_rejects_malformed() {
         assert!(parse_global_shortcut("").unwrap().is_none());
         assert!(parse_global_shortcut("   ").unwrap().is_none());
+        assert!(parse_global_shortcut("Alt+`").unwrap().is_some());
         assert!(parse_global_shortcut("Alt+Space").unwrap().is_some());
         assert!(parse_global_shortcut("Ctrl+Shift+M").unwrap().is_some());
         assert!(parse_global_shortcut("NotAModifier+Space").is_err());
+    }
+
+    #[test]
+    fn drawer_hover_tracking_gating_stops_timer_when_hidden_or_floating_opaque() {
+        // Hidden (HideInPlace) -> always disabled (0 wakeups)
+        assert!(!drawer_hover_tracking_needed(true, true, false, false, 100));
+        assert!(!drawer_hover_tracking_needed(true, true, false, false, 60));
+
+        // Expanded + floating + opaque -> disabled (0 wakeups)
+        assert!(!drawer_hover_tracking_needed(false, false, false, false, 100));
+
+        // Expanded + floating + translucent -> enabled (hover-restore opacity)
+        assert!(drawer_hover_tracking_needed(false, false, false, false, 80));
+
+        // Collapsed + docked, peeking, or expanded + docked -> enabled
+        assert!(drawer_hover_tracking_needed(false, true, true, false, 100));
+        assert!(drawer_hover_tracking_needed(false, true, true, true, 100));
+        assert!(drawer_hover_tracking_needed(false, false, true, false, 100));
     }
 
     #[test]

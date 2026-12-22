@@ -1,3 +1,5 @@
+use std::sync::{Mutex, OnceLock};
+
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 use crate::platform;
@@ -10,6 +12,13 @@ const HUB_DEFAULT_WIDTH: f64 = 520.0;
 const HUB_DEFAULT_HEIGHT: f64 = 600.0;
 const HUB_MIN_WIDTH: f64 = 440.0;
 const HUB_MIN_HEIGHT: f64 = 500.0;
+
+static OPEN_HUB_BLOCKING_LOCK: Mutex<()> = Mutex::new(());
+
+fn open_hub_async_lock() -> &'static tauri::async_runtime::Mutex<()> {
+    static LOCK: OnceLock<tauri::async_runtime::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tauri::async_runtime::Mutex::new(()))
+}
 
 fn sanitize_tab(tab: Option<&str>) -> Option<&'static str> {
     match tab.map(str::trim).map(str::to_lowercase).as_deref() {
@@ -25,6 +34,9 @@ fn sanitize_tab(tab: Option<&str>) -> Option<&'static str> {
 /// On close, the window destroys naturally so resident memory returns to 0 MB.
 /// Must be executed off the Win32 UI thread (`spawn_blocking`) to prevent WebView2 deadlocks.
 pub fn open_pet_hub_window_blocking(app: &AppHandle, tab: Option<String>) -> Result<(), String> {
+    let _guard = OPEN_HUB_BLOCKING_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let clean_tab = sanitize_tab(tab.as_deref());
 
     if let Some(existing) = app.get_webview_window(HUB_LABEL) {
@@ -62,7 +74,7 @@ pub fn open_pet_hub_window_blocking(app: &AppHandle, tab: Option<String>) -> Res
         .accept_first_mouse(true)
         .visible(true);
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     let builder = builder.shadow(false);
 
     let win = builder
@@ -77,7 +89,9 @@ pub fn open_pet_hub_window_blocking(app: &AppHandle, tab: Option<String>) -> Res
 }
 
 /// Async entry point safe to invoke from Tauri commands and tray handlers on both macOS and Windows.
+/// Serializes concurrent open requests so rapid double-clicks cannot race window creation.
 pub async fn open_pet_hub_window(app: AppHandle, tab: Option<String>) -> Result<(), String> {
+    let _async_guard = open_hub_async_lock().lock().await;
     tauri::async_runtime::spawn_blocking(move || open_pet_hub_window_blocking(&app, tab))
         .await
         .map_err(|e| format!("failed to join open_pet_hub_window task: {e}"))?

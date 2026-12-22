@@ -1,4 +1,6 @@
 use std::sync::{Mutex, OnceLock};
+#[cfg(any(target_os = "windows", test))]
+use std::time::{Duration, Instant};
 
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
@@ -18,7 +20,32 @@ const MENU_FOCUS_MUTED_ID: &str = "pet-focus-muted";
 const MENU_QUIT_ID: &str = "quit";
 const MAX_MENUBAR_TITLE_CHARS: usize = 18;
 // Win32 NOTIFYICONDATAW.szTip holds at most 128 UTF-16 code units (including NUL).
-const MAX_TRAY_TOOLTIP_CHARS: usize = 100;
+// Cap strictly at 126 UTF-16 code units so NUL-terminated UTF-16 always fits safely without
+// ever splitting a surrogate pair.
+const MAX_TRAY_TOOLTIP_UTF16_UNITS: usize = 126;
+#[cfg(any(target_os = "windows", test))]
+const TRAY_LEFT_CLICK_DEBOUNCE: Duration = Duration::from_millis(300);
+
+#[cfg(target_os = "windows")]
+fn last_tray_left_click() -> &'static Mutex<Option<Instant>> {
+    static LAST_CLICK: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+    LAST_CLICK.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn should_handle_tray_left_click(
+    now: Instant,
+    last: &mut Option<Instant>,
+    debounce: Duration,
+) -> bool {
+    if let Some(prev) = *last {
+        if now.saturating_duration_since(prev) < debounce {
+            return false;
+        }
+    }
+    *last = Some(now);
+    true
+}
 
 struct TrayFocusMenuItems {
     normal: CheckMenuItem<Wry>,
@@ -183,6 +210,22 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
                 ..
             } = event
             {
+                #[cfg(target_os = "windows")]
+                {
+                    let allow = last_tray_left_click()
+                        .lock()
+                        .map(|mut last| {
+                            should_handle_tray_left_click(
+                                Instant::now(),
+                                &mut last,
+                                TRAY_LEFT_CLICK_DEBOUNCE,
+                            )
+                        })
+                        .unwrap_or(true);
+                    if !allow {
+                        return;
+                    }
+                }
                 let _ = drawer::toggle_drawer(tray.app_handle());
             }
         });
@@ -230,7 +273,7 @@ pub fn format_tray_badge(pinned_title: &Option<String>, active_undone_count: i64
             let full_tooltip = format!("ZMemo — {trimmed}");
             return (
                 format!(" {truncated}"),
-                truncate_chars(&full_tooltip, MAX_TRAY_TOOLTIP_CHARS),
+                truncate_utf16_units(&full_tooltip, MAX_TRAY_TOOLTIP_UTF16_UNITS),
             );
         }
     }
@@ -253,6 +296,30 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     } else {
         taken
     }
+}
+
+/// Truncate `text` to at most `max_units` UTF-16 code units (appending `…` when truncated)
+/// without ever splitting a UTF-16 surrogate pair (4-byte emoji / supplementary plane chars).
+fn truncate_utf16_units(text: &str, max_units: usize) -> String {
+    if text.encode_utf16().count() <= max_units {
+        return text.to_string();
+    }
+    if max_units == 0 {
+        return String::new();
+    }
+    let budget = max_units - 1; // Reserve 1 UTF-16 code unit for '…'
+    let mut out = String::new();
+    let mut units = 0usize;
+    for ch in text.chars() {
+        let ch_units = ch.len_utf16();
+        if units + ch_units > budget {
+            break;
+        }
+        out.push(ch);
+        units += ch_units;
+    }
+    out.push('…');
+    out
 }
 
 #[cfg(test)]
@@ -278,8 +345,75 @@ mod tests {
 
         let huge_title = Some("超长备忘标题".repeat(30));
         let (_, capped_tip) = format_tray_badge(&huge_title, 1);
-        assert!(capped_tip.chars().count() <= MAX_TRAY_TOOLTIP_CHARS + 1);
+        assert!(capped_tip.encode_utf16().count() <= MAX_TRAY_TOOLTIP_UTF16_UNITS);
         assert!(capped_tip.ends_with('…'));
+    }
+
+    #[test]
+    fn tray_tooltip_utf16_truncation_handles_ascii_cjk_and_emoji_surrogate_pairs() {
+        // ASCII at exact limit fits unchanged; 1 over truncates to <= 126 UTF-16 units with ellipsis
+        let exact_ascii = "a".repeat(MAX_TRAY_TOOLTIP_UTF16_UNITS);
+        assert_eq!(
+            truncate_utf16_units(&exact_ascii, MAX_TRAY_TOOLTIP_UTF16_UNITS),
+            exact_ascii
+        );
+        let over_ascii = "a".repeat(MAX_TRAY_TOOLTIP_UTF16_UNITS + 5);
+        let trunc_ascii = truncate_utf16_units(&over_ascii, MAX_TRAY_TOOLTIP_UTF16_UNITS);
+        assert_eq!(trunc_ascii.encode_utf16().count(), MAX_TRAY_TOOLTIP_UTF16_UNITS);
+        assert!(trunc_ascii.ends_with('…'));
+
+        // CJK characters (1 UTF-16 unit each)
+        let over_cjk = "备".repeat(140);
+        let trunc_cjk = truncate_utf16_units(&over_cjk, MAX_TRAY_TOOLTIP_UTF16_UNITS);
+        assert_eq!(trunc_cjk.encode_utf16().count(), MAX_TRAY_TOOLTIP_UTF16_UNITS);
+        assert!(trunc_cjk.ends_with('…'));
+
+        // 4-byte emoji (2 UTF-16 code units each — surrogate pairs!)
+        // 80 emojis = 160 UTF-16 units > 126; must never split a surrogate pair and stay <= 126 units.
+        let emoji_title = Some("🐶".repeat(80));
+        let (_, emoji_tip) = format_tray_badge(&emoji_title, 2);
+        let utf16_units: Vec<u16> = emoji_tip.encode_utf16().collect();
+        assert!(
+            utf16_units.len() <= MAX_TRAY_TOOLTIP_UTF16_UNITS,
+            "UTF-16 length {} exceeded {}",
+            utf16_units.len(),
+            MAX_TRAY_TOOLTIP_UTF16_UNITS
+        );
+        assert!(emoji_tip.ends_with('…'));
+        // Re-decoding UTF-16 must round-trip losslessly (proving zero split surrogate pairs)
+        assert_eq!(String::from_utf16(&utf16_units).unwrap(), emoji_tip);
+
+        // Odd boundary before a 2-unit emoji: budget=125, "a" (1) + 62*"🐶" (124) = 125 + '…' (1) = 126
+        let odd_emoji = format!("a{}", "🐶".repeat(70));
+        let trunc_odd = truncate_utf16_units(&odd_emoji, MAX_TRAY_TOOLTIP_UTF16_UNITS);
+        assert_eq!(trunc_odd.encode_utf16().count(), MAX_TRAY_TOOLTIP_UTF16_UNITS);
+        assert!(trunc_odd.ends_with('…'));
+        assert_eq!(
+            String::from_utf16(&trunc_odd.encode_utf16().collect::<Vec<u16>>()).unwrap(),
+            trunc_odd
+        );
+    }
+
+    #[test]
+    fn tray_left_click_debounce_suppresses_double_click_within_300ms() {
+        let t0 = Instant::now();
+        let mut last = None;
+        assert!(should_handle_tray_left_click(t0, &mut last, TRAY_LEFT_CLICK_DEBOUNCE));
+        assert!(!should_handle_tray_left_click(
+            t0 + Duration::from_millis(120),
+            &mut last,
+            TRAY_LEFT_CLICK_DEBOUNCE
+        ));
+        assert!(!should_handle_tray_left_click(
+            t0 + Duration::from_millis(299),
+            &mut last,
+            TRAY_LEFT_CLICK_DEBOUNCE
+        ));
+        assert!(should_handle_tray_left_click(
+            t0 + Duration::from_millis(300),
+            &mut last,
+            TRAY_LEFT_CLICK_DEBOUNCE
+        ));
     }
 
     #[test]

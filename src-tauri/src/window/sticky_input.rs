@@ -3,7 +3,7 @@ use std::collections::HashMap as PerchMap;
 use std::sync::{Mutex, OnceLock};
 use tauri::WebviewWindow;
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 use std::time::{Duration, Instant};
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -19,7 +19,7 @@ const PASSTHROUGH_MIN_CURSOR_DELTA: f64 = 3.0;
 #[cfg(any(target_os = "macos", test))]
 const OCCLUSION_RECHECK_INTERVAL: Duration = Duration::from_millis(250);
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize)]
 pub struct Region {
     x: f64,
     y: f64,
@@ -78,6 +78,20 @@ pub use mac::remove;
 #[cfg(target_os = "windows")]
 pub use windows::remove;
 
+/// Re-apply cached logical sticky regions after a monitor DPI scale-factor change on Windows
+/// so compose stickies moving between 100%/150%/200% monitors re-clip accurately.
+pub fn reapply_for_scale_change(window: &WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        windows::reapply_for_scale_change(window);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
+    }
+}
+
 /// Main visible surface per sticky window (CSS px relative to the window content), used by the
 /// desktop pet so it lands on the visible capsule/card instead of the transparent window frame.
 fn perch_surfaces() -> &'static Mutex<PerchMap<String, (f64, f64, f64, f64)>> {
@@ -107,7 +121,7 @@ pub fn forget_perch(label: &str) {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn regions_need_passthrough(regions: &[Region], frame_width: f64, frame_height: f64) -> bool {
     if frame_width <= 0.0 || frame_height <= 0.0 || regions.is_empty() {
         return true;
@@ -118,6 +132,19 @@ fn regions_need_passthrough(regions: &[Region], frame_width: f64, frame_height: 
         r.x <= 4.0 && r.y <= 4.0 && (region_area / frame_area) >= 0.95
     });
     !covers_whole_frame
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn compute_win32_round_rect_bounds(r: &Region, scale: f64) -> (i32, i32, i32, i32, i32) {
+    let px = |n: f64| (n * scale).round() as i32;
+    let left = px(r.x);
+    let top = px(r.y);
+    // Win32 `CreateRoundRectRgn` treats right/bottom as exclusive, so add +1 to prevent
+    // 1px right/bottom edge clipping.
+    let right = px(r.x + r.width) + 1;
+    let bottom = px(r.y + r.height) + 1;
+    let diameter = px(r.radius * 2.0);
+    (left, top, right, bottom, diameter)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -553,40 +580,124 @@ mod windows {
     };
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetAncestor, GetCursorPos, IsWindowVisible, KillTimer, SetTimer, WindowFromPoint, GA_ROOT,
-        WM_NCDESTROY, WM_SETCURSOR, WM_TIMER,
+        GetAncestor, GetCursorPos, IsChild, IsWindowVisible, KillTimer, SetTimer, WindowFromPoint,
+        GA_ROOT, WM_NCDESTROY, WM_SETCURSOR, WM_SHOWWINDOW, WM_TIMER,
     };
 
     use crate::db::StickyHoverPayload;
 
     const HOVER_SUBCLASS_ID: usize = 2;
-    const HOVER_LEAVE_TIMER_ID: usize = 0x5A4D;
-    const HOVER_LEAVE_POLL_MS: u32 = 120;
+    const HOVER_POLL_TIMER_ID: usize = 0x5A4D;
+    const HOVER_FAST_POLL_MS: u32 = 80;
+    const HOVER_IDLE_POLL_MS: u32 = 250;
+    const HOVER_STATIONARY_BACKOFF: Duration = Duration::from_secs(3);
 
     struct HoverEntry {
         label: String,
         app: AppHandle,
         hovered: bool,
-        timer_active: bool,
+        timer_interval_ms: u32,
+        last_cursor_pt: Option<(i32, i32)>,
+        last_move_at: Instant,
+        cached_regions: Vec<Region>,
     }
 
     thread_local! {
         static STICKY_HOVERS: RefCell<HashMap<isize, HoverEntry>> = RefCell::new(HashMap::new());
     }
 
-    unsafe fn is_cursor_over_root(hwnd: HWND) -> bool {
-        if IsWindowVisible(hwnd) == 0 {
-            return false;
+    unsafe fn set_sticky_timer_interval(hwnd: HWND, entry: &mut HoverEntry, target_ms: u32) {
+        if entry.timer_interval_ms == target_ms {
+            return;
         }
-        let mut pt = POINT { x: 0, y: 0 };
-        if GetCursorPos(&mut pt) == 0 {
+        if target_ms == 0 {
+            let _ = KillTimer(hwnd, HOVER_POLL_TIMER_ID);
+            entry.timer_interval_ms = 0;
+        } else if SetTimer(hwnd, HOVER_POLL_TIMER_ID, target_ms, None) != 0 {
+            entry.timer_interval_ms = target_ms;
+        }
+    }
+
+    unsafe fn is_cursor_over_root_at(hwnd: HWND, pt: POINT) -> bool {
+        if IsWindowVisible(hwnd) == 0 {
             return false;
         }
         let hit = WindowFromPoint(pt);
         if hit.is_null() {
             return false;
         }
-        hit == hwnd || GetAncestor(hit, GA_ROOT) == hwnd
+        hit == hwnd || GetAncestor(hit, GA_ROOT) == hwnd || IsChild(hwnd, hit) != 0
+    }
+
+    unsafe fn evaluate_sticky_hover(hwnd: HWND, force_probe: bool) {
+        let key = hwnd as isize;
+        let visible = IsWindowVisible(hwnd) != 0;
+        if !visible {
+            let emit_leave = STICKY_HOVERS.with(|map| {
+                let mut map = map.borrow_mut();
+                let entry = map.get_mut(&key)?;
+                set_sticky_timer_interval(hwnd, entry, 0);
+                entry.last_cursor_pt = None;
+                if entry.hovered {
+                    entry.hovered = false;
+                    return Some((entry.app.clone(), entry.label.clone()));
+                }
+                None
+            });
+            if let Some((app, label)) = emit_leave {
+                let _ = app.emit_to(
+                    &label,
+                    EVENT_STICKY_HOVER,
+                    StickyHoverPayload {
+                        label: label.clone(),
+                        hovered: false,
+                    },
+                );
+            }
+            return;
+        }
+
+        let mut pt = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut pt) == 0 {
+            return;
+        }
+        let cur_pt = (pt.x, pt.y);
+        let now = Instant::now();
+
+        let emit = STICKY_HOVERS.with(|map| {
+            let mut map = map.borrow_mut();
+            let entry = map.get_mut(&key)?;
+            if !force_probe && entry.last_cursor_pt == Some(cur_pt) {
+                // O(1) stationary early return: no WindowFromPoint, no IPC.
+                if !entry.hovered
+                    && now.duration_since(entry.last_move_at) >= HOVER_STATIONARY_BACKOFF
+                {
+                    set_sticky_timer_interval(hwnd, entry, HOVER_IDLE_POLL_MS);
+                }
+                return None;
+            }
+            entry.last_cursor_pt = Some(cur_pt);
+            entry.last_move_at = now;
+            set_sticky_timer_interval(hwnd, entry, HOVER_FAST_POLL_MS);
+
+            let over = is_cursor_over_root_at(hwnd, pt);
+            if over != entry.hovered {
+                entry.hovered = over;
+                return Some((entry.app.clone(), entry.label.clone(), over));
+            }
+            None
+        });
+
+        if let Some((app, label, hovered)) = emit {
+            let _ = app.emit_to(
+                &label,
+                EVENT_STICKY_HOVER,
+                StickyHoverPayload {
+                    label: label.clone(),
+                    hovered,
+                },
+            );
+        }
     }
 
     unsafe extern "system" fn on_sticky_message(
@@ -599,67 +710,48 @@ mod windows {
     ) -> LRESULT {
         let key = hwnd as isize;
         match msg {
-            WM_SETCURSOR => {
-                if is_cursor_over_root(hwnd) {
-                    let emit = STICKY_HOVERS.with(|map| {
-                        let mut map = map.borrow_mut();
-                        let entry = map.get_mut(&key)?;
-                        if !entry.timer_active {
-                            if SetTimer(hwnd, HOVER_LEAVE_TIMER_ID, HOVER_LEAVE_POLL_MS, None) != 0
-                            {
-                                entry.timer_active = true;
-                            }
-                        }
-                        if !entry.hovered {
-                            entry.hovered = true;
-                            return Some((entry.app.clone(), entry.label.clone()));
-                        }
+            WM_SHOWWINDOW => {
+                let shown = wp != 0;
+                let emit_leave = STICKY_HOVERS.with(|map| {
+                    let mut map = map.borrow_mut();
+                    let entry = map.get_mut(&key)?;
+                    entry.last_cursor_pt = None;
+                    entry.last_move_at = Instant::now();
+                    if shown {
+                        set_sticky_timer_interval(hwnd, entry, HOVER_FAST_POLL_MS);
                         None
-                    });
-                    if let Some((app, label)) = emit {
-                        let _ = app.emit_to(
-                            &label,
-                            EVENT_STICKY_HOVER,
-                            StickyHoverPayload {
-                                label: label.clone(),
-                                hovered: true,
-                            },
-                        );
-                    }
-                }
-            }
-            WM_TIMER if wp == HOVER_LEAVE_TIMER_ID => {
-                if !is_cursor_over_root(hwnd) {
-                    let emit = STICKY_HOVERS.with(|map| {
-                        let mut map = map.borrow_mut();
-                        let entry = map.get_mut(&key)?;
-                        if entry.timer_active {
-                            let _ = KillTimer(hwnd, HOVER_LEAVE_TIMER_ID);
-                            entry.timer_active = false;
-                        }
+                    } else {
+                        set_sticky_timer_interval(hwnd, entry, 0);
                         if entry.hovered {
                             entry.hovered = false;
-                            return Some((entry.app.clone(), entry.label.clone()));
+                            Some((entry.app.clone(), entry.label.clone()))
+                        } else {
+                            None
                         }
-                        None
-                    });
-                    if let Some((app, label)) = emit {
-                        let _ = app.emit_to(
-                            &label,
-                            EVENT_STICKY_HOVER,
-                            StickyHoverPayload {
-                                label: label.clone(),
-                                hovered: false,
-                            },
-                        );
                     }
+                });
+                if let Some((app, label)) = emit_leave {
+                    let _ = app.emit_to(
+                        &label,
+                        EVENT_STICKY_HOVER,
+                        StickyHoverPayload {
+                            label: label.clone(),
+                            hovered: false,
+                        },
+                    );
                 }
+            }
+            WM_SETCURSOR => {
+                evaluate_sticky_hover(hwnd, true);
+            }
+            WM_TIMER if wp == HOVER_POLL_TIMER_ID => {
+                evaluate_sticky_hover(hwnd, false);
             }
             WM_NCDESTROY => {
                 STICKY_HOVERS.with(|map| {
                     if let Some(entry) = map.borrow_mut().remove(&key) {
-                        if entry.timer_active {
-                            let _ = KillTimer(hwnd, HOVER_LEAVE_TIMER_ID);
+                        if entry.timer_interval_ms != 0 {
+                            let _ = KillTimer(hwnd, HOVER_POLL_TIMER_ID);
                         }
                     }
                 });
@@ -670,9 +762,23 @@ mod windows {
         DefSubclassProc(hwnd, msg, wp, lp)
     }
 
-    fn ensure_hover_tracking(window: &WebviewWindow, hwnd: HWND) {
+    fn ensure_hover_tracking(window: &WebviewWindow, hwnd: HWND, regions: &[Region]) {
         let key = hwnd as isize;
-        let already_installed = STICKY_HOVERS.with(|map| map.borrow().contains_key(&key));
+        let already_installed = STICKY_HOVERS.with(|map| {
+            let mut map = map.borrow_mut();
+            if let Some(entry) = map.get_mut(&key) {
+                entry.cached_regions = regions.to_vec();
+                entry.last_cursor_pt = None;
+                if unsafe { IsWindowVisible(hwnd) } != 0 && entry.timer_interval_ms == 0 {
+                    unsafe {
+                        set_sticky_timer_interval(hwnd, entry, HOVER_FAST_POLL_MS);
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        });
         if already_installed {
             return;
         }
@@ -681,6 +787,13 @@ mod windows {
         // SAFETY: synchronous `set_sticky_regions` runs on the owner UI thread; subclass forwards
         // every message and cleans itself up on `WM_NCDESTROY`.
         if unsafe { SetWindowSubclass(hwnd, Some(on_sticky_message), HOVER_SUBCLASS_ID, 0) } != 0 {
+            let initial_interval = if unsafe { IsWindowVisible(hwnd) } != 0
+                && unsafe { SetTimer(hwnd, HOVER_POLL_TIMER_ID, HOVER_FAST_POLL_MS, None) } != 0
+            {
+                HOVER_FAST_POLL_MS
+            } else {
+                0
+            };
             STICKY_HOVERS.with(|map| {
                 map.borrow_mut().insert(
                     key,
@@ -688,19 +801,38 @@ mod windows {
                         label,
                         app,
                         hovered: false,
-                        timer_active: false,
+                        timer_interval_ms: initial_interval,
+                        last_cursor_pt: None,
+                        last_move_at: Instant::now(),
+                        cached_regions: regions.to_vec(),
                     },
                 );
             });
         }
     }
 
-    pub fn apply(window: &WebviewWindow, regions: &[Region]) -> Result<(), String> {
-        let raw_hwnd = window.hwnd().map_err(|e| e.to_string())?;
-        let hwnd = raw_hwnd.0 as HWND;
-        ensure_hover_tracking(window, hwnd);
-        let scale = window.scale_factor().map_err(|e| e.to_string())?;
-        let px = |n: f64| (n * scale).round() as i32;
+    fn apply_window_region(
+        window: &WebviewWindow,
+        hwnd: HWND,
+        regions: &[Region],
+    ) -> Result<(), String> {
+        let scale = window.scale_factor().map_err(|e| e.to_string())?.max(0.5);
+        let size = window
+            .outer_size()
+            .or_else(|_| window.inner_size())
+            .map_err(|e| e.to_string())?;
+        let frame_w = size.width as f64 / scale;
+        let frame_h = size.height as f64 / scale;
+
+        if !regions_need_passthrough(regions, frame_w, frame_h) {
+            // Normal rectangular sticky card: clear any custom window region so native resize
+            // borders and DWM composition work cleanly without clipping.
+            unsafe {
+                let _ = SetWindowRgn(hwnd, std::ptr::null_mut(), 1);
+            }
+            return Ok(());
+        }
+
         // SAFETY: the OS takes ownership of the combined HRGN only on success.
         // All intermediate and failed regions are freed here.
         unsafe {
@@ -709,15 +841,9 @@ mod windows {
                 return Err("failed to allocate sticky region".into());
             }
             for r in regions {
-                let diameter = px(r.radius * 2.0);
-                let part = CreateRoundRectRgn(
-                    px(r.x),
-                    px(r.y),
-                    px(r.x + r.width),
-                    px(r.y + r.height),
-                    diameter,
-                    diameter,
-                );
+                let (left, top, right, bottom, diameter) =
+                    compute_win32_round_rect_bounds(r, scale);
+                let part = CreateRoundRectRgn(left, top, right, bottom, diameter, diameter);
                 if part.is_null() {
                     DeleteObject(shape);
                     return Err("failed to create sticky surface".into());
@@ -737,15 +863,42 @@ mod windows {
         Ok(())
     }
 
+    pub fn apply(window: &WebviewWindow, regions: &[Region]) -> Result<(), String> {
+        let raw_hwnd = window.hwnd().map_err(|e| e.to_string())?;
+        let hwnd = raw_hwnd.0 as HWND;
+        ensure_hover_tracking(window, hwnd, regions);
+        apply_window_region(window, hwnd, regions)
+    }
+
+    pub fn reapply_for_scale_change(window: &WebviewWindow) {
+        let Ok(raw_hwnd) = window.hwnd() else {
+            return;
+        };
+        let hwnd = raw_hwnd.0 as HWND;
+        if hwnd.is_null() {
+            return;
+        }
+        let cached = STICKY_HOVERS.with(|map| {
+            map.borrow()
+                .get(&(hwnd as isize))
+                .map(|entry| entry.cached_regions.clone())
+        });
+        if let Some(regions) = cached {
+            if !regions.is_empty() {
+                let _ = apply_window_region(window, hwnd, &regions);
+            }
+        }
+    }
+
     pub fn remove(label: &str) {
         STICKY_HOVERS.with(|map| {
             map.borrow_mut().retain(|&raw_hwnd, entry| {
                 if entry.label == label {
-                    if entry.timer_active {
+                    if entry.timer_interval_ms != 0 {
                         // SAFETY: `raw_hwnd` was registered by this thread's subclass and may
-                        // still own the leave-poll timer if `remove()` runs before `WM_NCDESTROY`.
+                        // still own the poll timer if `remove()` runs before `WM_NCDESTROY`.
                         unsafe {
-                            let _ = KillTimer(raw_hwnd as HWND, HOVER_LEAVE_TIMER_ID);
+                            let _ = KillTimer(raw_hwnd as HWND, HOVER_POLL_TIMER_ID);
                         }
                     }
                     false
@@ -830,6 +983,29 @@ mod tests {
             },
         ];
         assert!(regions_need_passthrough(&compose, 336.0, 128.0));
+    }
+
+    #[test]
+    fn win32_round_rect_bounds_add_one_to_right_and_bottom_across_dpi_scales() {
+        let capsule = Region {
+            x: 15.0,
+            y: 79.0,
+            width: 306.0,
+            height: 36.0,
+            radius: 10.0,
+        };
+        assert_eq!(
+            compute_win32_round_rect_bounds(&capsule, 1.0),
+            (15, 79, 322, 116, 20)
+        );
+        assert_eq!(
+            compute_win32_round_rect_bounds(&capsule, 1.5),
+            (23, 119, 483, 174, 30)
+        );
+        assert_eq!(
+            compute_win32_round_rect_bounds(&capsule, 2.0),
+            (30, 158, 643, 231, 40)
+        );
     }
 
     #[test]

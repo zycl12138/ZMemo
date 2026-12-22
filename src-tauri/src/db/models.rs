@@ -422,7 +422,7 @@ fn default_auto_archive_done_hours() -> u64 {
 }
 
 fn default_global_shortcut() -> String {
-    "Alt+Space".to_string()
+    "Alt+`".to_string()
 }
 
 fn default_true() -> bool {

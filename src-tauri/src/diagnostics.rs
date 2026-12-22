@@ -1122,10 +1122,61 @@ pub(crate) fn write_unique_export_file(
 }
 
 #[cfg(any(target_os = "windows", test))]
-fn format_windows_explorer_select_arg(path: &Path) -> String {
+fn normalize_windows_shell_path(path: &Path) -> String {
     let raw = path.to_string_lossy();
-    let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw).replace('"', "");
+    if let Some(rest) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+    {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn format_windows_explorer_select_arg(path: &Path) -> String {
+    let clean = normalize_windows_shell_path(path).replace('"', "");
     format!("/select,\"{clean}\"")
+}
+
+#[cfg(target_os = "windows")]
+fn try_reveal_via_windows_shell_api(path: &Path) -> bool {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems,
+    };
+
+    let normalized = normalize_windows_shell_path(path);
+    let wide: Vec<u16> = OsStr::new(&normalized)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let hr_com = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+        let should_uninit = hr_com >= 0;
+
+        let pidl = ILCreateFromPathW(wide.as_ptr());
+        let ok = if !pidl.is_null() {
+            let hr = SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0);
+            ILFree(pidl);
+            hr >= 0
+        } else {
+            false
+        };
+
+        if should_uninit {
+            CoUninitialize();
+        }
+        ok
+    }
 }
 
 pub(crate) fn reveal_in_file_manager(path: &Path) {
@@ -1138,9 +1189,11 @@ pub(crate) fn reveal_in_file_manager(path: &Path) {
     }
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        let arg = format_windows_explorer_select_arg(path);
-        let _ = std::process::Command::new("explorer").raw_arg(arg).spawn();
+        if !try_reveal_via_windows_shell_api(path) {
+            use std::os::windows::process::CommandExt;
+            let arg = format_windows_explorer_select_arg(path);
+            let _ = std::process::Command::new("explorer").raw_arg(arg).spawn();
+        }
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -1238,8 +1291,32 @@ mod tests {
 
         let extended = Path::new(r"\\?\C:\Users\Alice Smith\AppData\Roaming\zmemo.log");
         assert_eq!(
+            normalize_windows_shell_path(extended),
+            r"C:\Users\Alice Smith\AppData\Roaming\zmemo.log"
+        );
+        assert_eq!(
             format_windows_explorer_select_arg(extended),
             r#"/select,"C:\Users\Alice Smith\AppData\Roaming\zmemo.log""#
+        );
+
+        let unc = Path::new(r"\\?\UNC\fileserver\team share\ZMemo\diag.txt");
+        assert_eq!(
+            normalize_windows_shell_path(unc),
+            r"\\fileserver\team share\ZMemo\diag.txt"
+        );
+        assert_eq!(
+            format_windows_explorer_select_arg(unc),
+            r#"/select,"\\fileserver\team share\ZMemo\diag.txt""#
+        );
+
+        let comma = Path::new(r"\\?\C:\Users\Alice, Bob\Downloads\export, 1.txt");
+        assert_eq!(
+            normalize_windows_shell_path(comma),
+            r"C:\Users\Alice, Bob\Downloads\export, 1.txt"
+        );
+        assert_eq!(
+            format_windows_explorer_select_arg(comma),
+            r#"/select,"C:\Users\Alice, Bob\Downloads\export, 1.txt""#
         );
     }
 

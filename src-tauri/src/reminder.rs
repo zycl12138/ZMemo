@@ -863,7 +863,7 @@ fn present_reminder_window(
         // The card usually appears over another app: its buttons must work on the very first click.
         .accept_first_mouse(true)
         .visible(false);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         builder = builder.shadow(false);
     }

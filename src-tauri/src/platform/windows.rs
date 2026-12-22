@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use tauri::{Emitter, WebviewWindow};
+use tauri::{Emitter, Manager, WebviewWindow};
 use window_vibrancy::{apply_acrylic, apply_mica, clear_acrylic, clear_mica};
 use windows_sys::Win32::Foundation::{
     GetLastError, SetLastError, BOOL, FILETIME, HWND, LPARAM, POINT, RECT,
@@ -21,30 +21,40 @@ use windows_sys::Win32::System::StationsAndDesktops::{
     CloseDesktop, OpenInputDesktop, DESKTOP_READOBJECTS,
 };
 use windows_sys::Win32::System::Threading::GetSystemTimes;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetLayeredWindowAttributes,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    GWL_EXSTYLE, HWND_TOPMOST, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WS_EX_APPWINDOW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, PostMessageW, SetLayeredWindowAttributes, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, LWA_ALPHA, SM_SWAPBUTTON,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, WM_APP, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT,
 };
 
 use crate::db::NativeHoverPayload;
 use crate::platform::{
+    compute_drawer_hover_probe_point, compute_windows_drawer_taskbar_ex_style,
     compute_windows_pet_click_through_ex_style, is_ignored_windows_overlay_class,
     is_windows_translucent_skin, rect_covers_any_monitor_fullscreen, ExternalWindowRect,
     SystemMetricsSnapshot,
 };
+use crate::state::AppState;
 use crate::window::geometry::MonitorRect;
 
 const EVENT_NATIVE_HOVER: &str = "zmemo://native-hover";
 const DRAWER_HOVER_SUBCLASS_ID: usize = 3;
-const DRAWER_HOVER_LEAVE_TIMER_ID: usize = 0x5A4E;
-const DRAWER_HOVER_LEAVE_POLL_MS: u32 = 120;
+const DRAWER_HOVER_TIMER_ID: usize = 0x5A4E;
+const DRAWER_HOVER_FAST_POLL_MS: u32 = 80;
+const DRAWER_HOVER_IDLE_POLL_MS: u32 = 250;
+const DRAWER_HOVER_STATIONARY_BACKOFF: Duration = Duration::from_secs(3);
+const WM_ZMEMO_SYNC_DRAWER_HOVER: u32 = WM_APP + 0x51;
 const HOVER_MOVE_THROTTLE: Duration = Duration::from_millis(16);
 const HOVER_MOVE_MIN_DELTA: f64 = 1.5;
+
+static DRAWER_HOVER_TRACKING_NEEDED: AtomicBool = AtomicBool::new(true);
 
 const WIN10_ACRYLIC_TINT: (u8, u8, u8, u8) = (24, 24, 28, 180);
 // Windows 11 DWM attributes (harmlessly ignored on Windows 10).
@@ -178,16 +188,37 @@ pub fn install_display_tracking(app: &tauri::AppHandle, window: &WebviewWindow) 
     }
 }
 
-/// Install background-capable native hover tracking on the drawer HWND using a Win32 window
-/// subclass (`WM_SETCURSOR` + 120ms leave-poll `WM_TIMER` killed immediately on leave and
-/// `WM_NCDESTROY`, guaranteeing 0% idle CPU when cursor is away from the drawer).
+/// Sync whether the on-demand Windows drawer hover timer should run.
+/// Posts a lightweight message to the drawer HWND UI thread so `SetTimer` / `KillTimer`
+/// always execute on the owning window thread (even when invoked from `spawn_blocking`).
+pub fn sync_drawer_hover_tracking_active(window: &WebviewWindow, needed: bool) {
+    DRAWER_HOVER_TRACKING_NEEDED.store(needed, Ordering::Release);
+    let Ok(raw_hwnd) = window.hwnd() else {
+        return;
+    };
+    let hwnd = raw_hwnd.0 as HWND;
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        let _ = PostMessageW(hwnd, WM_ZMEMO_SYNC_DRAWER_HOVER, usize::from(needed), 0);
+    }
+}
+
+/// Install background-capable native hover tracking on the drawer HWND using an on-demand Win32
+/// `WM_TIMER` cursor-position probe (no global `WH_MOUSE_LL` hook; WebView2's cross-process
+/// `Chrome_RenderWidgetHostHWND` consumes `WM_SETCURSOR`, so timer polling is required for
+/// collapsed edge strips and unfocused hover).
+/// - Polls at `80ms` while moving or hovering; backs off to `250ms` after >3s stationary.
+/// - O(1) early return when `(pt.x, pt.y) == last_pt` (no `WindowFromPoint`, no IPC).
+/// - Calls `KillTimer` immediately when hidden or expanded+floating+opaque (0 wakeups).
 pub fn install_drawer_hover_tracking(app: &tauri::AppHandle, window: &WebviewWindow) {
     use std::cell::RefCell;
     use windows_sys::Win32::Foundation::{LRESULT, WPARAM};
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetAncestor, KillTimer, SetTimer, WindowFromPoint, GA_ROOT, WM_NCDESTROY, WM_SETCURSOR,
-        WM_TIMER,
+        GetAncestor, IsChild, KillTimer, SetTimer, WindowFromPoint, GA_ROOT, WM_NCDESTROY,
+        WM_SETCURSOR, WM_TIMER,
     };
 
     struct DrawerHoverEntry {
@@ -196,33 +227,37 @@ pub fn install_drawer_hover_tracking(app: &tauri::AppHandle, window: &WebviewWin
         inside: bool,
         last_local_y: f64,
         last_emit: Option<Instant>,
-        timer_active: bool,
+        tracking_needed: bool,
+        timer_interval_ms: u32,
+        last_cursor_pt: Option<(i32, i32)>,
+        last_move_at: Instant,
     }
 
     thread_local! {
         static DRAWER_HOVER: RefCell<Option<DrawerHoverEntry>> = const { RefCell::new(None) };
     }
 
-    unsafe fn cursor_over_drawer(hwnd: HWND) -> Option<POINT> {
-        if IsWindowVisible(hwnd) == 0 {
-            return None;
+    unsafe fn set_drawer_timer_interval(hwnd: HWND, entry: &mut DrawerHoverEntry, target_ms: u32) {
+        if entry.timer_interval_ms == target_ms {
+            return;
         }
-        let mut pt = POINT { x: 0, y: 0 };
-        if GetCursorPos(&mut pt) == 0 {
-            return None;
-        }
-        let hit = WindowFromPoint(pt);
-        if hit.is_null() {
-            return None;
-        }
-        if hit == hwnd || GetAncestor(hit, GA_ROOT) == hwnd {
-            Some(pt)
-        } else {
-            None
+        if target_ms == 0 {
+            let _ = KillTimer(hwnd, DRAWER_HOVER_TIMER_ID);
+            entry.timer_interval_ms = 0;
+        } else if SetTimer(hwnd, DRAWER_HOVER_TIMER_ID, target_ms, None) != 0 {
+            entry.timer_interval_ms = target_ms;
         }
     }
 
-    unsafe fn compute_logical_y(hwnd: HWND, window: &WebviewWindow, pt: POINT) -> Option<(f64, f64)> {
+    unsafe fn probe_cursor_over_drawer(
+        hwnd: HWND,
+        app: &tauri::AppHandle,
+        window: &WebviewWindow,
+        pt: POINT,
+    ) -> Option<(f64, f64)> {
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return None;
+        }
         let mut rect = RECT {
             left: 0,
             top: 0,
@@ -232,10 +267,138 @@ pub fn install_drawer_hover_tracking(app: &tauri::AppHandle, window: &WebviewWin
         if GetWindowRect(hwnd, &mut rect) == 0 {
             return None;
         }
+        let collapsed_docked = app
+            .try_state::<AppState>()
+            .and_then(|s| s.drawer_state.lock().ok().map(|g| g.collapsed && g.docked))
+            .unwrap_or(false);
+        let (probe_x, probe_y) = compute_drawer_hover_probe_point(
+            (pt.x, pt.y),
+            (rect.left, rect.top, rect.right, rect.bottom),
+            collapsed_docked,
+        )?;
+        let hit = WindowFromPoint(POINT {
+            x: probe_x,
+            y: probe_y,
+        });
+        if hit.is_null() {
+            return None;
+        }
+        let belongs_to_drawer =
+            hit == hwnd || GetAncestor(hit, GA_ROOT) == hwnd || IsChild(hwnd, hit) != 0;
+        if !belongs_to_drawer {
+            return None;
+        }
         let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
         let window_height = ((rect.bottom - rect.top).max(1) as f64) / scale;
         let local_y = (((pt.y - rect.top) as f64) / scale).clamp(0.0, window_height);
         Some((local_y, window_height))
+    }
+
+    unsafe fn evaluate_drawer_hover(hwnd: HWND, force_probe: bool) {
+        if crate::window::drawer::is_drawer_dragging()
+            || crate::window::drawer::is_drawer_resizing()
+        {
+            return;
+        }
+        let mut pt = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut pt) == 0 {
+            return;
+        }
+        let cur_pt = (pt.x, pt.y);
+        let now = Instant::now();
+
+        enum EmitAction {
+            EnterOrMove {
+                app: tauri::AppHandle,
+                local_y: f64,
+                window_height: f64,
+            },
+            Leave {
+                app: tauri::AppHandle,
+            },
+        }
+
+        let action = DRAWER_HOVER.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            let entry = guard.as_mut()?;
+            if !entry.tracking_needed {
+                set_drawer_timer_interval(hwnd, entry, 0);
+                return None;
+            }
+
+            if !force_probe && entry.last_cursor_pt == Some(cur_pt) {
+                // O(1) stationary early return: no WindowFromPoint, no IPC.
+                if !entry.inside
+                    && now.duration_since(entry.last_move_at) >= DRAWER_HOVER_STATIONARY_BACKOFF
+                {
+                    set_drawer_timer_interval(hwnd, entry, DRAWER_HOVER_IDLE_POLL_MS);
+                }
+                return None;
+            }
+
+            entry.last_cursor_pt = Some(cur_pt);
+            entry.last_move_at = now;
+            set_drawer_timer_interval(hwnd, entry, DRAWER_HOVER_FAST_POLL_MS);
+
+            if let Some((local_y, window_height)) =
+                probe_cursor_over_drawer(hwnd, &entry.app, &entry.window, pt)
+            {
+                let was_inside = entry.inside;
+                let moved_enough = (local_y - entry.last_local_y).abs() >= HOVER_MOVE_MIN_DELTA;
+                let throttled_ok = entry
+                    .last_emit
+                    .map(|t| now.duration_since(t) >= HOVER_MOVE_THROTTLE)
+                    .unwrap_or(true);
+                if !was_inside || (moved_enough && throttled_ok) {
+                    entry.inside = true;
+                    entry.last_local_y = local_y;
+                    entry.last_emit = Some(now);
+                    return Some(EmitAction::EnterOrMove {
+                        app: entry.app.clone(),
+                        local_y,
+                        window_height,
+                    });
+                }
+            } else if entry.inside {
+                entry.inside = false;
+                entry.last_local_y = -1.0;
+                entry.last_emit = Some(now);
+                return Some(EmitAction::Leave {
+                    app: entry.app.clone(),
+                });
+            }
+            None
+        });
+
+        match action {
+            Some(EmitAction::EnterOrMove {
+                app,
+                local_y,
+                window_height,
+            }) => {
+                let _ = app.emit_to(
+                    "drawer",
+                    EVENT_NATIVE_HOVER,
+                    NativeHoverPayload {
+                        inside: true,
+                        local_y: Some(local_y),
+                        window_height: Some(window_height),
+                    },
+                );
+            }
+            Some(EmitAction::Leave { app }) => {
+                let _ = app.emit_to(
+                    "drawer",
+                    EVENT_NATIVE_HOVER,
+                    NativeHoverPayload {
+                        inside: false,
+                        local_y: None,
+                        window_height: None,
+                    },
+                );
+            }
+            None => {}
+        }
     }
 
     unsafe extern "system" fn on_drawer_hover_message(
@@ -247,94 +410,55 @@ pub fn install_drawer_hover_tracking(app: &tauri::AppHandle, window: &WebviewWin
         _: usize,
     ) -> LRESULT {
         match msg {
-            WM_SETCURSOR => {
-                if !crate::window::drawer::is_drawer_dragging()
-                    && !crate::window::drawer::is_drawer_resizing()
-                {
-                    if let Some(pt) = cursor_over_drawer(hwnd) {
-                        let emit = DRAWER_HOVER.with(|slot| {
-                            let mut guard = slot.borrow_mut();
-                            let entry = guard.as_mut()?;
-                            if !entry.timer_active
-                                && SetTimer(
-                                    hwnd,
-                                    DRAWER_HOVER_LEAVE_TIMER_ID,
-                                    DRAWER_HOVER_LEAVE_POLL_MS,
-                                    None,
-                                ) != 0
-                            {
-                                entry.timer_active = true;
-                            }
-                            let (local_y, window_height) =
-                                compute_logical_y(hwnd, &entry.window, pt)?;
-                            let now = Instant::now();
-                            let was_inside = entry.inside;
-                            let moved_enough =
-                                (local_y - entry.last_local_y).abs() >= HOVER_MOVE_MIN_DELTA;
-                            let throttled_ok = entry
-                                .last_emit
-                                .map(|t| now.duration_since(t) >= HOVER_MOVE_THROTTLE)
-                                .unwrap_or(true);
-                            if !was_inside || (moved_enough && throttled_ok) {
-                                entry.inside = true;
-                                entry.last_local_y = local_y;
-                                entry.last_emit = Some(now);
-                                return Some((entry.app.clone(), local_y, window_height));
-                            }
-                            None
-                        });
-                        if let Some((app, local_y, window_height)) = emit {
-                            let _ = app.emit_to(
-                                "drawer",
-                                EVENT_NATIVE_HOVER,
-                                NativeHoverPayload {
-                                    inside: true,
-                                    local_y: Some(local_y),
-                                    window_height: Some(window_height),
-                                },
-                            );
-                        }
-                    }
-                }
-            }
-            WM_TIMER if wp == DRAWER_HOVER_LEAVE_TIMER_ID => {
-                if !crate::window::drawer::is_drawer_dragging()
-                    && !crate::window::drawer::is_drawer_resizing()
-                    && cursor_over_drawer(hwnd).is_none()
-                {
-                    let emit = DRAWER_HOVER.with(|slot| {
-                        let mut guard = slot.borrow_mut();
-                        let entry = guard.as_mut()?;
-                        if entry.timer_active {
-                            let _ = KillTimer(hwnd, DRAWER_HOVER_LEAVE_TIMER_ID);
-                            entry.timer_active = false;
-                        }
+            WM_ZMEMO_SYNC_DRAWER_HOVER => {
+                let needed = DRAWER_HOVER_TRACKING_NEEDED.load(Ordering::Acquire);
+                let leave_app = DRAWER_HOVER.with(|slot| {
+                    let mut guard = slot.borrow_mut();
+                    let entry = guard.as_mut()?;
+                    entry.tracking_needed = needed;
+                    entry.last_cursor_pt = None;
+                    entry.last_move_at = Instant::now();
+                    if needed {
+                        set_drawer_timer_interval(hwnd, entry, DRAWER_HOVER_FAST_POLL_MS);
+                        None
+                    } else {
+                        set_drawer_timer_interval(hwnd, entry, 0);
                         if entry.inside {
                             entry.inside = false;
                             entry.last_local_y = -1.0;
                             entry.last_emit = Some(Instant::now());
-                            return Some(entry.app.clone());
+                            Some(entry.app.clone())
+                        } else {
+                            None
                         }
-                        None
-                    });
-                    if let Some(app) = emit {
-                        let _ = app.emit_to(
-                            "drawer",
-                            EVENT_NATIVE_HOVER,
-                            NativeHoverPayload {
-                                inside: false,
-                                local_y: None,
-                                window_height: None,
-                            },
-                        );
                     }
+                });
+                if needed {
+                    evaluate_drawer_hover(hwnd, true);
+                } else if let Some(app) = leave_app {
+                    let _ = app.emit_to(
+                        "drawer",
+                        EVENT_NATIVE_HOVER,
+                        NativeHoverPayload {
+                            inside: false,
+                            local_y: None,
+                            window_height: None,
+                        },
+                    );
                 }
+                return 0;
+            }
+            WM_SETCURSOR => {
+                evaluate_drawer_hover(hwnd, true);
+            }
+            WM_TIMER if wp == DRAWER_HOVER_TIMER_ID => {
+                evaluate_drawer_hover(hwnd, false);
             }
             WM_NCDESTROY => {
                 DRAWER_HOVER.with(|slot| {
                     if let Some(entry) = slot.borrow_mut().take() {
-                        if entry.timer_active {
-                            let _ = KillTimer(hwnd, DRAWER_HOVER_LEAVE_TIMER_ID);
+                        if entry.timer_interval_ms != 0 {
+                            let _ = KillTimer(hwnd, DRAWER_HOVER_TIMER_ID);
                         }
                     }
                 });
@@ -364,6 +488,15 @@ pub fn install_drawer_hover_tracking(app: &tauri::AppHandle, window: &WebviewWin
         )
     } != 0
     {
+        let initial_needed = DRAWER_HOVER_TRACKING_NEEDED.load(Ordering::Acquire);
+        let initial_interval = if initial_needed
+            && unsafe { SetTimer(hwnd, DRAWER_HOVER_TIMER_ID, DRAWER_HOVER_FAST_POLL_MS, None) }
+                != 0
+        {
+            DRAWER_HOVER_FAST_POLL_MS
+        } else {
+            0
+        };
         DRAWER_HOVER.with(|slot| {
             slot.replace(Some(DrawerHoverEntry {
                 app: app.clone(),
@@ -371,7 +504,10 @@ pub fn install_drawer_hover_tracking(app: &tauri::AppHandle, window: &WebviewWin
                 inside: false,
                 last_local_y: -1.0,
                 last_emit: None,
-                timer_active: false,
+                tracking_needed: initial_needed,
+                timer_interval_ms: initial_interval,
+                last_cursor_pt: None,
+                last_move_at: Instant::now(),
             }));
         });
     } else {
@@ -694,6 +830,153 @@ pub fn show_window_no_activate(window: &WebviewWindow) {
     }
 }
 
+/// Show a tool window (sticky or collapsed edge strip) without stealing focus and while
+/// enforcing `WS_EX_TOOLWINDOW` (and clearing `WS_EX_APPWINDOW`) so `tao`'s `show()` never
+/// leaks it into the taskbar/Alt+Tab or breaks Win+D resistance.
+pub fn show_tool_window_no_activate(window: &WebviewWindow) {
+    let Ok(raw_hwnd) = window.hwnd() else {
+        return;
+    };
+    let hwnd = raw_hwnd.0 as HWND;
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let updated = (ex_style | (WS_EX_TOOLWINDOW as isize)) & !(WS_EX_APPWINDOW as isize);
+        if updated != ex_style {
+            let _ = set_window_ex_style_checked(hwnd, updated);
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE
+                | SWP_NOSIZE
+                | SWP_NOZORDER
+                | SWP_NOACTIVATE
+                | SWP_FRAMECHANGED
+                | SWP_SHOWWINDOW,
+        );
+    }
+}
+
+/// Toggle always-on-top on a tool window via `SetWindowPos` while preserving `WS_EX_TOOLWINDOW`
+/// (unlike `tao 0.38.0`'s `set_always_on_top()`, which rewrites `GWL_EXSTYLE` and activates).
+pub fn set_tool_window_always_on_top(window: &WebviewWindow, topmost: bool) {
+    let Ok(raw_hwnd) = window.hwnd() else {
+        return;
+    };
+    let hwnd = raw_hwnd.0 as HWND;
+    if hwnd.is_null() {
+        return;
+    }
+    let insert_after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    unsafe {
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let updated = (ex_style | (WS_EX_TOOLWINDOW as isize)) & !(WS_EX_APPWINDOW as isize);
+        if updated != ex_style {
+            let _ = set_window_ex_style_checked(hwnd, updated);
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            insert_after,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+/// Toggle always-on-top without activating or stealing keyboard focus (`SWP_NOACTIVATE`).
+pub fn set_window_always_on_top_no_activate(window: &WebviewWindow, topmost: bool) {
+    let Ok(raw_hwnd) = window.hwnd() else {
+        return;
+    };
+    let hwnd = raw_hwnd.0 as HWND;
+    if hwnd.is_null() {
+        return;
+    }
+    let insert_after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            insert_after,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Temporarily promote to `HWND_TOPMOST` then drop to `HWND_NOTOPMOST` with `SWP_NOACTIVATE`
+/// so a non-topmost expanded drawer reliably surfaces above maximized foreground windows even
+/// when Windows Foreground Lock blocks `SetForegroundWindow`.
+pub fn raise_window_above_foreground(window: &WebviewWindow) {
+    let Ok(raw_hwnd) = window.hwnd() else {
+        return;
+    };
+    let hwnd = raw_hwnd.0 as HWND;
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_NOTOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Apply or clear `WS_EX_TOOLWINDOW` / `WS_EX_APPWINDOW` and `skip_taskbar` on the drawer HWND.
+pub fn apply_drawer_taskbar_style(window: &WebviewWindow, show_in_taskbar: bool) {
+    let _ = window.set_skip_taskbar(!show_in_taskbar);
+    let Ok(raw_hwnd) = window.hwnd() else {
+        return;
+    };
+    let hwnd = raw_hwnd.0 as HWND;
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let updated = compute_windows_drawer_taskbar_ex_style(ex_style, show_in_taskbar);
+        if updated != ex_style {
+            let _ = set_window_ex_style_checked(hwnd, updated);
+            let _ = SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+}
+
 /// Disable Windows 11 automatic rounded corners and 1px accent/gray DWM border on transparent
 /// frameless windows (`compose` sticky and `desktop-pet`). Safe no-op on Windows 10.
 fn disable_win11_dwm_border_and_rounding(hwnd: HWND) {
@@ -861,9 +1144,15 @@ pub fn get_cursor_logical_position() -> Option<(f64, f64)> {
     }
 }
 
-/// Query whether the primary mouse button is currently pressed via `GetAsyncKeyState(VK_LBUTTON)`.
+/// Query whether the primary mouse button is currently pressed via `GetAsyncKeyState`,
+/// respecting Windows left-handed mouse button swap (`SM_SWAPBUTTON`).
 pub fn is_primary_mouse_button_down() -> Option<bool> {
-    let state = unsafe { GetAsyncKeyState(VK_LBUTTON as i32) };
+    let vk = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 {
+        VK_RBUTTON
+    } else {
+        VK_LBUTTON
+    };
+    let state = unsafe { GetAsyncKeyState(vk as i32) };
     Some((state as u16 & 0x8000) != 0)
 }
 
