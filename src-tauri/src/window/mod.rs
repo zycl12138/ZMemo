@@ -6,6 +6,7 @@ pub mod pet_agent_hooks;
 pub mod pet_events;
 pub mod pet_expedition;
 pub mod pet_hook;
+pub mod pet_input;
 pub mod pet_memory;
 pub mod pet_physics;
 pub mod pet_rpg;

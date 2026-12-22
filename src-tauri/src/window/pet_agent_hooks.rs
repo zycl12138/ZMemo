@@ -611,7 +611,7 @@ exit 0
 "#;
 
 #[cfg(any(target_os = "windows", test))]
-const WIN_HELPER_CMD_SCRIPT: &str = "@echo off\r\n\"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"%~dp0zmemo-agent-hook.ps1\" %*\r\nexit /b 0\r\n";
+const WIN_HELPER_CMD_SCRIPT: &str = "@echo off\r\n\"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -NoLogo -WindowStyle Hidden -ExecutionPolicy Bypass -File \"%~dp0zmemo-agent-hook.ps1\" %*\r\nexit /b 0\r\n";
 
 #[cfg(any(target_os = "windows", test))]
 const WIN_HELPER_PS1_SCRIPT: &str = r#"param(
@@ -643,10 +643,15 @@ try {
     if ([Console]::IsInputRedirected) {
         try {
             $sr = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8)
-            $buf = New-Object char[] 4096
-            $readCount = $sr.ReadBlock($buf, 0, $buf.Length)
-            if ($readCount -gt 0) {
-                $stdinRaw = New-Object string ($buf, 0, $readCount)
+            $buf = New-Object char[] 65536
+            $totalRead = 0
+            while ($totalRead -lt $buf.Length) {
+                $n = $sr.Read($buf, $totalRead, $buf.Length - $totalRead)
+                if ($n -le 0) { break }
+                $totalRead += $n
+            }
+            if ($totalRead -gt 0) {
+                $stdinRaw = New-Object string ($buf, 0, $totalRead)
             }
         } catch {
             $stdinRaw = ""
@@ -680,15 +685,55 @@ try {
         }
     }
 
+    if ([string]::IsNullOrWhiteSpace($sessionId) -and -not [string]::IsNullOrWhiteSpace($stdinRaw)) {
+        if ($stdinRaw -match '"session_id"\s*:\s*"((?:[^"\\]|\\.)*)"') {
+            $sessionId = $Matches[1] -replace '\\"', '"' -replace '\\\\', '\'
+        } elseif ($stdinRaw -match '"conversation_id"\s*:\s*"((?:[^"\\]|\\.)*)"') {
+            $sessionId = $Matches[1] -replace '\\"', '"' -replace '\\\\', '\'
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($workDir) -and -not [string]::IsNullOrWhiteSpace($stdinRaw)) {
+        if ($stdinRaw -match '"cwd"\s*:\s*"((?:[^"\\]|\\.)*)"') {
+            $workDir = $Matches[1] -replace '\\"', '"' -replace '\\\\', '\'
+        } elseif ($stdinRaw -match '"workspace_roots"\s*:\s*\[\s*"((?:[^"\\]|\\.)*)"') {
+            $workDir = $Matches[1] -replace '\\"', '"' -replace '\\\\', '\'
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($workDir)) {
+        try {
+            $workDir = (Get-Location).Path
+        } catch {
+            $workDir = ""
+        }
+    }
+
     if ([string]::IsNullOrWhiteSpace($sessionId)) {
         if (-not [string]::IsNullOrWhiteSpace($env:ORCA_PANE_KEY)) {
             $sessionId = $env:ORCA_PANE_KEY
+        } elseif (-not [string]::IsNullOrWhiteSpace($env:WT_SESSION)) {
+            $sessionId = $env:WT_SESSION
+        } elseif (-not [string]::IsNullOrWhiteSpace($env:TERM_SESSION_ID)) {
+            $sessionId = $env:TERM_SESSION_ID
+        } elseif (-not [string]::IsNullOrWhiteSpace($workDir)) {
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            try {
+                $hashBytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($workDir.ToLowerInvariant()))
+                $sessionId = "cwd-" + ([System.BitConverter]::ToString($hashBytes, 0, 8) -replace '-', '').ToLowerInvariant()
+            } finally {
+                $sha.Dispose()
+            }
         } else {
-            $sessionId = [string]$PID
+            try {
+                $curProcId = [System.Diagnostics.Process]::GetCurrentProcess().Id
+                $proc = Get-CimInstance Win32_Process -Filter "ProcessId = $curProcId" -ErrorAction SilentlyContinue
+                if ($null -ne $proc -and $proc.ParentProcessId) {
+                    $sessionId = "ppid-" + [string]$proc.ParentProcessId
+                }
+            } catch {
+                $sessionId = ""
+            }
         }
-    }
-    if ([string]::IsNullOrWhiteSpace($workDir)) {
-        $workDir = (Get-Location).Path
     }
 
     $agentClean = ($Agent -replace '[^A-Za-z0-9_-]', '')
@@ -696,7 +741,7 @@ try {
     $stateClean = ($State -replace '[^A-Za-z0-9_]', '')
     if ([string]::IsNullOrEmpty($stateClean)) { $stateClean = "coding" }
     $sessionClean = ($sessionId -replace '[^A-Za-z0-9._-]', '')
-    if ([string]::IsNullOrEmpty($sessionClean)) { $sessionClean = [string]$PID }
+    if ([string]::IsNullOrEmpty($sessionClean)) { $sessionClean = "default" }
     if ($sessionClean.Length -gt 44) { $sessionClean = $sessionClean.Substring(0, 44) }
 
     $agentId = "${agentClean}:${sessionClean}"
@@ -742,8 +787,8 @@ try {
     $req.Proxy = $null
     $req.Method = "POST"
     $req.ContentType = "application/json; charset=utf-8"
-    $req.Timeout = 400
-    $req.ReadWriteTimeout = 400
+    $req.Timeout = 350
+    $req.ReadWriteTimeout = 350
     $req.Headers.Add("X-ZMemo-Token", [string]$cfg.token)
     $req.ContentLength = $bytes.Length
 
@@ -841,31 +886,42 @@ fn atomic_write_text(path: &Path, content: &str, unix_mode: Option<u32>) -> Resu
 
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::ffi::OsStrExt;
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(
+                lp_existing_file_name: *const u16,
+                lp_new_file_name: *const u16,
+                dw_flags: u32,
+            ) -> i32;
+        }
         let _ = unix_mode;
-        if !path.exists() {
-            if let Err(e) = fs::rename(&tmp_path, path) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(format!("写入目标文件失败 ({}): {e}", path.display()));
-            }
-            return Ok(());
-        }
-
-        let bak_path = parent.join(format!(".{file_name}.zmemo-bak-{pid}-{seq}"));
-        if let Err(e) = fs::rename(path, &bak_path) {
+        let src_wide: Vec<u16> = tmp_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: Both slices are null-terminated UTF-16 strings that outlive the FFI call.
+        let ok = unsafe {
+            MoveFileExW(
+                src_wide.as_ptr(),
+                dst_wide.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
             let _ = fs::remove_file(&tmp_path);
-            return Err(format!("备份原文件失败 ({}): {e}", path.display()));
+            return Err(format!("替换目标文件失败 ({}): {err}", path.display()));
         }
-        match fs::rename(&tmp_path, path) {
-            Ok(()) => {
-                let _ = fs::remove_file(&bak_path);
-                Ok(())
-            }
-            Err(e) => {
-                let _ = fs::rename(&bak_path, path);
-                let _ = fs::remove_file(&tmp_path);
-                Err(format!("替换目标文件失败 ({}): {e}", path.display()))
-            }
-        }
+        Ok(())
     }
 }
 
@@ -2102,10 +2158,25 @@ mod tests {
         assert!(!UNIX_HELPER_SCRIPT.contains("jq"));
         assert!(WIN_HELPER_CMD_SCRIPT.is_ascii());
         assert!(WIN_HELPER_PS1_SCRIPT.is_ascii());
+        assert!(WIN_HELPER_CMD_SCRIPT.contains("-NoProfile -NonInteractive -NoLogo"));
+        assert!(WIN_HELPER_CMD_SCRIPT.contains("-ExecutionPolicy Bypass"));
         assert!(WIN_HELPER_CMD_SCRIPT.contains("zmemo-agent-hook.ps1"));
         assert!(WIN_HELPER_PS1_SCRIPT.contains("pet-hook-client.json"));
         assert!(WIN_HELPER_PS1_SCRIPT.contains("X-ZMemo-Token"));
         assert!(WIN_HELPER_PS1_SCRIPT.contains("$req.Proxy = $null"));
+        assert!(WIN_HELPER_PS1_SCRIPT.contains("$req.Timeout = 350"));
+        assert!(WIN_HELPER_PS1_SCRIPT.contains("$req.ReadWriteTimeout = 350"));
+        assert!(WIN_HELPER_PS1_SCRIPT.contains("char[] 65536"));
+        assert!(WIN_HELPER_PS1_SCRIPT.contains("WT_SESSION"));
+        assert!(WIN_HELPER_PS1_SCRIPT.contains("TERM_SESSION_ID"));
+        assert!(WIN_HELPER_PS1_SCRIPT.contains("SHA256"));
+        assert!(WIN_HELPER_PS1_SCRIPT.contains(r#""session_id"\s*:\s*""#));
+        assert!(WIN_HELPER_PS1_SCRIPT.contains(r#""conversation_id"\s*:\s*""#));
+        assert!(WIN_HELPER_PS1_SCRIPT.contains(r#""cwd"\s*:\s*""#));
+        assert!(
+            !WIN_HELPER_PS1_SCRIPT.contains("$PID"),
+            "Windows PS1 helper must never fall back to ephemeral $PID"
+        );
         assert!(WIN_HELPER_PS1_SCRIPT.contains("[char]0x00B7"));
         assert!(WIN_HELPER_PS1_SCRIPT.contains("System.Text.Encoding]::UTF8"));
     }

@@ -215,6 +215,8 @@ pub fn run() {
             commands::pet::pet_set_chase_cursor,
             commands::pet::pet_trigger_action,
             commands::pet::pet_set_click_through,
+            commands::pet::pet_set_hit_regions,
+            commands::pet::pet_set_menu_open,
             commands::pet::get_pet_memory_summary,
             commands::pet::update_pet_dates,
             commands::pet::poll_pet_life_event,

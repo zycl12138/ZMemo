@@ -9,6 +9,7 @@ use crate::window::pet_agent_hooks::{
 };
 use crate::window::pet_expedition::{self, ExpeditionRoutesDto};
 use crate::window::pet_hook::{self, PetHookStatusDto};
+use crate::window::pet_input::PetHitRegion;
 use crate::window::pet_memory::{
     self, PetLifePollResultDto, PetMealFeedResultDto, PetMemorySummaryDto, UpdatePetDatesInput,
 };
@@ -83,6 +84,16 @@ pub fn pet_trigger_action(app: AppHandle, action: String) -> Result<DesktopPetSt
 #[tauri::command]
 pub fn pet_set_click_through(app: AppHandle, enabled: bool) -> Result<(), String> {
     pet::pet_set_click_through(&app, enabled)
+}
+
+#[tauri::command]
+pub fn pet_set_hit_regions(app: AppHandle, regions: Vec<PetHitRegion>) -> Result<(), String> {
+    pet::pet_set_hit_regions(&app, regions)
+}
+
+#[tauri::command]
+pub fn pet_set_menu_open(app: AppHandle, open: bool) -> Result<(), String> {
+    pet::pet_set_menu_open(&app, open)
 }
 
 #[tauri::command]
