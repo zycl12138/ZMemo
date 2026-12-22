@@ -637,7 +637,7 @@ function createSeedStore(): MockStore {
       hoverExpandDelayMs: 180,
       leaveCollapseDelayMs: 450,
       autoArchiveDoneHours: 24,
-      globalShortcut: 'Alt+Space',
+      globalShortcut: 'Alt+`',
       soundEnabled: false,
       contentProtected: false,
       showInDockOrTaskbar: true,

@@ -61,11 +61,16 @@
         setOpen(false);
       }
     };
+    const onBlur = (): void => {
+      setOpen(false);
+    };
     window.addEventListener('pointerdown', onPointerDown, true);
     window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('blur', onBlur);
     return () => {
       window.removeEventListener('pointerdown', onPointerDown, true);
       window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('blur', onBlur);
     };
   });
 </script>
@@ -95,7 +100,7 @@
 
   {#if open}
     <div
-      class="group-picker-menu"
+      class="group-picker-menu zm-scroll"
       class:is-strip={menu === 'strip'}
       role="listbox"
       aria-label="选择分组"

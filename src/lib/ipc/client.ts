@@ -77,6 +77,7 @@ import {
   EVENT_PET_FOCUS_CHANGED,
   EVENT_PET_HOOK_CHANGED,
   EVENT_PET_MEMORY_CHANGED,
+  EVENT_PET_MENU_DISMISS,
   EVENT_PET_OPACITY_PREVIEW,
   EVENT_PET_RPG_CHANGED,
   EVENT_PET_SIGNAL,
@@ -114,6 +115,7 @@ import {
   type PetCatalogDto,
   type PetFocusChangedPayload,
   type PetFocusMode,
+  type PetHitRegion,
   type PetHookStatusDto,
   type PetLifePollResultDto,
   type PetMealFeedResultDto,
@@ -122,6 +124,7 @@ import {
   type PetRpgStateDto,
   type PetSignalEvent,
   type PetSignalKind,
+  type PlatformKind,
   type ReminderCardStateDto,
   type StickyHoverEvent,
   type StickySleepEvent,
@@ -138,6 +141,12 @@ import {
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+export function detectInitialPlatform(): PlatformKind {
+  return typeof navigator !== 'undefined' && /windows/i.test(navigator.userAgent)
+    ? 'windows'
+    : 'macos';
 }
 
 export function getCurrentWindowLabel(): string {
@@ -476,6 +485,16 @@ export async function petTriggerAction(action: DesktopPetAction): Promise<Deskto
 export async function petSetClickThrough(enabled: boolean): Promise<void> {
   if (!isTauriRuntime()) return mockPetSetClickThrough(enabled);
   return invoke<void>('pet_set_click_through', { enabled });
+}
+
+export async function petSetHitRegions(regions: PetHitRegion[]): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>('pet_set_hit_regions', { regions });
+}
+
+export async function petSetMenuOpen(open: boolean): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>('pet_set_menu_open', { open });
 }
 
 export async function getPetMemorySummary(species?: string): Promise<PetMemorySummaryDto> {
@@ -883,6 +902,13 @@ export async function onPetHookChanged(
     return mockListen<PetHookStatusDto>(EVENT_PET_HOOK_CHANGED, handler);
   }
   return listen<PetHookStatusDto>(EVENT_PET_HOOK_CHANGED, (event) => handler(event.payload));
+}
+
+export async function onPetMenuDismiss(cb: () => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<unknown>(EVENT_PET_MENU_DISMISS, () => cb());
 }
 
 // ============================================================

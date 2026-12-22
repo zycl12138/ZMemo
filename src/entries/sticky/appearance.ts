@@ -123,7 +123,7 @@ export function trackSurfaces(card: HTMLElement, compact: boolean): () => void {
     }
     skippedWhileSleeping = false;
     const surfaces = [main, ...Array.from(root.querySelectorAll<HTMLElement>(
-      '.pet-compose-stage, .pet-compose-menu, .is-compose-bubble, .compose-skin-strip, .group-picker-menu'
+      '.pet-compose-stage, .pet-compose-menu, .is-compose-bubble, .is-compose-box, .compose-skin-strip, .group-picker-menu'
     ))];
     const regions: RegionRect[] = surfaces
       .map((el) => {
@@ -164,7 +164,7 @@ export function trackSurfaces(card: HTMLElement, compact: boolean): () => void {
   const changes = new MutationObserver(schedule);
   if (pet) {
     resize.observe(pet);
-    changes.observe(pet, { childList: true });
+    changes.observe(pet, { childList: true, subtree: true });
     pet.addEventListener('transitionend', schedule);
     pet.addEventListener('animationend', schedule);
   }

@@ -235,7 +235,7 @@
   let lastInitialTab: SettingsTab | 'data' | null = null;
 
   let archiveHours = $state(24);
-  let shortcutText = $state('Alt+Space');
+  let shortcutText = $state('Alt+`');
   let busy = $state(false);
   let appVersion = $state('0.1.0');
   let checkingUpdate = $state(false);
@@ -690,7 +690,7 @@
       archiveHours = nextArchiveHours;
     }
 
-    const nextShortcut = settings.globalShortcut;
+    const nextShortcut = settings.globalShortcut ?? '';
     if (nextShortcut !== prevShortcut) {
       prevShortcut = nextShortcut;
       shortcutText = nextShortcut;
@@ -843,11 +843,11 @@
   }
 
   async function commitShortcut(): Promise<void> {
-    const trimmed = shortcutText.trim() || 'Alt+Space';
+    const trimmed = shortcutText.trim();
     shortcutText = trimmed;
     if (trimmed !== settings.globalShortcut) {
       await onupdatesettings({ globalShortcut: trimmed });
-      onnotify(`已更新快捷键：${trimmed}`);
+      onnotify(trimmed ? `已更新快捷键：${trimmed}` : '已禁用全局呼出快捷键');
     }
   }
 
@@ -982,10 +982,11 @@
           <input
             type="text"
             class="shortcut-input"
+            placeholder="Alt+`（留空禁用）"
             bind:value={shortcutText}
             onblur={() => void commitShortcut()}
             onkeydown={(e) => {
-              if (e.key === 'Enter') {
+              if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
                 (e.currentTarget as HTMLInputElement).blur();
               }
             }}
@@ -1131,7 +1132,11 @@
             />
           </label>
           <p class="privacy-note">
-            诚实说明：macOS 15+ 下部分基于 ScreenCaptureKit 的录屏或会议软件可能忽略系统的窗口防共享保护标记，敏感内容仍建议收起抽屉。
+            {#if settings.resolvedPlatform === 'windows'}
+              诚实说明：Windows 下启用系统窗口防截屏保护（WDA_EXCLUDEFROMCAPTURE），开启后截图或共享屏幕时窗口将隐形，但部分低版本系统或驱动级录屏仍可能穿透，敏感内容建议收起抽屉。
+            {:else}
+              诚实说明：macOS 15+ 下部分基于 ScreenCaptureKit 的录屏或会议软件可能忽略系统的窗口防共享保护标记，敏感内容仍建议收起抽屉。
+            {/if}
           </p>
         </div>
       </div>

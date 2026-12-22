@@ -4,6 +4,7 @@
   import { ICONS } from '../../lib/components/icons';
   import {
     completeReminderNote,
+    detectInitialPlatform,
     dismissReminder,
     emitPetSignal,
     getReminderState,
@@ -36,12 +37,12 @@
 
   let settings = $state<AppSettingsDto>({
     skinId: 'auto',
-    resolvedPlatform: 'macos',
+    resolvedPlatform: detectInitialPlatform(),
     dockSide: 'right',
     hoverExpandDelayMs: 180,
     leaveCollapseDelayMs: 450,
     autoArchiveDoneHours: 24,
-    globalShortcut: 'Alt+Space',
+    globalShortcut: 'Alt+`',
     soundEnabled: false,
     contentProtected: false,
     showInDockOrTaskbar: true,

@@ -41,7 +41,7 @@ button {
 }
 
 select option {
-  background: var(--bg-popover);
+  background-color: var(--surface-solid, #ffffff);
   color: var(--text-primary);
 }
 
@@ -91,6 +91,7 @@ html[data-sleeping="true"] .todo-title-text.is-done {
   --bg-card-hover: rgba(255, 255, 255, 0.86);
   --bg-input: rgba(255, 255, 255, 0.7);
   --bg-popover: rgba(252, 252, 254, 0.985);
+  --surface-solid: #fcfcfe;
   --bg-chip: rgba(15, 23, 42, 0.055);
   --bg-chip-active: rgba(10, 132, 255, 0.14);
   --border-shell: rgba(255, 255, 255, 0.65);
@@ -222,6 +223,7 @@ html[data-skin="macos-native"],
   --bg-card-hover: rgba(255, 255, 255, 0.88);
   --bg-input: rgba(255, 255, 255, 0.72);
   --bg-popover: rgba(252, 252, 254, 0.985);
+  --surface-solid: #fcfcfe;
   --bg-chip: rgba(15, 23, 42, 0.05);
   --bg-chip-active: rgba(10, 132, 255, 0.13);
   --border-shell: rgba(255, 255, 255, 0.76);
@@ -279,6 +281,7 @@ html[data-skin="macos-native"],
     --bg-card-hover: rgba(255, 255, 255, 0.11);
     --bg-input: rgba(255, 255, 255, 0.075);
     --bg-popover: rgba(30, 32, 40, 0.985);
+    --surface-solid: #1e2028;
     --bg-chip: rgba(255, 255, 255, 0.075);
     --bg-chip-active: rgba(59, 158, 255, 0.24);
     --border-shell: rgba(255, 255, 255, 0.15);
@@ -361,6 +364,7 @@ html[data-skin="windows-native"],
   --bg-card-hover: rgba(255, 255, 255, 0.92);
   --bg-input: rgba(255, 255, 255, 0.82);
   --bg-popover: rgba(249, 250, 252, 0.97);
+  --surface-solid: #f9fafc;
   --bg-chip: rgba(0, 0, 0, 0.042);
   --bg-chip-active: rgba(0, 103, 192, 0.12);
   --border-shell: rgba(255, 255, 255, 0.78);
@@ -419,6 +423,7 @@ html[data-skin="windows-native"],
     --bg-card-hover: rgba(255, 255, 255, 0.088);
     --bg-input: rgba(255, 255, 255, 0.065);
     --bg-popover: rgba(40, 42, 50, 0.975);
+    --surface-solid: #282a32;
     --bg-chip: rgba(255, 255, 255, 0.065);
     --bg-chip-active: rgba(96, 205, 255, 0.18);
     --border-shell: rgba(255, 255, 255, 0.1);
@@ -537,6 +542,7 @@ html[data-skin="creamy-puppy"],
   --bg-card-hover: #ffffff;
   --bg-input: #f7eedc;
   --bg-popover: #fffdf7;
+  --surface-solid: #fffdf7;
   --bg-chip: rgba(120, 93, 66, 0.08);
   --bg-chip-active: rgba(238, 138, 155, 0.22);
   --border-shell: #e6d7be;
@@ -713,6 +719,7 @@ html[data-skin="strawberry-journal"],
   --bg-card-hover: #ffffff;
   --bg-input: rgba(255, 255, 255, 0.88);
   --bg-popover: #fffbfd;
+  --surface-solid: #fffbfd;
   --bg-chip: rgba(240, 106, 142, 0.08);
   --bg-chip-active: rgba(240, 106, 142, 0.2);
   --border-shell: #f8cbd9;
@@ -911,6 +918,7 @@ html[data-skin="pixel-pet"],
   --bg-card-hover: #fff6fa;
   --bg-input: #f7fff9;
   --bg-popover: #f1fdf5;
+  --surface-solid: #f1fdf5;
   --bg-chip: rgba(74, 93, 87, 0.1);
   --bg-chip-active: rgba(255, 93, 143, 0.22);
   --border-shell: #4a5d57;
@@ -1078,6 +1086,7 @@ html[data-skin="cloud-cat"],
   --bg-card-hover: #ffffff;
   --bg-input: rgba(255, 255, 255, 0.88);
   --bg-popover: #fafdff;
+  --surface-solid: #fafdff;
   --bg-chip: rgba(109, 167, 232, 0.12);
   --bg-chip-active: rgba(109, 167, 232, 0.24);
   --border-shell: rgba(255, 255, 255, 0.95);
@@ -1222,6 +1231,7 @@ html[data-skin="aurora-glass"],
   --bg-card-hover: rgba(255, 255, 255, 0.12);
   --bg-input: rgba(255, 255, 255, 0.08);
   --bg-popover: rgba(16, 24, 46, 0.96);
+  --surface-solid: #10182e;
   --bg-chip: rgba(255, 255, 255, 0.085);
   --bg-chip-active: rgba(45, 212, 191, 0.24);
   --border-shell: rgba(165, 243, 252, 0.24);
@@ -1314,6 +1324,7 @@ html[data-skin="craft-paper"],
   --bg-card-hover: rgba(252, 245, 232, 0.92);
   --bg-input: rgba(250, 241, 224, 0.82);
   --bg-popover: #f3e6cf;
+  --surface-solid: #f3e6cf;
   --bg-chip: rgba(74, 52, 30, 0.08);
   --bg-chip-active: rgba(140, 74, 39, 0.18);
   --border-shell: #d2ba95;
@@ -1434,6 +1445,7 @@ html[data-skin="cyber-neon"],
   --bg-card-hover: rgba(22, 34, 56, 0.9);
   --bg-input: rgba(10, 17, 30, 0.9);
   --bg-popover: rgba(10, 15, 26, 0.985);
+  --surface-solid: #0a0f1a;
   --bg-chip: rgba(31, 240, 255, 0.07);
   --bg-chip-active: rgba(31, 240, 255, 0.2);
   --border-shell: rgba(31, 240, 255, 0.4);
@@ -1577,12 +1589,17 @@ html[data-runtime="tauri"]:not([data-platform="linux"]) .skin-surface {
   backdrop-filter: none;
 }
 
+/* Windows skips native Mica/Acrylic for cyber-neon; restore CSS frosted fallback on drawer/opaque surfaces */
+html[data-runtime="tauri"][data-platform="windows"][data-skin="cyber-neon"] .skin-surface:not(.skin-preview-surface),
+.platform-windows[data-skin="cyber-neon"] .skin-surface:not(.skin-preview-surface) {
+  -webkit-backdrop-filter: blur(var(--shell-blur)) saturate(var(--shell-saturate));
+  backdrop-filter: blur(var(--shell-blur)) saturate(var(--shell-saturate));
+}
+
 /* Custom thin scrollbars */
 .zm-scroll {
   overflow-y: auto;
   overflow-x: hidden;
-  scrollbar-width: thin;
-  scrollbar-color: var(--scrollbar-thumb) transparent;
 }
 
 .zm-scroll::-webkit-scrollbar {

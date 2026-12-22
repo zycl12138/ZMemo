@@ -10,6 +10,7 @@
   import {
     closeStickyWindow,
     createNote,
+    detectInitialPlatform,
     emitPetSignal,
     getCurrentWindowLabel,
     getInWindowPetHost,
@@ -77,14 +78,15 @@
   }
 
   let sticky = $state<StickyWindowDto | null>(null);
+  let settingsLoaded = $state(false);
   let settings = $state<AppSettingsDto>({
     skinId: 'auto',
-    resolvedPlatform: 'macos',
+    resolvedPlatform: detectInitialPlatform(),
     dockSide: 'right',
     hoverExpandDelayMs: 180,
     leaveCollapseDelayMs: 450,
     autoArchiveDoneHours: 24,
-    globalShortcut: 'Alt+Space',
+    globalShortcut: 'Alt+`',
     soundEnabled: false,
     contentProtected: false,
     showInDockOrTaskbar: true,
@@ -132,6 +134,8 @@
   let composeTypingQuietAt: { x: number; y: number } | null = null;
   let composeLastPointer = { x: 0, y: 0 };
   let resizeOrigin = $state<{ x: number; y: number } | null>(null);
+  let composeResizeRaf: number | null = null;
+  let pendingComposeSize: { width: number; height: number } | null = null;
   let cardHovered = $state(false);
   let petVisible = $state(readInitialPetVisible());
   let inWindowPetHost = $state<InWindowPetHostDto>({
@@ -198,7 +202,7 @@
 
   const petSpecies = $derived(resolvePetSpecies(settings.petId, resolvedSkin));
   const canShowWindowPet = $derived(
-    settings.petMode !== 'desktop' && settings.petId !== 'none' && petSpecies !== null
+    settingsLoaded && settings.petMode !== 'desktop' && settings.petId !== 'none' && petSpecies !== null
   );
   const isStickyPetHost = $derived(
     canShowWindowPet && inWindowPetHost.hostLabel === windowLabel
@@ -494,15 +498,86 @@
 
     void (async () => {
       try {
+        let gotSettingsEvent = false;
+        let gotPetHostEvent = false;
+
+        // Subscribe BEFORE initial fetches so startup settings / pet-host / notes events are never missed.
+        const [u1, u2, u3, u4, u5, u6] = await Promise.all([
+          onNotesChanged(() => {
+            if (!active) return;
+            void refreshContent();
+          }),
+          onSettingsChanged((nextSettings) => {
+            if (!active) return;
+            gotSettingsEvent = true;
+            settings = nextSettings;
+            settingsLoaded = true;
+          }),
+          onStickySleep((evt) => {
+            if (!active) return;
+            if (!evt.label || evt.label === windowLabel || evt.label === `sticky-${stickyId}`) {
+              remoteSleeping = evt.sleeping;
+              if (evt.sleeping) {
+                skinPickerOpen = false;
+              }
+            }
+          }),
+          onInWindowPetHost((host) => {
+            if (!active) return;
+            gotPetHostEvent = true;
+            inWindowPetHost = host;
+          }),
+          onStickyHover((evt) => {
+            if (!active) return;
+            if (!evt.label || evt.label === windowLabel || evt.label === `sticky-${stickyId}`) {
+              if (isComposeMode) {
+                if (evt.hovered) {
+                  composeHovered = true;
+                  if (!composeTypingQuietAt) {
+                    armComposeChromeSoon();
+                  }
+                } else {
+                  handleComposeMouseLeave();
+                }
+              } else {
+                cardHovered = evt.hovered;
+              }
+            }
+          }),
+          onPetSignal((evt) => {
+            if (!active) return;
+            if (evt.signal === 'reminder') {
+              nowTick = Date.now();
+            }
+          })
+        ]);
+
+        if (!active) {
+          u1();
+          u2();
+          u3();
+          u4();
+          u5();
+          u6();
+          return;
+        }
+        unlisteners.push(u1, u2, u3, u4, u5, u6);
+
         const [initialSettings, loadedSticky, initialPetHost] = await Promise.all([
           getSettings(),
           stickyId ? getStickyWindow(stickyId) : Promise.resolve(null),
           getInWindowPetHost().catch(() => null)
         ]);
         if (!active) return;
-        settings = initialSettings;
+        if (!gotSettingsEvent) {
+          settings = initialSettings;
+          settingsLoaded = true;
+        }
         sticky = loadedSticky;
-        if (initialPetHost) {
+        if (
+          initialPetHost &&
+          (!gotPetHostEvent || initialPetHost.transferSeq >= inWindowPetHost.transferSeq)
+        ) {
           inWindowPetHost = initialPetHost;
         }
         let uClose: UnlistenFn | null = null;
@@ -534,57 +609,6 @@
             });
           }
         }
-
-        const u1 = await onNotesChanged(() => {
-          void refreshContent();
-        });
-        const u2 = await onSettingsChanged((nextSettings) => {
-          settings = nextSettings;
-        });
-        const u3 = await onStickySleep((evt) => {
-          if (!evt.label || evt.label === windowLabel || evt.label === `sticky-${stickyId}`) {
-            remoteSleeping = evt.sleeping;
-            if (evt.sleeping) {
-              skinPickerOpen = false;
-            }
-          }
-        });
-        const u4 = await onInWindowPetHost((host) => {
-          inWindowPetHost = host;
-        });
-        const u5 = await onStickyHover((evt) => {
-          if (!evt.label || evt.label === windowLabel || evt.label === `sticky-${stickyId}`) {
-            if (isComposeMode) {
-              if (evt.hovered) {
-                composeHovered = true;
-                if (!composeTypingQuietAt) {
-                  armComposeChromeSoon();
-                }
-              } else {
-                handleComposeMouseLeave();
-              }
-            } else {
-              cardHovered = evt.hovered;
-            }
-          }
-        });
-
-        const u6 = await onPetSignal((evt) => {
-          if (evt.signal === 'reminder') {
-            nowTick = Date.now();
-          }
-        });
-
-        if (!active) {
-          u1();
-          u2();
-          u3();
-          u4();
-          u5();
-          u6();
-        } else {
-          unlisteners.push(u1, u2, u3, u4, u5, u6);
-        }
       } finally {
         if (active) loading = false;
       }
@@ -603,6 +627,11 @@
       if (composeFlashTimer) clearTimeout(composeFlashTimer);
       if (composeHoverTimer) clearTimeout(composeHoverTimer);
       if (spotlightRaf !== null) cancelAnimationFrame(spotlightRaf);
+      if (composeResizeRaf !== null) {
+        cancelAnimationFrame(composeResizeRaf);
+        composeResizeRaf = null;
+      }
+      pendingComposeSize = null;
     };
   });
 
@@ -666,6 +695,15 @@
     if (skinPickerOpen) return;
     composeTypingQuietAt = { ...composeLastPointer };
     disarmComposeChrome();
+  }
+
+  function stopComposeResize(): void {
+    resizeOrigin = null;
+    pendingComposeSize = null;
+    if (composeResizeRaf !== null) {
+      cancelAnimationFrame(composeResizeRaf);
+      composeResizeRaf = null;
+    }
   }
 
   function handleToolbarMouseDown(event: MouseEvent): void {
@@ -1253,10 +1291,22 @@
             }}
             onpointermove={(event) => {
               if (!resizeOrigin) return;
-              void resizeSticky(Math.max(260, event.screenX - resizeOrigin.x),
-                Math.max(132, event.screenY - resizeOrigin.y)).catch(console.warn);
+              pendingComposeSize = {
+                width: Math.max(260, Math.round(event.screenX - resizeOrigin.x)),
+                height: Math.max(140, Math.round(event.screenY - resizeOrigin.y))
+              };
+              if (composeResizeRaf === null) {
+                composeResizeRaf = requestAnimationFrame(() => {
+                  composeResizeRaf = null;
+                  const next = pendingComposeSize;
+                  pendingComposeSize = null;
+                  if (!next) return;
+                  void resizeSticky(next.width, next.height).catch(console.warn);
+                });
+              }
             }}
-            onlostpointercapture={() => { resizeOrigin = null; }}>
+            onpointerup={stopComposeResize}
+            onlostpointercapture={stopComposeResize}>
             <svg width="10" height="10" viewBox="0 0 10 10" stroke="currentColor" stroke-linecap="round">
               <path d="M2 8L8 2M6 8L8 6" />
             </svg>
