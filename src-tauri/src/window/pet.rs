@@ -3245,7 +3245,7 @@ fn apply_desktop_pet_click_through(
         return Ok(());
     }
     if enabled {
-        pet_input::clear_hit_regions(win);
+        pet_input::suspend_for_ghost(win);
         let _ = pet_input::set_menu_open(win, false);
     }
     platform::set_desktop_pet_click_through(win, enabled)?;
@@ -4660,6 +4660,7 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
                 PET_CLICK_THROUGH_CACHE.store(false, Ordering::Relaxed);
                 platform::reset_desktop_pet_window_state();
                 platform::configure_desktop_pet_window(&win);
+                pet_input::install(&win);
                 move_pet_window(
                     &win,
                     &monitors,
@@ -5473,6 +5474,7 @@ pub fn pet_set_hit_regions(app: &AppHandle, regions: Vec<PetHitRegion>) -> Resul
         .map(|rt| {
             rt.dragging
                 || rt.focus_mode == PetFocusMode::Ghost
+                || rt.focus_mode == PetFocusMode::Hidden
                 || PET_CLICK_THROUGH_CACHE.load(Ordering::Relaxed)
         })
         .unwrap_or(false);
