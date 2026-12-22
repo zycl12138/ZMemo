@@ -28,10 +28,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetLayeredWindowAttributes,
     GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
     IsWindow, IsWindowVisible, PostMessageW, SetLayeredWindowAttributes, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, LWA_ALPHA, SM_SWAPBUTTON,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, WM_APP, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT,
+    SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST, LWA_ALPHA,
+    SM_SWAPBUTTON, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, WM_APP, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
 use crate::db::NativeHoverPayload;
@@ -43,6 +43,7 @@ use crate::platform::{
 };
 use crate::state::AppState;
 use crate::window::geometry::MonitorRect;
+use crate::window::pet_input::{strip_borderless_popup_ex_style, strip_borderless_popup_style};
 
 const EVENT_NATIVE_HOVER: &str = "zmemo://native-hover";
 const DRAWER_HOVER_SUBCLASS_ID: usize = 3;
@@ -90,6 +91,18 @@ fn desktop_pet_hwnd(window: &WebviewWindow) -> Result<HWND, String> {
     Ok(hwnd)
 }
 
+unsafe fn set_window_style_checked(hwnd: HWND, style: isize) -> Result<isize, u32> {
+    SetLastError(0);
+    let prev = SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+    if prev == 0 {
+        let err = GetLastError();
+        if err != 0 {
+            return Err(err);
+        }
+    }
+    Ok(prev)
+}
+
 unsafe fn set_window_ex_style_checked(hwnd: HWND, ex_style: isize) -> Result<isize, u32> {
     SetLastError(0);
     let prev = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style);
@@ -102,7 +115,76 @@ unsafe fn set_window_ex_style_checked(hwnd: HWND, ex_style: isize) -> Result<isi
     Ok(prev)
 }
 
-unsafe fn ensure_transparent_dwm_background(hwnd: HWND) {
+unsafe fn apply_desktop_pet_popup_styles(hwnd: HWND) -> bool {
+    let mut changed = false;
+    let current_style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+    let cleaned_style = strip_borderless_popup_style(current_style);
+    if cleaned_style != current_style {
+        let _ = set_window_style_checked(hwnd, cleaned_style as i32 as isize);
+        changed = true;
+    }
+
+    let current_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+    let updated_ex = (strip_borderless_popup_ex_style(current_ex)
+        | WS_EX_TOOLWINDOW
+        | WS_EX_NOACTIVATE)
+        & !WS_EX_APPWINDOW;
+    if updated_ex != current_ex {
+        let _ = set_window_ex_style_checked(hwnd, updated_ex as i32 as isize);
+        changed = true;
+    }
+    changed
+}
+
+/// Ensure a desktop-pet HWND has pure `WS_POPUP` borderless styles (no caption/border/edge
+/// bits) and non-activating tool-window ex-styles so Windows DWM never falls back to a Basic frame.
+pub(crate) unsafe fn enforce_desktop_pet_popup_frame(hwnd: HWND) {
+    if apply_desktop_pet_popup_styles(hwnd) {
+        let _ = SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+/// Ensure a frameless non-resizable HWND (e.g. compose sticky using `SetWindowRgn`) has pure
+/// `WS_POPUP` styles without caption/border/edge bits so Windows DWM never falls back to the
+/// legacy Win7 Basic non-client frame. Preserves activation/focus semantics (no `WS_EX_NOACTIVATE`).
+pub(crate) unsafe fn enforce_borderless_popup_frame(hwnd: HWND) {
+    let mut changed = false;
+    let current_style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+    let cleaned_style = strip_borderless_popup_style(current_style);
+    if cleaned_style != current_style {
+        let _ = set_window_style_checked(hwnd, cleaned_style as i32 as isize);
+        changed = true;
+    }
+
+    let current_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+    let cleaned_ex = strip_borderless_popup_ex_style(current_ex);
+    if cleaned_ex != current_ex {
+        let _ = set_window_ex_style_checked(hwnd, cleaned_ex as i32 as isize);
+        changed = true;
+    }
+
+    if changed {
+        let _ = SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+pub(crate) unsafe fn ensure_transparent_dwm_background(hwnd: HWND) {
     let region = CreateRectRgn(0, 0, -1, -1);
     if !region.is_null() {
         let bb = DWM_BLURBEHIND {
@@ -578,23 +660,25 @@ pub fn configure_transparent_floating_window(window: &WebviewWindow) {
     if let Ok(raw_hwnd) = window.hwnd() {
         let hwnd = raw_hwnd.0 as HWND;
         if !hwnd.is_null() {
+            unsafe {
+                enforce_borderless_popup_frame(hwnd);
+                ensure_transparent_dwm_background(hwnd);
+            }
             disable_win11_dwm_border_and_rounding(hwnd);
         }
     }
 }
 
-/// Configure standalone desktop pet as a non-activating topmost tool window so it floats cleanly
-/// above fullscreen/borderless windows and clicking/dragging never steals focus.
+/// Configure standalone desktop pet as a pure `WS_POPUP` borderless non-activating topmost tool
+/// window so it floats cleanly above fullscreen/borderless windows, clicking/dragging never steals
+/// focus, and Windows never paints a legacy Basic titlebar / red `[X]` frame.
 pub fn configure_desktop_pet_window(window: &WebviewWindow) {
     let Ok(hwnd) = desktop_pet_hwnd(window) else {
         return;
     };
 
     unsafe {
-        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let updated = (ex_style | (WS_EX_TOOLWINDOW as isize) | (WS_EX_NOACTIVATE as isize))
-            & !(WS_EX_APPWINDOW as isize);
-        let _ = set_window_ex_style_checked(hwnd, updated);
+        let _ = apply_desktop_pet_popup_styles(hwnd);
         ensure_transparent_dwm_background(hwnd);
         let _ = SetWindowPos(
             hwnd,
@@ -731,17 +815,25 @@ pub fn hide_desktop_pet_window(window: &WebviewWindow) -> Result<(), String> {
 pub fn show_desktop_pet_window(window: &WebviewWindow) -> Result<(), String> {
     let hwnd = desktop_pet_hwnd(window)?;
     unsafe {
-        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let updated = (ex_style | (WS_EX_TOOLWINDOW as isize) | (WS_EX_NOACTIVATE as isize))
-            & !(WS_EX_APPWINDOW as isize);
-        if updated != ex_style {
-            if let Err(err_code) = set_window_ex_style_checked(hwnd, updated) {
+        let current_style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let cleaned_style = strip_borderless_popup_style(current_style);
+        if cleaned_style != current_style {
+            let _ = set_window_style_checked(hwnd, cleaned_style as i32 as isize);
+        }
+
+        let current_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let updated_ex = (strip_borderless_popup_ex_style(current_ex)
+            | WS_EX_TOOLWINDOW
+            | WS_EX_NOACTIVATE)
+            & !WS_EX_APPWINDOW;
+        if updated_ex != current_ex {
+            if let Err(err_code) = set_window_ex_style_checked(hwnd, updated_ex as i32 as isize) {
                 return Err(format!(
                     "SetWindowLongPtrW(GWL_EXSTYLE) failed before show (win32={err_code})"
                 ));
             }
         }
-        if (updated & (WS_EX_LAYERED as isize)) != 0 {
+        if (updated_ex & WS_EX_LAYERED) != 0 {
             let mut alpha: u8 = 0;
             let mut flags: u32 = 0;
             let valid_alpha =

@@ -581,10 +581,12 @@ mod windows {
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetAncestor, GetCursorPos, IsChild, IsWindowVisible, KillTimer, SetTimer, WindowFromPoint,
-        GA_ROOT, WM_NCDESTROY, WM_SETCURSOR, WM_SHOWWINDOW, WM_TIMER,
+        GA_ROOT, GWL_EXSTYLE, GWL_STYLE, STYLESTRUCT, WM_NCACTIVATE, WM_NCDESTROY, WM_NCPAINT,
+        WM_SETCURSOR, WM_SHOWWINDOW, WM_STYLECHANGING, WM_TIMER,
     };
 
     use crate::db::StickyHoverPayload;
+    use crate::window::pet_input::{strip_borderless_popup_ex_style, strip_borderless_popup_style};
 
     const HOVER_SUBCLASS_ID: usize = 2;
     const HOVER_POLL_TIMER_ID: usize = 0x5A4D;
@@ -600,6 +602,7 @@ mod windows {
         last_cursor_pt: Option<(i32, i32)>,
         last_move_at: Instant,
         cached_regions: Vec<Region>,
+        has_custom_region: bool,
     }
 
     thread_local! {
@@ -710,6 +713,48 @@ mod windows {
     ) -> LRESULT {
         let key = hwnd as isize;
         match msg {
+            WM_NCPAINT => {
+                let has_custom_region = STICKY_HOVERS.with(|map| {
+                    map.borrow()
+                        .get(&key)
+                        .map(|entry| entry.has_custom_region)
+                        .unwrap_or(false)
+                });
+                if has_custom_region {
+                    return 0;
+                }
+            }
+            WM_NCACTIVATE => {
+                let has_custom_region = STICKY_HOVERS.with(|map| {
+                    map.borrow()
+                        .get(&key)
+                        .map(|entry| entry.has_custom_region)
+                        .unwrap_or(false)
+                });
+                if has_custom_region {
+                    return 1;
+                }
+            }
+            WM_STYLECHANGING => {
+                let has_custom_region = STICKY_HOVERS.with(|map| {
+                    map.borrow()
+                        .get(&key)
+                        .map(|entry| entry.has_custom_region)
+                        .unwrap_or(false)
+                });
+                if has_custom_region && lp != 0 {
+                    let ss = lp as *mut STYLESTRUCT;
+                    match wp as i32 {
+                        GWL_STYLE => {
+                            (*ss).styleNew = strip_borderless_popup_style((*ss).styleNew);
+                        }
+                        GWL_EXSTYLE => {
+                            (*ss).styleNew = strip_borderless_popup_ex_style((*ss).styleNew);
+                        }
+                        _ => {}
+                    }
+                }
+            }
             WM_SHOWWINDOW => {
                 let shown = wp != 0;
                 let emit_leave = STICKY_HOVERS.with(|map| {
@@ -805,6 +850,7 @@ mod windows {
                         last_cursor_pt: None,
                         last_move_at: Instant::now(),
                         cached_regions: regions.to_vec(),
+                        has_custom_region: false,
                     },
                 );
             });
@@ -824,11 +870,27 @@ mod windows {
         let frame_w = size.width as f64 / scale;
         let frame_h = size.height as f64 / scale;
 
+        let key = hwnd as isize;
         if !regions_need_passthrough(regions, frame_w, frame_h) {
-            // Normal rectangular sticky card: clear any custom window region so native resize
-            // borders and DWM composition work cleanly without clipping.
-            unsafe {
-                let _ = SetWindowRgn(hwnd, std::ptr::null_mut(), 1);
+            // Normal rectangular resizable sticky card: NEVER touch SetWindowRgn unless a custom
+            // region was previously applied to this HWND.
+            let had_custom_region = STICKY_HOVERS.with(|map| {
+                map.borrow()
+                    .get(&key)
+                    .map(|entry| entry.has_custom_region)
+                    .unwrap_or(false)
+            });
+            if had_custom_region {
+                unsafe {
+                    if SetWindowRgn(hwnd, std::ptr::null_mut(), 1) != 0 {
+                        STICKY_HOVERS.with(|map| {
+                            if let Some(entry) = map.borrow_mut().get_mut(&key) {
+                                entry.has_custom_region = false;
+                            }
+                        });
+                        crate::platform::windows::ensure_transparent_dwm_background(hwnd);
+                    }
+                }
             }
             return Ok(());
         }
@@ -836,6 +898,11 @@ mod windows {
         // SAFETY: the OS takes ownership of the combined HRGN only on success.
         // All intermediate and failed regions are freed here.
         unsafe {
+            // Compose stickies are non-resizable and use SetWindowRgn: strip WS_CAPTION /
+            // WS_SYSMENU / WS_THICKFRAME / edge bits and enforce WS_POPUP first so Windows DWM
+            // never falls back to the legacy Win7 Basic blue titlebar.
+            crate::platform::windows::enforce_borderless_popup_frame(hwnd);
+
             let shape = CreateRectRgn(0, 0, 0, 0);
             if shape.is_null() {
                 return Err("failed to allocate sticky region".into());
@@ -855,8 +922,23 @@ mod windows {
                     return Err("failed to combine sticky surfaces".into());
                 }
             }
+            let prev_has_custom_region = STICKY_HOVERS.with(|map| {
+                let mut map = map.borrow_mut();
+                if let Some(entry) = map.get_mut(&key) {
+                    let prev = entry.has_custom_region;
+                    entry.has_custom_region = true;
+                    prev
+                } else {
+                    false
+                }
+            });
             if SetWindowRgn(hwnd, shape, 1) == 0 {
                 DeleteObject(shape);
+                STICKY_HOVERS.with(|map| {
+                    if let Some(entry) = map.borrow_mut().get_mut(&key) {
+                        entry.has_custom_region = prev_has_custom_region;
+                    }
+                });
                 return Err("failed to apply sticky surfaces".into());
             }
         }
