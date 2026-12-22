@@ -81,6 +81,22 @@ fn point_outside_rect(px: i32, py: i32, left: i32, top: i32, right: i32, bottom:
 }
 
 #[cfg(any(target_os = "windows", test))]
+fn is_cursor_outside_pet_surface(
+    hit_on_pet_hwnd: bool,
+    px: i32,
+    py: i32,
+    window_rect: Option<(i32, i32, i32, i32)>,
+) -> bool {
+    if !hit_on_pet_hwnd {
+        return true;
+    }
+    match window_rect {
+        Some((left, top, right, bottom)) => point_outside_rect(px, py, left, top, right, bottom),
+        None => false,
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
 fn should_dismiss_menu(
     prev: MenuInputState,
     now: MenuInputState,
@@ -195,8 +211,9 @@ mod windows {
     };
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, GetSystemMetrics, GetWindowRect, IsWindow, IsWindowVisible, KillTimer,
-        SetTimer, SM_SWAPBUTTON, WM_NCDESTROY, WM_TIMER,
+        GetAncestor, GetCursorPos, GetSystemMetrics, GetWindowRect, IsChild, IsWindow,
+        IsWindowVisible, KillTimer, SetTimer, WindowFromPoint, GA_ROOT, SM_SWAPBUTTON,
+        WM_NCDESTROY, WM_TIMER,
     };
 
     use crate::window::pet::DESKTOP_PET_LABEL;
@@ -335,16 +352,26 @@ mod windows {
         if GetCursorPos(&mut pt) == 0 {
             return false;
         }
+        // With SetWindowRgn active, transparent click-through areas inside GetWindowRect
+        // hit the background window instead of the pet HWND (or its WebView2 child HWNDs).
+        let hit = WindowFromPoint(pt);
+        let on_pet_hwnd = !hit.is_null()
+            && (hit == hwnd || GetAncestor(hit, GA_ROOT) == hwnd || IsChild(hwnd, hit) != 0);
+        if !on_pet_hwnd {
+            return true;
+        }
         let mut rect = RECT {
             left: 0,
             top: 0,
             right: 0,
             bottom: 0,
         };
-        if GetWindowRect(hwnd, &mut rect) == 0 {
-            return false;
-        }
-        point_outside_rect(pt.x, pt.y, rect.left, rect.top, rect.right, rect.bottom)
+        let window_rect = if GetWindowRect(hwnd, &mut rect) != 0 {
+            Some((rect.left, rect.top, rect.right, rect.bottom))
+        } else {
+            None
+        };
+        is_cursor_outside_pet_surface(on_pet_hwnd, pt.x, pt.y, window_rect)
     }
 
     unsafe fn teardown_menu_watch(hwnd: HWND) -> Option<AppHandle> {
@@ -639,5 +666,24 @@ mod tests {
         assert!(point_outside_rect(99, 100, 100, 100, 256, 256));
         assert!(point_outside_rect(256, 150, 100, 100, 256, 256));
         assert!(point_outside_rect(150, 256, 100, 100, 256, 256));
+    }
+
+    #[test]
+    fn cursor_outside_pet_surface_treats_transparent_click_through_inside_rect_as_outside() {
+        let rect = Some((100, 100, 256, 256));
+
+        // Click on pet / mini-menu HWND inside bounding rect -> NOT outside (keeps menu open)
+        assert!(!is_cursor_outside_pet_surface(true, 150, 150, rect));
+
+        // Click inside GetWindowRect bounding box, but SetWindowRgn let it hit background app -> OUTSIDE!
+        assert!(is_cursor_outside_pet_surface(false, 150, 150, rect));
+
+        // Click completely outside GetWindowRect -> OUTSIDE regardless of hit flag
+        assert!(is_cursor_outside_pet_surface(false, 50, 50, rect));
+        assert!(is_cursor_outside_pet_surface(true, 300, 300, rect));
+
+        // Missing rect fallback
+        assert!(!is_cursor_outside_pet_surface(true, 150, 150, None));
+        assert!(is_cursor_outside_pet_surface(false, 150, 150, None));
     }
 }
