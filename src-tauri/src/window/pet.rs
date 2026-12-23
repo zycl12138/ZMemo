@@ -46,6 +46,11 @@ use crate::window::pet_physics::{
 use crate::window::pet_expedition::PetPostcardDto;
 use crate::window::pet_hook;
 use crate::window::pet_rpg::{self, PetRpgPetSnapshot, PetRpgStateDto, PomodoroCompletedInfo};
+use crate::window::pet_skits::{
+    is_gift_badge, select_next_skit, select_prop_play_target, PropPlaySelection, SkitInteractEffect,
+    SkitKind, SkitSession, ToyInteractEffect, ToySession, TOY_FLOATING_DURATION,
+    TOY_WILD_BUTTERFLY_DURATION,
+};
 
 pub const DESKTOP_PET_LABEL: &str = "desktop-pet";
 pub const EVENT_DESKTOP_PET_STATE: &str = "zmemo://desktop-pet-state";
@@ -407,6 +412,8 @@ enum PetActivity {
         reward_affection: bool,
         pat_until: Option<Instant>,
     },
+    PlayingToy,
+    PerformingSkit,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -506,6 +513,11 @@ struct PetRuntime {
     last_holiday_shown_date: Option<CivilDate>,
     sedentary_minutes: i32,
     sedentary_tracker: SedentaryTracker,
+    active_toy_session: Option<ToySession>,
+    active_skit_session: Option<SkitSession>,
+    last_skit_kind: Option<SkitKind>,
+    scene_badge_clear_at: Option<Instant>,
+    butterfly_toggle: bool,
 }
 
 impl PetRuntime {
@@ -603,11 +615,20 @@ impl PetRuntime {
             last_holiday_shown_date: None,
             sedentary_minutes: 0,
             sedentary_tracker: SedentaryTracker::new(now),
+            active_toy_session: None,
+            active_skit_session: None,
+            last_skit_kind: None,
+            scene_badge_clear_at: None,
+            butterfly_toggle: false,
         }
     }
 
     /// State sent to the pet window; with interaction off or muted focus mode, no bubble is shown.
     fn dto(&self) -> DesktopPetStateDto {
+        self.dto_at(Instant::now(), current_local_hour())
+    }
+
+    fn dto_at(&self, now: Instant, local_hour: u32) -> DesktopPetStateDto {
         let mut dto = self.body.to_dto();
         dto.focus_mode = self.focus_mode.as_str().to_string();
         if !self.interactive_enabled || self.focus_mode == PetFocusMode::Muted {
@@ -624,6 +645,25 @@ impl PetRuntime {
                 .unwrap_or(false)
         {
             dto.active_micro_event = None;
+        }
+        if self.focus_mode == PetFocusMode::Hidden {
+            dto.active_toy = None;
+            dto.skit_prop = None;
+            dto.scene_badge = None;
+        } else if dto.scene_badge.is_none() {
+            // State-bound static contextual badges (zero extra timers or wakeups!)
+            if self.body.sleeping && self.is_night_asleep(local_hour) {
+                dto.scene_badge = Some("night-moon".to_string());
+            } else if !self.deep_sleep_active && !self.body.sleeping {
+                if self.is_user_typing(now)
+                    || matches!(
+                        self.body.hook_state.as_deref(),
+                        Some("working" | "running" | "coding" | "thinking")
+                    )
+                {
+                    dto.scene_badge = Some("work-laptop".to_string());
+                }
+            }
         }
         dto
     }
@@ -971,6 +1011,22 @@ impl PetRuntime {
         }
         if self.body.pomodoro_active != snap.pomodoro_active {
             self.body.pomodoro_active = snap.pomodoro_active;
+            if snap.pomodoro_active
+                && (matches!(
+                    self.activity,
+                    PetActivity::PlayingToy | PetActivity::PerformingSkit
+                ) || self.body.active_toy.is_some()
+                    || self.body.skit_prop.is_some())
+            {
+                self.clear_toy_and_skit();
+                if self.activity == PetActivity::Idle && !self.dragging {
+                    self.settle_to_rest(
+                        Instant::now(),
+                        current_local_hour(),
+                        RestSettleKind::Preserve,
+                    );
+                }
+            }
             changed = true;
         }
         if self.body.pomodoro_ends_at_ms != snap.pomodoro_ends_at_ms {
@@ -1241,6 +1297,7 @@ impl PetRuntime {
         self.next_autonomy_at = now + backoff;
 
         if !self.deep_sleep_active || !self.body.sleeping {
+            self.clear_toy_and_skit();
             self.body.sleeping = true;
             self.deep_sleep_active = true;
             self.next_deep_sleep_cursor_probe_at = now + DEEP_SLEEP_CURSOR_PROBE_INTERVAL;
@@ -1600,9 +1657,503 @@ impl PetRuntime {
         self.body.affection
     }
 
+    /// Clear any active toy, skit, skit prop, and transient scene badge immediately.
+    fn clear_toy_and_skit(&mut self) {
+        self.active_toy_session = None;
+        self.active_skit_session = None;
+        self.body.active_toy = None;
+        self.body.skit_prop = None;
+        self.body.scene_badge = None;
+        self.scene_badge_clear_at = None;
+        if matches!(
+            self.activity,
+            PetActivity::PlayingToy | PetActivity::PerformingSkit
+        ) {
+            self.body.vx = 0.0;
+            self.body.vy = 0.0;
+            if self.body.surface == PetSurface::Air {
+                self.body.vy = 20.0;
+                self.activity = PetActivity::Airborne {
+                    allow_wall_catch: false,
+                };
+            } else {
+                self.activity = PetActivity::Idle;
+            }
+        }
+    }
+
+    /// Clean up active toy/skit/ball when OS screen lock engages, returning an emit-ready DTO
+    /// so stale toys, boxes, or gifts are flushed to the WebView before sleeping on the Condvar.
+    fn cleanup_on_screen_lock(
+        &mut self,
+        now: Instant,
+        local_hour: u32,
+    ) -> Option<DesktopPetStateDto> {
+        let needs_clear = matches!(
+            self.activity,
+            PetActivity::PlayingToy | PetActivity::PerformingSkit | PetActivity::PlayingBall { .. }
+        ) || self.body.active_toy.is_some()
+            || self.body.skit_prop.is_some()
+            || self.body.ball_active;
+        self.sedentary_tracker.note_resting(now);
+        self.defer_system_paused_deadlines(now);
+        if !needs_clear {
+            return None;
+        }
+        self.body.ball_active = false;
+        if matches!(self.activity, PetActivity::PlayingBall { .. }) {
+            self.body.vx = 0.0;
+            self.activity = PetActivity::Idle;
+        }
+        self.clear_toy_and_skit();
+        if self.activity == PetActivity::Idle {
+            self.settle_to_rest(now, local_hour, RestSettleKind::Preserve);
+        }
+        Some(self.dto_at(now, local_hour))
+    }
+
+    /// Returns `true` only when the active toy or skit genuinely reads cursor coordinates
+    /// (`Laser`, `EdgePeekaboo`, `TreasureHunt`), avoiding needless OS cursor queries otherwise.
+    fn active_toy_or_skit_needs_cursor(&self) -> bool {
+        match self.activity {
+            PetActivity::PlayingToy => {
+                matches!(self.active_toy_session, Some(ToySession::Laser(_)))
+            }
+            PetActivity::PerformingSkit => matches!(
+                self.active_skit_session,
+                Some(SkitSession::EdgePeekaboo { .. } | SkitSession::TreasureHunt { .. })
+            ),
+            _ => false,
+        }
+    }
+
+    fn set_transient_scene_badge(&mut self, badge: &str, now: Instant, duration: Duration) {
+        self.body.scene_badge = Some(badge.to_string());
+        self.scene_badge_clear_at = Some(now + duration);
+    }
+
+    fn can_trigger_autonomous_skit(
+        &self,
+        now: Instant,
+        local_hour: u32,
+        is_fullscreen: bool,
+        has_active_reminder: bool,
+    ) -> bool {
+        self.interactive_enabled
+            && self.focus_mode == PetFocusMode::Normal
+            && !self.dragging
+            && self.activity == PetActivity::Idle
+            && !self.deep_sleep_active
+            && !self.body.sleeping
+            && !self.is_night_asleep(local_hour)
+            && !is_fullscreen
+            && !self.body.pomodoro_active
+            && !self.is_meal_active()
+            && !self.is_user_typing(now)
+            && !has_active_reminder
+            && self.pending_reminder.is_none()
+            && !matches!(
+                self.body.hook_state.as_deref(),
+                Some("needs_attention" | "attention" | "error")
+            )
+    }
+
+    fn prepare_for_toy_or_skit(&mut self, now: Instant, monitors: &[MonitorRect]) {
+        self.clear_meal_bowl();
+        self.forgive_and_calm(now);
+        self.clear_toy_and_skit();
+        self.body.chasing_cursor = false;
+        self.body.ball_active = false;
+        self.body.screen_edge_climb = None;
+        self.body.mantle = None;
+        self.pose_reset_at = None;
+        // If detaching from a wall climb, place neatly on the current monitor's floor.
+        if matches!(
+            self.body.surface,
+            PetSurface::ClimbLeft | PetSurface::ClimbRight
+        ) {
+            self.body.anchored_window = None;
+            self.body.surface = PetSurface::Floor;
+            if let Some(idx) =
+                find_nearest_monitor_index(monitors, self.body.center_x(), self.body.center_y())
+            {
+                let mon = &monitors[idx];
+                let pet_sz = self.body.effective_window_size();
+                self.body.y = (mon.work_y + mon.work_height - pet_sz).max(mon.work_y);
+            }
+        }
+    }
+
+    fn start_toy_laser(
+        &mut self,
+        now: Instant,
+        monitors: &[MonitorRect],
+        cursor: Option<(f64, f64)>,
+    ) -> bool {
+        if self.focus_mode == PetFocusMode::Hidden {
+            self.clear_toy_and_skit();
+            return false;
+        }
+        self.prepare_for_toy_or_skit(now, monitors);
+        self.last_explicit_interaction_at = Some(now);
+        let rng = self.next_rand();
+        let session = ToySession::start_laser(
+            now,
+            &mut self.body,
+            monitors,
+            self.zone_mode,
+            self.strip_width_pct,
+            self.strip_align,
+            cursor,
+            rng,
+        );
+        self.active_toy_session = Some(session);
+        self.activity = PetActivity::PlayingToy;
+        self.body.bubble_kind = "chat".to_string();
+        self.body.bubble_text = Some("红点点来啦！抓到算我赢 🔴".to_string());
+        self.bubble_clear_at = Some(now + Duration::from_millis(2400));
+        true
+    }
+
+    fn start_toy_floating(
+        &mut self,
+        now: Instant,
+        monitors: &[MonitorRect],
+        kind_override: Option<&'static str>,
+        duration: Duration,
+        bubble: Option<&str>,
+    ) -> bool {
+        if self.focus_mode == PetFocusMode::Hidden {
+            self.clear_toy_and_skit();
+            return false;
+        }
+        self.prepare_for_toy_or_skit(now, monitors);
+        self.last_explicit_interaction_at = Some(now);
+        let kind = match kind_override {
+            Some(k) => k,
+            None => {
+                let k = if self.butterfly_toggle {
+                    "bubbles"
+                } else {
+                    "butterfly"
+                };
+                self.butterfly_toggle = !self.butterfly_toggle;
+                k
+            }
+        };
+        let rng = self.next_rand();
+        let session = ToySession::start_floating(now, &mut self.body, kind, duration, rng);
+        self.active_toy_session = Some(session);
+        self.activity = PetActivity::PlayingToy;
+        let line = bubble.unwrap_or(if kind == "bubbles" {
+            "吹泡泡啦！快点戳破它们 🫧"
+        } else {
+            "小蝴蝶飞来啦！点一下抓住它 🦋"
+        });
+        self.body.bubble_kind = "chat".to_string();
+        self.body.bubble_text = Some(line.to_string());
+        self.bubble_clear_at = Some(now + Duration::from_millis(2600));
+        true
+    }
+
+    fn start_toy_throw(&mut self, now: Instant, monitors: &[MonitorRect]) -> bool {
+        if self.focus_mode == PetFocusMode::Hidden {
+            self.clear_toy_and_skit();
+            return false;
+        }
+        self.prepare_for_toy_or_skit(now, monitors);
+        self.last_explicit_interaction_at = Some(now);
+        let rng = self.next_rand();
+        let session = ToySession::start_throw(now, &mut self.body, self.habit_profile, rng);
+        self.active_toy_session = Some(session);
+        self.activity = PetActivity::PlayingToy;
+        let line = match self.habit_profile {
+            HabitProfile::Puppy => "飞盘飞出去啦！本汪冲鸭 🥏",
+            HabitProfile::Cat => "纸飞机起飞！瞄准截击 ✈️",
+            HabitProfile::Pixel => "探测到 UFO！启动追踪扫描 🛸",
+        };
+        self.body.bubble_kind = "chat".to_string();
+        self.body.bubble_text = Some(line.to_string());
+        self.bubble_clear_at = Some(now + Duration::from_millis(2200));
+        true
+    }
+
+    fn start_skit(
+        &mut self,
+        now: Instant,
+        monitors: &[MonitorRect],
+        local_hour: u32,
+        kind_override: Option<SkitKind>,
+    ) -> bool {
+        if self.focus_mode == PetFocusMode::Hidden {
+            self.clear_toy_and_skit();
+            return false;
+        }
+        self.prepare_for_toy_or_skit(now, monitors);
+        let roll = self.next_rand();
+        let mut chosen = match kind_override {
+            Some(SkitKind::PerchSlip) if self.body.surface != PetSurface::WindowTop => {
+                select_next_skit(self.body.surface, self.last_skit_kind, roll)
+            }
+            Some(k) => k,
+            None => select_next_skit(self.body.surface, self.last_skit_kind, roll),
+        };
+
+        let mut prop_variant = None;
+        if chosen == SkitKind::PropPlay {
+            let prop_roll = self.next_rand();
+            match select_prop_play_target(&self.body.active_props, prop_roll) {
+                PropPlaySelection::RouteToBoxAmbush => {
+                    chosen = SkitKind::BoxAmbush;
+                }
+                PropPlaySelection::Variant(v) => {
+                    prop_variant = Some(v);
+                }
+            }
+        }
+
+        self.last_skit_kind = Some(chosen);
+
+        if chosen == SkitKind::WildButterfly {
+            let rng = self.next_rand();
+            let session = ToySession::start_floating(
+                now,
+                &mut self.body,
+                "butterfly",
+                TOY_WILD_BUTTERFLY_DURATION,
+                rng,
+            );
+            self.active_toy_session = Some(session);
+            self.activity = PetActivity::PlayingToy;
+            self.body.bubble_kind = "chat".to_string();
+            self.body.bubble_text = Some("咦！飞来一只小蝴蝶！".to_string());
+            self.bubble_clear_at = Some(now + Duration::from_millis(2600));
+            return true;
+        }
+
+        let rng = self.next_rand();
+        let is_night = pet_memory::is_late_night_hour(local_hour as u8);
+        let (session, initial_bubble) = match chosen {
+            SkitKind::EdgePeekaboo => SkitSession::start_edge_peekaboo(
+                now,
+                &mut self.body,
+                monitors,
+                self.zone_mode,
+                self.strip_width_pct,
+                self.strip_align,
+                rng,
+            ),
+            SkitKind::TreasureHunt => SkitSession::start_treasure_hunt(
+                now,
+                &mut self.body,
+                monitors,
+                self.zone_mode,
+                self.strip_width_pct,
+                self.strip_align,
+                rng,
+            ),
+            SkitKind::BoxAmbush => SkitSession::start_box_ambush(now, &mut self.body),
+            SkitKind::PropPlay => SkitSession::start_prop_play(
+                now,
+                &mut self.body,
+                prop_variant.unwrap_or(crate::window::pet_skits::PropPlayVariant::CoffeeSniff),
+                self.habit_profile,
+                is_night,
+            ),
+            SkitKind::PerchSlip => SkitSession::start_perch_slip(now, &mut self.body),
+            SkitKind::WildButterfly => unreachable!(),
+        };
+
+        self.active_skit_session = Some(session);
+        self.activity = PetActivity::PerformingSkit;
+        if let Some((text, dur)) = initial_bubble {
+            self.body.bubble_kind = "chat".to_string();
+            self.body.bubble_text = Some(text);
+            self.bubble_clear_at = Some(now + dur);
+        }
+        true
+    }
+
+    fn handle_toy_interact(&mut self, now: Instant) -> i64 {
+        if self.focus_mode == PetFocusMode::Hidden {
+            return 0;
+        }
+        if self.activity == PetActivity::PlayingToy {
+            let rng = self.next_rand();
+            if let Some(mut session) = self.active_toy_session.take() {
+                let res = session.interact(now, &mut self.body, rng);
+                self.active_toy_session = Some(session);
+                match res {
+                    ToyInteractEffect::BubblePopped { bubble, .. } => {
+                        self.last_explicit_interaction_at = Some(now);
+                        self.set_transient_scene_badge("sparkle", now, Duration::from_millis(700));
+                        self.body.bubble_kind = "chat".to_string();
+                        self.body.bubble_text = Some(bubble);
+                        self.bubble_clear_at = Some(now + Duration::from_millis(2200));
+                        return 0;
+                    }
+                    ToyInteractEffect::Caught {
+                        reward_affection,
+                        bubble,
+                    } => {
+                        self.last_explicit_interaction_at = Some(now);
+                        self.set_transient_scene_badge("sparkle", now, Duration::from_millis(750));
+                        self.body.bubble_kind = "chat".to_string();
+                        self.body.bubble_text = Some(bubble);
+                        self.bubble_clear_at = Some(now + Duration::from_millis(2600));
+                        self.apply_affection_delta(reward_affection);
+                        return reward_affection;
+                    }
+                    ToyInteractEffect::Ignored => return 0,
+                }
+            }
+            return 0;
+        }
+
+        if self.activity == PetActivity::PerformingSkit {
+            let is_box = self.body.skit_prop.as_deref() == Some("box-hide");
+            let is_gift = is_gift_badge(self.body.scene_badge.as_deref());
+            if !is_box && !is_gift {
+                return 0;
+            }
+            if let Some(mut session) = self.active_skit_session.take() {
+                let res = session.interact(now, &mut self.body);
+                self.active_skit_session = Some(session);
+                match res {
+                    SkitInteractEffect::BoxPopped {
+                        reward_affection,
+                        bubble,
+                    }
+                    | SkitInteractEffect::GiftClaimed {
+                        reward_affection,
+                        bubble,
+                    } => {
+                        self.last_explicit_interaction_at = Some(now);
+                        self.body.bubble_kind = "chat".to_string();
+                        self.body.bubble_text = Some(bubble);
+                        self.bubble_clear_at = Some(now + Duration::from_millis(2400));
+                        self.apply_affection_delta(reward_affection);
+                        return reward_affection;
+                    }
+                    SkitInteractEffect::Ignored => return 0,
+                }
+            }
+        }
+        0
+    }
+
+    fn step_active_toy(
+        &mut self,
+        now: Instant,
+        dt: f64,
+        monitors: &[MonitorRect],
+        cursor: Option<(f64, f64)>,
+        local_hour: u32,
+    ) -> (bool, i64) {
+        let Some(mut session) = self.active_toy_session.take() else {
+            self.clear_toy_and_skit();
+            return (false, 0);
+        };
+        let rng = self.next_rand();
+        let eff = session.step(
+            now,
+            dt,
+            &mut self.body,
+            monitors,
+            self.zone_mode,
+            self.strip_width_pct,
+            self.strip_align,
+            cursor,
+            rng,
+        );
+        if let Some((badge, dur)) = eff.transient_badge {
+            self.set_transient_scene_badge(badge, now, dur);
+        }
+        if let Some(text) = eff.bubble {
+            self.body.bubble_kind = "chat".to_string();
+            self.body.bubble_text = Some(text);
+            self.bubble_clear_at = Some(now + Duration::from_millis(2600));
+        }
+
+        let mut reward = 0;
+        if eff.finished {
+            self.active_toy_session = None;
+            self.body.active_toy = None;
+            self.activity = PetActivity::Idle;
+            if let Some(anim) = eff.settle_anim {
+                self.body.pose = "sit".to_string();
+                self.body.anim = anim.to_string();
+                self.body.mood = "cozy".to_string();
+                self.pose_reset_at = Some(now + Duration::from_millis(1400));
+                self.pending_reset_kind = RestSettleKind::Natural;
+            } else {
+                self.settle_to_rest(now, local_hour, RestSettleKind::AfterMove);
+            }
+            if eff.reward_affection > 0 {
+                self.apply_affection_delta(eff.reward_affection);
+                reward = eff.reward_affection;
+            }
+            let delay = self.next_autonomy_delay();
+            self.next_autonomy_at = now + delay;
+        } else {
+            self.active_toy_session = Some(session);
+        }
+        (eff.moved, reward)
+    }
+
+    fn step_active_skit(
+        &mut self,
+        now: Instant,
+        dt: f64,
+        monitors: &[MonitorRect],
+        cursor: Option<(f64, f64)>,
+        local_hour: u32,
+    ) -> (bool, i64) {
+        let Some(mut session) = self.active_skit_session.take() else {
+            self.clear_toy_and_skit();
+            return (false, 0);
+        };
+        let eff = session.step(
+            now,
+            dt,
+            &mut self.body,
+            self.habit_profile,
+            monitors,
+            self.zone_mode,
+            self.strip_width_pct,
+            self.strip_align,
+            cursor,
+        );
+        if let Some((text, dur)) = eff.bubble {
+            self.body.bubble_kind = "chat".to_string();
+            self.body.bubble_text = Some(text);
+            self.bubble_clear_at = Some(now + dur);
+        }
+
+        let mut reward = 0;
+        if eff.finished {
+            self.active_skit_session = None;
+            self.body.skit_prop = None;
+            self.body.scene_badge = None;
+            self.scene_badge_clear_at = None;
+            self.activity = PetActivity::Idle;
+            self.settle_to_rest(now, local_hour, RestSettleKind::Natural);
+            if eff.reward_affection > 0 {
+                self.apply_affection_delta(eff.reward_affection);
+                reward = eff.reward_affection;
+            }
+            let delay = self.next_autonomy_delay();
+            self.next_autonomy_at = now + delay;
+        } else {
+            self.active_skit_session = Some(session);
+        }
+        (eff.moved, reward)
+    }
+
     /// Interrupt any running autonomous activity cleanly when the user clicks, pets, or drags.
     fn interrupt_for_user_interaction(&mut self, now: Instant) {
         self.forgive_and_calm(now);
+        self.clear_toy_and_skit();
         self.big_action_until = None;
         self.small_click_lock_until = None;
         self.pending_reminder = None;
@@ -1718,6 +2269,7 @@ impl PetRuntime {
 
     /// Mirror in-window `interactive=false`: drop every pending behavior and keep the last rest pose.
     fn quiet_down(&mut self) {
+        self.clear_toy_and_skit();
         self.mischief_stage = 0;
         self.stage1_entered_at = None;
         self.next_mischief_cooldown_at = None;
@@ -1996,6 +2548,8 @@ impl PetRuntime {
                     | PetActivity::ScreenEdgePause { .. }
                     | PetActivity::Airborne { .. }
                     | PetActivity::PlayingBall { .. }
+                    | PetActivity::PlayingToy
+                    | PetActivity::PerformingSkit
             )
             || matches!(
                 self.body.surface,
@@ -2039,6 +2593,7 @@ impl PetRuntime {
     ) {
         self.pending_reminder = None;
         self.clear_meal_bowl();
+        self.clear_toy_and_skit();
         self.record_user_activity(now);
         self.body.chasing_cursor = false;
         self.body.ball_active = false;
@@ -2330,6 +2885,7 @@ impl PetRuntime {
         anim: &str,
         reward_affection: bool,
     ) {
+        self.clear_toy_and_skit();
         self.body.chasing_cursor = false;
         self.body.screen_edge_climb = None;
         self.body.mantle = None;
@@ -3325,6 +3881,7 @@ impl PetRuntime {
             self.body.drag_tilt_vel = 0.0;
             self.body.chasing_cursor = false;
             self.body.ball_active = false;
+            self.clear_toy_and_skit();
 
             if next_mode == PetFocusMode::Hidden {
                 self.activity = PetActivity::Idle;
@@ -3805,6 +4362,92 @@ pub fn notify_pet_expedition_returned(app: &AppHandle, postcard: &PetPostcardDto
     }
 }
 
+impl PetRuntime {
+    fn apply_hook_status(
+        &mut self,
+        primary_state: Option<String>,
+        summary: Option<String>,
+        apply_reaction: bool,
+        now: Instant,
+    ) -> bool {
+        let state_changed =
+            self.body.hook_state != primary_state || self.body.hook_summary != summary;
+        self.body.hook_state = primary_state.clone();
+        self.body.hook_summary = summary;
+
+        if apply_reaction && self.active && self.focus_mode != PetFocusMode::Hidden && !self.dragging {
+            let in_toy_or_skit = matches!(
+                self.activity,
+                PetActivity::PlayingToy | PetActivity::PerformingSkit
+            );
+            match primary_state.as_deref() {
+                Some("needs_attention" | "attention") => {
+                    self.record_user_activity(now);
+                    self.body.mood = "needy".to_string();
+                    self.body.pose = "stand".to_string();
+                    self.body.anim = "alert".to_string();
+                    self.pose_reset_at = Some(now + Duration::from_millis(2400));
+                    self.pending_reset_kind = RestSettleKind::Preserve;
+                    if !in_toy_or_skit {
+                        self.set_transient_scene_badge("idea", now, Duration::from_millis(2500));
+                    }
+                }
+                Some("error") => {
+                    self.record_user_activity(now);
+                    self.body.mood = "needy".to_string();
+                    self.body.pose = "worried".to_string();
+                    self.body.anim = "pout".to_string();
+                    self.pose_reset_at = Some(now + Duration::from_millis(2400));
+                    self.pending_reset_kind = RestSettleKind::Preserve;
+                    if !in_toy_or_skit {
+                        self.set_transient_scene_badge("anger", now, Duration::from_millis(2500));
+                    }
+                }
+                Some("success") => {
+                    self.record_user_activity(now);
+                    self.body.mood = "excited".to_string();
+                    self.body.pose = "happy".to_string();
+                    self.body.anim = "hop".to_string();
+                    self.pose_reset_at = Some(now + Duration::from_millis(2400));
+                    self.pending_reset_kind = RestSettleKind::Natural;
+                    if !in_toy_or_skit {
+                        self.set_transient_scene_badge("confetti", now, Duration::from_millis(1400));
+                    }
+                }
+                Some("working" | "running" | "coding" | "thinking") => {
+                    self.body.sleeping = false;
+                    self.deep_sleep_active = false;
+                    self.body.mood = "cozy".to_string();
+                    if self.activity == PetActivity::Idle
+                        && matches!(self.body.surface, PetSurface::Floor | PetSurface::WindowTop)
+                    {
+                        self.body.pose = "sit".to_string();
+                    }
+                    self.body.anim = "perk".to_string();
+                    self.pose_reset_at = Some(now + Duration::from_millis(1600));
+                    self.pending_reset_kind = RestSettleKind::Preserve;
+                }
+                Some("idle") | None => {
+                    if self.body.scene_badge.as_deref() == Some("work-laptop")
+                        && !self.is_user_typing(now)
+                    {
+                        self.body.scene_badge = None;
+                        self.scene_badge_clear_at = None;
+                    }
+                    if state_changed
+                        && self.activity == PetActivity::Idle
+                        && matches!(self.body.surface, PetSurface::Floor | PetSurface::WindowTop)
+                    {
+                        self.settle_to_rest(now, current_local_hour(), RestSettleKind::Preserve);
+                    }
+                }
+                _ => {}
+            }
+        }
+        state_changed
+    }
+}
+
 pub fn sync_hook_status_to_pet(
     app: &AppHandle,
     primary_state: Option<String>,
@@ -3817,61 +4460,7 @@ pub fn sync_hook_status_to_pet(
             Err(_) => return,
         };
         let state_changed =
-            rt.body.hook_state != primary_state || rt.body.hook_summary != summary;
-        rt.body.hook_state = primary_state.clone();
-        rt.body.hook_summary = summary;
-
-        if apply_reaction && rt.active && rt.focus_mode != PetFocusMode::Hidden && !rt.dragging {
-            let now = Instant::now();
-            match primary_state.as_deref() {
-                Some("needs_attention") => {
-                    rt.record_user_activity(now);
-                    rt.body.mood = "needy".to_string();
-                    rt.body.pose = "stand".to_string();
-                    rt.body.anim = "alert".to_string();
-                    rt.pose_reset_at = Some(now + Duration::from_millis(2400));
-                    rt.pending_reset_kind = RestSettleKind::Preserve;
-                }
-                Some("error") => {
-                    rt.record_user_activity(now);
-                    rt.body.mood = "needy".to_string();
-                    rt.body.pose = "worried".to_string();
-                    rt.body.anim = "pout".to_string();
-                    rt.pose_reset_at = Some(now + Duration::from_millis(2400));
-                    rt.pending_reset_kind = RestSettleKind::Preserve;
-                }
-                Some("success") => {
-                    rt.record_user_activity(now);
-                    rt.body.mood = "excited".to_string();
-                    rt.body.pose = "happy".to_string();
-                    rt.body.anim = "hop".to_string();
-                    rt.pose_reset_at = Some(now + Duration::from_millis(2400));
-                    rt.pending_reset_kind = RestSettleKind::Natural;
-                }
-                Some("running" | "coding" | "thinking") => {
-                    rt.body.sleeping = false;
-                    rt.deep_sleep_active = false;
-                    rt.body.mood = "cozy".to_string();
-                    if rt.activity == PetActivity::Idle
-                        && matches!(rt.body.surface, PetSurface::Floor | PetSurface::WindowTop)
-                    {
-                        rt.body.pose = "sit".to_string();
-                    }
-                    rt.body.anim = "perk".to_string();
-                    rt.pose_reset_at = Some(now + Duration::from_millis(1600));
-                    rt.pending_reset_kind = RestSettleKind::Preserve;
-                }
-                Some("idle") | None => {
-                    if state_changed
-                        && rt.activity == PetActivity::Idle
-                        && matches!(rt.body.surface, PetSurface::Floor | PetSurface::WindowTop)
-                    {
-                        rt.settle_to_rest(now, current_local_hour(), RestSettleKind::Preserve);
-                    }
-                }
-                _ => {}
-            }
-        }
+            rt.apply_hook_status(primary_state, summary, apply_reaction, Instant::now());
 
         if rt.active && (state_changed || apply_reaction) {
             Some(rt.dto())
@@ -5158,6 +5747,7 @@ pub fn pet_set_chase_cursor(app: &AppHandle, enabled: bool) -> Result<DesktopPet
         let now = Instant::now();
         let was_resting = rt.body.sleeping || rt.activity == PetActivity::Idle;
         rt.forgive_and_calm(now);
+        rt.clear_toy_and_skit();
         rt.body.chasing_cursor = enabled;
         rt.body.sleeping = false;
         rt.body.screen_edge_climb = None;
@@ -5208,6 +5798,9 @@ fn quiet_ignores_action(interactive_enabled: bool, action: &str) -> bool {
 pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetStateDto, String> {
     let normalized = action.trim().to_lowercase();
     if normalized == "return-to-window" {
+        if let Ok(mut rt) = engine().inner.lock() {
+            rt.clear_toy_and_skit();
+        }
         let updated_settings = app.try_state::<AppState>().and_then(|state| {
             state
                 .repo
@@ -5336,6 +5929,7 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
             }
             "wander" => {
                 rt.clear_meal_bowl();
+                rt.clear_toy_and_skit();
                 rt.body.chasing_cursor = false;
                 rt.body.ball_active = false;
                 rt.body.screen_edge_climb = None;
@@ -5388,6 +5982,7 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
             }
             "climb-nearest" => {
                 rt.clear_meal_bowl();
+                rt.clear_toy_and_skit();
                 if rt.zone_mode == PetDesktopZoneMode::BottomStrip {
                     rt.body.bubble_kind = "chat".to_string();
                     rt.body.bubble_text =
@@ -5401,6 +5996,7 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
             }
             "climb-edge" => {
                 rt.clear_meal_bowl();
+                rt.clear_toy_and_skit();
                 if rt.zone_mode == PetDesktopZoneMode::BottomStrip {
                     rt.body.bubble_kind = "chat".to_string();
                     rt.body.bubble_text =
@@ -5412,6 +6008,7 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
             }
             "jump-to-zmemo" => {
                 rt.clear_meal_bowl();
+                rt.clear_toy_and_skit();
                 rt.forgive_and_calm(now);
                 if rt.zone_mode == PetDesktopZoneMode::BottomStrip {
                     rt.body.bubble_kind = "chat".to_string();
@@ -5424,9 +6021,26 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
             }
             "mischief-now" => {
                 rt.clear_meal_bowl();
+                rt.clear_toy_and_skit();
                 let choice = rt.prank_cycle % 3;
                 rt.prank_cycle = rt.prank_cycle.wrapping_add(1);
                 rt.trigger_mischief_stage2(now, &monitors, &zmemo_windows, Some(choice));
+            }
+            "toy-laser" => {
+                let cursor = platform::get_cursor_logical_position();
+                rt.start_toy_laser(now, &monitors, cursor);
+            }
+            "toy-butterfly" => {
+                rt.start_toy_floating(now, &monitors, None, TOY_FLOATING_DURATION, None);
+            }
+            "toy-throw" => {
+                rt.start_toy_throw(now, &monitors);
+            }
+            "skit-now" => {
+                rt.start_skit(now, &monitors, current_local_hour(), None);
+            }
+            "toy-interact" => {
+                bond_delta = rt.handle_toy_interact(now);
             }
             other => {
                 return Err(format!("unsupported desktop pet action '{other}'"));
@@ -5601,6 +6215,14 @@ pub fn emit_pet_signal(app: &AppHandle, signal: &str, count: Option<i64>) -> Res
                     // BongoCat-inspired event-driven adaptive typing rhythm (0% idle CPU!)
                     let pace = rt.record_typing_signal(now);
                     rt.body.typing_pace = pace.to_string();
+                    if !matches!(
+                        rt.activity,
+                        PetActivity::PlayingToy | PetActivity::PerformingSkit
+                    ) && (rt.body.scene_badge.is_none()
+                        || rt.body.scene_badge.as_deref() == Some("work-laptop"))
+                    {
+                        rt.set_transient_scene_badge("work-laptop", now, TYPING_QUIET_GUARD);
+                    }
                     if rt.activity == PetActivity::Idle || perched_zmemo.is_some() {
                         rt.body.pose = "sit".to_string();
                         rt.body.anim = "type".to_string();
@@ -5715,7 +6337,9 @@ fn motion_frame_interval(
         | PetActivity::Mantling
         | PetActivity::DodgeCorner { .. }
         | PetActivity::ApproachCursor { .. }
-        | PetActivity::ApproachReminder { .. } => Some(Duration::from_millis(33)),
+        | PetActivity::ApproachReminder { .. }
+        | PetActivity::PlayingToy
+        | PetActivity::PerformingSkit => Some(Duration::from_millis(33)),
         PetActivity::Idle
         | PetActivity::ScreenEdgePause { .. }
         | PetActivity::AlertThen { .. } => None,
@@ -5871,6 +6495,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             wait_duration,
             need_cursor_for_idle,
             need_cursor_for_mouse_charge,
+            need_cursor_for_toy_or_skit,
             need_metrics_sample,
             need_fullscreen_for_events,
             force_perch_refresh,
@@ -5964,6 +6589,15 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     expired_emit = true;
                 }
             }
+            if let Some(t) = rt.scene_badge_clear_at {
+                if now >= t {
+                    rt.scene_badge_clear_at = None;
+                    if !matches!(rt.activity, PetActivity::PerformingSkit) {
+                        rt.body.scene_badge = None;
+                    }
+                    expired_emit = true;
+                }
+            }
             if let Some(t) = rt.pose_reset_at {
                 if now >= t {
                     rt.pose_reset_at = None;
@@ -6001,6 +6635,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     false,
                     false,
                     false,
+                    false,
                 )
             } else {
                 let mut need_cursor_for_idle = false;
@@ -6018,6 +6653,8 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                 let wait = match rt.activity {
                     PetActivity::Airborne { .. }
                     | PetActivity::PlayingBall { .. }
+                    | PetActivity::PlayingToy
+                    | PetActivity::PerformingSkit
                     | PetActivity::Strolling { .. }
                     | PetActivity::WalkToClimb { .. }
                     | PetActivity::Climbing
@@ -6152,6 +6789,9 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         if let Some(t) = rt.bubble_clear_at {
                             next_wake = next_wake.min(t);
                         }
+                        if let Some(t) = rt.scene_badge_clear_at {
+                            next_wake = next_wake.min(t);
+                        }
                         if let Some(t) = rt.pose_reset_at {
                             next_wake = next_wake.min(t);
                         }
@@ -6219,6 +6859,8 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     _ => false,
                 };
 
+                let need_cursor_for_toy_or_skit = rt.active_toy_or_skit_needs_cursor();
+
                 (
                     rt.activity,
                     false,
@@ -6231,6 +6873,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     wait,
                     need_cursor_for_idle,
                     need_cursor_for_mouse_charge,
+                    need_cursor_for_toy_or_skit,
                     need_metrics_sample,
                     need_fullscreen_for_events,
                     force_perch_refresh,
@@ -6257,17 +6900,33 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             }
         }
         if screen_locked && !dragging {
-            let mut guard = match engine().inner.lock() {
-                Ok(g) => g,
-                Err(_) => return,
+            let cleared_dto = {
+                let mut guard = match engine().inner.lock() {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+                if !guard.active || guard.generation != my_gen {
+                    return;
+                }
+                let lock_now = Instant::now();
+                let dto = guard.cleanup_on_screen_lock(lock_now, current_local_hour());
+                if dto.is_none() {
+                    drop(engine().wake.wait_timeout(guard, LOCK_CHECK_INTERVAL));
+                }
+                dto
             };
-            if !guard.active || guard.generation != my_gen {
-                return;
+            if let Some(dto) = cleared_dto {
+                emit_state(&app, &dto);
+                last_emit = Instant::now();
+                let guard = match engine().inner.lock() {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+                if !guard.active || guard.generation != my_gen {
+                    return;
+                }
+                drop(engine().wake.wait_timeout(guard, LOCK_CHECK_INTERVAL));
             }
-            let lock_now = Instant::now();
-            guard.sedentary_tracker.note_resting(lock_now);
-            guard.defer_system_paused_deadlines(lock_now);
-            drop(engine().wake.wait_timeout(guard, LOCK_CHECK_INTERVAL));
             last_tick = Instant::now();
             continue;
         }
@@ -6451,9 +7110,10 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
         let cursor = if matches!(
             activity,
             PetActivity::Chasing { .. } | PetActivity::ApproachCursor { .. }
-        ) || (!is_fullscreen_now
-            && !screen_locked
-            && (need_cursor_for_idle || need_cursor_for_mouse_charge))
+        ) || need_cursor_for_toy_or_skit
+            || (!is_fullscreen_now
+                && !screen_locked
+                && (need_cursor_for_idle || need_cursor_for_mouse_charge))
         {
             platform::get_cursor_logical_position()
         } else {
@@ -6490,6 +7150,18 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             }
             if is_fullscreen_now || screen_locked {
                 rt.defer_system_paused_deadlines(now);
+                if matches!(
+                    rt.activity,
+                    PetActivity::PlayingToy | PetActivity::PerformingSkit
+                ) || rt.body.active_toy.is_some()
+                    || rt.body.skit_prop.is_some()
+                {
+                    rt.clear_toy_and_skit();
+                    if rt.activity == PetActivity::Idle {
+                        rt.settle_to_rest(now, current_local_hour(), RestSettleKind::Preserve);
+                    }
+                    emit_dto = Some(rt.dto());
+                }
             }
 
             if need_metrics_sample {
@@ -6587,6 +7259,9 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             let prev_surface = rt.body.surface;
             let prev_facing = rt.body.facing;
             let prev_zmemo = rt.body.anchored_zmemo_type();
+            let prev_toy = rt.body.active_toy.clone();
+            let prev_scene_badge = rt.body.scene_badge.clone();
+            let prev_skit_prop = rt.body.skit_prop.clone();
 
             match rt.activity {
                 PetActivity::Airborne { allow_wall_catch } => {
@@ -7170,6 +7845,82 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         emit_dto = Some(rt.dto());
                     }
                 }
+                PetActivity::PlayingToy => {
+                    if rt.body.surface == PetSurface::WindowTop
+                        && validate_supporting_surface(
+                            &mut rt.body,
+                            &cached_monitors,
+                            &cached_all_windows,
+                        )
+                    {
+                        rt.clear_toy_and_skit();
+                        rt.activity = PetActivity::Airborne {
+                            allow_wall_catch: false,
+                        };
+                        emit_dto = Some(rt.dto());
+                    } else {
+                        let local_hour = current_local_hour();
+                        let (moved, reward) =
+                            rt.step_active_toy(now, dt, &cached_monitors, cursor, local_hour);
+                        if moved {
+                            moved_to = Some((
+                                rt.body.x,
+                                rt.body.y,
+                                rt.body.window_size,
+                                rt.body.current_scale,
+                            ));
+                        }
+                        if reward > 0 {
+                            reward_bond_delta += reward;
+                        }
+                        if rt.activity != PetActivity::PlayingToy
+                            || rt.body.pose != prev_pose
+                            || rt.body.anim != prev_anim
+                            || rt.body.scene_badge != prev_scene_badge
+                            || now.duration_since(last_emit) >= Duration::from_millis(33)
+                        {
+                            emit_dto = Some(rt.dto());
+                        }
+                    }
+                }
+                PetActivity::PerformingSkit => {
+                    if rt.body.surface == PetSurface::WindowTop
+                        && validate_supporting_surface(
+                            &mut rt.body,
+                            &cached_monitors,
+                            &cached_all_windows,
+                        )
+                    {
+                        rt.clear_toy_and_skit();
+                        rt.activity = PetActivity::Airborne {
+                            allow_wall_catch: false,
+                        };
+                        emit_dto = Some(rt.dto());
+                    } else {
+                        let local_hour = current_local_hour();
+                        let (moved, reward) =
+                            rt.step_active_skit(now, dt, &cached_monitors, cursor, local_hour);
+                        if moved {
+                            moved_to = Some((
+                                rt.body.x,
+                                rt.body.y,
+                                rt.body.window_size,
+                                rt.body.current_scale,
+                            ));
+                        }
+                        if reward > 0 {
+                            reward_bond_delta += reward;
+                        }
+                        if rt.activity != PetActivity::PerformingSkit
+                            || rt.body.pose != prev_pose
+                            || rt.body.anim != prev_anim
+                            || rt.body.skit_prop != prev_skit_prop
+                            || rt.body.scene_badge != prev_scene_badge
+                        {
+                            emit_dto = Some(rt.dto());
+                        }
+                    }
+                }
                 PetActivity::Idle => {
                     // 0. Deliver any deferred due reminder once drag/climb/big-action finishes
                     if let Some(pending) = rt.pending_reminder {
@@ -7325,9 +8076,9 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             rt.next_autonomy_at = now + delay;
                             emit_dto = Some(rt.dto());
                         } else if !is_fullscreen_now {
-                            let choice = rt.next_rand() % 10;
+                            let choice = rt.next_rand() % 20;
 
-                            let triggered_habit = (rt.pending_return_greeting || choice < 5)
+                            let triggered_habit = (rt.pending_return_greeting || choice < 7)
                                 && rt.trigger_species_habit(
                                     now,
                                     &cached_monitors,
@@ -7338,9 +8089,19 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
 
                             if triggered_habit {
                                 emit_dto = Some(rt.dto());
+                            } else if (7..13).contains(&choice)
+                                && rt.can_trigger_autonomous_skit(
+                                    now,
+                                    local_hour,
+                                    is_fullscreen_now,
+                                    has_active_reminder,
+                                )
+                                && rt.start_skit(now, &cached_monitors, local_hour, None)
+                            {
+                                emit_dto = Some(rt.dto());
                             } else if rt.zone_mode == PetDesktopZoneMode::Free
                                 && !rt.body.pomodoro_active
-                                && choice == 5
+                                && (13..15).contains(&choice)
                                 && !rt.is_user_typing(now)
                             {
                                 // Enumerate ZMemo perches on-demand right before jumping (zero floor idle polling).
@@ -7349,7 +8110,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                                 rt.next_autonomy_at = now + delay;
                             } else if rt.zone_mode == PetDesktopZoneMode::Free
                                 && !rt.body.pomodoro_active
-                                && choice == 6
+                                && (15..17).contains(&choice)
                             {
                                 // Enumerate OS windows on-demand right before an intentional climb decision.
                                 deferred_climb_autonomy = true;
@@ -7382,7 +8143,10 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     || rt.body.anim != prev_anim
                     || rt.body.surface != prev_surface
                     || rt.body.facing != prev_facing
-                    || rt.body.anchored_zmemo_type() != prev_zmemo;
+                    || rt.body.anchored_zmemo_type() != prev_zmemo
+                    || rt.body.active_toy != prev_toy
+                    || rt.body.scene_badge != prev_scene_badge
+                    || rt.body.skit_prop != prev_skit_prop;
                 let pos_changed =
                     (rt.body.x - prev_x).abs() >= 1.5 || (rt.body.y - prev_y).abs() >= 1.5;
                 // At 60 fps even full-speed strolls move less than 1.5 px per tick.
@@ -9421,5 +10185,604 @@ mod tests {
             2.0,
             t0 + Duration::from_secs(2)
         ));
+    }
+
+    #[test]
+    fn w11_desktop_pet_dto_serde_defaults_and_roundtrip() {
+        use crate::db::PetToyStateDto;
+
+        let t0 = Instant::now();
+        let rt = PetRuntime::new_at(t0);
+        let mut legacy = serde_json::to_value(rt.dto_at(t0, 14)).unwrap();
+        let obj = legacy.as_object_mut().unwrap();
+        obj.remove("activeToy");
+        obj.remove("sceneBadge");
+        obj.remove("skitProp");
+
+        let parsed_legacy: DesktopPetStateDto = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed_legacy.active_toy, None);
+        assert_eq!(parsed_legacy.scene_badge, None);
+        assert_eq!(parsed_legacy.skit_prop, None);
+
+        let mut rt2 = PetRuntime::new_at(t0);
+        rt2.body.active_toy = Some(PetToyStateDto {
+            kind: "butterfly".to_string(),
+            x: 84.5,
+            y: 42.0,
+            vx: 18.2,
+            vy: -9.5,
+            visible: true,
+            clickable: true,
+            phase: 2,
+            count: 1,
+            caught: false,
+        });
+        rt2.body.scene_badge = Some("sparkle".to_string());
+        rt2.body.skit_prop = Some("box-hide".to_string());
+
+        let serialized = serde_json::to_value(rt2.dto_at(t0, 14)).unwrap();
+        assert_eq!(serialized["activeToy"]["kind"], "butterfly");
+        assert_eq!(serialized["activeToy"]["clickable"], true);
+        assert_eq!(serialized["activeToy"]["phase"], 2);
+        assert_eq!(serialized["activeToy"]["count"], 1);
+        assert_eq!(serialized["activeToy"]["caught"], false);
+        assert_eq!(serialized["sceneBadge"], "sparkle");
+        assert_eq!(serialized["skitProp"], "box-hide");
+
+        let roundtrip: DesktopPetStateDto = serde_json::from_value(serialized).unwrap();
+        assert_eq!(roundtrip.active_toy, rt2.body.active_toy);
+        assert_eq!(roundtrip.scene_badge.as_deref(), Some("sparkle"));
+        assert_eq!(roundtrip.skit_prop.as_deref(), Some("box-hide"));
+    }
+
+    #[test]
+    fn w11_toy_laser_tracks_cursor_falls_back_pounces_and_ends_at_9s() {
+        let monitors = vec![MonitorRect::simple(0.0, 0.0, 1440.0, 900.0, true)];
+        let t0 = Instant::now();
+        let mut rt = PetRuntime::new_at(t0);
+        rt.body.x = 400.0;
+        rt.body.y = 900.0 - PET_WINDOW_SIZE;
+        rt.body.surface = PetSurface::Floor;
+        rt.body.affection = 20;
+
+        assert!(rt.start_toy_laser(t0, &monitors, Some((760.0, 820.0))));
+        assert_eq!(rt.activity, PetActivity::PlayingToy);
+        assert_eq!(
+            rt.body.active_toy.as_ref().map(|t| t.kind.as_str()),
+            Some("laser")
+        );
+        assert_eq!(rt.body.active_toy.as_ref().map(|t| t.clickable), Some(false));
+
+        // 1. Cursor moves inside monitor work area -> pulls laser target & pet chases toward it
+        let mut saw_run_or_walk = false;
+        let mut saw_pounce_and_sparkle = false;
+        for step in 1..=90 {
+            let now = t0 + Duration::from_millis(step * 33);
+            let cur = if step <= 10 {
+                Some((780.0 + step as f64 * 4.0, 820.0))
+            } else {
+                // Keep cursor still so pet catches up and pounces!
+                Some((820.0, 820.0))
+            };
+            rt.step_active_toy(now, 0.033, &monitors, cur, 14);
+            if matches!(rt.body.anim.as_str(), "walk" | "run") {
+                saw_run_or_walk = true;
+            }
+            if rt.body.anim == "pounce" && rt.body.scene_badge.as_deref() == Some("sparkle") {
+                saw_pounce_and_sparkle = true;
+            }
+        }
+        assert!(saw_run_or_walk, "pet should walk/run chasing laser dot");
+        assert!(saw_pounce_and_sparkle, "reaching within 48px should trigger pounce + sparkle");
+
+        // 2. Fallback orbit/hop with no cursor (`None`) in BottomStrip stays strictly inside strip
+        let mut rt_strip = PetRuntime::new_at(t0);
+        rt_strip.zone_mode = PetDesktopZoneMode::BottomStrip;
+        rt_strip.strip_width_pct = 50;
+        rt_strip.strip_align = PetStripAlign::Center;
+        let (min_x, max_x) = compute_bottom_strip_x_bounds(
+            &monitors[0],
+            rt_strip.body.effective_window_size(),
+            50,
+            PetStripAlign::Center,
+        );
+        rt_strip.body.x = (min_x + max_x) * 0.5;
+        rt_strip.body.y = 900.0 - PET_WINDOW_SIZE;
+        assert!(rt_strip.start_toy_laser(t0, &monitors, None));
+        let mut moved_any = false;
+        for step in 1..=80 {
+            let t = t0 + Duration::from_millis(step * 50);
+            let (moved, _) = rt_strip.step_active_toy(t, 0.033, &monitors, None, 14);
+            if moved {
+                moved_any = true;
+            }
+            assert!(
+                rt_strip.body.x >= min_x - 0.5 && rt_strip.body.x <= max_x + 0.5,
+                "laser chase in BottomStrip must stay inside [{min_x}, {max_x}], got {}",
+                rt_strip.body.x
+            );
+        }
+        assert!(moved_any, "fallback laser orbit/hop must never stall when cursor is None");
+
+        // 3. 9s auto-end -> clears active_toy, +2 affection, returns to Idle
+        let (_, reward) =
+            rt.step_active_toy(t0 + Duration::from_secs(9), 0.033, &monitors, None, 14);
+        assert_eq!(reward, 2);
+        assert_eq!(rt.body.affection, 22);
+        assert_eq!(rt.body.active_toy, None);
+        assert_eq!(rt.activity, PetActivity::Idle);
+        assert!(rt.next_autonomy_at > t0 + Duration::from_secs(9));
+    }
+
+    #[test]
+    fn w11_toy_bubbles_multi_pop_and_butterfly_timeout() {
+        let monitors = vec![MonitorRect::simple(0.0, 0.0, 1440.0, 900.0, true)];
+        let t0 = Instant::now();
+
+        // 1. Bubbles multi-pop (3 -> 2 -> 1 -> caught celebration -> Idle)
+        let mut rt = PetRuntime::new_at(t0);
+        rt.body.affection = 30;
+        assert!(rt.start_toy_floating(t0, &monitors, Some("bubbles"), TOY_FLOATING_DURATION, None));
+        assert_eq!(rt.body.active_toy.as_ref().map(|t| t.count), Some(3));
+        assert_eq!(rt.body.active_toy.as_ref().map(|t| t.clickable), Some(true));
+
+        // Pop #1: 3 -> 2
+        assert_eq!(rt.handle_toy_interact(t0 + Duration::from_millis(300)), 0);
+        assert_eq!(rt.body.active_toy.as_ref().map(|t| t.count), Some(2));
+        assert_eq!(rt.body.anim, "hop");
+        assert_eq!(rt.body.scene_badge.as_deref(), Some("sparkle"));
+        assert_eq!(rt.body.bubble_text.as_deref(), Some("啪！戳破一个泡泡～"));
+
+        // Pop #2: 2 -> 1
+        assert_eq!(rt.handle_toy_interact(t0 + Duration::from_millis(600)), 0);
+        assert_eq!(rt.body.active_toy.as_ref().map(|t| t.count), Some(1));
+        assert_eq!(rt.body.active_toy.as_ref().map(|t| t.caught), Some(false));
+
+        // Pop #3 (last bubble): caught = true, clickable = false, +2 affection
+        assert_eq!(rt.handle_toy_interact(t0 + Duration::from_millis(900)), 2);
+        assert_eq!(rt.body.affection, 32);
+        assert_eq!(rt.body.anim, "celebrate");
+        assert_eq!(rt.body.pose, "happy");
+        assert_eq!(rt.body.scene_badge.as_deref(), Some("sparkle"));
+        let toy = rt.body.active_toy.as_ref().unwrap();
+        assert!(toy.caught);
+        assert!(!toy.clickable);
+
+        // Still visible during ~650ms hold, then cleared cleanly after 650ms
+        rt.step_active_toy(t0 + Duration::from_millis(1200), 0.033, &monitors, None, 14);
+        assert!(rt.body.active_toy.is_some());
+        rt.step_active_toy(t0 + Duration::from_millis(1600), 0.033, &monitors, None, 14);
+        assert_eq!(rt.body.active_toy, None);
+        assert_eq!(rt.activity, PetActivity::Idle);
+
+        // 2. Butterfly phases at ~10Hz and auto-expires at 8s with cute bubble
+        let mut rt_bf = PetRuntime::new_at(t0);
+        assert!(rt_bf.start_toy_floating(
+            t0,
+            &monitors,
+            Some("butterfly"),
+            TOY_FLOATING_DURATION,
+            None
+        ));
+        let mut seen_phases = std::collections::HashSet::new();
+        for i in 1..=15 {
+            rt_bf.step_active_toy(
+                t0 + Duration::from_millis(i * 33),
+                0.033,
+                &monitors,
+                None,
+                14,
+            );
+            if let Some(t) = &rt_bf.body.active_toy {
+                seen_phases.insert(t.phase);
+                assert!(t.x >= 24.0 && t.x <= rt_bf.body.window_size - 24.0);
+                assert!(t.y >= 22.0 && t.y <= rt_bf.body.window_size * 0.58 + 0.1);
+            }
+        }
+        assert!(seen_phases.contains(&0) && seen_phases.contains(&1) && seen_phases.contains(&2));
+
+        rt_bf.step_active_toy(t0 + Duration::from_secs(8), 0.033, &monitors, None, 14);
+        assert_eq!(rt_bf.body.active_toy, None);
+        assert_eq!(rt_bf.activity, PetActivity::Idle);
+        assert_eq!(
+            rt_bf.body.bubble_text.as_deref(),
+            Some("飞走啦～下次一定抓到！")
+        );
+    }
+
+    #[test]
+    fn w11_toy_throw_maps_species_and_completes_at_5s() {
+        let monitors = vec![MonitorRect::simple(0.0, 0.0, 1440.0, 900.0, true)];
+        let t0 = Instant::now();
+
+        let cases = [
+            (HabitProfile::Puppy, "frisbee", "sparkle"),
+            (HabitProfile::Cat, "paper-plane", "sparkle"),
+            (HabitProfile::Pixel, "ufo", "idea"),
+        ];
+
+        for (profile, expected_kind, expected_badge) in cases {
+            let mut rt = PetRuntime::new_at(t0);
+            rt.habit_profile = profile;
+            rt.body.affection = 10;
+            assert!(rt.start_toy_throw(t0, &monitors));
+            assert_eq!(rt.activity, PetActivity::PlayingToy);
+            assert_eq!(
+                rt.body.active_toy.as_ref().map(|t| t.kind.as_str()),
+                Some(expected_kind)
+            );
+            assert_eq!(rt.body.active_toy.as_ref().map(|t| t.clickable), Some(false));
+
+            // Advance into caught celebration window (~4.5s)
+            rt.step_active_toy(t0 + Duration::from_millis(4500), 0.033, &monitors, None, 14);
+            assert_eq!(rt.body.active_toy.as_ref().map(|t| t.caught), Some(true));
+            assert_eq!(rt.body.scene_badge.as_deref(), Some(expected_badge));
+
+            // Complete at 5s -> +2 affection, cleared, Idle
+            let (_, reward) =
+                rt.step_active_toy(t0 + Duration::from_secs(5), 0.033, &monitors, None, 14);
+            assert_eq!(reward, 2);
+            assert_eq!(rt.body.affection, 12);
+            assert_eq!(rt.body.active_toy, None);
+            assert_eq!(rt.activity, PetActivity::Idle);
+        }
+    }
+
+    #[test]
+    fn w11_skits_peekaboo_treasure_box_prop_play_and_perch_slip() {
+        let monitors = vec![MonitorRect::simple(0.0, 0.0, 1440.0, 900.0, true)];
+        let t0 = Instant::now();
+
+        // 1. EdgePeekaboo: cursor within 120px immediately scares pet into shy retreat
+        let mut rt = PetRuntime::new_at(t0);
+        rt.body.x = 10.0;
+        rt.body.y = 900.0 - PET_WINDOW_SIZE;
+        assert!(rt.start_skit(t0, &monitors, 14, Some(SkitKind::EdgePeekaboo)));
+        // Arrive at left edge -> enters Stage 1 (peek-edge + idea)
+        rt.step_active_skit(t0 + Duration::from_millis(100), 0.033, &monitors, None, 14);
+        assert_eq!(rt.body.skit_prop.as_deref(), Some("peek-edge"));
+        assert_eq!(rt.body.scene_badge.as_deref(), Some("idea"));
+        // Cursor moves within 120px of pet center -> immediately triggers Stage 2 (shy)
+        let cx = rt.body.center_x();
+        let cy = rt.body.center_y();
+        rt.step_active_skit(
+            t0 + Duration::from_millis(300),
+            0.033,
+            &monitors,
+            Some((cx + 40.0, cy)),
+            14,
+        );
+        assert_eq!(rt.body.skit_prop, None);
+        assert_eq!(rt.body.anim, "shy");
+        assert_eq!(rt.body.bubble_text.as_deref(), Some("哎呀被你发现啦！"));
+        // Finishes cleanly after 1.4s
+        rt.step_active_skit(t0 + Duration::from_millis(1900), 0.033, &monitors, None, 14);
+        assert_eq!(rt.activity, PetActivity::Idle);
+        assert_eq!(rt.body.skit_prop, None);
+        assert_eq!(rt.body.scene_badge, None);
+
+        // 2. TreasureHunt: alert -> stroll -> dig -> gift-* -> early claim via toy-interact (+2)
+        let mut rt_th = PetRuntime::new_at(t0);
+        rt_th.habit_profile = HabitProfile::Puppy;
+        rt_th.body.x = 500.0;
+        rt_th.body.y = 900.0 - PET_WINDOW_SIZE;
+        rt_th.body.affection = 15;
+        assert!(rt_th.start_skit(t0, &monitors, 14, Some(SkitKind::TreasureHunt)));
+        assert_eq!(rt_th.body.anim, "alert");
+        assert_eq!(rt_th.body.scene_badge.as_deref(), Some("idea"));
+        // Stage 0 -> 1
+        rt_th.step_active_skit(t0 + Duration::from_millis(950), 0.033, &monitors, None, 14);
+        // Stage 1 -> 2 (force past 1.8s stroll)
+        rt_th.step_active_skit(t0 + Duration::from_millis(2850), 0.033, &monitors, None, 14);
+        assert_eq!(rt_th.body.anim, "dig");
+        // Stage 2 -> 3 (gift presentation)
+        rt_th.step_active_skit(t0 + Duration::from_millis(4250), 0.033, &monitors, None, 14);
+        assert!(is_gift_badge(rt_th.body.scene_badge.as_deref()));
+        // User clicks gift via toy-interact -> claims early with +2 affection + sparkle + celebrate
+        let delta = rt_th.handle_toy_interact(t0 + Duration::from_millis(4600));
+        assert_eq!(delta, 2);
+        assert_eq!(rt_th.body.affection, 17);
+        assert_eq!(rt_th.body.anim, "celebrate");
+        assert_eq!(rt_th.body.scene_badge.as_deref(), Some("sparkle"));
+        // Finishes cleanly
+        rt_th.step_active_skit(t0 + Duration::from_millis(5600), 0.033, &monitors, None, 14);
+        assert_eq!(rt_th.activity, PetActivity::Idle);
+        assert_eq!(rt_th.body.scene_badge, None);
+
+        // 3. BoxAmbush: box-hide -> click pop -> box-pop + +2 affection -> Idle
+        let mut rt_box = PetRuntime::new_at(t0);
+        rt_box.body.affection = 20;
+        assert!(rt_box.start_skit(t0, &monitors, 14, Some(SkitKind::BoxAmbush)));
+        assert_eq!(rt_box.body.skit_prop.as_deref(), Some("box-hide"));
+        let box_delta = rt_box.handle_toy_interact(t0 + Duration::from_millis(500));
+        assert_eq!(box_delta, 2);
+        assert_eq!(rt_box.body.affection, 22);
+        assert_eq!(rt_box.body.skit_prop.as_deref(), Some("box-pop"));
+        assert_eq!(rt_box.body.scene_badge.as_deref(), Some("sparkle"));
+        assert_eq!(rt_box.body.bubble_text.as_deref(), Some("啵！吓到你没有～"));
+        rt_box.step_active_skit(t0 + Duration::from_millis(2100), 0.033, &monitors, None, 14);
+        assert_eq!(rt_box.activity, PetActivity::Idle);
+        assert_eq!(rt_box.body.skit_prop, None);
+
+        // 4. PropPlay: prioritizes owned active props, routes cardboard-box to BoxAmbush, falls back when empty
+        let mut rt_prop = PetRuntime::new_at(t0);
+        rt_prop.body.active_props = vec!["prop-mini-plant".to_string()];
+        assert!(rt_prop.start_skit(t0, &monitors, 14, Some(SkitKind::PropPlay)));
+        assert_eq!(rt_prop.body.skit_prop.as_deref(), Some("plant-poke"));
+        assert_eq!(rt_prop.body.scene_badge.as_deref(), Some("music"));
+
+        rt_prop.body.active_props = vec!["prop-cardboard-box".to_string()];
+        assert!(rt_prop.start_skit(t0, &monitors, 14, Some(SkitKind::PropPlay)));
+        assert_eq!(rt_prop.body.skit_prop.as_deref(), Some("box-hide"));
+
+        rt_prop.body.active_props = vec!["prop-night-lamp".to_string()];
+        assert!(rt_prop.start_skit(t0, &monitors, 23, Some(SkitKind::PropPlay)));
+        assert_eq!(rt_prop.body.skit_prop.as_deref(), Some("lamp-cozy"));
+        assert_eq!(rt_prop.body.scene_badge.as_deref(), Some("night-moon"));
+
+        rt_prop.body.active_props.clear();
+        assert!(rt_prop.start_skit(t0, &monitors, 14, Some(SkitKind::PropPlay)));
+        assert!(matches!(
+            rt_prop.body.skit_prop.as_deref(),
+            Some("coffee-sniff" | "book-read")
+        ));
+
+        // 5. PerchSlip: strictly gated to WindowTop
+        for roll in 0..24 {
+            assert_ne!(
+                select_next_skit(PetSurface::Floor, None, roll),
+                SkitKind::PerchSlip,
+                "PerchSlip must never be selected on Floor"
+            );
+        }
+        let mut rt_slip = PetRuntime::new_at(t0);
+        rt_slip.body.surface = PetSurface::WindowTop;
+        assert!(rt_slip.start_skit(t0, &monitors, 14, Some(SkitKind::PerchSlip)));
+        assert_eq!(rt_slip.body.anim, "worried-shake");
+        assert_eq!(rt_slip.body.scene_badge.as_deref(), Some("sweat"));
+        rt_slip.step_active_skit(t0 + Duration::from_millis(1200), 0.033, &monitors, None, 14);
+        assert_eq!(rt_slip.body.scene_badge.as_deref(), Some("sparkle"));
+        rt_slip.step_active_skit(t0 + Duration::from_millis(3200), 0.033, &monitors, None, 14);
+        assert_eq!(rt_slip.activity, PetActivity::Idle);
+        assert_eq!(rt_slip.body.scene_badge, None);
+    }
+
+    #[test]
+    fn w11_interruption_cleanup_contextual_badges_and_suppression() {
+        let monitors = vec![MonitorRect::simple(0.0, 0.0, 1440.0, 900.0, true)];
+        let t0 = Instant::now();
+
+        // Explicit menu triggers remain allowed when interactive_enabled == false
+        for action in [
+            "toy-laser",
+            "toy-butterfly",
+            "toy-throw",
+            "skit-now",
+            "toy-interact",
+        ] {
+            assert!(!quiet_ignores_action(false, action));
+        }
+
+        // Motion tick gating: active while PlayingToy/PerformingSkit, None (0% CPU) on Idle
+        assert!(motion_frame_interval(PetActivity::PlayingToy, false, false).is_some());
+        assert!(motion_frame_interval(PetActivity::PerformingSkit, false, false).is_some());
+        assert_eq!(motion_frame_interval(PetActivity::Idle, false, false), None);
+
+        // 1. Drag clears active toy, skit prop & transient badge cleanly
+        let mut rt = PetRuntime::new_at(t0);
+        rt.active = true;
+        assert!(rt.start_skit(t0, &monitors, 14, Some(SkitKind::BoxAmbush)));
+        assert!(rt.body.skit_prop.is_some());
+        rt.begin_drag(60.0, 60.0, Some((300.0, 500.0)), t0 + Duration::from_millis(100));
+        assert_eq!(rt.body.skit_prop, None);
+        assert_eq!(rt.body.active_toy, None);
+        assert_eq!(rt.body.scene_badge, None);
+        assert_eq!(rt.scene_badge_clear_at, None);
+        assert_eq!(rt.activity, PetActivity::Idle);
+
+        // 2. Hidden focus mode clears toy & blocks launching new toys/skits
+        let mut rt_hid = PetRuntime::new_at(t0);
+        assert!(rt_hid.start_toy_floating(
+            t0,
+            &monitors,
+            Some("butterfly"),
+            TOY_FLOATING_DURATION,
+            None
+        ));
+        assert!(rt_hid.body.active_toy.is_some());
+        rt_hid.apply_focus_mode_transition(PetFocusMode::Hidden, t0 + Duration::from_millis(200));
+        assert_eq!(rt_hid.activity, PetActivity::Idle);
+        assert_eq!(rt_hid.body.active_toy, None);
+        assert_eq!(rt_hid.body.skit_prop, None);
+        assert!(!rt_hid.start_toy_laser(t0 + Duration::from_millis(300), &monitors, None));
+        assert!(!rt_hid.start_skit(t0 + Duration::from_millis(300), &monitors, 14, None));
+
+        // 3. Pomodoro activation clears active toy/skit and blocks autonomous skits
+        let mut rt_pomo = PetRuntime::new_at(t0);
+        assert!(rt_pomo.start_toy_throw(t0, &monitors));
+        let mut snap = PetRpgPetSnapshot::default();
+        snap.pomodoro_active = true;
+        rt_pomo.apply_rpg_snapshot(&snap);
+        assert_eq!(rt_pomo.activity, PetActivity::Idle);
+        assert_eq!(rt_pomo.body.active_toy, None);
+        assert!(!rt_pomo.can_trigger_autonomous_skit(t0, 14, false, false));
+
+        // 4. Deep sleep clears any lingering badge/prop and blocks autonomous skits
+        let mut rt_sleep = PetRuntime::new_at(t0);
+        rt_sleep.body.surface = PetSurface::Floor;
+        rt_sleep.body.scene_badge = Some("sparkle".to_string());
+        let late = t0 + Duration::from_secs(400);
+        let (in_deep, changed) = rt_sleep.evaluate_deep_idle_sleep(late, false);
+        assert!(in_deep && changed);
+        assert_eq!(rt_sleep.body.scene_badge, None);
+        assert!(!rt_sleep.can_trigger_autonomous_skit(late, 14, false, false));
+
+        // 5. Fullscreen, Ghost, Muted, interactive_enabled=false all block autonomous skits
+        let mut rt_sup = PetRuntime::new_at(t0);
+        assert!(rt_sup.can_trigger_autonomous_skit(t0, 14, false, false));
+        assert!(!rt_sup.can_trigger_autonomous_skit(t0, 14, true, false));
+        rt_sup.focus_mode = PetFocusMode::Ghost;
+        assert!(!rt_sup.can_trigger_autonomous_skit(t0, 14, false, false));
+        rt_sup.focus_mode = PetFocusMode::Muted;
+        assert!(!rt_sup.can_trigger_autonomous_skit(t0, 14, false, false));
+        rt_sup.focus_mode = PetFocusMode::Normal;
+        rt_sup.interactive_enabled = false;
+        assert!(!rt_sup.can_trigger_autonomous_skit(t0, 14, false, false));
+
+        // 6. Contextual badges: hook states, typing, and late-night static night-moon
+        let mut rt_ctx = PetRuntime::new_at(t0);
+        rt_ctx.active = true;
+        rt_ctx.apply_hook_status(Some("error".to_string()), None, true, t0);
+        assert_eq!(rt_ctx.dto_at(t0, 14).scene_badge.as_deref(), Some("anger"));
+        assert_eq!(
+            rt_ctx.scene_badge_clear_at,
+            Some(t0 + Duration::from_millis(2500))
+        );
+
+        rt_ctx.apply_hook_status(Some("needs_attention".to_string()), None, true, t0);
+        assert_eq!(rt_ctx.dto_at(t0, 14).scene_badge.as_deref(), Some("idea"));
+
+        rt_ctx.apply_hook_status(Some("success".to_string()), None, true, t0);
+        assert_eq!(rt_ctx.dto_at(t0, 14).scene_badge.as_deref(), Some("confetti"));
+        assert_eq!(
+            rt_ctx.scene_badge_clear_at,
+            Some(t0 + Duration::from_millis(1400))
+        );
+
+        // Clearing timed badge while hook is working yields static "work-laptop"
+        rt_ctx.body.scene_badge = None;
+        rt_ctx.scene_badge_clear_at = None;
+        rt_ctx.apply_hook_status(Some("working".to_string()), None, true, t0);
+        assert_eq!(
+            rt_ctx.dto_at(t0, 14).scene_badge.as_deref(),
+            Some("work-laptop")
+        );
+        rt_ctx.apply_hook_status(Some("idle".to_string()), None, true, t0);
+        assert_eq!(rt_ctx.dto_at(t0, 14).scene_badge, None);
+
+        // Typing yields "work-laptop" while active, clears after TYPING_QUIET_GUARD
+        rt_ctx.record_typing_signal(t0);
+        assert_eq!(
+            rt_ctx.dto_at(t0 + Duration::from_secs(2), 14)
+                .scene_badge
+                .as_deref(),
+            Some("work-laptop")
+        );
+        assert_eq!(
+            rt_ctx.dto_at(t0 + TYPING_QUIET_GUARD + Duration::from_secs(1), 14)
+                .scene_badge,
+            None
+        );
+
+        // Late-night sleep yields static "night-moon" with zero timers
+        rt_ctx.body.sleeping = true;
+        rt_ctx.routine_enabled = true;
+        assert_eq!(
+            rt_ctx.dto_at(t0 + Duration::from_secs(20), 23)
+                .scene_badge
+                .as_deref(),
+            Some("night-moon")
+        );
+        assert_eq!(rt_ctx.scene_badge_clear_at, None);
+    }
+
+    #[test]
+    fn w11_screen_lock_emits_cleared_dto_window_top_toy_drop_and_selective_cursor_reads() {
+        let monitors = vec![MonitorRect::simple(0.0, 0.0, 1440.0, 900.0, true)];
+        let t0 = Instant::now();
+
+        // B3: Screen lock clears active toy/skit/ball and returns an emit-ready DTO with clean fields
+        let mut rt_lock = PetRuntime::new_at(t0);
+        assert_eq!(rt_lock.cleanup_on_screen_lock(t0, 14), None);
+
+        assert!(rt_lock.start_skit(t0, &monitors, 14, Some(SkitKind::BoxAmbush)));
+        rt_lock.set_transient_scene_badge("sparkle", t0, Duration::from_secs(2));
+        let cleared_skit = rt_lock
+            .cleanup_on_screen_lock(t0 + Duration::from_millis(200), 14)
+            .expect("screen lock during active skit must return an emit-ready DTO");
+        assert_eq!(cleared_skit.active_toy, None);
+        assert_eq!(cleared_skit.skit_prop, None);
+        assert_eq!(cleared_skit.scene_badge, None);
+        assert_eq!(rt_lock.activity, PetActivity::Idle);
+
+        assert!(rt_lock.start_toy_laser(t0 + Duration::from_millis(300), &monitors, None));
+        let cleared_toy = rt_lock
+            .cleanup_on_screen_lock(t0 + Duration::from_millis(400), 14)
+            .expect("screen lock during active toy must return an emit-ready DTO");
+        assert_eq!(cleared_toy.active_toy, None);
+        assert_eq!(cleared_toy.scene_badge, None);
+        assert_eq!(rt_lock.activity, PetActivity::Idle);
+
+        rt_lock.start_ball_play(t0 + Duration::from_millis(500), None, "pat", false);
+        assert!(rt_lock.body.ball_active);
+        let cleared_ball = rt_lock
+            .cleanup_on_screen_lock(t0 + Duration::from_millis(600), 14)
+            .expect("screen lock during active ball must return an emit-ready DTO");
+        assert!(!cleared_ball.ball_active);
+        assert_eq!(rt_lock.activity, PetActivity::Idle);
+
+        // N1: PlayingToy perched on WindowTop drops cleanly to Airborne and clears toy if window vanishes
+        let mut rt_perch = PetRuntime::new_at(t0);
+        let win = ExternalWindowRect {
+            window_key: 901,
+            x: 300.0,
+            y: 360.0,
+            width: 520.0,
+            height: 360.0,
+            zmemo_type: None,
+        };
+        rt_perch.body.surface = PetSurface::WindowTop;
+        rt_perch.body.anchored_window = Some(win);
+        rt_perch.body.x = 420.0;
+        rt_perch.body.y = win.y - PET_WINDOW_SIZE;
+        assert!(rt_perch.start_toy_laser(t0, &monitors, None));
+        assert_eq!(rt_perch.activity, PetActivity::PlayingToy);
+        assert!(rt_perch.body.active_toy.is_some());
+        // Supporting window disappeared -> validate_supporting_surface detects loss and drops cleanly
+        assert!(validate_supporting_surface(&mut rt_perch.body, &monitors, &[]));
+        rt_perch.clear_toy_and_skit();
+        rt_perch.activity = PetActivity::Airborne {
+            allow_wall_catch: false,
+        };
+        assert_eq!(rt_perch.body.active_toy, None);
+        assert_eq!(rt_perch.body.surface, PetSurface::Air);
+        assert_eq!(
+            rt_perch.activity,
+            PetActivity::Airborne {
+                allow_wall_catch: false
+            }
+        );
+
+        // N2: Only Laser, EdgePeekaboo, and TreasureHunt request OS cursor coordinates
+        let mut rt_cur = PetRuntime::new_at(t0);
+        assert!(!rt_cur.active_toy_or_skit_needs_cursor());
+
+        assert!(rt_cur.start_toy_laser(t0, &monitors, None));
+        assert!(rt_cur.active_toy_or_skit_needs_cursor());
+
+        assert!(rt_cur.start_toy_floating(t0, &monitors, Some("butterfly"), TOY_FLOATING_DURATION, None));
+        assert!(!rt_cur.active_toy_or_skit_needs_cursor());
+
+        assert!(rt_cur.start_toy_floating(t0, &monitors, Some("bubbles"), TOY_FLOATING_DURATION, None));
+        assert!(!rt_cur.active_toy_or_skit_needs_cursor());
+
+        assert!(rt_cur.start_toy_throw(t0, &monitors));
+        assert!(!rt_cur.active_toy_or_skit_needs_cursor());
+
+        assert!(rt_cur.start_skit(t0, &monitors, 14, Some(SkitKind::EdgePeekaboo)));
+        assert!(rt_cur.active_toy_or_skit_needs_cursor());
+
+        assert!(rt_cur.start_skit(t0, &monitors, 14, Some(SkitKind::TreasureHunt)));
+        assert!(rt_cur.active_toy_or_skit_needs_cursor());
+
+        assert!(rt_cur.start_skit(t0, &monitors, 14, Some(SkitKind::BoxAmbush)));
+        assert!(!rt_cur.active_toy_or_skit_needs_cursor());
+
+        assert!(rt_cur.start_skit(t0, &monitors, 14, Some(SkitKind::PropPlay)));
+        assert!(!rt_cur.active_toy_or_skit_needs_cursor());
+
+        rt_cur.body.surface = PetSurface::WindowTop;
+        assert!(rt_cur.start_skit(t0, &monitors, 14, Some(SkitKind::PerchSlip)));
+        assert!(!rt_cur.active_toy_or_skit_needs_cursor());
     }
 }

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use crate::db::{resolve_pet_window_size, DesktopPetStateDto, PetMicroEventDto};
+use crate::db::{resolve_pet_window_size, DesktopPetStateDto, PetMicroEventDto, PetToyStateDto};
 use crate::platform::ExternalWindowRect;
 use crate::window::geometry::{find_preferred_monitor, is_outer_edge, vertical_overlap, DockSide, MonitorRect};
 
@@ -240,6 +240,9 @@ pub struct PetBody {
     pub hook_state: Option<String>,
     pub hook_summary: Option<String>,
     pub active_micro_event: Option<PetMicroEventDto>,
+    pub active_toy: Option<PetToyStateDto>,
+    pub scene_badge: Option<String>,
+    pub skit_prop: Option<String>,
 }
 
 impl Default for PetBody {
@@ -290,6 +293,9 @@ impl Default for PetBody {
             hook_state: None,
             hook_summary: None,
             active_micro_event: None,
+            active_toy: None,
+            scene_badge: None,
+            skit_prop: None,
         }
     }
 }
@@ -366,6 +372,9 @@ impl PetBody {
             hook_state: self.hook_state.clone(),
             hook_summary: self.hook_summary.clone(),
             active_micro_event: self.active_micro_event.clone(),
+            active_toy: self.active_toy.clone(),
+            scene_badge: self.scene_badge.clone(),
+            skit_prop: self.skit_prop.clone(),
         }
     }
 

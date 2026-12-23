@@ -10,5 +10,6 @@ pub mod pet_input;
 pub mod pet_memory;
 pub mod pet_physics;
 pub mod pet_rpg;
+pub mod pet_skits;
 pub mod sticky;
 pub mod sticky_input;
