@@ -52,6 +52,7 @@
   import PetSprite from '../../lib/pet/PetSprite.svelte';
   import PetBowl from '../../lib/pet/PetBowl.svelte';
   import PetPropOverlay from '../../lib/pet/PetPropOverlay.svelte';
+  import PetSceneOverlay from '../../lib/pet/PetSceneOverlay.svelte';
   import { formatCompanionDaysLabel } from '../../lib/pet/memory';
   import { normalizeBowlState } from '../../lib/pet/routine';
   import {
@@ -215,7 +216,10 @@
     expeditionActive: false,
     hookState: null,
     hookSummary: null,
-    activeMicroEvent: null
+    activeMicroEvent: null,
+    activeToy: null,
+    sceneBadge: null,
+    skitProp: null
   });
   let companionDaysOverride = $state<number | null>(null);
   let focusMode = $state<PetFocusMode>('normal');
@@ -279,6 +283,9 @@
     '.desktop-pomo-done-wrap',
     '.desktop-hook-badge',
     '.desktop-coin-badge',
+    '.desktop-toy-target',
+    '.desktop-skit-box',
+    '.desktop-gift-badge',
     '.pet-prop-slot',
     '.pet-bowl-wrap'
   ].join(', ');
@@ -311,6 +318,7 @@
   let claimingMicroEvent = false;
   let completingPomodoroNote = false;
   let quickFeeding = false;
+  let interactingToy = false;
 
   let lastHeartsTriggerAt = 0;
   let lastSnackBurstAt = 0;
@@ -466,6 +474,45 @@
       !effectiveDragging &&
       focusMode !== 'hidden'
   );
+  const skitHighlightedProp = $derived.by((): string | null => {
+    switch (petState.skitProp) {
+      case 'coffee-sniff':
+        return 'prop-coffee-mug';
+      case 'plant-poke':
+        return 'prop-mini-plant';
+      case 'lamp-cozy':
+        return 'prop-night-lamp';
+      case 'book-read':
+        return 'prop-story-book';
+      case 'box-hide':
+      case 'box-pop':
+        return 'prop-cardboard-box';
+      default:
+        return null;
+    }
+  });
+  const skitLampLit = $derived(petState.skitProp === 'lamp-cozy');
+  const xiaomanPeekMode = $derived(
+    species === 'xiaoman' &&
+      (petState.skitProp === 'box-hide' || petState.skitProp === 'peek-edge')
+  );
+  const svgBoxHideTuck = $derived(
+    species !== 'xiaoman' &&
+      petState.skitProp === 'box-hide' &&
+      !isClimbingSurface &&
+      !effectiveDragging
+  );
+  const svgPeekEdge = $derived(
+    species !== 'xiaoman' &&
+      petState.skitProp === 'peek-edge' &&
+      !isClimbingSurface &&
+      !effectiveDragging
+  );
+  const throwToyMeta = $derived.by(() => {
+    if (species === 'puppy') return { icon: '🥏', label: '飞盘' };
+    if (species === 'pixel') return { icon: '🛸', label: '飞碟' };
+    return { icon: '✈️', label: '纸飞机' };
+  });
   const normalizedHookState = $derived((petState.hookState ?? '').trim().toLowerCase());
   const trimmedHookSummary = $derived((petState.hookSummary ?? '').trim());
   const showHookBadge = $derived(
@@ -891,18 +938,25 @@
     const prevMood = petState.mood;
     const nextAnim = normalizePetAnim(nextState.anim);
 
-    if (settings.petRpgEnabled === false && nextState.activeMicroEvent?.kind === 'coin') {
-      const coinBubble = nextState.activeMicroEvent.bubbleText;
+    const normalizedNext: DesktopPetStateDto = {
+      ...nextState,
+      activeToy: nextState.activeToy ?? null,
+      sceneBadge: nextState.sceneBadge ?? null,
+      skitProp: nextState.skitProp ?? null
+    };
+
+    if (settings.petRpgEnabled === false && normalizedNext.activeMicroEvent?.kind === 'coin') {
+      const coinBubble = normalizedNext.activeMicroEvent.bubbleText;
       petState = {
-        ...nextState,
+        ...normalizedNext,
         activeMicroEvent: null,
         bubbleText:
-          nextState.bubbleText && coinBubble && nextState.bubbleText === coinBubble
+          normalizedNext.bubbleText && coinBubble && normalizedNext.bubbleText === coinBubble
             ? null
-            : nextState.bubbleText
+            : normalizedNext.bubbleText
       };
     } else {
-      petState = nextState;
+      petState = normalizedNext;
     }
 
     if (nextState.focusMode !== undefined) {
@@ -1353,6 +1407,15 @@
       showHookBadge,
       showMicroEventCoinBadge,
       showPropOverlay,
+      petState.activeToy?.kind,
+      petState.activeToy?.x,
+      petState.activeToy?.y,
+      petState.activeToy?.visible,
+      petState.activeToy?.clickable,
+      petState.activeToy?.count,
+      petState.activeToy?.caught,
+      petState.skitProp,
+      petState.sceneBadge,
       effectiveBowlState,
       isClimbingSurface,
       wallOnLeft,
@@ -2022,6 +2085,36 @@
       .catch(() => {});
   }
 
+  async function handleToyInteract(): Promise<void> {
+    if (interactingToy || isGhostFocus || isHiddenFocus || isSleeping || menuOpen) return;
+    interactingToy = true;
+    const wasGift = Boolean(petState.sceneBadge && petState.sceneBadge.startsWith('gift-'));
+    const wasBoxHide = petState.skitProp === 'box-hide';
+    const wasClickableToy = Boolean(
+      petState.activeToy &&
+        petState.activeToy.visible &&
+        petState.activeToy.clickable &&
+        !petState.activeToy.caught
+    );
+    try {
+      const nextState = await petTriggerAction('toy-interact');
+      applyIncomingPetState(nextState);
+      const gotToyCatch =
+        wasClickableToy &&
+        (Boolean(nextState.activeToy?.caught) || !nextState.activeToy?.visible);
+      if (wasGift) {
+        triggerSnackBurst();
+        triggerHearts();
+      } else if (wasBoxHide || gotToyCatch || nextState.sceneBadge === 'confetti') {
+        triggerHearts();
+      }
+    } catch (err) {
+      console.error('[ZMemo] desktop-pet toy interact failed:', err);
+    } finally {
+      interactingToy = false;
+    }
+  }
+
   function handleContextMenu(event: MouseEvent): void {
     event.preventDefault();
     // The right-click menu stays available with interaction off (explicit user commands).
@@ -2302,8 +2395,29 @@
 
     <!-- Static Ground-Level Desktop Prop Overlay (strictly beside pet & behind Xiaoman) -->
     {#if showPropOverlay}
-      <PetPropOverlay activeProps={effectiveActiveProps} />
+      <PetPropOverlay
+        activeProps={effectiveActiveProps}
+        highlightedProp={skitHighlightedProp}
+        lampLit={skitLampLit}
+      />
     {/if}
+
+    <!-- Wave 11 Toys, Skit Props, Comic Emotes & Clickable Gifts (back z-index:4, front z-index:6) -->
+    <PetSceneOverlay
+      activeToy={petState.activeToy ?? null}
+      sceneBadge={petState.sceneBadge ?? null}
+      skitProp={petState.skitProp ?? null}
+      activeProps={effectiveActiveProps}
+      {stageSize}
+      {spriteWidth}
+      {facingLeft}
+      {menuOpen}
+      isClimbing={isClimbingSurface}
+      isDragging={effectiveDragging}
+      {isSleeping}
+      {isGhostFocus}
+      oninteract={handleToyInteract}
+    />
 
     <!-- Pet Anchor Wrapper -->
     <div
@@ -2313,6 +2427,9 @@
       class:is-climb-right={wallOnRight}
       class:is-perched={isPerchedOnZmemo}
       class:is-pose-lie={visualPose === 'lie'}
+      class:is-skit-box-hide={svgBoxHideTuck}
+      class:is-skit-peek-left={svgPeekEdge && facingLeft}
+      class:is-skit-peek-right={svgPeekEdge && !facingLeft}
       style={species === 'xiaoman' && isClimbingSurface
         ? `--xiaoman-climb-pad:${Math.max(5, Math.ceil(spriteWidth * 0.04))}px;`
         : undefined}
@@ -2474,6 +2591,7 @@
                 moveSpeed={petState.moveSpeed}
                 typingPace={petState.typingPace ?? 'normal'}
                 sleeping={isSleeping}
+                peek={xiaomanPeekMode}
                 onvisualpose={(p) => {
                   visualPose = p;
                 }}
@@ -2628,15 +2746,56 @@
             <span class="menu-label">逗它捣乱看看</span>
           </button>
 
-          <button
-            type="button"
-            role="menuitem"
-            class="pet-menu-btn"
-            onclick={() => void runMenuAction('ball')}
-          >
-            <span class="menu-dot is-ball" aria-hidden="true"></span>
-            <span class="menu-label">丢毛线球</span>
-          </button>
+          <div class="pet-toy-section" role="group" aria-label="桌面玩具">
+            <span class="pet-toy-title">桌面玩具</span>
+            <div class="pet-toy-grid">
+              <button
+                type="button"
+                role="menuitem"
+                class="pet-toy-btn"
+                onclick={() => void runMenuAction('ball')}
+              >
+                <span aria-hidden="true">🧶</span>
+                <span>毛线球</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                class="pet-toy-btn"
+                onclick={() => void runMenuAction('toy-laser')}
+              >
+                <span aria-hidden="true">🔴</span>
+                <span>激光笔</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                class="pet-toy-btn"
+                onclick={() => void runMenuAction('toy-butterfly')}
+              >
+                <span aria-hidden="true">🦋</span>
+                <span>蝴蝶泡泡</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                class="pet-toy-btn"
+                onclick={() => void runMenuAction('toy-throw')}
+              >
+                <span aria-hidden="true">{throwToyMeta.icon}</span>
+                <span>{throwToyMeta.label}</span>
+              </button>
+            </div>
+            <button
+              type="button"
+              role="menuitem"
+              class="pet-skit-btn"
+              onclick={() => void runMenuAction('skit-now')}
+            >
+              <span aria-hidden="true">🎭</span>
+              <span>来场小剧场</span>
+            </button>
+          </div>
 
           <button
             type="button"
@@ -3311,6 +3470,19 @@
     top: 20px;
   }
 
+  /* SVG pet subtle positioning for cardboard box hide & edge peek skits */
+  .desktop-pet-anchor.is-skit-box-hide .desktop-actor {
+    transform: translate3d(0, 4px, 0);
+  }
+
+  .desktop-pet-anchor.is-skit-peek-left .desktop-actor {
+    transform: translate3d(-10px, 0, 0) rotate(-6deg);
+  }
+
+  .desktop-pet-anchor.is-skit-peek-right .desktop-actor {
+    transform: translate3d(10px, 0, 0) rotate(6deg);
+  }
+
   .desktop-actor {
     position: relative;
     display: inline-flex;
@@ -3806,8 +3978,67 @@
     background: #ff6b8a;
   }
 
-  .menu-dot.is-ball {
-    background: #ff7a90;
+  .pet-toy-section {
+    padding: 4px 5px 5px;
+    margin: 2px 0;
+    border-radius: 7px;
+    background: var(--bg-menu-header);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .pet-toy-title {
+    font-size: 9.5px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    line-height: 1.2;
+  }
+
+  .pet-toy-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 3px;
+  }
+
+  .pet-toy-btn,
+  .pet-skit-btn {
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 9.5px;
+    font-weight: 500;
+    line-height: 1.2;
+    padding: 3.5px 4px;
+    margin: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    white-space: nowrap;
+    cursor: pointer;
+    min-width: 0;
+    transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+  }
+
+  .pet-skit-btn {
+    width: 100%;
+    padding: 4px 6px;
+    font-weight: 600;
+  }
+
+  .pet-toy-btn:hover,
+  .pet-skit-btn:hover {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .pet-toy-btn:active,
+  .pet-skit-btn:active {
+    transform: scale(0.96);
   }
 
   .menu-dot.is-chase {
@@ -4500,7 +4731,9 @@
     .pet-snack-burst,
     .desktop-bubble.is-interactive,
     .pet-capsule-btn,
-    .pet-menu-btn {
+    .pet-menu-btn,
+    .pet-toy-btn,
+    .pet-skit-btn {
       transition-duration: 0ms !important;
     }
 

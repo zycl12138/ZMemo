@@ -224,6 +224,45 @@ export type PetBubbleKind = 'chat' | 'note' | 'care' | 'mischief';
 export type PetBowlState = 'none' | 'waiting' | 'eating';
 export type ZMemoPerchKind = 'compose' | 'list' | 'note' | 'group' | 'drawer';
 
+export type PetToyKind = 'laser' | 'butterfly' | 'bubbles' | 'paper-plane' | 'frisbee' | 'ufo';
+
+export interface PetToyStateDto {
+  kind: PetToyKind;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  visible: boolean;
+  clickable: boolean;
+  phase: number;
+  count: number;
+  caught: boolean;
+}
+
+export type PetSceneBadgeKind =
+  | 'idea'
+  | 'music'
+  | 'sweat'
+  | 'anger'
+  | 'sparkle'
+  | 'steam'
+  | 'gift-star'
+  | 'gift-fish'
+  | 'gift-clover'
+  | 'gift-crane'
+  | 'night-moon'
+  | 'work-laptop'
+  | 'confetti';
+
+export type PetSkitPropKind =
+  | 'box-hide'
+  | 'box-pop'
+  | 'coffee-sniff'
+  | 'plant-poke'
+  | 'lamp-cozy'
+  | 'book-read'
+  | 'peek-edge';
+
 export interface PetMicroEventDto {
   id: string;
   kind: string;
@@ -268,6 +307,9 @@ export interface DesktopPetStateDto {
   hookState?: string | null;
   hookSummary?: string | null;
   activeMicroEvent?: PetMicroEventDto | null;
+  activeToy?: PetToyStateDto | null;
+  sceneBadge?: PetSceneBadgeKind | null;
+  skitProp?: PetSkitPropKind | null;
 }
 
 export type PetSignalKind =
@@ -315,7 +357,12 @@ export type DesktopPetAction =
   | 'jump-to-zmemo'
   | 'mischief-now'
   | 'climb-edge'
-  | 'dodge-corner';
+  | 'dodge-corner'
+  | 'toy-laser'
+  | 'toy-butterfly'
+  | 'toy-throw'
+  | 'skit-now'
+  | 'toy-interact';
 
 export interface DiagnosticsExportDto {
   filePath: string;

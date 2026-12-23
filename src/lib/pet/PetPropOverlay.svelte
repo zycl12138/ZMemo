@@ -9,9 +9,15 @@
 
   interface Props {
     activeProps?: string[];
+    highlightedProp?: string | null;
+    lampLit?: boolean;
   }
 
-  let { activeProps = [] }: Props = $props();
+  let {
+    activeProps = [],
+    highlightedProp = null,
+    lampLit = false
+  }: Props = $props();
 
   const visibleProps = $derived.by(() => {
     const out: string[] = [];
@@ -32,6 +38,8 @@
         class="pet-prop-slot"
         class:is-left={index === 0}
         class:is-right={index === 1}
+        class:is-highlighted={highlightedProp === propId}
+        class:is-lamp-lit={propId === 'prop-night-lamp' && lampLit}
         data-prop-id={propId}
       >
         {#if propId === 'prop-coffee-mug'}
@@ -193,13 +201,13 @@
           >
             <defs>
               <radialGradient id="zmPropLampGlow" cx="50%" cy="46%" r="50%">
-                <stop offset="0%" stop-color="#FFE58F" stop-opacity="0.62" />
-                <stop offset="65%" stop-color="#FFD066" stop-opacity="0.2" />
+                <stop offset="0%" stop-color="#FFE58F" stop-opacity={lampLit ? '0.88' : '0.62'} />
+                <stop offset="65%" stop-color="#FFD066" stop-opacity={lampLit ? '0.38' : '0.2'} />
                 <stop offset="100%" stop-color="#FFD066" stop-opacity="0" />
               </radialGradient>
             </defs>
             <!-- Static warm SVG radial glow (zero CSS blur, zero animation) -->
-            <circle cx="16" cy="14" r="13.5" fill="url(#zmPropLampGlow)" />
+            <circle cx="16" cy="14" r={lampLit ? 15.2 : 13.5} fill="url(#zmPropLampGlow)" />
             <ellipse cx="16" cy="28.6" rx="9.2" ry="1.9" fill="rgba(30, 24, 20, 0.2)" />
             <!-- Wooden stem & base -->
             <rect x="14.2" y="17.5" width="3.6" height="8.5" rx="1.2" fill="#B8875B" stroke="#7E5734" stroke-width="1.2" />
@@ -287,10 +295,25 @@
     bottom: 2px;
     width: 28px;
     height: 28px;
+    border-radius: 9px;
     display: flex;
     align-items: flex-end;
     justify-content: center;
     pointer-events: none;
+    transform-origin: center bottom;
+    transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1),
+      box-shadow 200ms ease,
+      background-color 200ms ease;
+  }
+
+  .pet-prop-slot.is-highlighted {
+    transform: translate3d(0, -2px, 0) scale(1.12);
+    background-color: rgba(255, 248, 225, 0.32);
+    box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.62);
+  }
+
+  .pet-prop-slot.is-lamp-lit {
+    background-color: rgba(255, 241, 184, 0.24);
   }
 
   .pet-prop-slot.is-left {
