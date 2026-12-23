@@ -43,9 +43,12 @@ import {
   type PetMicroEventDto,
   type PetMode,
   type PetOpacityPreviewPayload,
+  type PetSceneBadgeKind,
   type PetSignalKind,
   type PetSize,
+  type PetSkitPropKind,
   type PetStripAlign,
+  type PetToyKind,
   type PlatformKind,
   type ReminderCardItemDto,
   type ReminderCardStateDto,
@@ -316,10 +319,16 @@ let mockDesktopPet: DesktopPetStateDto = {
   expeditionActive: false,
   hookState: null,
   hookSummary: null,
-  activeMicroEvent: null
+  activeMicroEvent: null,
+  activeToy: null,
+  sceneBadge: null,
+  skitProp: null
 };
 let mockPetActionTimer: ReturnType<typeof setTimeout> | null = null;
 let mockBubbleClearTimer: ReturnType<typeof setTimeout> | null = null;
+let mockToyStepTimers: ReturnType<typeof setTimeout>[] = [];
+let mockButterflyToggle = false;
+let mockSkitCycleIndex = 0;
 let mockTypingStamps: number[] = [];
 let mockLastRestPose: RestPose =
   urlPetPreview.pose && isRestPose(urlPetPreview.pose) ? urlPetPreview.pose : 'sit';
@@ -1558,6 +1567,22 @@ export async function mockGetSyncStatus(): Promise<SyncStatusDto> {
   };
 }
 
+function clearMockToyTimers(): void {
+  if (mockToyStepTimers.length === 0) return;
+  for (const timer of mockToyStepTimers) {
+    clearTimeout(timer);
+  }
+  mockToyStepTimers = [];
+}
+
+function scheduleMockToyStep(delayMs: number, fn: () => void): void {
+  const timer = setTimeout(() => {
+    mockToyStepTimers = mockToyStepTimers.filter((t) => t !== timer);
+    fn();
+  }, delayMs);
+  mockToyStepTimers.push(timer);
+}
+
 function scheduleMockPetReset(delayMs: number, restorePose?: RestPose): void {
   if (mockPetActionTimer) {
     clearTimeout(mockPetActionTimer);
@@ -1566,6 +1591,7 @@ function scheduleMockPetReset(delayMs: number, restorePose?: RestPose): void {
   const targetRest = restorePose ?? mockLastRestPose;
   mockPetActionTimer = setTimeout(() => {
     mockPetActionTimer = null;
+    clearMockToyTimers();
     if (mockDesktopPet.surface === 'drag') return;
     mockClickState.bigActionUntil = 0;
     mockClickState.smallLockUntil = 0;
@@ -1582,7 +1608,10 @@ function scheduleMockPetReset(delayMs: number, restorePose?: RestPose): void {
       anim: 'none',
       ballActive: false,
       dragTiltDeg: 0,
-      typingPace: 'normal'
+      typingPace: 'normal',
+      activeToy: null,
+      sceneBadge: null,
+      skitProp: null
     };
     emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
   }, delayMs);
@@ -1737,16 +1766,24 @@ export async function mockPetTriggerAction(
   action: DesktopPetAction
 ): Promise<DesktopPetStateDto> {
   if (action === 'return-to-window') {
+    clearMockToyTimers();
     await mockUpdateSettings({ petMode: 'in-window' });
     mockDesktopPet = {
       ...mockDesktopPet,
       sleeping: true,
       pose: 'sit',
       anim: 'none',
-      bubbleText: null
+      bubbleText: null,
+      activeToy: null,
+      sceneBadge: null,
+      skitProp: null
     };
     emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
     return { ...mockDesktopPet };
+  }
+
+  if (action !== 'toy-interact') {
+    clearMockToyTimers();
   }
 
   switch (action) {
@@ -1877,7 +1914,10 @@ export async function mockPetTriggerAction(
         bubbleText: null,
         bubbleKind: 'chat',
         anchoredZmemoType: null,
-        ballActive: false
+        ballActive: false,
+        activeToy: null,
+        sceneBadge: null,
+        skitProp: null
       };
       emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
       break;
@@ -1972,6 +2012,403 @@ export async function mockPetTriggerAction(
       emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
       scheduleMockPetReset(1800);
       break;
+    case 'toy-laser': {
+      const stage = mockDesktopPet.windowSize ?? 180;
+      const waypoints: readonly { x: number; y: number; vx: number; vy: number }[] = [
+        { x: Math.round(stage * 0.24), y: Math.round(stage * 0.72), vx: -28, vy: 6 },
+        { x: Math.round(stage * 0.74), y: Math.round(stage * 0.66), vx: 42, vy: -8 },
+        { x: Math.round(stage * 0.34), y: Math.round(stage * 0.54), vx: -36, vy: -12 },
+        { x: Math.round(stage * 0.76), y: Math.round(stage * 0.78), vx: 38, vy: 18 },
+        { x: Math.round(stage * 0.52), y: Math.round(stage * 0.72), vx: -22, vy: -6 }
+      ];
+      const first = waypoints[0];
+      mockDesktopPet = {
+        ...mockDesktopPet,
+        sleeping: false,
+        surface: 'floor',
+        facing: first.x < stage * 0.5 ? 'left' : 'right',
+        pose: 'walk',
+        anim: 'walk',
+        mood: 'excited',
+        ballActive: false,
+        skitProp: null,
+        sceneBadge: 'sparkle',
+        bubbleText: '小红点别跑！看我扑住你！',
+        bubbleKind: 'chat',
+        activeToy: {
+          kind: 'laser',
+          x: first.x,
+          y: first.y,
+          vx: first.vx,
+          vy: first.vy,
+          visible: true,
+          clickable: false,
+          phase: 0,
+          count: 1,
+          caught: false
+        }
+      };
+      emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+      waypoints.slice(1).forEach((pt, idx) => {
+        scheduleMockToyStep((idx + 1) * 420, () => {
+          if (mockDesktopPet.activeToy?.kind !== 'laser') return;
+          mockDesktopPet = {
+            ...mockDesktopPet,
+            facing: pt.x < stage * 0.5 ? 'left' : 'right',
+            pose: idx === waypoints.length - 2 ? 'happy' : 'walk',
+            anim: idx === waypoints.length - 2 ? 'hop' : 'walk',
+            activeToy: {
+              ...mockDesktopPet.activeToy,
+              x: pt.x,
+              y: pt.y,
+              vx: pt.vx,
+              vy: pt.vy,
+              phase: idx + 1
+            }
+          };
+          emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+        });
+      });
+      scheduleMockPetReset(2800);
+      scheduleMockBubbleClear(2800);
+      break;
+    }
+    case 'toy-butterfly': {
+      const stage = mockDesktopPet.windowSize ?? 180;
+      const useBubbles = mockButterflyToggle;
+      mockButterflyToggle = !mockButterflyToggle;
+      const startX = Math.round(stage * (useBubbles ? 0.68 : 0.28));
+      const startY = Math.round(stage * 0.36);
+      mockDesktopPet = {
+        ...mockDesktopPet,
+        sleeping: false,
+        surface: 'floor',
+        facing: useBubbles ? 'right' : 'left',
+        pose: 'stand',
+        anim: 'perk',
+        mood: 'happy',
+        ballActive: false,
+        skitProp: null,
+        sceneBadge: null,
+        bubbleText: useBubbles ? '哇～飘来三颗泡泡，点一下戳破它！' : '有蝴蝶飞过来啦，点一下帮我抓住！',
+        bubbleKind: 'chat',
+        activeToy: {
+          kind: useBubbles ? 'bubbles' : 'butterfly',
+          x: startX,
+          y: startY,
+          vx: useBubbles ? -10 : 22,
+          vy: -8,
+          visible: true,
+          clickable: true,
+          phase: 0,
+          count: useBubbles ? 3 : 1,
+          caught: false
+        }
+      };
+      emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+      const steps = 12;
+      for (let step = 1; step <= steps; step += 1) {
+        scheduleMockToyStep(step * 280, () => {
+          const cur = mockDesktopPet.activeToy;
+          if (!cur || !cur.visible || cur.caught) return;
+          if (cur.kind !== 'butterfly' && cur.kind !== 'bubbles') return;
+          const angle = step * 0.65;
+          const nx = Math.round(stage * 0.5 + Math.sin(angle) * stage * 0.26);
+          const ny = Math.round(stage * 0.34 + Math.cos(angle * 1.2) * stage * 0.11);
+          const vx = nx - cur.x;
+          const vy = ny - cur.y;
+          mockDesktopPet = {
+            ...mockDesktopPet,
+            facing: nx < stage * 0.5 ? 'left' : 'right',
+            activeToy: {
+              ...cur,
+              x: nx,
+              y: ny,
+              vx,
+              vy,
+              phase: cur.phase + 1
+            }
+          };
+          emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+        });
+      }
+      scheduleMockPetReset(4600);
+      scheduleMockBubbleClear(4200);
+      break;
+    }
+    case 'toy-throw': {
+      const store = readStore();
+      const effectivePetId = urlPetPreview.petId ?? store.settings.petId;
+      const skin = resolveSkinId(store.settings.skinId, store.settings.resolvedPlatform);
+      const sp = resolvePetSpecies(effectivePetId, skin) ?? 'puppy';
+      const toyKind: PetToyKind =
+        sp === 'puppy' ? 'frisbee' : sp === 'pixel' ? 'ufo' : 'paper-plane';
+      const stage = mockDesktopPet.windowSize ?? 180;
+      const line =
+        toyKind === 'frisbee'
+          ? '飞盘接招！汪！'
+          : toyKind === 'ufo'
+            ? '信号锁定：迷你飞碟掠过桌面！'
+            : '咻——纸飞机起飞啦！';
+      const arc: readonly { x: number; y: number; vx: number; vy: number }[] = [
+        { x: Math.round(stage * 0.18), y: Math.round(stage * 0.42), vx: 42, vy: -18 },
+        { x: Math.round(stage * 0.44), y: Math.round(stage * 0.24), vx: 46, vy: -4 },
+        { x: Math.round(stage * 0.72), y: Math.round(stage * 0.32), vx: 38, vy: 14 },
+        { x: Math.round(stage * 0.58), y: Math.round(stage * 0.52), vx: -28, vy: 16 }
+      ];
+      mockDesktopPet = {
+        ...mockDesktopPet,
+        sleeping: false,
+        surface: 'floor',
+        facing: 'right',
+        pose: 'walk',
+        anim: 'walk',
+        mood: 'excited',
+        ballActive: false,
+        skitProp: null,
+        sceneBadge: null,
+        bubbleText: line,
+        bubbleKind: 'chat',
+        activeToy: {
+          kind: toyKind,
+          x: arc[0].x,
+          y: arc[0].y,
+          vx: arc[0].vx,
+          vy: arc[0].vy,
+          visible: true,
+          clickable: false,
+          phase: 0,
+          count: 1,
+          caught: false
+        }
+      };
+      emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+      arc.slice(1).forEach((pt, idx) => {
+        const isLast = idx === arc.length - 2;
+        scheduleMockToyStep((idx + 1) * 380, () => {
+          const cur = mockDesktopPet.activeToy;
+          if (!cur || cur.kind !== toyKind) return;
+          mockDesktopPet = {
+            ...mockDesktopPet,
+            facing: pt.x < stage * 0.5 ? 'left' : 'right',
+            pose: isLast ? 'happy' : 'walk',
+            anim: isLast ? 'hop' : 'walk',
+            sceneBadge: isLast ? 'sparkle' : null,
+            activeToy: {
+              ...cur,
+              x: pt.x,
+              y: pt.y,
+              vx: pt.vx,
+              vy: pt.vy,
+              phase: idx + 1,
+              caught: isLast
+            }
+          };
+          emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+        });
+      });
+      scheduleMockPetReset(2600);
+      scheduleMockBubbleClear(2600);
+      break;
+    }
+    case 'skit-now': {
+      const skits: readonly {
+        skitProp: PetSkitPropKind | null;
+        sceneBadge: PetSceneBadgeKind | null;
+        pose: DesktopPetPose;
+        anim: string;
+        bubbleText: string;
+        bubbleKind: 'chat' | 'care' | 'mischief';
+        durationMs: number;
+      }[] = [
+        {
+          skitProp: 'box-hide',
+          sceneBadge: 'music',
+          pose: 'sit',
+          anim: 'none',
+          bubbleText: '嘘～钻进纸箱躲猫猫，点箱子找我呀！',
+          bubbleKind: 'chat',
+          durationMs: 5200
+        },
+        {
+          skitProp: 'coffee-sniff',
+          sceneBadge: 'steam',
+          pose: 'sit',
+          anim: 'perk',
+          bubbleText: '好香的咖啡味～嗅嗅，提神啦！',
+          bubbleKind: 'care',
+          durationMs: 3800
+        },
+        {
+          skitProp: 'plant-poke',
+          sceneBadge: 'sweat',
+          pose: 'stand',
+          anim: 'pat',
+          bubbleText: '轻轻戳一下小盆栽叶子，晃呀晃～',
+          bubbleKind: 'chat',
+          durationMs: 3800
+        },
+        {
+          skitProp: 'lamp-cozy',
+          sceneBadge: 'night-moon',
+          pose: 'lie',
+          anim: 'none',
+          bubbleText: '点亮小夜灯，暖烘烘地陪你～',
+          bubbleKind: 'care',
+          durationMs: 4200
+        },
+        {
+          skitProp: 'book-read',
+          sceneBadge: 'idea',
+          pose: 'sit',
+          anim: 'nod',
+          bubbleText: '翻到一页好故事，灵光一闪！',
+          bubbleKind: 'chat',
+          durationMs: 3800
+        },
+        {
+          skitProp: 'peek-edge',
+          sceneBadge: 'work-laptop',
+          pose: 'sit',
+          anim: 'perk',
+          bubbleText: '探个小脑袋偷看你写代码～',
+          bubbleKind: 'chat',
+          durationMs: 4000
+        },
+        {
+          skitProp: null,
+          sceneBadge: 'gift-fish',
+          pose: 'happy',
+          anim: 'hop',
+          bubbleText: '送你一份桌面小礼物，点一下收下吧！',
+          bubbleKind: 'care',
+          durationMs: 5200
+        }
+      ];
+      const chosen = skits[mockSkitCycleIndex % skits.length];
+      mockSkitCycleIndex += 1;
+      mockDesktopPet = {
+        ...mockDesktopPet,
+        sleeping: false,
+        surface: 'floor',
+        pose: chosen.pose,
+        anim: chosen.anim,
+        mood: 'happy',
+        ballActive: false,
+        activeToy: null,
+        skitProp: chosen.skitProp,
+        sceneBadge: chosen.sceneBadge,
+        bubbleText: chosen.bubbleText,
+        bubbleKind: chosen.bubbleKind
+      };
+      emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+      scheduleMockPetReset(chosen.durationMs);
+      scheduleMockBubbleClear(chosen.durationMs);
+      break;
+    }
+    case 'toy-interact': {
+      const curToy = mockDesktopPet.activeToy;
+      if (curToy && curToy.visible && curToy.clickable && !curToy.caught) {
+        if (curToy.kind === 'bubbles' && curToy.count > 1) {
+          const remaining = curToy.count - 1;
+          mockDesktopPet = {
+            ...mockDesktopPet,
+            pose: 'happy',
+            anim: 'hop',
+            affection: Math.min(100, mockDesktopPet.affection + 1),
+            bubbleText: `啪！戳破一颗泡泡，还剩 ${remaining} 颗～`,
+            bubbleKind: 'chat',
+            activeToy: {
+              ...curToy,
+              count: remaining,
+              phase: curToy.phase + 1
+            }
+          };
+          emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+          scheduleMockPetReset(3200);
+          scheduleMockBubbleClear(2400);
+          break;
+        }
+        clearMockToyTimers();
+        const isBubbles = curToy.kind === 'bubbles';
+        mockDesktopPet = {
+          ...mockDesktopPet,
+          pose: 'happy',
+          anim: 'celebrate',
+          mood: 'excited',
+          affection: Math.min(100, mockDesktopPet.affection + 3),
+          sceneBadge: 'sparkle',
+          bubbleText: isBubbles ? '泡泡全部戳破啦！好解压～ ✨' : '成功抓住小蝴蝶！耶～ 🦋',
+          bubbleKind: 'care',
+          activeToy: {
+            ...curToy,
+            clickable: false,
+            caught: true
+          }
+        };
+        emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+        scheduleMockToyStep(700, () => {
+          if (mockDesktopPet.activeToy?.caught) {
+            mockDesktopPet = { ...mockDesktopPet, activeToy: null };
+            emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+          }
+        });
+        scheduleMockPetReset(1800);
+        scheduleMockBubbleClear(2200);
+        break;
+      }
+
+      if (mockDesktopPet.skitProp === 'box-hide') {
+        clearMockToyTimers();
+        mockDesktopPet = {
+          ...mockDesktopPet,
+          pose: 'happy',
+          anim: 'celebrate',
+          mood: 'excited',
+          affection: Math.min(100, mockDesktopPet.affection + 3),
+          skitProp: 'box-pop',
+          sceneBadge: 'confetti',
+          bubbleText: '当当当！被你从箱子里抓包啦～ 🎉',
+          bubbleKind: 'care'
+        };
+        emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+        scheduleMockPetReset(1900);
+        scheduleMockBubbleClear(2400);
+        break;
+      }
+
+      if (mockDesktopPet.sceneBadge && mockDesktopPet.sceneBadge.startsWith('gift-')) {
+        clearMockToyTimers();
+        mockDesktopPet = {
+          ...mockDesktopPet,
+          pose: 'happy',
+          anim: 'celebrate',
+          mood: 'happy',
+          affection: Math.min(100, mockDesktopPet.affection + 4),
+          sceneBadge: 'confetti',
+          bubbleText: '小礼物收好啦，愿你今天顺顺利利！💖',
+          bubbleKind: 'care'
+        };
+        emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+        scheduleMockPetReset(1700);
+        scheduleMockBubbleClear(2300);
+        break;
+      }
+
+      mockDesktopPet = {
+        ...mockDesktopPet,
+        pose: 'happy',
+        anim: 'hop',
+        mood: 'happy',
+        affection: Math.min(100, mockDesktopPet.affection + 1),
+        bubbleText: '嘿嘿，陪我玩真开心～',
+        bubbleKind: 'chat'
+      };
+      emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+      scheduleMockPetReset(1500);
+      scheduleMockBubbleClear(2000);
+      break;
+    }
   }
   return { ...mockDesktopPet };
 }
