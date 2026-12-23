@@ -10,12 +10,14 @@
   interface Props {
     activeProps?: string[];
     highlightedProp?: string | null;
+    hiddenProp?: string | null;
     lampLit?: boolean;
   }
 
   let {
     activeProps = [],
     highlightedProp = null,
+    hiddenProp = null,
     lampLit = false
   }: Props = $props();
 
@@ -34,6 +36,7 @@
 {#if visibleProps.length > 0}
   <div class="pet-prop-overlay" aria-hidden="true">
     {#each visibleProps as propId, index (propId)}
+      {#if propId !== hiddenProp}
       <div
         class="pet-prop-slot"
         class:is-left={index === 0}
@@ -272,6 +275,7 @@
           </svg>
         {/if}
       </div>
+      {/if}
     {/each}
   </div>
 {/if}

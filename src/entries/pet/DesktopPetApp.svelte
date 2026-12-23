@@ -484,14 +484,26 @@
         return 'prop-night-lamp';
       case 'book-read':
         return 'prop-story-book';
-      case 'box-hide':
-      case 'box-pop':
-        return 'prop-cardboard-box';
       default:
         return null;
     }
   });
+  const skitHiddenProp = $derived(
+    petState.skitProp === 'box-hide' || petState.skitProp === 'box-pop'
+      ? 'prop-cardboard-box'
+      : null
+  );
   const skitLampLit = $derived(petState.skitProp === 'lamp-cozy');
+  const hitRegionToyClickable = $derived(
+    Boolean(petState.activeToy?.visible && petState.activeToy?.clickable && !petState.activeToy?.caught)
+  );
+  const hitRegionToyX = $derived(hitRegionToyClickable ? (petState.activeToy?.x ?? null) : null);
+  const hitRegionToyY = $derived(hitRegionToyClickable ? (petState.activeToy?.y ?? null) : null);
+  const hitRegionToyCount = $derived(
+    hitRegionToyClickable ? (petState.activeToy?.count ?? null) : null
+  );
+  const hitRegionSkitProp = $derived(petState.skitProp ?? null);
+  const hitRegionSceneBadge = $derived(petState.sceneBadge ?? null);
   const xiaomanPeekMode = $derived(
     species === 'xiaoman' &&
       (petState.skitProp === 'box-hide' || petState.skitProp === 'peek-edge')
@@ -1407,15 +1419,12 @@
       showHookBadge,
       showMicroEventCoinBadge,
       showPropOverlay,
-      petState.activeToy?.kind,
-      petState.activeToy?.x,
-      petState.activeToy?.y,
-      petState.activeToy?.visible,
-      petState.activeToy?.clickable,
-      petState.activeToy?.count,
-      petState.activeToy?.caught,
-      petState.skitProp,
-      petState.sceneBadge,
+      hitRegionToyClickable,
+      hitRegionToyX,
+      hitRegionToyY,
+      hitRegionToyCount,
+      hitRegionSkitProp,
+      hitRegionSceneBadge,
       effectiveBowlState,
       isClimbingSurface,
       wallOnLeft,
@@ -2398,6 +2407,7 @@
       <PetPropOverlay
         activeProps={effectiveActiveProps}
         highlightedProp={skitHighlightedProp}
+        hiddenProp={skitHiddenProp}
         lampLit={skitLampLit}
       />
     {/if}
@@ -2407,7 +2417,7 @@
       activeToy={petState.activeToy ?? null}
       sceneBadge={petState.sceneBadge ?? null}
       skitProp={petState.skitProp ?? null}
-      activeProps={effectiveActiveProps}
+      activeProps={showPropOverlay ? effectiveActiveProps : []}
       {stageSize}
       {spriteWidth}
       {facingLeft}
