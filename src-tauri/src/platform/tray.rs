@@ -162,8 +162,8 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
     }
 
     #[cfg(target_os = "macos")]
-    let icon = Image::from_bytes(include_bytes!("../../icons/tray-template.png"))
-        .map_err(|e| format!("failed to load tray-template.png: {e}"))?;
+    let icon = Image::from_bytes(include_bytes!("../../icons/128x128.png"))
+        .map_err(|e| format!("failed to load 128x128.png: {e}"))?;
     #[cfg(not(target_os = "macos"))]
     let icon = Image::from_bytes(include_bytes!("../../icons/32x32.png"))
         .map_err(|e| format!("failed to load 32x32.png: {e}"))?;
@@ -230,14 +230,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
             }
         });
 
-    #[cfg(target_os = "macos")]
-    {
-        builder = builder.icon_templated(icon);
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        builder = builder.icon(icon);
-    }
+    builder = builder.icon(icon);
 
     builder
         .build(app)
