@@ -1682,6 +1682,51 @@ impl PetRuntime {
         }
     }
 
+    /// Clean up active toy/skit/ball when OS screen lock engages, returning an emit-ready DTO
+    /// so stale toys, boxes, or gifts are flushed to the WebView before sleeping on the Condvar.
+    fn cleanup_on_screen_lock(
+        &mut self,
+        now: Instant,
+        local_hour: u32,
+    ) -> Option<DesktopPetStateDto> {
+        let needs_clear = matches!(
+            self.activity,
+            PetActivity::PlayingToy | PetActivity::PerformingSkit | PetActivity::PlayingBall { .. }
+        ) || self.body.active_toy.is_some()
+            || self.body.skit_prop.is_some()
+            || self.body.ball_active;
+        self.sedentary_tracker.note_resting(now);
+        self.defer_system_paused_deadlines(now);
+        if !needs_clear {
+            return None;
+        }
+        self.body.ball_active = false;
+        if matches!(self.activity, PetActivity::PlayingBall { .. }) {
+            self.body.vx = 0.0;
+            self.activity = PetActivity::Idle;
+        }
+        self.clear_toy_and_skit();
+        if self.activity == PetActivity::Idle {
+            self.settle_to_rest(now, local_hour, RestSettleKind::Preserve);
+        }
+        Some(self.dto_at(now, local_hour))
+    }
+
+    /// Returns `true` only when the active toy or skit genuinely reads cursor coordinates
+    /// (`Laser`, `EdgePeekaboo`, `TreasureHunt`), avoiding needless OS cursor queries otherwise.
+    fn active_toy_or_skit_needs_cursor(&self) -> bool {
+        match self.activity {
+            PetActivity::PlayingToy => {
+                matches!(self.active_toy_session, Some(ToySession::Laser(_)))
+            }
+            PetActivity::PerformingSkit => matches!(
+                self.active_skit_session,
+                Some(SkitSession::EdgePeekaboo { .. } | SkitSession::TreasureHunt { .. })
+            ),
+            _ => false,
+        }
+    }
+
     fn set_transient_scene_badge(&mut self, badge: &str, now: Instant, duration: Duration) {
         self.body.scene_badge = Some(badge.to_string());
         self.scene_badge_clear_at = Some(now + duration);
@@ -6450,6 +6495,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             wait_duration,
             need_cursor_for_idle,
             need_cursor_for_mouse_charge,
+            need_cursor_for_toy_or_skit,
             need_metrics_sample,
             need_fullscreen_for_events,
             force_perch_refresh,
@@ -6584,6 +6630,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     false,
                     false,
                     motion_frame_interval(rt.activity, true, rt.body.sleeping),
+                    false,
                     false,
                     false,
                     false,
@@ -6812,6 +6859,8 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     _ => false,
                 };
 
+                let need_cursor_for_toy_or_skit = rt.active_toy_or_skit_needs_cursor();
+
                 (
                     rt.activity,
                     false,
@@ -6824,6 +6873,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     wait,
                     need_cursor_for_idle,
                     need_cursor_for_mouse_charge,
+                    need_cursor_for_toy_or_skit,
                     need_metrics_sample,
                     need_fullscreen_for_events,
                     force_perch_refresh,
@@ -6850,28 +6900,33 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             }
         }
         if screen_locked && !dragging {
-            let mut guard = match engine().inner.lock() {
-                Ok(g) => g,
-                Err(_) => return,
-            };
-            if !guard.active || guard.generation != my_gen {
-                return;
-            }
-            let lock_now = Instant::now();
-            if matches!(
-                guard.activity,
-                PetActivity::PlayingToy | PetActivity::PerformingSkit
-            ) || guard.body.active_toy.is_some()
-                || guard.body.skit_prop.is_some()
-            {
-                guard.clear_toy_and_skit();
-                if guard.activity == PetActivity::Idle {
-                    guard.settle_to_rest(lock_now, current_local_hour(), RestSettleKind::Preserve);
+            let cleared_dto = {
+                let mut guard = match engine().inner.lock() {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+                if !guard.active || guard.generation != my_gen {
+                    return;
                 }
+                let lock_now = Instant::now();
+                let dto = guard.cleanup_on_screen_lock(lock_now, current_local_hour());
+                if dto.is_none() {
+                    drop(engine().wake.wait_timeout(guard, LOCK_CHECK_INTERVAL));
+                }
+                dto
+            };
+            if let Some(dto) = cleared_dto {
+                emit_state(&app, &dto);
+                last_emit = Instant::now();
+                let guard = match engine().inner.lock() {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+                if !guard.active || guard.generation != my_gen {
+                    return;
+                }
+                drop(engine().wake.wait_timeout(guard, LOCK_CHECK_INTERVAL));
             }
-            guard.sedentary_tracker.note_resting(lock_now);
-            guard.defer_system_paused_deadlines(lock_now);
-            drop(engine().wake.wait_timeout(guard, LOCK_CHECK_INTERVAL));
             last_tick = Instant::now();
             continue;
         }
@@ -7054,13 +7109,11 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
 
         let cursor = if matches!(
             activity,
-            PetActivity::Chasing { .. }
-                | PetActivity::ApproachCursor { .. }
-                | PetActivity::PlayingToy
-                | PetActivity::PerformingSkit
-        ) || (!is_fullscreen_now
-            && !screen_locked
-            && (need_cursor_for_idle || need_cursor_for_mouse_charge))
+            PetActivity::Chasing { .. } | PetActivity::ApproachCursor { .. }
+        ) || need_cursor_for_toy_or_skit
+            || (!is_fullscreen_now
+                && !screen_locked
+                && (need_cursor_for_idle || need_cursor_for_mouse_charge))
         {
             platform::get_cursor_logical_position()
         } else {
@@ -7793,27 +7846,41 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     }
                 }
                 PetActivity::PlayingToy => {
-                    let local_hour = current_local_hour();
-                    let (moved, reward) =
-                        rt.step_active_toy(now, dt, &cached_monitors, cursor, local_hour);
-                    if moved {
-                        moved_to = Some((
-                            rt.body.x,
-                            rt.body.y,
-                            rt.body.window_size,
-                            rt.body.current_scale,
-                        ));
-                    }
-                    if reward > 0 {
-                        reward_bond_delta += reward;
-                    }
-                    if rt.activity != PetActivity::PlayingToy
-                        || rt.body.pose != prev_pose
-                        || rt.body.anim != prev_anim
-                        || rt.body.scene_badge != prev_scene_badge
-                        || now.duration_since(last_emit) >= Duration::from_millis(33)
+                    if rt.body.surface == PetSurface::WindowTop
+                        && validate_supporting_surface(
+                            &mut rt.body,
+                            &cached_monitors,
+                            &cached_all_windows,
+                        )
                     {
+                        rt.clear_toy_and_skit();
+                        rt.activity = PetActivity::Airborne {
+                            allow_wall_catch: false,
+                        };
                         emit_dto = Some(rt.dto());
+                    } else {
+                        let local_hour = current_local_hour();
+                        let (moved, reward) =
+                            rt.step_active_toy(now, dt, &cached_monitors, cursor, local_hour);
+                        if moved {
+                            moved_to = Some((
+                                rt.body.x,
+                                rt.body.y,
+                                rt.body.window_size,
+                                rt.body.current_scale,
+                            ));
+                        }
+                        if reward > 0 {
+                            reward_bond_delta += reward;
+                        }
+                        if rt.activity != PetActivity::PlayingToy
+                            || rt.body.pose != prev_pose
+                            || rt.body.anim != prev_anim
+                            || rt.body.scene_badge != prev_scene_badge
+                            || now.duration_since(last_emit) >= Duration::from_millis(33)
+                        {
+                            emit_dto = Some(rt.dto());
+                        }
                     }
                 }
                 PetActivity::PerformingSkit => {
@@ -10617,5 +10684,105 @@ mod tests {
             Some("night-moon")
         );
         assert_eq!(rt_ctx.scene_badge_clear_at, None);
+    }
+
+    #[test]
+    fn w11_screen_lock_emits_cleared_dto_window_top_toy_drop_and_selective_cursor_reads() {
+        let monitors = vec![MonitorRect::simple(0.0, 0.0, 1440.0, 900.0, true)];
+        let t0 = Instant::now();
+
+        // B3: Screen lock clears active toy/skit/ball and returns an emit-ready DTO with clean fields
+        let mut rt_lock = PetRuntime::new_at(t0);
+        assert_eq!(rt_lock.cleanup_on_screen_lock(t0, 14), None);
+
+        assert!(rt_lock.start_skit(t0, &monitors, 14, Some(SkitKind::BoxAmbush)));
+        rt_lock.set_transient_scene_badge("sparkle", t0, Duration::from_secs(2));
+        let cleared_skit = rt_lock
+            .cleanup_on_screen_lock(t0 + Duration::from_millis(200), 14)
+            .expect("screen lock during active skit must return an emit-ready DTO");
+        assert_eq!(cleared_skit.active_toy, None);
+        assert_eq!(cleared_skit.skit_prop, None);
+        assert_eq!(cleared_skit.scene_badge, None);
+        assert_eq!(rt_lock.activity, PetActivity::Idle);
+
+        assert!(rt_lock.start_toy_laser(t0 + Duration::from_millis(300), &monitors, None));
+        let cleared_toy = rt_lock
+            .cleanup_on_screen_lock(t0 + Duration::from_millis(400), 14)
+            .expect("screen lock during active toy must return an emit-ready DTO");
+        assert_eq!(cleared_toy.active_toy, None);
+        assert_eq!(cleared_toy.scene_badge, None);
+        assert_eq!(rt_lock.activity, PetActivity::Idle);
+
+        rt_lock.start_ball_play(t0 + Duration::from_millis(500), None, "pat", false);
+        assert!(rt_lock.body.ball_active);
+        let cleared_ball = rt_lock
+            .cleanup_on_screen_lock(t0 + Duration::from_millis(600), 14)
+            .expect("screen lock during active ball must return an emit-ready DTO");
+        assert!(!cleared_ball.ball_active);
+        assert_eq!(rt_lock.activity, PetActivity::Idle);
+
+        // N1: PlayingToy perched on WindowTop drops cleanly to Airborne and clears toy if window vanishes
+        let mut rt_perch = PetRuntime::new_at(t0);
+        let win = ExternalWindowRect {
+            window_key: 901,
+            x: 300.0,
+            y: 360.0,
+            width: 520.0,
+            height: 360.0,
+            zmemo_type: None,
+        };
+        rt_perch.body.surface = PetSurface::WindowTop;
+        rt_perch.body.anchored_window = Some(win);
+        rt_perch.body.x = 420.0;
+        rt_perch.body.y = win.y - PET_WINDOW_SIZE;
+        assert!(rt_perch.start_toy_laser(t0, &monitors, None));
+        assert_eq!(rt_perch.activity, PetActivity::PlayingToy);
+        assert!(rt_perch.body.active_toy.is_some());
+        // Supporting window disappeared -> validate_supporting_surface detects loss and drops cleanly
+        assert!(validate_supporting_surface(&mut rt_perch.body, &monitors, &[]));
+        rt_perch.clear_toy_and_skit();
+        rt_perch.activity = PetActivity::Airborne {
+            allow_wall_catch: false,
+        };
+        assert_eq!(rt_perch.body.active_toy, None);
+        assert_eq!(rt_perch.body.surface, PetSurface::Air);
+        assert_eq!(
+            rt_perch.activity,
+            PetActivity::Airborne {
+                allow_wall_catch: false
+            }
+        );
+
+        // N2: Only Laser, EdgePeekaboo, and TreasureHunt request OS cursor coordinates
+        let mut rt_cur = PetRuntime::new_at(t0);
+        assert!(!rt_cur.active_toy_or_skit_needs_cursor());
+
+        assert!(rt_cur.start_toy_laser(t0, &monitors, None));
+        assert!(rt_cur.active_toy_or_skit_needs_cursor());
+
+        assert!(rt_cur.start_toy_floating(t0, &monitors, Some("butterfly"), TOY_FLOATING_DURATION, None));
+        assert!(!rt_cur.active_toy_or_skit_needs_cursor());
+
+        assert!(rt_cur.start_toy_floating(t0, &monitors, Some("bubbles"), TOY_FLOATING_DURATION, None));
+        assert!(!rt_cur.active_toy_or_skit_needs_cursor());
+
+        assert!(rt_cur.start_toy_throw(t0, &monitors));
+        assert!(!rt_cur.active_toy_or_skit_needs_cursor());
+
+        assert!(rt_cur.start_skit(t0, &monitors, 14, Some(SkitKind::EdgePeekaboo)));
+        assert!(rt_cur.active_toy_or_skit_needs_cursor());
+
+        assert!(rt_cur.start_skit(t0, &monitors, 14, Some(SkitKind::TreasureHunt)));
+        assert!(rt_cur.active_toy_or_skit_needs_cursor());
+
+        assert!(rt_cur.start_skit(t0, &monitors, 14, Some(SkitKind::BoxAmbush)));
+        assert!(!rt_cur.active_toy_or_skit_needs_cursor());
+
+        assert!(rt_cur.start_skit(t0, &monitors, 14, Some(SkitKind::PropPlay)));
+        assert!(!rt_cur.active_toy_or_skit_needs_cursor());
+
+        rt_cur.body.surface = PetSurface::WindowTop;
+        assert!(rt_cur.start_skit(t0, &monitors, 14, Some(SkitKind::PerchSlip)));
+        assert!(!rt_cur.active_toy_or_skit_needs_cursor());
     }
 }
