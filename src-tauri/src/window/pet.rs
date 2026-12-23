@@ -1846,9 +1846,9 @@ impl PetRuntime {
         self.active_toy_session = Some(session);
         self.activity = PetActivity::PlayingToy;
         let line = bubble.unwrap_or(if kind == "bubbles" {
-            "吹泡泡啦！快点戳破它们 🫧"
+            "点泡泡戳破它 🫧"
         } else {
-            "小蝴蝶飞来啦！点一下抓住它 🦋"
+            "点蝴蝶抓住它 🦋"
         });
         self.body.bubble_kind = "chat".to_string();
         self.body.bubble_text = Some(line.to_string());
@@ -10376,7 +10376,9 @@ mod tests {
             if let Some(t) = &rt_bf.body.active_toy {
                 seen_phases.insert(t.phase);
                 assert!(t.x >= 24.0 && t.x <= rt_bf.body.window_size - 24.0);
-                assert!(t.y >= 22.0 && t.y <= rt_bf.body.window_size * 0.58 + 0.1);
+                let expected_min_y = (rt_bf.body.window_size * 0.30).max(58.0);
+                let expected_max_y = (rt_bf.body.window_size * 0.62).max(expected_min_y + 20.0);
+                assert!(t.y >= expected_min_y - 0.1 && t.y <= expected_max_y + 0.1);
             }
         }
         assert!(seen_phases.contains(&0) && seen_phases.contains(&1) && seen_phases.contains(&2));

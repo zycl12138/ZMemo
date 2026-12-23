@@ -400,10 +400,10 @@ impl ToySession {
         let stage = body.window_size.max(PET_WINDOW_SIZE);
         let min_x = 24.0;
         let max_x = (stage - 24.0).max(min_x + 20.0);
-        let min_y = 22.0;
-        let max_y = (stage * 0.58).max(min_y + 18.0);
+        let min_y = (stage * 0.30).max(58.0);
+        let max_y = (stage * 0.62).max(min_y + 20.0);
         let base_x = (stage * 0.5).clamp(min_x, max_x);
-        let base_y = (stage * 0.36).clamp(min_y, max_y);
+        let base_y = ((min_y + max_y) * 0.5).clamp(min_y, max_y);
         let seed = ((rng % 360) as f64).to_radians();
         let init_x = (base_x + seed.cos() * (stage * 0.22)).clamp(min_x, max_x);
         let init_y = (base_y + seed.sin() * (stage * 0.10)).clamp(min_y, max_y);
@@ -532,8 +532,8 @@ impl ToySession {
             // Shift remaining bubbles slightly for crisp pop feedback
             let min_x = 24.0;
             let max_x = (stage - 24.0).max(min_x + 20.0);
-            let min_y = 22.0;
-            let max_y = (stage * 0.58).max(min_y + 18.0);
+            let min_y = (stage * 0.30).max(58.0);
+            let max_y = (stage * 0.62).max(min_y + 20.0);
             let dir = if (rng & 1) == 0 { 1.0 } else { -1.0 };
             st.x = (st.x + dir * 24.0).clamp(min_x, max_x);
             st.y = (st.y - 10.0).clamp(min_y, max_y);
@@ -864,8 +864,8 @@ fn step_floating_toy(
 
     let min_x = 24.0;
     let max_x = (stage - 24.0).max(min_x + 20.0);
-    let min_y = 22.0;
-    let max_y = (stage * 0.58).max(min_y + 18.0);
+    let min_y = (stage * 0.30).max(58.0);
+    let max_y = (stage * 0.62).max(min_y + 20.0);
     let amp_x = ((max_x - min_x) * 0.42).max(16.0);
     let amp_y = ((max_y - min_y) * 0.36).max(10.0);
     let t = st.elapsed + st.drift_seed;

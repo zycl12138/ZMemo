@@ -1081,7 +1081,7 @@
               <path d="M14.8 3.2 L17.6 4.6" stroke="#DB2777" stroke-width="1.2" stroke-linecap="round" />
             </svg>
           {/if}
-          <span class="gift-badge-label">小礼</span>
+          <span class="gift-badge-label">收礼</span>
         </button>
       {/key}
     {/if}
