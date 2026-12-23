@@ -1638,6 +1638,9 @@ mod tests {
             hook_state: None,
             hook_summary: None,
             active_micro_event: None,
+            active_toy: None,
+            scene_badge: None,
+            skit_prop: None,
         };
         let snap_in_window = DiagnosticsSnapshot {
             app_version: "0.2.2".to_string(),

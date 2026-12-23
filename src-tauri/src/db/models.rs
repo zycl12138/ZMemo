@@ -827,6 +827,29 @@ pub struct PetMicroEventDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct PetToyStateDto {
+    /// "laser" | "butterfly" | "bubbles" | "paper-plane" | "frisbee" | "ufo"
+    pub kind: String,
+    /// Logical coordinate inside the pet window stage [0, window_size].
+    pub x: f64,
+    pub y: f64,
+    /// Logical velocity (px/s) so frontend can orient planes/butterflies.
+    pub vx: f64,
+    pub vy: f64,
+    /// True when the toy is inside the stage and should be rendered.
+    pub visible: bool,
+    /// True when the user can click the toy (`butterfly`, `bubbles`).
+    pub clickable: bool,
+    /// Discrete animation frame index (0, 1, 2), stepped at ~10Hz ONLY while toy is active.
+    pub phase: u8,
+    /// Remaining item count (`1` for single toys, `1..=3` for bubbles).
+    pub count: u8,
+    /// True briefly (~650ms) on catch/pop celebration before disappearing.
+    pub caught: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct DesktopPetStateDto {
     pub x: f64,
     pub y: f64,
@@ -883,6 +906,12 @@ pub struct DesktopPetStateDto {
     pub hook_summary: Option<String>,
     #[serde(default)]
     pub active_micro_event: Option<PetMicroEventDto>,
+    #[serde(default)]
+    pub active_toy: Option<PetToyStateDto>,
+    #[serde(default)]
+    pub scene_badge: Option<String>,
+    #[serde(default)]
+    pub skit_prop: Option<String>,
 }
 
 fn default_pet_sprite_width() -> f64 {

@@ -715,6 +715,9 @@ fn v2_event_payloads_serialize_in_exact_contract_camel_case() {
             bubble_text: "发现小鱼干".to_string(),
             coin_reward: 12,
         }),
+        active_toy: None,
+        scene_badge: None,
+        skit_prop: None,
     })
     .unwrap();
     assert_eq!(pet["focusMode"], "normal");
