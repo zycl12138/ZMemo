@@ -60,7 +60,12 @@ import {
   type UpdateNoteInput,
   type UpdatePetDatesInput
 } from './types';
-import { createClickState, evaluateProgressiveClick } from '../pet/clickReaction';
+import {
+  createClickState,
+  evaluateProgressiveClick,
+  getBigClickActions,
+  resolveAnimDurationMs
+} from '../pet/clickReaction';
 import {
   ANNIVERSARY_ADOPTION_LINES,
   ANNIVERSARY_BIRTHDAY_LINES,
@@ -1805,6 +1810,32 @@ export async function mockPetTriggerAction(
       };
       emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
       scheduleMockPetReset(1800, mockLastRestPose);
+      break;
+    }
+    case 'trick': {
+      const store = readStore();
+      const effectivePetId = urlPetPreview.petId ?? store.settings.petId;
+      const skin = resolveSkinId(store.settings.skinId, store.settings.resolvedPlatform);
+      const sp = resolvePetSpecies(effectivePetId, skin) ?? 'puppy';
+      const profile = resolveHabitProfile(effectivePetId, skin);
+      if (isRestPose(mockDesktopPet.pose)) {
+        mockLastRestPose = mockDesktopPet.pose;
+      }
+      const list = getBigClickActions(profile, sp);
+      const chosen = list[mockClickState.bigCycle % list.length];
+      mockClickState.bigCycle += 1;
+      const dur = resolveAnimDurationMs(chosen.anim, sp);
+      mockDesktopPet = {
+        ...mockDesktopPet,
+        sleeping: false,
+        pose: chosen.pose,
+        anim: chosen.anim,
+        mood: 'happy',
+        bubbleKind: 'chat',
+        bubbleText: '看我给你秀个新动作～ ✨'
+      };
+      emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+      scheduleMockPetReset(dur, mockLastRestPose);
       break;
     }
     case 'click': {

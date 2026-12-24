@@ -2173,10 +2173,6 @@
         triggerSnackBurst();
         triggerHearts();
       }
-      if (action === 'trick') {
-        applyIncomingPetState(await petTriggerAction('trick' as DesktopPetAction));
-        return;
-      }
       applyIncomingPetState(await petTriggerAction(action));
     } catch (err) {
       console.error('[ZMemo] desktop-pet menu action failed:', err);

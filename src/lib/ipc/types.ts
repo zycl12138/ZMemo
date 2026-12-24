@@ -362,7 +362,8 @@ export type DesktopPetAction =
   | 'toy-butterfly'
   | 'toy-throw'
   | 'skit-now'
-  | 'toy-interact';
+  | 'toy-interact'
+  | 'trick';
 
 export interface DiagnosticsExportDto {
   filePath: string;

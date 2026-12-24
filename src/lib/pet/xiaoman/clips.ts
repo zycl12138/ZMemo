@@ -312,10 +312,8 @@ export function isRestClip(id: ClipId): id is RestClipId {
   return id === 'stand' || id === 'sit' || id === 'loaf';
 }
 
-export function isContinuousClip(clip: ClipId, scene: SceneInput): boolean {
-  if (CLIPS[clip].loop) return true;
-  if (clip === 'knead' && scene.anim === 'type') return true;
-  return false;
+export function isContinuousClip(clip: ClipId, _scene?: SceneInput): boolean {
+  return CLIPS[clip].loop;
 }
 
 function restClipForPose(pose: PetPose, fallback: RestClipId): RestClipId {

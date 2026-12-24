@@ -14,6 +14,7 @@
     idleBreatheMotionAt,
     isContinuousClip,
     isInPlaceMicroAnim,
+    isLocomotionClip,
     isRestClip,
     microAnimDurationMs,
     microMotionAt,
@@ -380,7 +381,9 @@
     displayedClip = clip;
 
     const continuous = isContinuousClip(clip, curScene);
-    if (isDormant() || (reducedMotion && !continuous)) {
+    const locomotionStopped =
+      isLocomotionClip(clip) && curSpeed !== undefined && Number.isFinite(curSpeed) && curSpeed <= 1;
+    if (isDormant() || locomotionStopped || (reducedMotion && !continuous)) {
       curFrame = def.settleFrame;
       settleNow();
       return;
@@ -718,9 +721,24 @@
   }
 
   // Keep moveSpeed & width synced non-reactively without interrupting playback!
+  // Mirror PetSvgLayer's moveSpeed <= 1 locomotion pause so zero timers run while halted in walk/trot.
   $effect(() => {
-    curSpeed = moveSpeed;
-    curWidth = width;
+    const nextSpeed = moveSpeed;
+    const nextWidth = width;
+    untrack(() => {
+      const prevSpeed = curSpeed;
+      curSpeed = nextSpeed;
+      curWidth = nextWidth;
+      if (!curClip || !isLocomotionClip(curClip) || mode === 'transition' || isDormant()) return;
+      const nowStopped = nextSpeed !== undefined && Number.isFinite(nextSpeed) && nextSpeed <= 1;
+      const wasStopped = prevSpeed !== undefined && Number.isFinite(prevSpeed) && prevSpeed <= 1;
+      if (nowStopped && mode === 'clip') {
+        curFrame = CLIPS[curClip].settleFrame;
+        settleNow();
+      } else if (!nowStopped && (wasStopped || mode === 'settled')) {
+        startClipPlayback(curClip, 0, true);
+      }
+    });
   });
 
   // Keep backing canvas crisp at square 1:1 DPR without resetting active playback.
@@ -780,6 +798,9 @@
         clearStepTimer();
         clearIdleTimer();
         clearEvictTimer();
+        activeTransition = null;
+        transitionTag = '';
+        mode = 'settled';
         evictUnusedAtlases(activeAtlasSet(), 0);
       } else if (!isPaused) {
         void applySceneChange(curScene, true);

@@ -11,7 +11,7 @@ export const CLICK_BUBBLE_THROTTLE_MS = 650;
 
 /**
  * Canonical visual completion duration (ms) for every finite `PetAnim`.
- * Guarantees neither SVG CSS animations nor Xiaoman WebGL motions are cut off before finishing.
+ * Guarantees neither SVG CSS animations nor Xiaoman sprite-sheet animations are cut off before finishing.
  */
 export function resolveAnimDurationMs(anim: PetAnim, species: PetSpecies): number {
   const isXiaoman = species === 'xiaoman';
@@ -178,10 +178,15 @@ export const BIG_CLICK_ACTIONS: Readonly<Record<HabitProfile, readonly BigClickA
   ]
 };
 
-/** Real-photo big click actions for Xiaoman when roll is disabled (no roll, no cardboard CSS hop). */
+/** Fallback big click actions if Xiaoman roll is ever disabled (matches Rust `species_big_action_sequence`). */
 const XIAOMAN_NO_ROLL_BIG_ACTIONS: readonly BigClickActionDef[] = [
   { pose: 'stand', anim: 'stretch' },
-  { pose: 'sit', anim: 'lick-paw' }
+  { pose: 'sit', anim: 'lick-paw' },
+  { pose: 'sit', anim: 'knead' },
+  { pose: 'sit', anim: 'scratch' },
+  { pose: 'sit', anim: 'wave' },
+  { pose: 'sit', anim: 'yawn' },
+  { pose: 'stand', anim: 'pounce' }
 ];
 
 export function getBigClickActions(
