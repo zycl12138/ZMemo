@@ -36,8 +36,10 @@
   import type { GroupDto, NoteDto, UpdateNoteInput } from '../../../lib/ipc/types';
   import type { ConcreteSkinId } from '../../../lib/skins/types';
   import {
+    formatRecordedAtLabel,
     formatShortDateTime,
     fromDatetimeLocalValue,
+    isCrossDayNote,
     toDatetimeLocalValue
   } from '../../../lib/utils/format';
   import { richHtmlToPlainText } from '../../../lib/utils/richtext';
@@ -173,6 +175,10 @@
   const isOverdue = $derived(
     note.remindAt !== null && !note.isDone && note.remindAt < (nowTick ?? Date.now())
   );
+  const isCrossDay = $derived(isCrossDayNote(note.createdAt, nowTick ?? Date.now()));
+  const recordedAtLabel = $derived(
+    isCrossDay ? formatRecordedAtLabel(note.createdAt, nowTick ?? Date.now()) : ''
+  );
   const remindPresets = $derived(buildRemindPresets(remindCheckNow));
   const minRemindDate = $derived(formatLocalDateInput(remindCheckNow));
   const draftRemindMs = $derived(fromDatetimeLocalValue(draftRemind));
@@ -282,7 +288,7 @@
       <span class="todo-title-text" class:is-done={note.isDone}>{note.title}</span>
     </div>
 
-    {#if !expanded && (group || contentPreview || note.remindAt || note.isPinned || note.isMenubarPinned)}
+    {#if !expanded && (group || contentPreview || note.remindAt || isCrossDay || note.isPinned || note.isMenubarPinned)}
       <div class="todo-meta">
         {#if group}
           <span class="meta-dot-tag">
@@ -302,6 +308,11 @@
             <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d={ICONS.menubar} />
             </svg>
+          </span>
+        {/if}
+        {#if isCrossDay}
+          <span class="meta-recorded" title={`录入时间：${formatShortDateTime(note.createdAt)}`}>
+            {recordedAtLabel}
           </span>
         {/if}
         {#if note.remindAt}
@@ -589,6 +600,16 @@
 
   .meta-icon.is-accent {
     color: var(--accent);
+  }
+
+  .meta-recorded {
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--bg-chip);
+    color: var(--text-muted);
+    font-size: calc(var(--zm-font-meta, 11px) - 0.5px);
+    flex-shrink: 0;
+    white-space: nowrap;
   }
 
   .meta-remind {

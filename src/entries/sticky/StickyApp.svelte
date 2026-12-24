@@ -53,7 +53,11 @@
     resolveSkinId
   } from '../../lib/skins/registry';
   import { playSkinSound } from '../../lib/skins/sound';
-  import { formatShortDateTime } from '../../lib/utils/format';
+  import {
+    formatRecordedAtLabel,
+    formatShortDateTime,
+    isCrossDayNote
+  } from '../../lib/utils/format';
   import { hasSavedAppearance, readAppearance, saveAppearance, trackSurfaces } from './appearance';
 
   const runtimeKind = isTauriRuntime() ? 'tauri' : 'browser';
@@ -1560,6 +1564,12 @@
                   }}
                 />
 
+                {#if isCrossDayNote(noteItem.createdAt, nowTick)}
+                  <span class="single-recorded-chip" title="录入时间">
+                    {formatRecordedAtLabel(noteItem.createdAt, nowTick)}
+                  </span>
+                {/if}
+
                 {#if remindEditingId !== noteItem.id}
                   {#if noteItem.remindAt}
                     <button
@@ -1744,6 +1754,11 @@
                     <div class="list-row-content">
                       <span class="todo-title-text group-row-text">{item.title}</span>
                       <span class="row-meta">
+                        {#if isCrossDayNote(item.createdAt, nowTick)}
+                          <span class="row-recorded-chip" title="录入时间">
+                            {formatRecordedAtLabel(item.createdAt, nowTick)}
+                          </span>
+                        {/if}
                         {@render rowRemindTrigger(item)}
                         {#if selectedGroupFilterId === null && item.groupId && groupMap.get(item.groupId)}
                           <span
@@ -1793,9 +1808,18 @@
                             skinId={resolvedSkin}
                             ontoggle={() => void handleToggle(item)}
                           />
-                          <span class="todo-title-text group-row-text is-done">
-                            {item.title}
-                          </span>
+                          <div class="list-row-content">
+                            <span class="todo-title-text group-row-text is-done">
+                              {item.title}
+                            </span>
+                            {#if isCrossDayNote(item.createdAt, nowTick)}
+                              <span class="row-meta">
+                                <span class="row-recorded-chip" title="录入时间">
+                                  {formatRecordedAtLabel(item.createdAt, nowTick)}
+                                </span>
+                              </span>
+                            {/if}
+                          </div>
                         </div>
                       {/each}
                     </div>
@@ -1844,6 +1868,11 @@
                         {item.title}
                       </span>
                       <span class="row-meta">
+                        {#if isCrossDayNote(item.createdAt, nowTick)}
+                          <span class="row-recorded-chip" title="录入时间">
+                            {formatRecordedAtLabel(item.createdAt, nowTick)}
+                          </span>
+                        {/if}
                         {@render rowRemindTrigger(item)}
                       </span>
                     </div>
@@ -2525,6 +2554,18 @@
     color: var(--text-primary);
   }
 
+  .single-recorded-chip {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--bg-chip);
+    color: var(--text-muted);
+    font-size: var(--zm-font-meta, 11px);
+    line-height: 1.5;
+    white-space: nowrap;
+  }
+
   .single-remind-chip,
   .single-remind-add {
     align-self: flex-start;
@@ -2584,6 +2625,18 @@
     align-items: center;
     gap: 5px;
     flex-shrink: 0;
+  }
+
+  .row-recorded-chip {
+    display: inline-flex;
+    align-items: center;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--bg-chip);
+    color: var(--text-muted);
+    font-size: 10px;
+    line-height: 1.45;
+    white-space: nowrap;
   }
 
   .row-remind-chip {

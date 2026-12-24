@@ -1,3 +1,127 @@
+const WEEKDAY_CN = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'] as const;
+
+export interface NoteDayGroup<T extends { createdAt: number }> {
+  dayKey: string;
+  primary: string;
+  secondary: string;
+  isToday: boolean;
+  items: T[];
+}
+
+export function toLocalDayKey(ms: number): string {
+  const d = new Date(ms);
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+export function startOfLocalDayMs(nowMs = Date.now()): number {
+  const d = new Date(nowMs);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0, 0).getTime();
+}
+
+export function startOfLocalWeekMs(nowMs = Date.now()): number {
+  const d = new Date(nowMs);
+  // Monday as start of week (0 = Sunday -> offset 6)
+  const dayOffset = (d.getDay() + 6) % 7;
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate() - dayOffset, 0, 0, 0, 0).getTime();
+}
+
+export function isSameLocalDay(aMs: number, bMs: number): boolean {
+  const a = new Date(aMs);
+  const b = new Date(bMs);
+  return (
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate()
+  );
+}
+
+export function isCrossDayNote(createdAtMs: number, nowMs = Date.now()): boolean {
+  if (!Number.isFinite(createdAtMs)) return false;
+  return !isSameLocalDay(createdAtMs, nowMs);
+}
+
+export function formatTimeHHMM(ms: number | null): string {
+  if (ms === null || !Number.isFinite(ms)) return '';
+  const date = new Date(ms);
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+export function formatRecordedAtLabel(createdAtMs: number, nowMs = Date.now()): string {
+  if (!Number.isFinite(createdAtMs)) return '';
+  const date = new Date(createdAtMs);
+  const now = new Date(nowMs);
+  const hhmm = formatTimeHHMM(createdAtMs);
+  const todayStart = startOfLocalDayMs(nowMs);
+  const yesterdayStart = todayStart - 86_400_000;
+  if (createdAtMs >= yesterdayStart && createdAtMs < todayStart) {
+    return `记于 昨天 ${hhmm}`;
+  }
+  const month = date.getMonth() + 1;
+  const day = date.getDate();
+  if (date.getFullYear() === now.getFullYear()) {
+    return `记于 ${month}/${day} ${hhmm}`;
+  }
+  return `记于 ${date.getFullYear()}/${month}/${day} ${hhmm}`;
+}
+
+export function formatDayGroupTitle(
+  dayKey: string,
+  nowMs = Date.now()
+): { primary: string; secondary: string; isToday: boolean } {
+  const parts = dayKey.split('-').map(Number);
+  const year = parts[0] || new Date(nowMs).getFullYear();
+  const month = parts[1] || 1;
+  const day = parts[2] || 1;
+  const date = new Date(year, month - 1, day, 0, 0, 0, 0);
+  const weekday = WEEKDAY_CN[date.getDay()] ?? '';
+  const now = new Date(nowMs);
+  const todayKey = toLocalDayKey(nowMs);
+  const yesterdayKey = toLocalDayKey(startOfLocalDayMs(nowMs) - 86_400_000);
+
+  if (dayKey === todayKey) {
+    return { primary: '今天', secondary: `${month}月${day}日 ${weekday}`, isToday: true };
+  }
+  if (dayKey === yesterdayKey) {
+    return { primary: '昨天', secondary: `${month}月${day}日 ${weekday}`, isToday: false };
+  }
+  if (year === now.getFullYear()) {
+    return { primary: `${month}月${day}日`, secondary: weekday, isToday: false };
+  }
+  return { primary: `${year}年${month}月${day}日`, secondary: weekday, isToday: false };
+}
+
+export function groupNotesByCreatedDay<T extends { createdAt: number }>(
+  items: readonly T[],
+  nowMs = Date.now()
+): NoteDayGroup<T>[] {
+  const map = new Map<string, T[]>();
+  for (const item of items) {
+    const key = toLocalDayKey(item.createdAt);
+    const bucket = map.get(key);
+    if (bucket) {
+      bucket.push(item);
+    } else {
+      map.set(key, [item]);
+    }
+  }
+  const sortedKeys = Array.from(map.keys()).sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
+  return sortedKeys.map((dayKey) => {
+    const title = formatDayGroupTitle(dayKey, nowMs);
+    return {
+      dayKey,
+      primary: title.primary,
+      secondary: title.secondary,
+      isToday: title.isToday,
+      items: map.get(dayKey) ?? []
+    };
+  });
+}
+
 export function formatShortDateTime(ms: number | null): string {
   if (ms === null || !Number.isFinite(ms)) return '';
   const date = new Date(ms);

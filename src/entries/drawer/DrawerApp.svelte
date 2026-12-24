@@ -85,6 +85,7 @@
     playSkinSound,
     resolveSkinId
   } from '../../lib/skins';
+  import { groupNotesByCreatedDay } from '../../lib/utils/format';
   import ArchiveView from './components/ArchiveView.svelte';
   import Onboarding, {
     type OnboardingStep,
@@ -515,6 +516,11 @@
       .filter((n) => n.isDone && !n.isArchived)
       .sort((a, b) => (b.doneAt ?? b.updatedAt) - (a.doneAt ?? a.updatedAt))
   );
+
+  const pinnedActiveNotes = $derived(activeNotes.filter((n) => n.isPinned));
+  const unpinnedActiveNotes = $derived(activeNotes.filter((n) => !n.isPinned));
+  const activeDayGroups = $derived(groupNotesByCreatedDay(unpinnedActiveNotes, nowTick));
+  const doneDayGroups = $derived(groupNotesByCreatedDay(doneNotes, nowTick));
 
   const totalUnarchivedCount = $derived(notes.filter((n) => !n.isArchived).length);
   const totalDoneCount = $derived(notes.filter((n) => !n.isArchived && n.isDone).length);
@@ -3202,6 +3208,34 @@
           </button>
         </div>
 
+        {#snippet renderTodoItem(note: NoteDto, showArchive: boolean)}
+          <TodoItem
+            {note}
+            group={note.groupId ? groupMap.get(note.groupId) : undefined}
+            {groups}
+            skinId={resolvedSkin}
+            {nowTick}
+            expanded={expandedNoteId === note.id}
+            onexpand={(id) => {
+              expandedNoteId = id;
+              if (id === null) expandedNoteDirty = false;
+            }}
+            ondirtychange={(dirty) => {
+              if (expandedNoteId === note.id) expandedNoteDirty = dirty;
+            }}
+            ontoggle={(n) => void handleToggleDone(n)}
+            onupdate={handleUpdateNote}
+            ontearoff={(n) => void handleTearOffNote(n)}
+            onpinmenubar={(n) => void handlePinMenubar(n)}
+            onpintop={(n) => void handlePinTop(n)}
+            onarchive={showArchive ? (n) => void handleArchiveNote(n) : undefined}
+            ondelete={(n) => void handleDeleteNote(n)}
+            onrowhover={handleTodoRowHover}
+            suppressTearoffTip={onboardingActive}
+            onboardingMode={getTodoOnboardingMode(note.id)}
+          />
+        {/snippet}
+
         <!-- Todo List -->
         <main
           bind:this={todoListEl}
@@ -3216,47 +3250,67 @@
               <div class="empty-sub">在上方输入后回车，或直接把文字 / 链接拖进抽屉</div>
             </div>
           {:else}
-            {#each activeNotes as note, idx (note.id)}
-              <div
-                class="todo-card"
-                class:is-done={note.isDone}
-                class:is-expanded={expandedNoteId === note.id}
-                class:is-onboarding-target={getTodoOnboardingMode(note.id) !== 'none'}
-                class:is-cascading={cascadeAnimating}
-                style={cascadeAnimating ? `--cascade-delay:${Math.min(idx, 4) * 30}ms` : undefined}
-                animate:flip={{ duration: motionDuration(200), easing: cubicOut }}
-                in:slide={{ duration: motionDuration(180), easing: cubicOut }}
-                out:slide={{
-                  duration: motionDuration(180),
-                  delay: completingNoteId === note.id ? motionDuration(160) : 0,
-                  easing: cubicOut
-                }}
-              >
-                <TodoItem
-                  {note}
-                  group={note.groupId ? groupMap.get(note.groupId) : undefined}
-                  {groups}
-                  skinId={resolvedSkin}
-                  {nowTick}
-                  expanded={expandedNoteId === note.id}
-                  onexpand={(id) => {
-                    expandedNoteId = id;
-                    if (id === null) expandedNoteDirty = false;
-                  }}
-                  ondirtychange={(dirty) => {
-                    if (expandedNoteId === note.id) expandedNoteDirty = dirty;
-                  }}
-                  ontoggle={(n) => void handleToggleDone(n)}
-                  onupdate={handleUpdateNote}
-                  ontearoff={(n) => void handleTearOffNote(n)}
-                  onpinmenubar={(n) => void handlePinMenubar(n)}
-                  onpintop={(n) => void handlePinTop(n)}
-                  ondelete={(n) => void handleDeleteNote(n)}
-                  onrowhover={handleTodoRowHover}
-                  suppressTearoffTip={onboardingActive}
-                  onboardingMode={getTodoOnboardingMode(note.id)}
-                />
-              </div>
+            {#if pinnedActiveNotes.length > 0}
+              <section class="day-group is-pinned-group" aria-label="置顶待办">
+                {#if activeDayGroups.length > 0}
+                  <div class="day-group-head is-pinned">
+                    <span class="day-group-primary">置顶</span>
+                    <span class="day-group-line" aria-hidden="true"></span>
+                    <span class="day-group-count">{pinnedActiveNotes.length}</span>
+                  </div>
+                {/if}
+                {#each pinnedActiveNotes as note, idx (note.id)}
+                  <div
+                    class="todo-card"
+                    class:is-done={note.isDone}
+                    class:is-expanded={expandedNoteId === note.id}
+                    class:is-onboarding-target={getTodoOnboardingMode(note.id) !== 'none'}
+                    class:is-cascading={cascadeAnimating}
+                    style={cascadeAnimating ? `--cascade-delay:${Math.min(idx, 4) * 30}ms` : undefined}
+                    animate:flip={{ duration: motionDuration(200), easing: cubicOut }}
+                    in:slide={{ duration: motionDuration(180), easing: cubicOut }}
+                    out:slide={{
+                      duration: motionDuration(180),
+                      delay: completingNoteId === note.id ? motionDuration(160) : 0,
+                      easing: cubicOut
+                    }}
+                  >
+                    {@render renderTodoItem(note, false)}
+                  </div>
+                {/each}
+              </section>
+            {/if}
+
+            {#each activeDayGroups as dayGroup (dayGroup.dayKey)}
+              <section class="day-group" aria-label={dayGroup.primary}>
+                <div class="day-group-head" class:is-today={dayGroup.isToday}>
+                  <span class="day-group-primary">{dayGroup.primary}</span>
+                  {#if dayGroup.secondary}
+                    <span class="day-group-secondary">{dayGroup.secondary}</span>
+                  {/if}
+                  <span class="day-group-line" aria-hidden="true"></span>
+                  <span class="day-group-count">{dayGroup.items.length}</span>
+                </div>
+                {#each dayGroup.items as note, idx (note.id)}
+                  <div
+                    class="todo-card"
+                    class:is-done={note.isDone}
+                    class:is-expanded={expandedNoteId === note.id}
+                    class:is-onboarding-target={getTodoOnboardingMode(note.id) !== 'none'}
+                    class:is-cascading={cascadeAnimating}
+                    style={cascadeAnimating ? `--cascade-delay:${Math.min(idx, 4) * 30}ms` : undefined}
+                    animate:flip={{ duration: motionDuration(200), easing: cubicOut }}
+                    in:slide={{ duration: motionDuration(180), easing: cubicOut }}
+                    out:slide={{
+                      duration: motionDuration(180),
+                      delay: completingNoteId === note.id ? motionDuration(160) : 0,
+                      easing: cubicOut
+                    }}
+                  >
+                    {@render renderTodoItem(note, false)}
+                  </div>
+                {/each}
+              </section>
             {/each}
 
             {#if doneNotes.length > 0}
@@ -3286,50 +3340,40 @@
                     class="done-items"
                     transition:slide={{ duration: motionDuration(180), easing: cubicOut }}
                   >
-                    {#each doneNotes as note, idx (note.id)}
-                      <div
-                        class="todo-card"
-                        class:is-done={note.isDone}
-                        class:is-expanded={expandedNoteId === note.id}
-                        class:is-onboarding-target={getTodoOnboardingMode(note.id) !== 'none'}
-                        class:is-cascading={cascadeAnimating}
-                        style={cascadeAnimating
-                          ? `--cascade-delay:${Math.min(activeNotes.length + idx, 4) * 30}ms`
-                          : undefined}
-                        animate:flip={{ duration: motionDuration(200), easing: cubicOut }}
-                        in:slide={{
-                          duration: motionDuration(180),
-                          delay: completingNoteId === note.id ? motionDuration(300) : 0,
-                          easing: cubicOut
-                        }}
-                        out:slide={{ duration: motionDuration(160), easing: cubicOut }}
-                      >
-                        <TodoItem
-                          {note}
-                          group={note.groupId ? groupMap.get(note.groupId) : undefined}
-                          {groups}
-                          skinId={resolvedSkin}
-                          {nowTick}
-                          expanded={expandedNoteId === note.id}
-                          onexpand={(id) => {
-                            expandedNoteId = id;
-                            if (id === null) expandedNoteDirty = false;
-                          }}
-                          ondirtychange={(dirty) => {
-                            if (expandedNoteId === note.id) expandedNoteDirty = dirty;
-                          }}
-                          ontoggle={(n) => void handleToggleDone(n)}
-                          onupdate={handleUpdateNote}
-                          ontearoff={(n) => void handleTearOffNote(n)}
-                          onpinmenubar={(n) => void handlePinMenubar(n)}
-                          onpintop={(n) => void handlePinTop(n)}
-                          onarchive={(n) => void handleArchiveNote(n)}
-                          ondelete={(n) => void handleDeleteNote(n)}
-                          onrowhover={handleTodoRowHover}
-                          suppressTearoffTip={onboardingActive}
-                          onboardingMode={getTodoOnboardingMode(note.id)}
-                        />
-                      </div>
+                    {#each doneDayGroups as dayGroup (dayGroup.dayKey)}
+                      <section class="day-group is-done-group" aria-label={`已完成 ${dayGroup.primary}`}>
+                        {#if doneDayGroups.length > 1 || !dayGroup.isToday}
+                          <div class="day-group-head is-done-head" class:is-today={dayGroup.isToday}>
+                            <span class="day-group-primary">{dayGroup.primary}</span>
+                            {#if dayGroup.secondary}
+                              <span class="day-group-secondary">{dayGroup.secondary}</span>
+                            {/if}
+                            <span class="day-group-line" aria-hidden="true"></span>
+                            <span class="day-group-count">{dayGroup.items.length}</span>
+                          </div>
+                        {/if}
+                        {#each dayGroup.items as note, idx (note.id)}
+                          <div
+                            class="todo-card"
+                            class:is-done={note.isDone}
+                            class:is-expanded={expandedNoteId === note.id}
+                            class:is-onboarding-target={getTodoOnboardingMode(note.id) !== 'none'}
+                            class:is-cascading={cascadeAnimating}
+                            style={cascadeAnimating
+                              ? `--cascade-delay:${Math.min(activeNotes.length + idx, 4) * 30}ms`
+                              : undefined}
+                            animate:flip={{ duration: motionDuration(200), easing: cubicOut }}
+                            in:slide={{
+                              duration: motionDuration(180),
+                              delay: completingNoteId === note.id ? motionDuration(300) : 0,
+                              easing: cubicOut
+                            }}
+                            out:slide={{ duration: motionDuration(160), easing: cubicOut }}
+                          >
+                            {@render renderTodoItem(note, true)}
+                          </div>
+                        {/each}
+                      </section>
                     {/each}
                   </div>
                 {/if}
@@ -4762,6 +4806,61 @@
     display: flex;
     flex-direction: column;
     gap: var(--row-gap, var(--zm-row-gap, 4px));
+  }
+
+  .day-group {
+    display: flex;
+    flex-direction: column;
+    gap: var(--row-gap, var(--zm-row-gap, 4px));
+  }
+
+  .day-group + .day-group {
+    margin-top: 6px;
+  }
+
+  .day-group-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 6px 1px;
+    font-size: 11px;
+    line-height: 1.4;
+    color: var(--text-muted);
+    user-select: none;
+  }
+
+  .day-group-primary {
+    font-weight: 600;
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .day-group-head.is-today .day-group-primary {
+    color: var(--accent);
+  }
+
+  .day-group-head.is-done-head .day-group-primary {
+    color: var(--text-muted);
+  }
+
+  .day-group-secondary {
+    opacity: 0.82;
+    flex-shrink: 0;
+  }
+
+  .day-group-line {
+    flex: 1;
+    min-width: 10px;
+    height: 1px;
+    background: var(--border-subtle, rgba(15, 23, 42, 0.08));
+    opacity: 0.7;
+  }
+
+  .day-group-count {
+    font-size: 10px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
   }
 
   /* Keep scrollbars cleanly inset from the 3px east resize handle */

@@ -2,8 +2,18 @@
   import { ICONS } from '../../../lib/components/icons';
   import { listNotes } from '../../../lib/ipc';
   import type { GroupDto, NoteDto } from '../../../lib/ipc/types';
-  import { formatShortDateTime } from '../../../lib/utils/format';
+  import {
+    formatShortDateTime,
+    formatTimeHHMM,
+    groupNotesByCreatedDay,
+    isSameLocalDay,
+    startOfLocalDayMs,
+    startOfLocalWeekMs
+  } from '../../../lib/utils/format';
   import { richHtmlToPlainText } from '../../../lib/utils/richtext';
+
+  type TimeRangeKind = 'today' | 'week' | '7d' | '30d' | 'all';
+  type StatusFilterKind = 'all' | 'done' | 'archived';
 
   interface Props {
     groups: GroupDto[];
@@ -15,11 +25,30 @@
 
   let { groups, refreshToken, onrestore, ondelete, onclose }: Props = $props();
 
+  const RANGE_OPTIONS: readonly { id: TimeRangeKind; label: string }[] = [
+    { id: 'today', label: '今天' },
+    { id: 'week', label: '本周' },
+    { id: '7d', label: '近7天' },
+    { id: '30d', label: '近30天' },
+    { id: 'all', label: '全部' }
+  ];
+
+  const STATUS_OPTIONS: readonly { id: StatusFilterKind; label: string }[] = [
+    { id: 'all', label: '全部记录' },
+    { id: 'done', label: '已完成' },
+    { id: 'archived', label: '仅已归档' }
+  ];
+
   let search = $state('');
-  let onlyArchived = $state(true);
+  let rangeKind = $state<TimeRangeKind>('all');
+  let statusFilter = $state<StatusFilterKind>('all');
+  let collapsedDays = $state<Record<string, boolean>>({});
   let results = $state<NoteDto[]>([]);
   let loading = $state(false);
+  let copiedFeedback = $state(false);
+  let nowAnchor = $state(Date.now());
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let copyFeedbackTimer: ReturnType<typeof setTimeout> | null = null;
   let fetchSeq = 0;
 
   const groupMap = $derived(new Map(groups.map((g) => [g.id, g])));
@@ -32,6 +61,7 @@
         search: queryText.trim() || null
       });
       if (!isAlive() || seq !== fetchSeq) return;
+      nowAnchor = Date.now();
       results = items;
     } catch {
       // Ignore transient query errors without crashing archive view
@@ -61,9 +91,90 @@
     };
   });
 
-  const visibleItems = $derived(
-    onlyArchived ? results.filter((n) => n.isArchived) : results
-  );
+  $effect(() => {
+    return () => {
+      if (copyFeedbackTimer) {
+        clearTimeout(copyFeedbackTimer);
+        copyFeedbackTimer = null;
+      }
+    };
+  });
+
+  const rangeMinMs = $derived.by<number | null>(() => {
+    const todayStart = startOfLocalDayMs(nowAnchor);
+    if (rangeKind === 'today') return todayStart;
+    if (rangeKind === 'week') return startOfLocalWeekMs(nowAnchor);
+    if (rangeKind === '7d') return todayStart - 6 * 86_400_000;
+    if (rangeKind === '30d') return todayStart - 29 * 86_400_000;
+    return null;
+  });
+
+  const visibleItems = $derived.by(() => {
+    const minMs = rangeMinMs;
+    return results
+      .filter((n) => {
+        if (statusFilter === 'archived' && !n.isArchived) return false;
+        if (statusFilter === 'done' && !n.isDone && !n.isArchived) return false;
+        if (minMs !== null && n.createdAt < minMs) return false;
+        return true;
+      })
+      .sort((a, b) => b.createdAt - a.createdAt);
+  });
+
+  const dayGroups = $derived(groupNotesByCreatedDay(visibleItems, nowAnchor));
+
+  const summaryStats = $derived.by(() => {
+    let done = 0;
+    let active = 0;
+    for (const item of visibleItems) {
+      if (item.isDone || item.isArchived) {
+        done += 1;
+      } else {
+        active += 1;
+      }
+    }
+    return { total: visibleItems.length, done, active };
+  });
+
+  function toggleDayCollapsed(dayKey: string): void {
+    collapsedDays = {
+      ...collapsedDays,
+      [dayKey]: !collapsedDays[dayKey]
+    };
+  }
+
+  async function handleCopySummary(): Promise<void> {
+    if (dayGroups.length === 0) return;
+    const rangeLabel = RANGE_OPTIONS.find((r) => r.id === rangeKind)?.label ?? '全部';
+    const lines: string[] = [
+      `# ZMemo 复盘（${rangeLabel} · 共 ${summaryStats.total} 条，已完成 ${summaryStats.done} 条）`,
+      ''
+    ];
+    for (const grp of dayGroups) {
+      const doneInDay = grp.items.filter((n) => n.isDone || n.isArchived).length;
+      lines.push(`## ${grp.primary}（${grp.secondary} · ${doneInDay}/${grp.items.length}）`);
+      for (const note of grp.items) {
+        const mark = note.isDone || note.isArchived ? '[x]' : '[ ]';
+        const tag = note.groupId ? groupMap.get(note.groupId)?.name : undefined;
+        const tagText = tag ? ` [${tag}]` : '';
+        const timeText = formatTimeHHMM(note.createdAt);
+        lines.push(`- ${mark} ${timeText}${tagText} ${note.title}`);
+      }
+      lines.push('');
+    }
+    const text = lines.join('\n').trim();
+    try {
+      await navigator.clipboard.writeText(text);
+      copiedFeedback = true;
+      if (copyFeedbackTimer) clearTimeout(copyFeedbackTimer);
+      copyFeedbackTimer = setTimeout(() => {
+        copyFeedbackTimer = null;
+        copiedFeedback = false;
+      }, 1800);
+    } catch {
+      // Fallback if clipboard unavailable
+    }
+  }
 </script>
 
 <div class="archive-view">
@@ -92,85 +203,164 @@
       {/if}
     </div>
 
+    <div class="archive-range-row" role="tablist" aria-label="按时间范围筛选">
+      {#each RANGE_OPTIONS as opt (opt.id)}
+        <button
+          type="button"
+          role="tab"
+          aria-selected={rangeKind === opt.id}
+          class="range-chip"
+          class:is-active={rangeKind === opt.id}
+          onclick={() => {
+            rangeKind = opt.id;
+          }}
+        >
+          {opt.label}
+        </button>
+      {/each}
+    </div>
+
     <div class="archive-filter-row">
-      <button
-        type="button"
-        class="filter-chip"
-        class:is-active={onlyArchived}
-        onclick={() => {
-          onlyArchived = true;
-        }}
-      >
-        仅已归档
-      </button>
-      <button
-        type="button"
-        class="filter-chip"
-        class:is-active={!onlyArchived}
-        onclick={() => {
-          onlyArchived = false;
-        }}
-      >
-        全部记录
-      </button>
+      {#each STATUS_OPTIONS as opt (opt.id)}
+        <button
+          type="button"
+          class="filter-chip"
+          class:is-active={statusFilter === opt.id}
+          onclick={() => {
+            statusFilter = opt.id;
+          }}
+        >
+          {opt.label}
+        </button>
+      {/each}
       <button type="button" class="back-btn" onclick={onclose}>返回清单</button>
+    </div>
+
+    <div class="archive-summary-bar">
+      <span class="summary-text">
+        共 <strong>{summaryStats.total}</strong> 条 · 已完成 <strong>{summaryStats.done}</strong> · 进行中 <strong>{summaryStats.active}</strong>
+      </span>
+      <button
+        type="button"
+        class="copy-summary-btn"
+        disabled={dayGroups.length === 0}
+        title="按天复制当前筛选范围的复盘文本（方便写日报/周报）"
+        onclick={() => void handleCopySummary()}
+      >
+        {copiedFeedback ? '已复制 ✓' : '复制复盘'}
+      </button>
     </div>
   </div>
 
   <div class="archive-list zm-scroll">
     {#if loading && visibleItems.length === 0}
       <div class="empty-tip">检索中…</div>
-    {:else if visibleItems.length === 0}
+    {:else if dayGroups.length === 0}
       <div class="empty-tip">
-        {search.trim() ? '未找到匹配的备忘记录' : '归档箱里空空如也'}
+        {search.trim()
+          ? '未找到匹配的备忘记录'
+          : rangeKind === 'all'
+            ? '暂无历史备忘记录'
+            : '该时间范围内暂无记录'}
       </div>
     {:else}
-      {#each visibleItems as note (note.id)}
-        {@const grp = note.groupId ? groupMap.get(note.groupId) : undefined}
-        {@const plainContent = richHtmlToPlainText(note.content)}
-        <div class="archive-card">
-          <div class="archive-main">
-            <div class="archive-title" class:is-done={note.isDone}>{note.title}</div>
-            {#if plainContent}
-              <div class="archive-content">{plainContent}</div>
-            {/if}
-            <div class="archive-meta">
-              {#if grp}
-                <span class="meta-dot">
-                  <span class="dot" style={`background:${grp.color}`}></span>
-                  {grp.name}
-                </span>
-              {/if}
-              <span>{note.isArchived ? '已归档' : note.isDone ? '已完成' : '进行中'}</span>
-              <span>{formatShortDateTime(note.updatedAt)}</span>
-            </div>
-          </div>
-
-          <div class="archive-actions">
-            {#if note.isArchived}
-              <button
-                type="button"
-                class="arch-btn is-accent"
-                title="恢复到主清单"
-                onclick={() => void onrestore(note)}
-              >
-                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
-                  <path d={ICONS.restore} />
-                </svg>
-              </button>
-            {/if}
-            <button
-              type="button"
-              class="arch-btn is-danger"
-              title="删除"
-              onclick={() => void ondelete(note)}
+      {#each dayGroups as dayGroup (dayGroup.dayKey)}
+        {@const isCollapsed = Boolean(collapsedDays[dayGroup.dayKey])}
+        {@const doneInDay = dayGroup.items.filter((n) => n.isDone || n.isArchived).length}
+        <section class="archive-day-group">
+          <button
+            type="button"
+            class="archive-day-header"
+            aria-expanded={!isCollapsed}
+            onclick={() => toggleDayCollapsed(dayGroup.dayKey)}
+          >
+            <svg
+              class="day-chevron"
+              viewBox="0 0 16 16"
+              width="11"
+              height="11"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
             >
-              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
-                <path d={ICONS.trash} />
-              </svg>
-            </button>
-          </div>
-        </div>
+              <path d={isCollapsed ? ICONS.chevronRight : ICONS.chevronDown} />
+            </svg>
+            <span class="day-primary" class:is-today={dayGroup.isToday}>{dayGroup.primary}</span>
+            <span class="day-secondary">{dayGroup.secondary}</span>
+            <span class="day-stat">完成 {doneInDay}/{dayGroup.items.length}</span>
+          </button>
+
+          {#if !isCollapsed}
+            <div class="archive-day-items">
+              {#each dayGroup.items as note (note.id)}
+                {@const grp = note.groupId ? groupMap.get(note.groupId) : undefined}
+                {@const plainContent = richHtmlToPlainText(note.content)}
+                {@const crossDayDone =
+                  note.doneAt !== null && !isSameLocalDay(note.createdAt, note.doneAt)}
+                <div class="archive-card">
+                  <div class="archive-main">
+                    <div class="archive-title" class:is-done={note.isDone || note.isArchived}>
+                      {note.title}
+                    </div>
+                    {#if plainContent}
+                      <div class="archive-content">{plainContent}</div>
+                    {/if}
+                    <div class="archive-meta">
+                      <span class="meta-time" title={`录入时间：${formatShortDateTime(note.createdAt)}`}>
+                        {formatTimeHHMM(note.createdAt)} 录入
+                      </span>
+                      {#if grp}
+                        <span class="meta-dot">
+                          <span class="dot" style={`background:${grp.color}`}></span>
+                          {grp.name}
+                        </span>
+                      {/if}
+                      <span
+                        class="meta-status"
+                        class:is-done={note.isDone || note.isArchived}
+                      >
+                        {note.isArchived ? '已归档' : note.isDone ? '已完成' : '进行中'}
+                      </span>
+                      {#if crossDayDone && note.doneAt !== null}
+                        <span class="meta-done-day">
+                          完成于 {formatShortDateTime(note.doneAt)}
+                        </span>
+                      {/if}
+                    </div>
+                  </div>
+
+                  <div class="archive-actions">
+                    {#if note.isArchived}
+                      <button
+                        type="button"
+                        class="arch-btn is-accent"
+                        title="恢复到主清单"
+                        onclick={() => void onrestore(note)}
+                      >
+                        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                          <path d={ICONS.restore} />
+                        </svg>
+                      </button>
+                    {/if}
+                    <button
+                      type="button"
+                      class="arch-btn is-danger"
+                      title="删除"
+                      onclick={() => void ondelete(note)}
+                    >
+                      <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                        <path d={ICONS.trash} />
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+              {/each}
+            </div>
+          {/if}
+        </section>
       {/each}
     {/if}
   </div>
@@ -191,7 +381,7 @@
   .archive-top {
     display: flex;
     flex-direction: column;
-    gap: 7px;
+    gap: 6px;
   }
 
   .search-box {
@@ -228,10 +418,39 @@
     padding: 0 2px;
   }
 
+  .archive-range-row {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 3px;
+    padding: 3px;
+    border-radius: 9px;
+    background: var(--bg-chip);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .range-chip {
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11px;
+    padding: 4px 2px;
+    cursor: pointer;
+    text-align: center;
+    white-space: nowrap;
+  }
+
+  .range-chip.is-active {
+    background: var(--bg-card);
+    color: var(--accent);
+    font-weight: 600;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+  }
+
   .archive-filter-row {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
   }
 
   .filter-chip {
@@ -239,15 +458,17 @@
     background: var(--bg-chip);
     color: var(--text-secondary);
     border-radius: 999px;
-    font-size: 11px;
-    padding: 3px 9px;
+    font-size: 10.5px;
+    padding: 2.5px 8px;
     cursor: pointer;
+    white-space: nowrap;
   }
 
   .filter-chip.is-active {
     background: var(--accent-soft);
     border-color: var(--accent);
     color: var(--accent);
+    font-weight: 500;
   }
 
   .back-btn {
@@ -258,6 +479,48 @@
     font-size: 11.5px;
     cursor: pointer;
     padding: 2px 4px;
+    white-space: nowrap;
+  }
+
+  .archive-summary-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 4px 8px;
+    border-radius: 8px;
+    background: var(--bg-chip);
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .summary-text {
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .summary-text strong {
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .copy-summary-btn {
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    background: var(--bg-card);
+    color: var(--accent);
+    font-size: 10.5px;
+    font-weight: 500;
+    padding: 2px 7px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .copy-summary-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
   }
 
   .archive-list {
@@ -265,7 +528,7 @@
     min-height: 0;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 10px;
     padding-right: 2px;
   }
 
@@ -276,11 +539,71 @@
     color: var(--text-muted);
   }
 
+  .archive-day-group {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .archive-day-header {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    width: 100%;
+    padding: 3px 4px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    cursor: pointer;
+    text-align: left;
+  }
+
+  .archive-day-header:hover {
+    background: var(--bg-chip);
+  }
+
+  .day-chevron {
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .day-primary {
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .day-primary.is-today {
+    color: var(--accent);
+  }
+
+  .day-secondary {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .day-stat {
+    margin-left: auto;
+    font-size: 10.5px;
+    color: var(--text-muted);
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--bg-chip);
+    flex-shrink: 0;
+  }
+
+  .archive-day-items {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
   .archive-card {
     display: flex;
     align-items: flex-start;
     gap: 8px;
-    padding: 8px 9px;
+    padding: 7px 9px;
     border-radius: var(--radius-card);
     background: var(--bg-card);
     border: 1px solid var(--border-subtle);
@@ -319,6 +642,19 @@
     flex-wrap: wrap;
     gap: 6px;
     font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .meta-time {
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .meta-status.is-done {
+    color: var(--accent);
+  }
+
+  .meta-done-day {
     color: var(--text-muted);
   }
 
