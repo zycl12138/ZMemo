@@ -120,6 +120,7 @@ import {
   type PetLifePollResultDto,
   type PetMealFeedResultDto,
   type PetMemorySummaryDto,
+  type PetMenuLayoutDto,
   type PetOpacityPreviewPayload,
   type PetRpgStateDto,
   type PetSignalEvent,
@@ -492,9 +493,22 @@ export async function petSetHitRegions(regions: PetHitRegion[]): Promise<void> {
   return invoke<void>('pet_set_hit_regions', { regions });
 }
 
-export async function petSetMenuOpen(open: boolean): Promise<void> {
-  if (!isTauriRuntime()) return;
-  return invoke<void>('pet_set_menu_open', { open });
+export async function petSetMenuOpen(open: boolean): Promise<PetMenuLayoutDto | null> {
+  if (!isTauriRuntime()) {
+    if (!open) return null;
+    return {
+      windowWidth: 426,
+      windowHeight: 484,
+      stageOffsetX: 0,
+      stageOffsetY: 144,
+      menuLeft: 190,
+      menuTop: 8,
+      menuWidth: 228,
+      menuMaxHeight: 468,
+      side: 'right'
+    };
+  }
+  return invoke<PetMenuLayoutDto | null>('pet_set_menu_open', { open });
 }
 
 export async function getPetMemorySummary(species?: string): Promise<PetMemorySummaryDto> {

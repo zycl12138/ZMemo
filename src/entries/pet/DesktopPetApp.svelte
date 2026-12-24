@@ -2,6 +2,7 @@
   import { untrack } from 'svelte';
   import {
     detectInitialPlatform,
+    emitPetOpacityPreview,
     getDesktopPetState,
     getPetCatalog,
     getPetMemorySummary,
@@ -43,6 +44,7 @@
     PetFocusMode,
     PetHitRegion,
     PetId,
+    PetMenuLayoutDto,
     PetMoodKind,
     PetRpgStateDto,
     PetSignalEvent,
@@ -97,16 +99,17 @@
     xiaoman: '小满'
   };
 
-  const FOCUS_MODE_CYCLE: readonly PetFocusMode[] = ['normal', 'ghost', 'muted', 'hidden'];
-
-  const FOCUS_MODE_META: Readonly<
-    Record<PetFocusMode, { icon: string; shortLabel: string; label: string; nextLabel: string }>
-  > = {
-    normal: { icon: '🔔', shortLabel: '勿扰', label: '正常', nextLabel: '半透明穿透' },
-    ghost: { icon: '👻', shortLabel: '穿透', label: '半透明穿透', nextLabel: '静音' },
-    muted: { icon: '🔇', shortLabel: '静音', label: '静音', nextLabel: '专注隐身' },
-    hidden: { icon: '🙈', shortLabel: '隐身', label: '专注隐身', nextLabel: '正常' }
-  };
+  const FOCUS_MODE_OPTIONS: ReadonlyArray<{
+    id: PetFocusMode;
+    icon: string;
+    label: string;
+    title: string;
+  }> = [
+    { id: 'normal', icon: '🔔', label: '正常', title: '正常陪伴，显示对话气泡并可互动' },
+    { id: 'muted', icon: '🔇', label: '静音', title: '仅保留安静动作，暂停对话气泡与捣乱' },
+    { id: 'ghost', icon: '👻', label: '穿透', title: '鼠标直接穿透宠物操作背后窗口（托盘可恢复）' },
+    { id: 'hidden', icon: '🙈', label: '隐藏', title: '暂时隐藏桌面宠物（托盘可随时唤回）' }
+  ];
 
   const DOUBLE_CLICK_HINTS: Readonly<Record<PetDoubleClickAction, string>> = {
     ball: '双击丢球',
@@ -239,6 +242,7 @@
 
   let docHidden = $state(typeof document !== 'undefined' ? document.hidden : false);
   let menuOpen = $state(false);
+  let menuLayout = $state<PetMenuLayoutDto | null>(null);
   let isDragging = $state(false);
   let actorHovered = $state(false);
   let dangleTilt = $state(0);
@@ -351,6 +355,8 @@
   let lastPettedSentAt = 0;
 
   let reportedMenuOpen = false;
+  let lastMenuStageSize = 0;
+  let menuSyncSeq = 0;
   let lastReportedHitRegions: PetHitRegion[] | null = null;
   let lastReportedHitDpr = 0;
   let scheduleHitRegionsImpl: (() => void) | null = null;
@@ -377,6 +383,10 @@
   const stageSize = $derived(
     Math.round(petState.windowSize ?? resolvePetWindowSize(spriteWidth))
   );
+  const rootWidth = $derived(menuLayout ? menuLayout.windowWidth : stageSize);
+  const rootHeight = $derived(menuLayout ? menuLayout.windowHeight : stageSize);
+  const stageOffsetX = $derived(menuLayout ? menuLayout.stageOffsetX : 0);
+  const stageOffsetY = $derived(menuLayout ? menuLayout.stageOffsetY : 0);
 
   const effectiveDragging = $derived(isDragging || petState.surface === 'drag');
   const effectiveTilt = $derived(
@@ -439,7 +449,6 @@
   const petVisualOpacity = $derived(
     resolvePetEffectiveOpacity(focusMode, effectivePetOpacity, effectivePetGhostOpacity)
   );
-  const focusMeta = $derived(FOCUS_MODE_META[focusMode]);
   const showPomodoroCompletePrompt = $derived(
     completedPomodoroNote !== null &&
       !menuOpen &&
@@ -1292,12 +1301,43 @@
     });
   }
 
-  // Notify Rust whenever the right-click mini menu opens or closes (Windows outside-click dismiss)
+  // Notify Rust whenever the right-click mini menu opens, closes, or pet size changes while open
   $effect(() => {
     const nextOpen = menuOpen && isDesktopPetMode && !isGhostFocus && !isHiddenFocus;
-    if (nextOpen === reportedMenuOpen) return;
-    reportedMenuOpen = nextOpen;
-    void petSetMenuOpen(nextOpen).catch(() => {});
+    const curStage = stageSize;
+    untrack(() => {
+      if (nextOpen === reportedMenuOpen && (!nextOpen || curStage === lastMenuStageSize)) {
+        return;
+      }
+      reportedMenuOpen = nextOpen;
+      lastMenuStageSize = curStage;
+      const seq = ++menuSyncSeq;
+      if (!nextOpen) {
+        if (previewPetOpacity !== null) {
+          previewPetOpacity = null;
+          void emitPetOpacityPreview({}).catch(() => {});
+        }
+        void petSetMenuOpen(false)
+          .catch(() => {})
+          .finally(() => {
+            if (seq === menuSyncSeq) {
+              menuLayout = null;
+            }
+          });
+      } else {
+        void petSetMenuOpen(true)
+          .then((layout) => {
+            if (seq === menuSyncSeq && menuOpen) {
+              menuLayout = layout;
+            }
+          })
+          .catch(() => {
+            if (seq === menuSyncSeq) {
+              menuLayout = null;
+            }
+          });
+      }
+    });
   });
 
   // Windows desktop pet hit-region observers (rAF-coalesced, deduped, zero idle CPU)
@@ -1332,8 +1372,8 @@
         return;
       }
       const stageRect = root.getBoundingClientRect();
-      const maxW = stageRect.width > 0 ? stageRect.width : stageSize;
-      const maxH = stageRect.height > 0 ? stageRect.height : stageSize;
+      const maxW = stageRect.width > 0 ? stageRect.width : rootWidth;
+      const maxH = stageRect.height > 0 ? stageRect.height : rootHeight;
       const nodes = Array.from(root.querySelectorAll<HTMLElement>(PET_HIT_REGION_SELECTOR));
       const regions: PetHitRegion[] = [];
       for (const el of nodes) {
@@ -1406,6 +1446,7 @@
       stageSize,
       spriteWidth,
       menuOpen,
+      menuLayout,
       isSleeping,
       focusMode,
       renderedBubbleText,
@@ -1655,8 +1696,8 @@
           clearTimeout(dblClickBallTimer);
           dblClickBallTimer = null;
         }
-        const anchorX = clampAnchor(downClientX);
-        const anchorY = clampAnchor(downClientY);
+        const anchorX = clampAnchor(downClientX - stageOffsetX);
+        const anchorY = clampAnchor(downClientY - stageOffsetY);
         void petDragStart(anchorX, anchorY)
           .then((nextState) => {
             applyIncomingPetState(nextState);
@@ -2073,19 +2114,40 @@
     }
   }
 
-  async function handleCapsuleFocusMode(): Promise<void> {
-    menuOpen = false;
-    const curIdx = FOCUS_MODE_CYCLE.indexOf(focusMode);
-    const nextMode = FOCUS_MODE_CYCLE[(curIdx + 1) % FOCUS_MODE_CYCLE.length];
+  async function selectFocusModeFromMenu(nextMode: PetFocusMode): Promise<void> {
+    if (nextMode === 'ghost' || nextMode === 'hidden') {
+      menuOpen = false;
+    }
+    if (nextMode === focusMode) return;
     try {
       const updated = await petSetFocusMode(nextMode);
       settings = updated;
       applyFocusMode(updated.petFocusMode ?? nextMode);
-      if (focusMode === 'normal') {
-        showLocalBubble('已恢复正常陪伴模式～', 'care', 2400);
+      if (nextMode === 'normal') {
+        showLocalBubble('已恢复正常陪伴模式～', 'care', 2200);
       }
     } catch (err) {
-      console.error('[ZMemo] desktop-pet focus mode cycle failed:', err);
+      console.error('[ZMemo] desktop-pet focus mode update failed:', err);
+    }
+  }
+
+  function handleMenuOpacityInput(event: Event): void {
+    const target = event.currentTarget as HTMLInputElement;
+    const nextOpacity = normalizePetOpacity(Number(target.value), DEFAULT_PET_OPACITY);
+    previewPetOpacity = nextOpacity;
+    void emitPetOpacityPreview({ petOpacity: nextOpacity }).catch(() => {});
+  }
+
+  async function handleMenuOpacityCommit(event: Event): Promise<void> {
+    const target = event.currentTarget as HTMLInputElement;
+    const nextOpacity = normalizePetOpacity(Number(target.value), DEFAULT_PET_OPACITY);
+    try {
+      settings = await updateSettings({ petOpacity: nextOpacity });
+    } catch (err) {
+      console.error('[ZMemo] desktop-pet opacity update failed:', err);
+    } finally {
+      previewPetOpacity = null;
+      void emitPetOpacityPreview({}).catch(() => {});
     }
   }
 
@@ -2138,6 +2200,10 @@
     event.preventDefault();
     // The right-click menu stays available with interaction off (explicit user commands).
     if (!isDesktopPetMode || isDragging || isGhostFocus || isHiddenFocus) return;
+    const target = event.target as Node | null;
+    if (menuOpen && target && menuEl?.contains(target)) {
+      return;
+    }
     const nextOpen = !menuOpen;
     menuOpen = nextOpen;
     if (nextOpen && rpgEnabled) {
@@ -2212,7 +2278,7 @@
   class:is-focus-ghost={isGhostFocus}
   class:is-focus-muted={isMutedFocus}
   class:is-focus-hidden={isHiddenFocus || !isDesktopPetMode}
-  style={`width:${stageSize}px;height:${stageSize}px;`}
+  style={`width:${rootWidth}px;height:${rootHeight}px;`}
   data-surface={petState.surface}
   data-pose={effectivePose}
   data-anim={effectiveAnim}
@@ -2224,6 +2290,10 @@
   oncontextmenu={handleContextMenu}
 >
   {#if isDesktopPetMode && species && !isHiddenFocus}
+    <div
+      class="desktop-pet-viewport"
+      style={`left:${stageOffsetX}px;top:${stageOffsetY}px;width:${stageSize}px;height:${stageSize}px;`}
+    >
     <div
       class="desktop-pet-visual"
       class:is-previewing={isOpacityPreviewing}
@@ -2622,12 +2692,19 @@
       </button>
     </div>
     </div>
+    </div>
 
-    <!-- Compact Scrollable Right-Click Mini Menu (outside opacity layer so menu never dims!) -->
-    {#if menuOpen && !isGhostFocus}
+    <!-- Spacious Side-by-Side Right-Click Menu (0% pet occlusion, outside opacity layer!) -->
+    {#if menuOpen && menuLayout && !isGhostFocus}
+      <div
+        class="pet-menu-slot"
+        class:is-align-bottom={menuLayout.stageOffsetY > 0}
+        style={`left:${menuLayout.menuLeft}px;top:${menuLayout.menuTop}px;width:${menuLayout.menuWidth}px;height:${menuLayout.menuMaxHeight}px;`}
+      >
       <div
         bind:this={menuEl}
         class="pet-mini-menu"
+        class:is-side-left={menuLayout.side === 'left'}
         role="menu"
         aria-label="桌面宠物快捷菜单"
       >
@@ -2650,8 +2727,8 @@
                   class="meter-heart"
                   class:is-filled={slot <= affectionHearts}
                   viewBox="0 0 12 11"
-                  width="9"
-                  height="8"
+                  width="10"
+                  height="9"
                   aria-hidden="true"
                 >
                   <path
@@ -2731,17 +2808,46 @@
               <span class="capsule-text">中心</span>
             </button>
           {/if}
-          <button
-            type="button"
-            class="pet-capsule-btn"
-            class:is-active={focusMode !== 'normal'}
-            title={`防打扰：当前「${focusMeta.label}」→ 点击切换「${focusMeta.nextLabel}」`}
-            aria-label={`防打扰，当前${focusMeta.label}`}
-            onclick={() => void handleCapsuleFocusMode()}
-          >
-            <span class="capsule-icon" aria-hidden="true">{focusMeta.icon}</span>
-            <span class="capsule-text">{focusMeta.shortLabel}</span>
-          </button>
+        </div>
+
+        <!-- Direct Focus/DND Mode & Live Opacity Controls -->
+        <div class="pet-control-card" role="group" aria-label="防打扰与透明度">
+          <div class="pet-control-head">
+            <span class="pet-control-title">防打扰模式</span>
+          </div>
+          <div class="pet-focus-grid">
+            {#each FOCUS_MODE_OPTIONS as opt (opt.id)}
+              <button
+                type="button"
+                class="pet-focus-pill"
+                class:is-active={focusMode === opt.id}
+                title={opt.title}
+                aria-pressed={focusMode === opt.id}
+                onclick={() => void selectFocusModeFromMenu(opt.id)}
+              >
+                <span class="pet-focus-icon" aria-hidden="true">{opt.icon}</span>
+                <span>{opt.label}</span>
+              </button>
+            {/each}
+          </div>
+
+          <label class="pet-opacity-control">
+            <span class="pet-control-head">
+              <span class="pet-control-title">宠物透明度</span>
+              <span class="pet-control-val">{effectivePetOpacity}%</span>
+            </span>
+            <input
+              type="range"
+              class="pet-opacity-slider"
+              min="10"
+              max="100"
+              step="5"
+              value={effectivePetOpacity}
+              aria-label="宠物透明度"
+              oninput={handleMenuOpacityInput}
+              onchange={(e) => void handleMenuOpacityCommit(e)}
+            />
+          </label>
         </div>
 
         <div class="pet-menu-list">
@@ -2939,6 +3045,7 @@
           </button>
         </div>
       </div>
+      </div>
     {/if}
   {/if}
 </div>
@@ -2958,6 +3065,11 @@
 
   .desktop-pet-stage.is-focus-hidden {
     display: none;
+  }
+
+  .desktop-pet-viewport {
+    position: absolute;
+    pointer-events: none;
   }
 
   .desktop-pet-visual {
@@ -3724,33 +3836,42 @@
   }
 
   /* ============================================================
-   * Upgraded Compact Right-Click Mini Menu (fits >=180x180 cleanly)
+   * Spacious Non-Occluding Side-by-Side Right-Click Menu
    * ============================================================ */
-  .pet-mini-menu {
+  .pet-menu-slot {
     position: absolute;
-    top: 6px;
-    left: 50%;
-    transform: translateX(-50%);
-    width: min(168px, calc(100% - 12px));
-    max-height: calc(100% - 12px);
+    z-index: 25;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-start;
+    pointer-events: none;
+  }
+
+  .pet-menu-slot.is-align-bottom {
+    justify-content: flex-end;
+  }
+
+  .pet-mini-menu {
+    position: relative;
+    width: 100%;
+    max-height: 100%;
     overflow-y: auto;
     overflow-x: hidden;
     overscroll-behavior: contain;
-    z-index: 25;
-    padding: 4px;
-    border-radius: 12px;
+    padding: 8px;
+    border-radius: 14px;
     background: var(--bg-popover);
     border: 1px solid var(--border-subtle);
     box-shadow: var(--shadow-popover);
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: 5px;
     pointer-events: auto;
     animation: zm-dp-menu-in 140ms cubic-bezier(0.22, 1, 0.36, 1) 1 backwards;
   }
 
   .pet-mini-menu::-webkit-scrollbar {
-    width: 3px;
+    width: 4px;
   }
 
   .pet-mini-menu::-webkit-scrollbar-track {
@@ -3759,17 +3880,17 @@
 
   .pet-mini-menu::-webkit-scrollbar-thumb {
     background: var(--scrollbar-thumb);
-    border-radius: 3px;
+    border-radius: 4px;
   }
 
   .pet-menu-header {
-    padding: 3px 5px;
-    border-radius: 8px;
+    padding: 6px 8px;
+    border-radius: 10px;
     background: var(--bg-menu-header);
     border: 1px solid var(--border-subtle);
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: 3px;
     flex-shrink: 0;
   }
 
@@ -3778,40 +3899,40 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 4px;
+    gap: 6px;
   }
 
   .pet-mood-label {
     display: inline-flex;
     align-items: center;
-    gap: 3px;
-    font-size: 10px;
+    gap: 4px;
+    font-size: 11.5px;
     font-weight: 600;
     color: var(--text-primary);
-    line-height: 1.15;
+    line-height: 1.25;
   }
 
   .pet-mood-emoji {
-    font-size: 10.5px;
+    font-size: 12px;
     line-height: 1;
   }
 
   .pet-tier-pill {
-    padding: 1px 5px;
+    padding: 1px 7px;
     border-radius: 999px;
     background: var(--accent-soft);
     color: var(--accent);
-    font-size: 8.5px;
+    font-size: 10px;
     font-weight: 600;
-    line-height: 1.25;
+    line-height: 1.35;
     flex-shrink: 0;
   }
 
   .pet-affection-score {
-    font-size: 9px;
+    font-size: 10.5px;
     font-weight: 500;
     color: var(--text-secondary);
-    line-height: 1.15;
+    line-height: 1.2;
   }
 
   .pet-menu-meta-row {
@@ -3819,15 +3940,15 @@
     align-items: center;
     justify-content: space-between;
     flex-wrap: nowrap;
-    gap: 4px;
+    gap: 6px;
     min-width: 0;
   }
 
   .pet-companion-days {
-    font-size: 9px;
+    font-size: 10px;
     font-weight: 500;
     color: var(--text-muted);
-    line-height: 1.2;
+    line-height: 1.25;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -3838,13 +3959,13 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    padding: 1px 5px;
+    padding: 1px 6px;
     border-radius: 999px;
     background: var(--rpg-pill-bg);
     color: var(--rpg-pill-text);
-    font-size: 8.5px;
+    font-size: 9.5px;
     font-weight: 700;
-    line-height: 1.2;
+    line-height: 1.3;
     flex-shrink: 0;
   }
 
@@ -3856,31 +3977,31 @@
   /* Top Quick Capsule Bar */
   .pet-capsule-bar {
     display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
-    gap: 2px;
-    padding: 2px;
-    border-radius: 9px;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 3px;
+    padding: 3px;
+    border-radius: 10px;
     background: var(--capsule-bg);
     border: 1px solid var(--border-subtle);
     flex-shrink: 0;
   }
 
   .pet-capsule-bar.is-compact {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .pet-capsule-btn {
     border: 0;
-    border-radius: 7px;
+    border-radius: 8px;
     background: transparent;
     color: var(--text-secondary);
-    padding: 2px 1px;
+    padding: 5px 2px;
     margin: 0;
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 1px;
+    gap: 2px;
     cursor: pointer;
     min-width: 0;
     transition: background-color 120ms ease, color 120ms ease, transform 120ms ease;
@@ -3892,7 +4013,7 @@
   }
 
   .pet-capsule-btn:active {
-    transform: scale(0.94);
+    transform: scale(0.95);
   }
 
   .pet-capsule-btn.is-active {
@@ -3902,23 +4023,114 @@
   }
 
   .capsule-icon {
-    font-size: 11px;
-    line-height: 1.05;
+    font-size: 13px;
+    line-height: 1.1;
   }
 
   .capsule-text {
-    font-size: 8.5px;
-    line-height: 1.1;
+    font-size: 10px;
+    line-height: 1.15;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
     max-width: 100%;
   }
 
+  /* Focus Mode & Live Opacity Controls */
+  .pet-control-card {
+    padding: 6px 8px;
+    border-radius: 10px;
+    background: var(--bg-menu-header);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .pet-control-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .pet-control-title {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    line-height: 1.2;
+  }
+
+  .pet-control-val {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--accent);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .pet-focus-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 3px;
+  }
+
+  .pet-focus-pill {
+    border: 1px solid var(--border-subtle);
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text-secondary);
+    padding: 4px 2px;
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 1px;
+    font-size: 9.5px;
+    font-weight: 500;
+    line-height: 1.2;
+    cursor: pointer;
+    transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+  }
+
+  .pet-focus-icon {
+    font-size: 11px;
+    line-height: 1;
+  }
+
+  .pet-focus-pill:hover {
+    background: var(--accent-soft);
+    color: var(--accent);
+    border-color: var(--accent);
+  }
+
+  .pet-focus-pill.is-active {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #ffffff;
+    font-weight: 600;
+  }
+
+  .pet-opacity-control {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    cursor: pointer;
+  }
+
+  .pet-opacity-slider {
+    width: 100%;
+    height: 16px;
+    margin: 0;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+
   .pet-heart-meter {
     display: inline-flex;
     align-items: center;
-    gap: 1.5px;
+    gap: 2px;
     flex-shrink: 0;
   }
 
@@ -3934,28 +4146,28 @@
   .pet-menu-list {
     display: flex;
     flex-direction: column;
-    gap: 1px;
+    gap: 2px;
   }
 
   .pet-menu-split {
     display: flex;
     align-items: center;
-    gap: 2px;
+    gap: 4px;
   }
 
   .pet-menu-btn {
     width: 100%;
     border: 0;
-    border-radius: 7px;
+    border-radius: 8px;
     background: transparent;
     color: var(--text-primary);
-    font-size: 10.5px;
+    font-size: 12px;
     font-weight: 500;
-    line-height: 1.2;
-    padding: 3.5px 6px;
+    line-height: 1.3;
+    padding: 6px 8px;
     display: flex;
     align-items: center;
-    gap: 5px;
+    gap: 7px;
     cursor: pointer;
     text-align: left;
     transition: background-color 120ms ease, color 120ms ease;
@@ -3963,7 +4175,7 @@
 
   .pet-menu-btn.is-half {
     width: 50%;
-    padding: 3.5px 5px;
+    padding: 6px 7px;
     justify-content: flex-start;
   }
 
@@ -3980,9 +4192,9 @@
 
   .pet-menu-btn.is-return {
     border-top: 1px solid var(--border-subtle);
-    border-radius: 0 0 7px 7px;
-    margin-top: 2px;
-    padding-top: 5.5px;
+    border-radius: 0 0 8px 8px;
+    margin-top: 3px;
+    padding-top: 7px;
   }
 
   .menu-label {
@@ -3994,13 +4206,13 @@
   }
 
   .menu-status-pill {
-    padding: 1px 5px;
+    padding: 1px 6px;
     border-radius: 999px;
     background: var(--menu-pill-off-bg);
     color: var(--menu-pill-off-text);
-    font-size: 9px;
+    font-size: 10px;
     font-weight: 600;
-    line-height: 1.3;
+    line-height: 1.35;
     flex-shrink: 0;
   }
 
@@ -4010,14 +4222,14 @@
   }
 
   .menu-meta-tag {
-    font-size: 9.5px;
+    font-size: 10.5px;
     color: var(--text-muted);
     flex-shrink: 0;
   }
 
   .menu-dot {
-    width: 5.5px;
-    height: 5.5px;
+    width: 6px;
+    height: 6px;
     border-radius: 50%;
     flex-shrink: 0;
     background: var(--accent);
@@ -4032,18 +4244,18 @@
   }
 
   .pet-toy-section {
-    padding: 4px 5px 5px;
+    padding: 6px 7px 7px;
     margin: 2px 0;
-    border-radius: 7px;
+    border-radius: 9px;
     background: var(--bg-menu-header);
     border: 1px solid var(--border-subtle);
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    gap: 5px;
   }
 
   .pet-toy-title {
-    font-size: 9.5px;
+    font-size: 10.5px;
     font-weight: 600;
     color: var(--text-secondary);
     line-height: 1.2;
@@ -4052,24 +4264,24 @@
   .pet-toy-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 3px;
+    gap: 4px;
   }
 
   .pet-toy-btn,
   .pet-skit-btn {
     border: 1px solid var(--border-subtle);
-    border-radius: 6px;
+    border-radius: 7px;
     background: transparent;
     color: var(--text-primary);
-    font-size: 9.5px;
+    font-size: 11px;
     font-weight: 500;
-    line-height: 1.2;
-    padding: 3.5px 4px;
+    line-height: 1.25;
+    padding: 5px 6px;
     margin: 0;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 3px;
+    gap: 4px;
     white-space: nowrap;
     cursor: pointer;
     min-width: 0;
@@ -4078,7 +4290,7 @@
 
   .pet-skit-btn {
     flex: 1;
-    padding: 4px 4px;
+    padding: 5.5px 6px;
     font-weight: 600;
   }
 

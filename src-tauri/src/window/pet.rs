@@ -8,8 +8,8 @@ use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindo
 
 use crate::db::{
     is_valid_pet_focus_mode, resolve_pet_sprite_width, resolve_pet_window_size, AppSettingsDto,
-    DesktopPetStateDto, InWindowPetHostDto, InWindowPetTargetDto, PetMicroEventDto,
-    PetSignalPayload, UpdateSettingsInput,
+    DesktopPetStateDto, InWindowPetHostDto, InWindowPetTargetDto, PetMenuLayoutDto,
+    PetMicroEventDto, PetSignalPayload, UpdateSettingsInput,
 };
 use crate::platform::{
     self, normalize_zmemo_perch_type, ExternalWindowRect, SystemMetricsSnapshot,
@@ -118,6 +118,10 @@ const REMINDER_OVERDUE_SUPPRESS_WINDOW: Duration = Duration::from_secs(90);
 const DEEP_IDLE_SLEEP_THRESHOLD_QUIET: Duration = Duration::from_secs(180);
 const DEEP_IDLE_SLEEP_THRESHOLD_BALANCED: Duration = Duration::from_secs(300);
 const DEEP_SLEEP_CURSOR_PROBE_INTERVAL: Duration = Duration::from_secs(30);
+const PET_MENU_WIDTH: f64 = 228.0;
+const PET_MENU_GAP: f64 = 10.0;
+const PET_MENU_MAX_HEIGHT: f64 = 468.0;
+const PET_MENU_PAD: f64 = 8.0;
 const WINDOW_TOP_CHECK_INTERVAL: Duration = Duration::from_millis(2500);
 const ZMEMO_MOVE_NOTIFY_DEBOUNCE: Duration = Duration::from_millis(200);
 const CHASING_SLEEP_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -549,6 +553,7 @@ struct PetRuntime {
     last_autonomous_toy: u8,
     off_work_away: bool,
     off_work_exit_dir: f64,
+    menu_open: bool,
 }
 
 impl PetRuntime {
@@ -657,6 +662,7 @@ impl PetRuntime {
             last_autonomous_toy: 0,
             off_work_away: false,
             off_work_exit_dir: 1.0,
+            menu_open: false,
         }
     }
 
@@ -4127,6 +4133,217 @@ fn move_pet_window_with_exact_scale(
     }
 }
 
+fn set_pet_window_rect(
+    win: &WebviewWindow,
+    x: f64,
+    y: f64,
+    logical_width: f64,
+    logical_height: f64,
+    resolved_scale: f64,
+) {
+    crate::diagnostics::record_pet_move();
+    let safe_w = logical_width.max(PET_WINDOW_SIZE);
+    let safe_h = logical_height.max(PET_WINDOW_SIZE);
+    #[cfg(target_os = "macos")]
+    {
+        let _ = resolved_scale;
+        let _ = platform::set_window_frame_logical(win, x, y, safe_w, safe_h, None);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let scale = if resolved_scale.is_finite() && resolved_scale > 0.1 {
+            resolved_scale.clamp(0.5, 4.0)
+        } else {
+            win.scale_factor().unwrap_or(1.0).max(0.5)
+        };
+        let _ = platform::set_window_frame_desktop(win, x, y, safe_w * scale, safe_h * scale, None);
+    }
+}
+
+fn resolve_pet_menu_coord_scale(
+    win: &WebviewWindow,
+    monitors: &[MonitorRect],
+    x: f64,
+    y: f64,
+    logical_window_size: f64,
+    cur_scale: f64,
+) -> f64 {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (win, monitors, x, y, logical_window_size, cur_scale);
+        1.0
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let safe_cur_scale = if cur_scale.is_finite() && cur_scale > 0.1 {
+            cur_scale.clamp(0.5, 4.0)
+        } else {
+            win.scale_factor().unwrap_or(1.0).clamp(0.5, 4.0)
+        };
+        let base_size = logical_window_size.max(PET_WINDOW_SIZE);
+        if !monitors.is_empty() {
+            monitor_scale_at(
+                monitors,
+                x + base_size * safe_cur_scale * 0.5,
+                y + base_size * safe_cur_scale * 0.5,
+            )
+            .clamp(0.5, 4.0)
+        } else {
+            safe_cur_scale
+        }
+    }
+}
+
+/// Pure layout calculator for the side-by-side non-occluding pet right-click menu.
+/// Returns `(expanded_win_x, expanded_win_y, PetMenuLayoutDto)` in the same coordinate unit as
+/// `pet_x`/`pet_y` (`coord_scale = 1.0` logical pts on macOS; `monitor_scale` desktop px on Windows)
+/// while guaranteeing `win_x + stage_offset_x * scale == pet_x` and zero overlap with the pet stage.
+pub(crate) fn compute_pet_menu_layout(
+    monitors: &[MonitorRect],
+    pet_x: f64,
+    pet_y: f64,
+    pet_window_size: f64,
+    coord_scale: f64,
+) -> (f64, f64, PetMenuLayoutDto) {
+    let scale = if coord_scale.is_finite() && coord_scale > 0.1 {
+        coord_scale.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    let pet_size = pet_window_size.max(PET_WINDOW_SIZE);
+    let pet_desk = pet_size * scale;
+    let gap = PET_MENU_GAP;
+    let pad = PET_MENU_PAD;
+
+    if monitors.is_empty() {
+        let menu_left = (pet_size + gap).round();
+        let menu_top = pad;
+        let menu_width = PET_MENU_WIDTH;
+        let menu_max_height = PET_MENU_MAX_HEIGHT;
+        let window_width = (menu_left + menu_width + pad).ceil();
+        let window_height = (menu_top + menu_max_height + pad).max(pet_size).ceil();
+        return (
+            pet_x,
+            pet_y,
+            PetMenuLayoutDto {
+                window_width,
+                window_height,
+                stage_offset_x: 0.0,
+                stage_offset_y: 0.0,
+                menu_left,
+                menu_top,
+                menu_width,
+                menu_max_height,
+                side: "right".to_string(),
+            },
+        );
+    }
+
+    let mon_idx =
+        find_nearest_monitor_index(monitors, pet_x + pet_desk * 0.5, pet_y + pet_desk * 0.5)
+            .unwrap_or(0);
+    let mon = &monitors[mon_idx];
+    let mon_left = mon.work_x;
+    let mon_top = mon.work_y;
+    let mon_right = mon.work_x + mon.work_width;
+    let mon_bottom = mon.work_y + mon.work_height;
+
+    let pet_left = pet_x;
+    let pet_right = pet_x + pet_desk;
+    let pet_top = pet_y;
+
+    let space_right = mon_right - pet_right;
+    let space_left = pet_left - mon_left;
+    let need_side = (gap + PET_MENU_WIDTH + pad) * scale;
+
+    let place_right = if space_right >= need_side {
+        true
+    } else if space_left >= need_side {
+        false
+    } else {
+        space_right >= space_left
+    };
+
+    let avail_side_logical = if place_right {
+        space_right / scale - gap - pad
+    } else {
+        space_left / scale - gap - pad
+    };
+    let menu_width = if avail_side_logical >= PET_MENU_WIDTH {
+        PET_MENU_WIDTH
+    } else {
+        avail_side_logical.clamp(184.0, PET_MENU_WIDTH).floor()
+    };
+
+    let (stage_offset_x, menu_left, window_width, win_x, side) = if place_right {
+        let m_left = (pet_size + gap).round();
+        let w_width = (m_left + menu_width + pad).ceil();
+        (0.0, m_left, w_width, pet_left, "right")
+    } else {
+        let m_left = pad;
+        let s_off_x = (pad + menu_width + gap).ceil();
+        let w_width = (s_off_x + pet_size).ceil();
+        (s_off_x, m_left, w_width, pet_left - s_off_x * scale, "left")
+    };
+
+    let menu_max_height = ((mon_bottom - mon_top) / scale - 24.0)
+        .clamp(240.0, PET_MENU_MAX_HEIGHT)
+        .floor();
+    let menu_h_desk = menu_max_height * scale;
+    let min_menu_y = mon_top + 12.0 * scale;
+    let max_menu_y = (mon_bottom - 12.0 * scale - menu_h_desk).max(min_menu_y);
+    let ideal_menu_y = (pet_top + pet_desk * 0.5 - menu_h_desk * 0.5).clamp(min_menu_y, max_menu_y);
+
+    let delta_y = ((ideal_menu_y - pet_top) / scale).round();
+    let rel_top = 0.0_f64.min(delta_y - pad);
+    let rel_bottom = pet_size.max(delta_y + menu_max_height + pad);
+    let stage_offset_y = (-rel_top).round();
+    let menu_top = (delta_y + stage_offset_y).round();
+    let window_height = (rel_bottom - rel_top).ceil();
+    let win_y = pet_top - stage_offset_y * scale;
+
+    (
+        win_x,
+        win_y,
+        PetMenuLayoutDto {
+            window_width,
+            window_height,
+            stage_offset_x,
+            stage_offset_y,
+            menu_left,
+            menu_top,
+            menu_width,
+            menu_max_height,
+            side: side.to_string(),
+        },
+    )
+}
+
+fn close_menu_window_if_open(app: &AppHandle, monitors: &[MonitorRect]) {
+    let restore = engine()
+        .inner
+        .lock()
+        .ok()
+        .and_then(|mut rt| {
+            if !rt.menu_open {
+                return None;
+            }
+            rt.menu_open = false;
+            Some((
+                rt.body.x,
+                rt.body.y,
+                rt.body.window_size,
+                rt.body.current_scale,
+            ))
+        });
+    if let Some((x, y, win_size, cur_scale)) = restore {
+        if let Some(win) = app.get_webview_window(DESKTOP_PET_LABEL) {
+            let _ = pet_input::set_menu_open(&win, false);
+            move_pet_window(&win, monitors, x, y, win_size, cur_scale);
+        }
+    }
+}
+
 pub fn get_pet_affection(app: &AppHandle) -> i64 {
     pet_rpg::get_bond_mirrored_affection(app)
 }
@@ -4193,6 +4410,8 @@ fn apply_focus_mode_window(app: &AppHandle, mode: PetFocusMode) -> Result<bool, 
     let was_visible = win.is_visible().unwrap_or(false);
     match mode {
         PetFocusMode::Hidden => {
+            let monitors = collect_desktop_monitors(app);
+            close_menu_window_if_open(app, &monitors);
             let _ = pet_input::set_menu_open(&win, false);
             if let Err(err) = apply_desktop_pet_click_through(&win, false, false) {
                 crate::diagnostics::record_log(
@@ -4207,6 +4426,8 @@ fn apply_focus_mode_window(app: &AppHandle, mode: PetFocusMode) -> Result<bool, 
             platform::hide_desktop_pet_window(&win)?;
         }
         PetFocusMode::Ghost => {
+            let monitors = collect_desktop_monitors(app);
+            close_menu_window_if_open(app, &monitors);
             apply_desktop_pet_click_through(&win, true, !was_visible)?;
             if !was_visible {
                 if let Err(err) = platform::show_desktop_pet_window(&win) {
@@ -5806,7 +6027,27 @@ pub fn sync_pet_settings(app: &AppHandle, settings: &AppSettingsDto) {
     if let (Some(win), Some((x, y, win_size, cur_scale))) =
         (app.get_webview_window(DESKTOP_PET_LABEL), maybe_move)
     {
-        move_pet_window(&win, &monitors, x, y, win_size, cur_scale);
+        let menu_is_open = engine()
+            .inner
+            .lock()
+            .map(|rt| rt.menu_open)
+            .unwrap_or(false);
+        if menu_is_open {
+            let coord_scale =
+                resolve_pet_menu_coord_scale(&win, &monitors, x, y, win_size, cur_scale);
+            let (wx, wy, layout) =
+                compute_pet_menu_layout(&monitors, x, y, win_size, coord_scale);
+            set_pet_window_rect(
+                &win,
+                wx,
+                wy,
+                layout.window_width,
+                layout.window_height,
+                coord_scale,
+            );
+        } else {
+            move_pet_window(&win, &monitors, x, y, win_size, cur_scale);
+        }
     }
     engine().wake.notify_all();
     if let Some(dto) = maybe_dto {
@@ -6344,7 +6585,7 @@ pub fn pet_drag_start(
         .get_webview_window(DESKTOP_PET_LABEL)
         .and_then(|w| w.scale_factor().ok())
         .map(|s| s.clamp(0.5, 4.0));
-    let (dto, started_drag) = {
+    let (dto, started_drag, restore_compact_frame) = {
         let mut rt = engine()
             .inner
             .lock()
@@ -6352,6 +6593,8 @@ pub fn pet_drag_start(
         if matches!(rt.focus_mode, PetFocusMode::Ghost | PetFocusMode::Hidden) {
             return Ok(rt.dto());
         }
+        let was_menu_open = rt.menu_open;
+        rt.menu_open = false;
         #[cfg(not(target_os = "macos"))]
         {
             let init_scale = if !monitors.is_empty() {
@@ -6362,12 +6605,26 @@ pub fn pet_drag_start(
             rt.body.current_scale = init_scale;
         }
         rt.begin_drag(anchor_x, anchor_y, cursor, Instant::now());
-        (rt.dto(), true)
+        let compact = if was_menu_open {
+            Some((
+                rt.body.x,
+                rt.body.y,
+                rt.body.window_size,
+                rt.body.current_scale,
+            ))
+        } else {
+            None
+        };
+        (rt.dto(), true, compact)
     };
     if started_drag {
         if let Some(win) = app.get_webview_window(DESKTOP_PET_LABEL) {
             pet_input::clear_hit_regions(&win);
             let _ = pet_input::set_menu_open(&win, false);
+            if let Some((x, y, win_size, cur_scale)) = restore_compact_frame {
+                let mons = collect_desktop_monitors(app);
+                move_pet_window(&win, &mons, x, y, win_size, cur_scale);
+            }
         }
     }
     engine().wake.notify_all();
@@ -6620,6 +6877,8 @@ pub fn pet_drag_end(app: &AppHandle) -> Result<DesktopPetStateDto, String> {
 }
 
 pub fn pet_set_chase_cursor(app: &AppHandle, enabled: bool) -> Result<DesktopPetStateDto, String> {
+    let monitors = collect_desktop_monitors(app);
+    close_menu_window_if_open(app, &monitors);
     let dto = {
         let mut rt = engine()
             .inner
@@ -6680,6 +6939,7 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
     let normalized = action.trim().to_lowercase();
     if normalized == "return-to-window" {
         if let Ok(mut rt) = engine().inner.lock() {
+            rt.menu_open = false;
             rt.clear_toy_and_skit();
         }
         let updated_settings = app.try_state::<AppState>().and_then(|state| {
@@ -6698,6 +6958,11 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
             let _ = app.emit(EVENT_SETTINGS_CHANGED, updated);
         }
         return Ok(dto);
+    }
+
+    {
+        let monitors_for_menu = collect_desktop_monitors(app);
+        close_menu_window_if_open(app, &monitors_for_menu);
     }
 
     if normalized == "off-work" {
@@ -7108,11 +7373,122 @@ pub fn pet_set_hit_regions(app: &AppHandle, regions: Vec<PetHitRegion>) -> Resul
     }
 }
 
-pub fn pet_set_menu_open(app: &AppHandle, open: bool) -> Result<(), String> {
+pub fn pet_set_menu_open(app: &AppHandle, open: bool) -> Result<Option<PetMenuLayoutDto>, String> {
     let Some(win) = app.get_webview_window(DESKTOP_PET_LABEL) else {
-        return Ok(());
+        if !open {
+            if let Ok(mut rt) = engine().inner.lock() {
+                rt.menu_open = false;
+            }
+        }
+        return Ok(None);
     };
-    pet_input::set_menu_open(&win, open)
+    let monitors = collect_desktop_monitors(app);
+
+    if !open {
+        let restore = {
+            let mut rt = engine()
+                .inner
+                .lock()
+                .map_err(|e| format!("pet engine lock poisoned: {e}"))?;
+            let was_open = rt.menu_open;
+            rt.menu_open = false;
+            if was_open {
+                Some((
+                    rt.body.x,
+                    rt.body.y,
+                    rt.body.window_size,
+                    rt.body.current_scale,
+                ))
+            } else {
+                None
+            }
+        };
+        let res = pet_input::set_menu_open(&win, false);
+        if let Some((x, y, win_size, cur_scale)) = restore {
+            move_pet_window(&win, &monitors, x, y, win_size, cur_scale);
+        }
+        engine().wake.notify_all();
+        res?;
+        return Ok(None);
+    }
+
+    let open_snapshot = {
+        let mut rt = engine()
+            .inner
+            .lock()
+            .map_err(|e| format!("pet engine lock poisoned: {e}"))?;
+        if !rt.active
+            || rt.dragging
+            || matches!(rt.focus_mode, PetFocusMode::Hidden | PetFocusMode::Ghost)
+            || rt.off_work_away
+        {
+            return Ok(None);
+        }
+        let now = Instant::now();
+        rt.record_user_activity(now);
+        let paused_motion = if rt.body.surface != PetSurface::Air
+            && matches!(
+                rt.activity,
+                PetActivity::Strolling { .. }
+                    | PetActivity::WalkToClimb { .. }
+                    | PetActivity::Chasing { .. }
+                    | PetActivity::DodgeCorner { .. }
+                    | PetActivity::ApproachCursor { .. }
+                    | PetActivity::PlayingBall { .. }
+                    | PetActivity::PlayingToy
+                    | PetActivity::PerformingSkit
+            ) {
+            rt.clear_toy_and_skit();
+            rt.body.chasing_cursor = false;
+            rt.body.ball_active = false;
+            rt.body.vx = 0.0;
+            rt.body.vy = 0.0;
+            rt.activity = PetActivity::Idle;
+            rt.settle_to_rest(now, current_local_hour(), RestSettleKind::AfterMove);
+            true
+        } else {
+            false
+        };
+        rt.menu_open = true;
+        let maybe_dto = if paused_motion { Some(rt.dto()) } else { None };
+        (
+            rt.body.x,
+            rt.body.y,
+            rt.body.window_size,
+            rt.body.current_scale,
+            maybe_dto,
+        )
+    };
+
+    let (pet_x, pet_y, win_size, cur_scale, maybe_dto) = open_snapshot;
+    let coord_scale =
+        resolve_pet_menu_coord_scale(&win, &monitors, pet_x, pet_y, win_size, cur_scale);
+    let (wx, wy, layout) =
+        compute_pet_menu_layout(&monitors, pet_x, pet_y, win_size, coord_scale);
+    set_pet_window_rect(
+        &win,
+        wx,
+        wy,
+        layout.window_width,
+        layout.window_height,
+        coord_scale,
+    );
+    if let Err(err) = pet_input::set_menu_open(&win, true) {
+        if let Ok(mut rt) = engine().inner.lock() {
+            rt.menu_open = false;
+        }
+        move_pet_window(&win, &monitors, pet_x, pet_y, win_size, cur_scale);
+        return Err(err);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = win.set_focus();
+    }
+    if let Some(dto) = maybe_dto {
+        emit_state(app, &dto);
+    }
+    engine().wake.notify_all();
+    Ok(Some(layout))
 }
 
 /// Clear any deferred due reminder waiting for the desktop pet to become idle (e.g. card dismissed).
@@ -7744,7 +8120,8 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                 let system_paused = screen_locked
                     || fullscreen_active
                     || rt.focus_mode == PetFocusMode::Hidden
-                    || rt.off_work_away;
+                    || rt.off_work_away
+                    || rt.menu_open;
                 let sleep_paused = rt.deep_sleep_active || rt.body.sleeping;
                 let sampling_paused = system_paused || sleep_paused;
                 let mouse_charge_eligible = rt.rpg_enabled && !sampling_paused;
@@ -9451,9 +9828,17 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
         if let (Some(win), Some((x, y, win_size, cur_scale))) =
             (app.get_webview_window(DESKTOP_PET_LABEL), moved_to)
         {
-            move_pet_window(&win, &cached_monitors, x, y, win_size, cur_scale);
+            let menu_is_open = engine()
+                .inner
+                .lock()
+                .map(|rt| rt.menu_open)
+                .unwrap_or(false);
+            if !menu_is_open {
+                move_pet_window(&win, &cached_monitors, x, y, win_size, cur_scale);
+            }
         }
         if hide_for_off_work {
+            close_menu_window_if_open(&app, &cached_monitors);
             if let Some(win) = app.get_webview_window(DESKTOP_PET_LABEL) {
                 let _ = pet_input::set_menu_open(&win, false);
                 let _ = platform::hide_desktop_pet_window(&win);
@@ -12589,5 +12974,64 @@ mod tests {
         rt_cur.body.surface = PetSurface::WindowTop;
         assert!(rt_cur.start_skit(t0, &monitors, 14, Some(SkitKind::PerchSlip)));
         assert!(!rt_cur.active_toy_or_skit_needs_cursor());
+    }
+
+    #[test]
+    fn pet_menu_layout_places_side_by_side_without_occlusion_and_respects_hidpi() {
+        let mac_mon = vec![MonitorRect::simple(0.0, 0.0, 1440.0, 900.0, true)];
+
+        // 1. Mid-left on floor: places menu to the RIGHT, bottom-clamped above taskbar, 0 overlap
+        let (wx, wy, right_layout) =
+            compute_pet_menu_layout(&mac_mon, 200.0, 720.0, 180.0, 1.0);
+        assert_eq!(right_layout.side, "right");
+        assert!((wx + right_layout.stage_offset_x - 200.0).abs() < 0.01);
+        assert!((wy + right_layout.stage_offset_y - 720.0).abs() < 0.01);
+        assert!(
+            right_layout.menu_left >= right_layout.stage_offset_x + 180.0 + PET_MENU_GAP - 0.5,
+            "right-side menu must never overlap pet stage"
+        );
+        assert!(right_layout.stage_offset_y > 0.0, "floor menu extends upward above pet");
+        assert!(right_layout.window_width >= right_layout.menu_left + right_layout.menu_width);
+        assert!(right_layout.window_height >= right_layout.stage_offset_y + 180.0);
+
+        // 2. Near right screen edge: flips to LEFT side with exact pet anchor & 0 overlap
+        let (lwx, lwy, left_layout) =
+            compute_pet_menu_layout(&mac_mon, 1240.0, 400.0, 180.0, 1.0);
+        assert_eq!(left_layout.side, "left");
+        assert!((lwx + left_layout.stage_offset_x - 1240.0).abs() < 0.01);
+        assert!((lwy + left_layout.stage_offset_y - 400.0).abs() < 0.01);
+        assert!(
+            left_layout.stage_offset_x >= left_layout.menu_left + left_layout.menu_width + PET_MENU_GAP - 0.5,
+            "left-side menu must never overlap pet stage"
+        );
+
+        // 3. Windows 1.5x HiDPI monitor (2880x1620 physical = 1920x1080 logical) near right edge
+        let win_mon = vec![MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 2880.0,
+            height: 1620.0,
+            work_x: 0.0,
+            work_y: 0.0,
+            work_width: 2880.0,
+            work_height: 1548.0,
+            scale_factor: 1.5,
+            is_primary: true,
+        }];
+        let pet_px_x = 2560.0;
+        let pet_px_y = 1278.0;
+        let (hwx, hwy, hidpi_layout) =
+            compute_pet_menu_layout(&win_mon, pet_px_x, pet_px_y, 180.0, 1.5);
+        assert_eq!(hidpi_layout.side, "left");
+        assert!(
+            (hwx + hidpi_layout.stage_offset_x * 1.5 - pet_px_x).abs() < 0.01,
+            "HiDPI expanded win_x must preserve exact pet screen X"
+        );
+        assert!(
+            (hwy + hidpi_layout.stage_offset_y * 1.5 - pet_px_y).abs() < 0.01,
+            "HiDPI expanded win_y must preserve exact pet screen Y"
+        );
+        assert!(hidpi_layout.menu_width >= 220.0);
+        assert!(hidpi_layout.menu_max_height >= 400.0);
     }
 }

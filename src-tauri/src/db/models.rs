@@ -1009,6 +1009,20 @@ fn default_companion_days() -> u32 {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct PetMenuLayoutDto {
+    pub window_width: f64,
+    pub window_height: f64,
+    pub stage_offset_x: f64,
+    pub stage_offset_y: f64,
+    pub menu_left: f64,
+    pub menu_top: f64,
+    pub menu_width: f64,
+    pub menu_max_height: f64,
+    pub side: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct PetSignalPayload {
     pub signal: String,
     #[serde(skip_serializing_if = "Option::is_none")]

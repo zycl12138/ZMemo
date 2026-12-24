@@ -1,6 +1,9 @@
 use tauri::{AppHandle, State};
 
-use crate::db::{AppSettingsDto, CreateNoteInput, DesktopPetStateDto, InWindowPetHostDto, NoteDto};
+use crate::db::{
+    AppSettingsDto, CreateNoteInput, DesktopPetStateDto, InWindowPetHostDto, NoteDto,
+    PetMenuLayoutDto,
+};
 use crate::state::AppState;
 use crate::window::hub;
 use crate::window::pet;
@@ -92,7 +95,7 @@ pub fn pet_set_hit_regions(app: AppHandle, regions: Vec<PetHitRegion>) -> Result
 }
 
 #[tauri::command]
-pub fn pet_set_menu_open(app: AppHandle, open: bool) -> Result<(), String> {
+pub fn pet_set_menu_open(app: AppHandle, open: bool) -> Result<Option<PetMenuLayoutDto>, String> {
     pet::pet_set_menu_open(&app, open)
 }
 

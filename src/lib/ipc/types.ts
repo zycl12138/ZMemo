@@ -331,6 +331,18 @@ export type PetSignalKind =
   | 'reminder-soon'
   | 'pomodoro-completed';
 
+export interface PetMenuLayoutDto {
+  windowWidth: number;
+  windowHeight: number;
+  stageOffsetX: number;
+  stageOffsetY: number;
+  menuLeft: number;
+  menuTop: number;
+  menuWidth: number;
+  menuMaxHeight: number;
+  side: 'left' | 'right';
+}
+
 export interface PetSignalEvent {
   signal: PetSignalKind;
   count?: number;

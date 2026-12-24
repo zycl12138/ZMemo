@@ -3,6 +3,7 @@
   import {
     bumpPetAffection,
     consumePetMealFeed,
+    emitPetOpacityPreview,
     getPetAffection,
     getPetMemorySummary,
     getPetRpgState,
@@ -1332,6 +1333,18 @@
     }, picked.durationMs);
   }
 
+  const INWINDOW_FOCUS_OPTIONS: ReadonlyArray<{
+    id: PetFocusMode;
+    icon: string;
+    label: string;
+    title: string;
+  }> = [
+    { id: 'normal', icon: '🔔', label: '正常', title: '正常陪伴，显示气泡并可互动' },
+    { id: 'muted', icon: '🔇', label: '静音', title: '暂停对话气泡，安静陪伴' },
+    { id: 'ghost', icon: '👻', label: '穿透', title: '半透明点击穿透（托盘可恢复）' },
+    { id: 'hidden', icon: '🙈', label: '隐藏', title: '隐藏宠物（托盘可唤回）' }
+  ];
+
   async function selectInWindowPetSize(nextSize: PetSize): Promise<void> {
     if (nextSize === petSize) return;
     petSize = nextSize;
@@ -1339,6 +1352,41 @@
       await updateSettings({ petSize: nextSize });
     } catch {
       // Ignore transient errors in preview mode
+    }
+  }
+
+  async function selectInWindowFocusMode(nextMode: PetFocusMode): Promise<void> {
+    if (nextMode === 'ghost' || nextMode === 'hidden') {
+      menuOpen = false;
+    }
+    if (nextMode === petFocusMode) return;
+    try {
+      const updated = await petSetFocusMode(nextMode);
+      const next = updated.petFocusMode ?? nextMode;
+      petFocusMode = next === 'ghost' || next === 'hidden' || next === 'muted' ? next : 'normal';
+    } catch {
+      // Ignore transient errors in preview mode
+    }
+  }
+
+  function handleInWindowOpacityInput(event: Event): void {
+    const target = event.currentTarget as HTMLInputElement;
+    const nextOpacity = normalizePetOpacity(Number(target.value), DEFAULT_PET_OPACITY);
+    previewPetOpacity = nextOpacity;
+    void emitPetOpacityPreview({ petOpacity: nextOpacity }).catch(() => {});
+  }
+
+  async function handleInWindowOpacityCommit(event: Event): Promise<void> {
+    const target = event.currentTarget as HTMLInputElement;
+    const nextOpacity = normalizePetOpacity(Number(target.value), DEFAULT_PET_OPACITY);
+    petOpacity = nextOpacity;
+    try {
+      await updateSettings({ petOpacity: nextOpacity });
+    } catch {
+      // Ignore transient errors in preview mode
+    } finally {
+      previewPetOpacity = null;
+      void emitPetOpacityPreview({}).catch(() => {});
     }
   }
 
@@ -4028,6 +4076,41 @@
               </div>
             </div>
 
+            <div class="pet-menu-size-box" role="group" aria-label="防打扰与透明度">
+              <span class="pet-menu-size-title">防打扰模式</span>
+              <div class="pet-menu-size-row">
+                {#each INWINDOW_FOCUS_OPTIONS as opt (opt.id)}
+                  <button
+                    type="button"
+                    class="pet-menu-size-pill"
+                    class:is-active={petFocusMode === opt.id}
+                    title={opt.title}
+                    aria-pressed={petFocusMode === opt.id}
+                    onclick={() => void selectInWindowFocusMode(opt.id)}
+                  >
+                    {opt.label}
+                  </button>
+                {/each}
+              </div>
+              <label class="pet-menu-opacity-wrap">
+                <span class="pet-menu-opacity-head">
+                  <span class="pet-menu-size-title">透明度</span>
+                  <span class="pet-menu-opacity-val">{effectivePetOpacity}%</span>
+                </span>
+                <input
+                  type="range"
+                  class="pet-menu-opacity-slider"
+                  min="10"
+                  max="100"
+                  step="5"
+                  value={effectivePetOpacity}
+                  aria-label="宠物透明度"
+                  oninput={handleInWindowOpacityInput}
+                  onchange={(e) => void handleInWindowOpacityCommit(e)}
+                />
+              </label>
+            </div>
+
             <button
               type="button"
               class="pet-menu-item is-shuttle"
@@ -4601,11 +4684,15 @@
   /* Interactive In-Window Context Menu (Drawer & Sticky) */
   .pet-menu {
     position: absolute;
-    bottom: calc(100% + 8px);
+    bottom: calc(100% + 10px);
     z-index: 25;
-    width: 158px;
-    padding: 6px;
-    border-radius: 12px;
+    width: 204px;
+    max-height: 360px;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: contain;
+    padding: 7px;
+    border-radius: 13px;
     background: var(--bg-popover, rgba(255, 255, 255, 0.94));
     color: var(--text-primary);
     border: 1px solid var(--border-subtle, rgba(0, 0, 0, 0.1));
@@ -4613,8 +4700,38 @@
     pointer-events: auto;
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: 3px;
     animation: zm-pet-bubble-in 160ms cubic-bezier(0.22, 1, 0.36, 1) 1 both;
+  }
+
+  .pet-menu-opacity-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    margin-top: 2px;
+    cursor: pointer;
+  }
+
+  .pet-menu-opacity-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+  }
+
+  .pet-menu-opacity-val {
+    font-size: 9.5px;
+    font-weight: 600;
+    color: var(--accent, #0a84ff);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .pet-menu-opacity-slider {
+    width: 100%;
+    height: 15px;
+    margin: 0;
+    accent-color: var(--accent, #0a84ff);
+    cursor: pointer;
   }
 
   .pet-menu-header {
