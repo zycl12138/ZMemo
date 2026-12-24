@@ -268,6 +268,8 @@ pub struct PetRpgStore {
     pub last_energy_tick_ms: i64,
     #[serde(default)]
     pub last_bonsai_tick_ms: i64,
+    #[serde(default)]
+    pub last_off_work_bonus_day: Option<String>,
 }
 
 fn default_schema_version() -> u32 {
@@ -323,6 +325,7 @@ impl PetRpgStore {
             last_online_tick_ms: now_ts_ms,
             last_energy_tick_ms: now_ts_ms,
             last_bonsai_tick_ms: now_ts_ms,
+            last_off_work_bonus_day: None,
         }
     }
 
@@ -851,6 +854,31 @@ impl PetRpgCore {
         self.store.add_xp(10);
         self.dirty = true;
         let _ = self.flush_if_dirty_throttled(repo, now_ts_ms);
+        Ok((coins_added, self.store.to_dto()))
+    }
+
+    /// Claim the once-per-logical-day off-work commute bonus (`+8` coins, `+2` bond, `+10` xp).
+    /// Returns `(0, dto)` with ZERO disk writes if already claimed on `day_key`.
+    pub fn claim_off_work_bonus_at(
+        &mut self,
+        repo: &NoteRepository,
+        day_key: &str,
+        now_ts_ms: i64,
+    ) -> Result<(i64, PetRpgStateDto), String> {
+        let trimmed = day_key.trim();
+        if trimmed.is_empty()
+            || self.store.last_off_work_bonus_day.as_deref() == Some(trimmed)
+        {
+            return Ok((0, self.store.to_dto()));
+        }
+        self.settle_lazy_timers(now_ts_ms);
+        let coins_added = 8_i64;
+        self.store.coins = self.store.coins.saturating_add(coins_added);
+        self.store.bond = (self.store.bond + 2).clamp(0, 100);
+        self.store.add_xp(10);
+        self.store.last_off_work_bonus_day = Some(trimmed.to_string());
+        self.dirty = true;
+        self.flush_now(repo, now_ts_ms)?;
         Ok((coins_added, self.store.to_dto()))
     }
 
@@ -1704,6 +1732,30 @@ pub fn claim_micro_event_reward(
     crate::window::pet::sync_rpg_snapshot_to_pet(app, &snap, None);
     emit_rpg_changed(app, &dto);
     Ok((coins_added, dto))
+}
+
+/// Claim the once-per-logical-day off-work bonus when `pet_rpg_enabled` is on.
+/// Returns the granted coin count (`8`) on first claim today, or `0` (with 0 writes) otherwise.
+pub fn claim_off_work_bonus(app: &AppHandle, day_key: &str) -> i64 {
+    let enabled = app
+        .try_state::<AppState>()
+        .and_then(|s| s.repo.get_settings().ok())
+        .map(|cfg| cfg.pet_rpg_enabled)
+        .unwrap_or(false);
+    if !enabled {
+        return 0;
+    }
+    let Ok((coins_added, dto, snap)) = with_core(app, |core, repo, ts| {
+        let (coins, dto) = core.claim_off_work_bonus_at(repo, day_key, ts)?;
+        Ok((coins, dto, core.store.pet_snapshot()))
+    }) else {
+        return 0;
+    };
+    if coins_added > 0 {
+        crate::window::pet::sync_rpg_snapshot_to_pet(app, &snap, None);
+        emit_rpg_changed(app, &dto);
+    }
+    coins_added
 }
 
 /// Export pet-only progression & memory JSON purely in memory (0 disk writes, strict privacy isolation).

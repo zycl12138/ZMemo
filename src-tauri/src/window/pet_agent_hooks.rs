@@ -62,14 +62,16 @@ enum AgentKind {
     Antigravity,
     Cursor,
     GeminiCli,
+    WorkBuddy,
 }
 
-const ALL_AGENTS: [AgentKind; 5] = [
+const ALL_AGENTS: [AgentKind; 6] = [
     AgentKind::Claude,
     AgentKind::Codex,
     AgentKind::Antigravity,
     AgentKind::Cursor,
     AgentKind::GeminiCli,
+    AgentKind::WorkBuddy,
 ];
 
 impl AgentKind {
@@ -80,6 +82,7 @@ impl AgentKind {
             "antigravity" => Some(Self::Antigravity),
             "cursor" => Some(Self::Cursor),
             "gemini_cli" => Some(Self::GeminiCli),
+            "workbuddy" => Some(Self::WorkBuddy),
             _ => None,
         }
     }
@@ -91,6 +94,7 @@ impl AgentKind {
             Self::Antigravity => "antigravity",
             Self::Cursor => "cursor",
             Self::GeminiCli => "gemini_cli",
+            Self::WorkBuddy => "workbuddy",
         }
     }
 
@@ -101,6 +105,7 @@ impl AgentKind {
             Self::Antigravity => "Antigravity",
             Self::Cursor => "Cursor",
             Self::GeminiCli => "Gemini CLI",
+            Self::WorkBuddy => "WorkBuddy",
         }
     }
 
@@ -111,6 +116,7 @@ impl AgentKind {
             Self::Antigravity => "~/.gemini/config/hooks.json",
             Self::Cursor => "~/.cursor/hooks.json",
             Self::GeminiCli => "~/.gemini/settings.json",
+            Self::WorkBuddy => "~/.workbuddy/settings.json",
         }
     }
 
@@ -121,6 +127,7 @@ impl AgentKind {
             Self::Antigravity => home_dir.join(".gemini").join("config").join("hooks.json"),
             Self::Cursor => home_dir.join(".cursor").join("hooks.json"),
             Self::GeminiCli => home_dir.join(".gemini").join("settings.json"),
+            Self::WorkBuddy => home_dir.join(".workbuddy").join("settings.json"),
         }
     }
 }
@@ -155,15 +162,36 @@ impl ScanEnv {
         #[cfg(target_os = "windows")]
         {
             if let Some(appdata) = std::env::var_os("APPDATA") {
-                search_dirs.push(PathBuf::from(appdata).join("npm"));
+                search_dirs.push(PathBuf::from(&appdata).join("npm"));
             }
             search_dirs.push(home_dir.join(".local").join("bin"));
+            search_dirs.push(home_dir.join(".bun").join("bin"));
+            search_dirs.push(home_dir.join(".cargo").join("bin"));
+            search_dirs.push(home_dir.join("scoop").join("shims"));
+            if let Some(volta) = std::env::var_os("VOLTA_HOME") {
+                search_dirs.push(PathBuf::from(volta).join("bin"));
+            }
+            if let Some(nvm) = std::env::var_os("NVM_SYMLINK") {
+                search_dirs.push(PathBuf::from(nvm));
+            }
+            if let Some(pf) = std::env::var_os("ProgramFiles") {
+                search_dirs.push(PathBuf::from(pf).join("nodejs"));
+            }
             if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
+                let la = PathBuf::from(local_appdata);
+                search_dirs.push(la.join("pnpm"));
+                search_dirs.push(la.join("Volta").join("bin"));
+                search_dirs.push(la.join("Programs").join("cursor"));
                 search_dirs.push(
-                    PathBuf::from(local_appdata)
-                        .join("Programs")
-                        .join("cursor"),
+                    la.join("Programs")
+                        .join("cursor")
+                        .join("resources")
+                        .join("app")
+                        .join("bin"),
                 );
+                search_dirs.push(la.join("Programs").join("Antigravity"));
+                search_dirs.push(la.join("Programs").join("Antigravity").join("bin"));
+                search_dirs.push(la.join("Programs").join("WorkBuddy"));
             }
         }
 
@@ -172,16 +200,40 @@ impl ScanEnv {
         {
             extra_app_paths.push(PathBuf::from("/Applications/Cursor.app"));
             extra_app_paths.push(home_dir.join("Applications").join("Cursor.app"));
+            extra_app_paths.push(PathBuf::from("/Applications/Antigravity.app"));
+            extra_app_paths.push(home_dir.join("Applications").join("Antigravity.app"));
+            extra_app_paths.push(PathBuf::from("/Applications/WorkBuddy.app"));
+            extra_app_paths.push(home_dir.join("Applications").join("WorkBuddy.app"));
         }
         #[cfg(target_os = "windows")]
         {
             if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
-                extra_app_paths.push(
-                    PathBuf::from(local_appdata)
-                        .join("Programs")
-                        .join("cursor")
-                        .join("Cursor.exe"),
-                );
+                let la = PathBuf::from(local_appdata);
+                extra_app_paths.push(la.join("Programs").join("cursor").join("Cursor.exe"));
+                extra_app_paths.push(la.join("Programs").join("Antigravity").join("Antigravity.exe"));
+                extra_app_paths.push(la.join("Programs").join("Antigravity"));
+                extra_app_paths.push(la.join("Programs").join("Google Antigravity"));
+                extra_app_paths.push(la.join("Antigravity"));
+                extra_app_paths.push(la.join("Programs").join("WorkBuddy").join("WorkBuddy.exe"));
+                extra_app_paths.push(la.join("Programs").join("WorkBuddy"));
+                extra_app_paths.push(la.join("AnthropicClaude"));
+                extra_app_paths.push(la.join("Programs").join("claude"));
+                extra_app_paths.push(la.join("Programs").join("Codex"));
+            }
+            if let Some(appdata) = std::env::var_os("APPDATA") {
+                let ap = PathBuf::from(appdata);
+                extra_app_paths.push(ap.join("Cursor"));
+                extra_app_paths.push(ap.join("Antigravity"));
+                extra_app_paths.push(ap.join("Google Antigravity"));
+                extra_app_paths.push(ap.join("WorkBuddy"));
+                extra_app_paths.push(ap.join("Codex"));
+            }
+            if let Some(pf) = std::env::var_os("ProgramFiles") {
+                let pf_dir = PathBuf::from(pf);
+                extra_app_paths.push(pf_dir.join("Cursor").join("Cursor.exe"));
+                extra_app_paths.push(pf_dir.join("Antigravity").join("Antigravity.exe"));
+                extra_app_paths.push(pf_dir.join("Google Antigravity"));
+                extra_app_paths.push(pf_dir.join("WorkBuddy").join("WorkBuddy.exe"));
             }
         }
 
@@ -235,6 +287,7 @@ fn find_binary_in_dirs(search_dirs: &[PathBuf], names: &[&str]) -> bool {
                     format!("{name}.exe"),
                     format!("{name}.cmd"),
                     format!("{name}.bat"),
+                    format!("{name}.ps1"),
                     (*name).to_string(),
                 ];
                 for candidate in candidates {
@@ -254,42 +307,82 @@ fn find_binary_in_dirs(search_dirs: &[PathBuf], names: &[&str]) -> bool {
     false
 }
 
-fn is_cursor_app_path(path: &Path) -> bool {
+fn path_file_name_matches(path: &Path, expected_lower: &[&str]) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
         .map(|name| {
             let lower = name.to_ascii_lowercase();
-            lower == "cursor.app" || lower == "cursor.exe"
+            expected_lower.contains(&lower.as_str())
         })
         .unwrap_or(false)
 }
 
+fn is_agent_app_path(kind: AgentKind, path: &Path) -> bool {
+    match kind {
+        AgentKind::Claude => path_file_name_matches(path, &["claude.app", "claude.exe", "claude", "anthropicclaude"]),
+        AgentKind::Codex => path_file_name_matches(path, &["codex.app", "codex.exe", "codex"]),
+        AgentKind::Antigravity => path_file_name_matches(
+            path,
+            &[
+                "antigravity.app",
+                "antigravity.exe",
+                "antigravity",
+                "google antigravity",
+            ],
+        ),
+        AgentKind::Cursor => path_file_name_matches(path, &["cursor.app", "cursor.exe", "cursor"]),
+        AgentKind::GeminiCli => false,
+        AgentKind::WorkBuddy => {
+            path_file_name_matches(path, &["workbuddy.app", "workbuddy.exe", "workbuddy"])
+        }
+    }
+}
+
 fn is_agent_installed(env: &ScanEnv, kind: AgentKind) -> bool {
+    let has_app_path = env
+        .extra_app_paths
+        .iter()
+        .any(|p| is_agent_app_path(kind, p) && p.exists());
+
     match kind {
         AgentKind::Claude => {
             env.home_dir.join(".claude").is_dir()
+                || has_app_path
                 || find_binary_in_dirs(&env.search_dirs, &["claude"])
         }
         AgentKind::Codex => {
             env.home_dir.join(".codex").is_dir()
+                || has_app_path
                 || find_binary_in_dirs(&env.search_dirs, &["codex"])
         }
         AgentKind::Antigravity => {
-            env.home_dir.join(".gemini").join("antigravity-cli").is_dir()
+            // Detect Antigravity CLI, Desktop/2.0, IDE, global ~/.gemini/config markers, or app installs.
+            let gemini_dir = env.home_dir.join(".gemini");
+            let agy_cfg = gemini_dir.join("config");
+            gemini_dir.join("antigravity-cli").is_dir()
+                || gemini_dir.join("antigravity").is_dir()
+                || gemini_dir.join("antigravity-ide").is_dir()
+                || env.home_dir.join(".antigravity").is_dir()
+                || agy_cfg.join("hooks.json").is_file()
+                || agy_cfg.join("skills").is_dir()
+                || agy_cfg.join("mcp_config.json").is_file()
+                || has_app_path
                 || find_binary_in_dirs(&env.search_dirs, &["agy", "antigravity"])
         }
         AgentKind::Cursor => {
             env.home_dir.join(".cursor").is_dir()
-                || env
-                    .extra_app_paths
-                    .iter()
-                    .any(|p| is_cursor_app_path(p) && p.exists())
+                || has_app_path
                 || find_binary_in_dirs(&env.search_dirs, &["cursor"])
         }
         AgentKind::GeminiCli => {
             // CRITICAL: Never treat bare ~/.gemini dir as Gemini CLI because Antigravity also uses ~/.gemini.
             env.home_dir.join(".gemini").join("settings.json").is_file()
                 || find_binary_in_dirs(&env.search_dirs, &["gemini"])
+        }
+        AgentKind::WorkBuddy => {
+            env.home_dir.join(".workbuddy").is_dir()
+                || has_app_path
+                || find_binary_in_dirs(&env.search_dirs, &["workbuddy", "codebuddy"])
         }
     }
 }
@@ -333,7 +426,11 @@ fn inspect_agent_hook_status(env: &ScanEnv, kind: AgentKind) -> (bool, Option<St
         AgentKind::Antigravity => {
             parsed.get("zmemo-pet").is_some() || json_contains_zmemo_command(&parsed)
         }
-        AgentKind::Claude | AgentKind::Codex | AgentKind::Cursor | AgentKind::GeminiCli => parsed
+        AgentKind::Claude
+        | AgentKind::Codex
+        | AgentKind::Cursor
+        | AgentKind::GeminiCli
+        | AgentKind::WorkBuddy => parsed
             .get("hooks")
             .map(json_contains_zmemo_command)
             .unwrap_or(false),
@@ -657,7 +754,7 @@ END {
     if (cs == "aborted") st = "idle"
     else if (cs == "error") st = "error"
     else st = "success"
-  } else if (st == "auto_gemini_after") {
+  } else if (st == "auto_gemini_after" || st == "auto_workbuddy_stop") {
     gs = tolower(kv["status"])
     gr = tolower(kv["reason"])
     if (gs == "aborted" || gs == "canceled" || gs == "cancelled" || gs == "interrupted" || \
@@ -668,6 +765,12 @@ END {
     } else {
       st = "success"
     }
+  } else if (st == "auto_workbuddy_notify") {
+    nt = kv["notification_type"]
+    if (nt == "permission_prompt" || nt == "elicitation_dialog" || nt == "agent_needs_input") st = "needs_attention"
+    else if (nt == "idle_prompt") st = "idle"
+    else if (nt == "agent_completed") st = "success"
+    else exit 0
   } else {
     gsub(/[^A-Za-z0-9_]/, "", st)
     st = substr(st, 1, 24)
@@ -700,6 +803,7 @@ END {
   else if (ag == "antigravity") prefix = "AGY"
   else if (ag == "cursor") prefix = "Cursor"
   else if (ag == "gemini_cli") prefix = "Gemini"
+  else if (ag == "workbuddy") prefix = "WorkBuddy"
   else prefix = ag
 
   while (length(wd) > 1 && substr(wd, length(wd), 1) == "/") {
@@ -964,7 +1068,7 @@ try {
         } else {
             $resolvedState = "success"
         }
-    } elseif ($State -eq "auto_gemini_after") {
+    } elseif ($State -eq "auto_gemini_after" -or $State -eq "auto_workbuddy_stop") {
         $gs = $statusVal.ToLowerInvariant()
         $gr = $reasonVal.ToLowerInvariant()
         $cancelSet = @("aborted", "canceled", "cancelled", "interrupted")
@@ -974,6 +1078,16 @@ try {
             $resolvedState = "error"
         } else {
             $resolvedState = "success"
+        }
+    } elseif ($State -eq "auto_workbuddy_notify") {
+        if ($notificationType -eq "permission_prompt" -or $notificationType -eq "elicitation_dialog" -or $notificationType -eq "agent_needs_input") {
+            $resolvedState = "needs_attention"
+        } elseif ($notificationType -eq "idle_prompt") {
+            $resolvedState = "idle"
+        } elseif ($notificationType -eq "agent_completed") {
+            $resolvedState = "success"
+        } else {
+            exit 0
         }
     }
 
@@ -1030,6 +1144,7 @@ try {
         "antigravity" { "AGY" }
         "cursor" { "Cursor" }
         "gemini_cli" { "Gemini" }
+        "workbuddy" { "WorkBuddy" }
         default { $agentClean }
     }
 
@@ -1111,6 +1226,13 @@ fn format_hook_command(script_path: &Path, agent: &str, state: &str, mode: &str)
         let escaped = raw.replace('\'', "'\\''");
         format!("'{escaped}' {agent} {state} {mode}")
     }
+}
+
+#[cfg(target_os = "windows")]
+fn format_powershell_hook_command(script_path: &Path, agent: &str, state: &str, mode: &str) -> String {
+    let raw = script_path.to_string_lossy();
+    let escaped = raw.replace('\'', "''");
+    format!("& '{escaped}' {agent} {state} {mode}")
 }
 
 // ============================================================================
@@ -1624,6 +1746,87 @@ fn apply_gemini_cli_hook(
     write_json_object(&path, &root)
 }
 
+fn apply_workbuddy_hook(
+    env: &ScanEnv,
+    script_path: Option<&Path>,
+    enabled: bool,
+) -> Result<(), String> {
+    let path = AgentKind::WorkBuddy.config_path(&env.home_dir);
+    if !enabled {
+        if !path.exists() {
+            return Ok(());
+        }
+        let mut root = load_or_init_json_object(&path)?;
+        if strip_zmemo_from_hooks_map(&mut root)? {
+            write_json_object(&path, &root)?;
+        }
+        return Ok(());
+    }
+
+    let script = script_path.ok_or_else(|| "缺少 Hook 脚本路径".to_string())?;
+    let mut root = load_or_init_json_object(&path)?;
+    strip_zmemo_from_hooks_map(&mut root)?;
+    let hooks_map = ensure_hooks_map(&mut root)?;
+
+    // WorkBuddy / CodeBuddy native hook lifecycle (all async: true -> 0ms blocking).
+    // Note: WorkBuddy's HookEvent enum omits `Interrupt` (cancellations surface via
+    // `PostToolUseFailure` with `is_interrupt: true`, `FinalStop`, and `SessionEnd`).
+    // On Windows, explicitly specify `"shell": "powershell"` so WorkBuddy runs without Git Bash.
+    const EVENTS: &[(&str, &str, Option<&str>, u64)] = &[
+        ("SessionStart", "idle", None, 5),
+        ("UserPromptSubmit", "coding", None, 5),
+        ("PreToolUse", "running", Some("*"), 5),
+        ("PostToolUse", "coding", Some("*"), 5),
+        ("PostToolUseFailure", "auto_claude_tool_fail", Some("*"), 5),
+        ("PermissionRequest", "needs_attention", Some("*"), 5),
+        ("PermissionDenied", "coding", Some("*"), 5),
+        ("Elicitation", "needs_attention", Some("*"), 5),
+        ("ElicitationResult", "coding", Some("*"), 5),
+        ("Notification", "auto_workbuddy_notify", None, 5),
+        ("SubagentStart", "coding", None, 5),
+        ("SubagentStop", "coding", None, 5),
+        ("Stop", "success", None, 5),
+        ("StopFailure", "error", None, 5),
+        ("FinalStop", "auto_workbuddy_stop", None, 5),
+        ("SessionEnd", "idle", None, 3),
+    ];
+    for (event, state, matcher, timeout_secs) in EVENTS {
+        #[cfg(target_os = "windows")]
+        let hook_item = {
+            let cmd = format_powershell_hook_command(script, "workbuddy", state, "plain");
+            json!({
+                "type": "command",
+                "command": cmd,
+                "shell": "powershell",
+                "timeout": timeout_secs,
+                "async": true
+            })
+        };
+        #[cfg(not(target_os = "windows"))]
+        let hook_item = {
+            let cmd = format_hook_command(script, "workbuddy", state, "plain");
+            json!({
+                "type": "command",
+                "command": cmd,
+                "timeout": timeout_secs,
+                "async": true
+            })
+        };
+        let entry = match matcher {
+            Some(m) => json!({
+                "matcher": m,
+                "hooks": [hook_item]
+            }),
+            None => json!({
+                "hooks": [hook_item]
+            }),
+        };
+        append_hook_entry(hooks_map, event, entry)?;
+    }
+
+    write_json_object(&path, &root)
+}
+
 // ============================================================================
 // Surgical Codex config.toml [features] hooks = true Helper
 // ============================================================================
@@ -1827,6 +2030,7 @@ pub fn toggle_agent_hook_in_env(
         AgentKind::Antigravity => apply_antigravity_hook(env, script_path.as_deref(), enabled)?,
         AgentKind::Cursor => apply_cursor_hook(env, script_path.as_deref(), enabled)?,
         AgentKind::GeminiCli => apply_gemini_cli_hook(env, script_path.as_deref(), enabled)?,
+        AgentKind::WorkBuddy => apply_workbuddy_hook(env, script_path.as_deref(), enabled)?,
     }
 
     Ok(scan_local_agents_in_env(env))
@@ -2737,6 +2941,8 @@ mod tests {
             "auto_agy_posttool",
             "auto_cursor_stop",
             "auto_gemini_after",
+            "auto_workbuddy_notify",
+            "auto_workbuddy_stop",
         ] {
             assert!(
                 WIN_HELPER_PS1_SCRIPT.contains(auto_tok),
@@ -3073,6 +3279,151 @@ mod tests {
         assert_eq!(huge_res["agentId"], "antigravity:big-tail-99");
         assert_eq!(huge_res["label"], "AGY·BigProj");
         assert_eq!(huge_res["state"], "idle");
+
+        // 8. WorkBuddy Notification & FinalStop dynamic state resolution
+        let wb_input = run_case(
+            "workbuddy",
+            "auto_workbuddy_notify",
+            "plain",
+            r#"{"session_id":"wb-1","cwd":"/tmp/ZMemo","notification_type":"agent_needs_input"}"#,
+            "{}",
+            true,
+        )
+        .unwrap();
+        assert_eq!(wb_input["agentId"], "workbuddy:wb-1");
+        assert_eq!(wb_input["label"], "WorkBuddy·ZMemo");
+        assert_eq!(wb_input["state"], "needs_attention");
+
+        let wb_done = run_case(
+            "workbuddy",
+            "auto_workbuddy_notify",
+            "plain",
+            r#"{"session_id":"wb-1","cwd":"/tmp/ZMemo","notification_type":"agent_completed"}"#,
+            "{}",
+            true,
+        )
+        .unwrap();
+        assert_eq!(wb_done["state"], "success");
+
+        run_case(
+            "workbuddy",
+            "auto_workbuddy_notify",
+            "plain",
+            r#"{"session_id":"wb-1","cwd":"/tmp/ZMemo","notification_type":"auth_success"}"#,
+            "{}",
+            false,
+        );
+
+        let wb_cancel = run_case(
+            "workbuddy",
+            "auto_workbuddy_stop",
+            "plain",
+            r#"{"session_id":"wb-1","cwd":"/tmp/ZMemo","reason":"interrupted"}"#,
+            "{}",
+            true,
+        )
+        .unwrap();
+        assert_eq!(wb_cancel["state"], "idle");
+
+        let wb_ok = run_case(
+            "workbuddy",
+            "auto_workbuddy_stop",
+            "plain",
+            r#"{"session_id":"wb-1","cwd":"/tmp/ZMemo","reason":"completed"}"#,
+            "{}",
+            true,
+        )
+        .unwrap();
+        assert_eq!(wb_ok["state"], "success");
+    }
+
+    #[test]
+    fn antigravity_desktop_and_workbuddy_scan_and_toggle_preserve_existing_config() {
+        let t = TempEnvGuard::new("agy-wb");
+        // Antigravity Desktop/2.0 creates ~/.gemini/antigravity (NOT antigravity-cli!)
+        // Must detect antigravity WITHOUT false-detecting gemini_cli!
+        fs::create_dir_all(t.env.home_dir.join(".gemini").join("antigravity")).unwrap();
+        let scanned_agy = scan_local_agents_in_env(&t.env);
+        let ids_agy: Vec<&str> = scanned_agy.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids_agy, vec!["antigravity"]);
+
+        // Also detect Antigravity via Windows app install path alone
+        let mut t2 = TempEnvGuard::new("agy-win-app");
+        let fake_agy_exe = t2.root.join("Antigravity.exe");
+        fs::write(&fake_agy_exe, b"stub").unwrap();
+        t2.env.extra_app_paths.push(fake_agy_exe);
+        let scanned_win_agy = scan_local_agents_in_env(&t2.env);
+        assert_eq!(
+            scanned_win_agy.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+            vec!["antigravity"]
+        );
+
+        // WorkBuddy detection & non-destructive toggle preserving sandbox/claw/enabledPlugins
+        let wb_dir = t.env.home_dir.join(".workbuddy");
+        fs::create_dir_all(&wb_dir).unwrap();
+        let wb_settings = wb_dir.join("settings.json");
+        let wb_initial = json!({
+            "sandbox": { "networkDenyAllMigrated": true },
+            "claw": { "channels": { "wechatmp": {} } },
+            "enabledPlugins": { "tencent-docs-plugin@workbuddy-builtin": true }
+        });
+        fs::write(&wb_settings, serde_json::to_string_pretty(&wb_initial).unwrap()).unwrap();
+
+        let agents_on = toggle_agent_hook_in_env(&t.env, "workbuddy", true).unwrap();
+        let wb = agents_on.iter().find(|a| a.id == "workbuddy").unwrap();
+        assert!(wb.hook_enabled);
+        assert_eq!(wb.config_path, "~/.workbuddy/settings.json");
+
+        // Idempotent second enable
+        toggle_agent_hook_in_env(&t.env, "workbuddy", true).unwrap();
+        let wb_parsed: Value =
+            serde_json::from_str(&fs::read_to_string(&wb_settings).unwrap()).unwrap();
+        assert_eq!(wb_parsed["sandbox"], wb_initial["sandbox"]);
+        assert_eq!(wb_parsed["claw"], wb_initial["claw"]);
+        assert_eq!(wb_parsed["enabledPlugins"], wb_initial["enabledPlugins"]);
+        // WorkBuddy schema must NOT include unsupported `Interrupt`
+        assert!(wb_parsed["hooks"].get("Interrupt").is_none());
+        for (ev, st, matcher, timeout_s) in [
+            ("SessionStart", "idle", None, 5u64),
+            ("UserPromptSubmit", "coding", None, 5),
+            ("PreToolUse", "running", Some("*"), 5),
+            ("PostToolUse", "coding", Some("*"), 5),
+            ("PostToolUseFailure", "auto_claude_tool_fail", Some("*"), 5),
+            ("PermissionRequest", "needs_attention", Some("*"), 5),
+            ("PermissionDenied", "coding", Some("*"), 5),
+            ("Elicitation", "needs_attention", Some("*"), 5),
+            ("ElicitationResult", "coding", Some("*"), 5),
+            ("Notification", "auto_workbuddy_notify", None, 5),
+            ("SubagentStart", "coding", None, 5),
+            ("SubagentStop", "coding", None, 5),
+            ("Stop", "success", None, 5),
+            ("StopFailure", "error", None, 5),
+            ("FinalStop", "auto_workbuddy_stop", None, 5),
+            ("SessionEnd", "idle", None, 3),
+        ] {
+            let arr = wb_parsed["hooks"][ev]
+                .as_array()
+                .unwrap_or_else(|| panic!("missing WorkBuddy event {ev}"));
+            assert_eq!(arr.len(), 1, "idempotency check for WorkBuddy {ev}");
+            assert_eq!(arr[0].get("matcher").and_then(Value::as_str), matcher);
+            let h = &arr[0]["hooks"][0];
+            assert_eq!(h["async"], true);
+            assert_eq!(h["timeout"], timeout_s);
+            assert!(h["command"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!(" workbuddy {st} plain")));
+        }
+
+        // Disable strips all 16 WorkBuddy ZMemo entries while preserving original keys
+        let agents_off = toggle_agent_hook_in_env(&t.env, "workbuddy", false).unwrap();
+        assert!(!agents_off.iter().find(|a| a.id == "workbuddy").unwrap().hook_enabled);
+        let wb_restored: Value =
+            serde_json::from_str(&fs::read_to_string(&wb_settings).unwrap()).unwrap();
+        assert_eq!(wb_restored["sandbox"], wb_initial["sandbox"]);
+        assert_eq!(wb_restored["claw"], wb_initial["claw"]);
+        assert_eq!(wb_restored["enabledPlugins"], wb_initial["enabledPlugins"]);
+        assert_eq!(wb_restored["hooks"].as_object().unwrap().len(), 0);
     }
 
     #[test]

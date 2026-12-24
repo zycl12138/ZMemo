@@ -287,6 +287,8 @@
     '.desktop-toy-target',
     '.desktop-skit-box',
     '.desktop-gift-badge',
+    '.desktop-taxi',
+    '.desktop-taxi-sign',
     '.pet-prop-slot',
     '.pet-bowl-wrap'
   ].join(', ');
@@ -467,10 +469,17 @@
   const effectiveActiveProps = $derived<string[]>(
     petState.activeProps !== undefined ? petState.activeProps : (rpgState?.activeProps ?? [])
   );
+  const isTaxiRiding = $derived(
+    petState.skitProp === 'taxi-ride-a' || petState.skitProp === 'taxi-ride-b'
+  );
+  const isTaxiActive = $derived(
+    isTaxiRiding || petState.skitProp === 'taxi-hail' || petState.skitProp === 'taxi-board'
+  );
   const showPropOverlay = $derived(
     rpgEnabled &&
       effectiveActiveProps.length > 0 &&
       !isClimbingSurface &&
+      !isTaxiActive &&
       petState.surface !== 'air' &&
       !effectiveDragging &&
       focusMode !== 'hidden'
@@ -2441,6 +2450,7 @@
       class:is-skit-box-hide={svgBoxHideTuck}
       class:is-skit-peek-left={svgPeekEdge && facingLeft}
       class:is-skit-peek-right={svgPeekEdge && !facingLeft}
+      class:is-taxi-rider={isTaxiRiding}
       style={species === 'xiaoman' && isClimbingSurface
         ? `--xiaoman-climb-pad:${Math.max(5, Math.ceil(spriteWidth * 0.04))}px;`
         : undefined}
@@ -2904,6 +2914,17 @@
             <span class="menu-dot is-switch" aria-hidden="true"></span>
             <span class="menu-label">切换宠物</span>
             <span class="menu-meta-tag">{speciesLabel}</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            class="pet-menu-btn is-offwork"
+            onclick={() => void runMenuAction('off-work')}
+          >
+            <span class="menu-dot is-offwork" aria-hidden="true"></span>
+            <span class="menu-label">下班啦 · 打车回家</span>
+            <span class="menu-meta-tag" aria-hidden="true">🚕</span>
           </button>
 
           <button
@@ -3501,6 +3522,17 @@
 
   .desktop-pet-anchor.is-skit-peek-right .desktop-actor {
     transform: translate3d(10px, 0, 0) rotate(6deg);
+  }
+
+  /* Off-work yellow taxi rider framing: tuck pet neatly inside open taxi cabin window */
+  .desktop-pet-anchor.is-taxi-rider .desktop-actor {
+    transform: translate3d(0, -14px, 0) scale(0.62);
+    transform-origin: center bottom;
+  }
+
+  .desktop-pet-anchor.is-xiaoman.is-taxi-rider .desktop-actor {
+    transform: translate3d(0, -11px, 0) scale(0.56);
+    transform-origin: center bottom;
   }
 
   .desktop-actor {
@@ -4135,6 +4167,10 @@
 
   .menu-dot.is-switch {
     background: #af82ff;
+  }
+
+  .menu-dot.is-offwork {
+    background: #f59e0b;
   }
 
   .menu-dot.is-return {

@@ -2242,6 +2242,89 @@ export async function mockPetTriggerAction(
       scheduleMockBubbleClear(2600);
       break;
     }
+    case 'off-work': {
+      clearMockToyTimers();
+      mockDesktopPet = {
+        ...mockDesktopPet,
+        sleeping: false,
+        surface: 'floor',
+        pose: 'happy',
+        anim: 'stretch',
+        mood: 'excited',
+        ballActive: false,
+        activeToy: null,
+        skitProp: null,
+        sceneBadge: 'confetti',
+        bubbleText: '叮！下班打卡！打车回家啦～ 🚕',
+        bubbleKind: 'chat'
+      };
+      emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+      scheduleMockToyStep(1200, () => {
+        mockDesktopPet = {
+          ...mockDesktopPet,
+          anim: 'wave',
+          skitProp: 'taxi-hail',
+          sceneBadge: 'music',
+          bubbleText: '滴滴！师傅这边，打车回家啦～ 🚕'
+        };
+        emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+      });
+      scheduleMockToyStep(2200, () => {
+        mockDesktopPet = {
+          ...mockDesktopPet,
+          anim: 'hop',
+          skitProp: 'taxi-board',
+          sceneBadge: null,
+          bubbleText: '上车系好安全带，师傅开车！'
+        };
+        emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+      });
+      scheduleMockToyStep(2900, () => {
+        mockDesktopPet = {
+          ...mockDesktopPet,
+          anim: 'none',
+          skitProp: 'taxi-ride-a',
+          bubbleText: '先溜啦，明天见！拜拜～ 💨'
+        };
+        emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+      });
+      scheduleMockToyStep(3150, () => {
+        mockDesktopPet = { ...mockDesktopPet, skitProp: 'taxi-ride-b' };
+        emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+      });
+      scheduleMockPetReset(4500);
+      scheduleMockBubbleClear(4500);
+      break;
+    }
+    case 'work-start': {
+      clearMockToyTimers();
+      mockDesktopPet = {
+        ...mockDesktopPet,
+        sleeping: false,
+        surface: 'floor',
+        pose: 'happy',
+        anim: 'none',
+        mood: 'excited',
+        skitProp: 'taxi-ride-a',
+        sceneBadge: null,
+        bubbleText: '滴滴～ 打车回来上班啦，今天也要加油！🚕',
+        bubbleKind: 'chat'
+      };
+      emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+      scheduleMockToyStep(1100, () => {
+        mockDesktopPet = {
+          ...mockDesktopPet,
+          anim: 'stretch',
+          skitProp: null,
+          sceneBadge: 'sparkle',
+          bubbleText: '开工打卡！新的一天元气满满 ✨'
+        };
+        emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+      });
+      scheduleMockPetReset(2800);
+      scheduleMockBubbleClear(2800);
+      break;
+    }
     case 'skit-now': {
       const skits: readonly {
         skitProp: PetSkitPropKind | null;

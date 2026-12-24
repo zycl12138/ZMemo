@@ -1202,6 +1202,11 @@ html[data-skin="cyber-neon"] .hub-energized-badge {
   color: #7e22ce;
 }
 
+.hub-local-agent-badge.is-agent-workbuddy {
+  background: rgba(20, 184, 166, 0.16);
+  color: #0f766e;
+}
+
 .hub-local-agent-info {
   display: flex;
   flex-direction: column;
@@ -1610,6 +1615,11 @@ html[data-skin="cyber-neon"] .hub-local-agent-badge.is-agent-gemini {
   color: #d8b4fe;
 }
 
+html[data-skin="aurora-glass"] .hub-local-agent-badge.is-agent-workbuddy,
+html[data-skin="cyber-neon"] .hub-local-agent-badge.is-agent-workbuddy {
+  color: #5eead4;
+}
+
 @media (prefers-color-scheme: dark) {
   html[data-skin="macos-native"] .hub-auto-active-badge,
   html[data-skin="macos-native"] .hub-auto-pill,
@@ -1663,6 +1673,11 @@ html[data-skin="cyber-neon"] .hub-local-agent-badge.is-agent-gemini {
   html[data-skin="macos-native"] .hub-local-agent-badge.is-agent-gemini,
   html[data-skin="windows-native"] .hub-local-agent-badge.is-agent-gemini {
     color: #d8b4fe;
+  }
+
+  html[data-skin="macos-native"] .hub-local-agent-badge.is-agent-workbuddy,
+  html[data-skin="windows-native"] .hub-local-agent-badge.is-agent-workbuddy {
+    color: #5eead4;
   }
 }
 

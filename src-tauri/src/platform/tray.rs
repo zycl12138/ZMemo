@@ -13,6 +13,7 @@ use crate::window::{drawer, hub, pet, pet_hook, pet_memory, pet_rpg};
 pub const TRAY_ID: &str = "zmemo-tray";
 const MENU_TOGGLE_ID: &str = "toggle-drawer";
 const MENU_OPEN_HUB_ID: &str = "open-pet-hub";
+const MENU_OFF_WORK_ID: &str = "pet-off-work";
 const MENU_FOCUS_NORMAL_ID: &str = "pet-focus-normal";
 const MENU_FOCUS_GHOST_ID: &str = "pet-focus-ghost";
 const MENU_FOCUS_HIDDEN_ID: &str = "pet-focus-hidden";
@@ -59,6 +60,24 @@ fn focus_menu_items() -> &'static Mutex<Option<TrayFocusMenuItems>> {
     ITEMS.get_or_init(|| Mutex::new(None))
 }
 
+fn off_work_menu_item() -> &'static Mutex<Option<MenuItem<Wry>>> {
+    static ITEM: OnceLock<Mutex<Option<MenuItem<Wry>>>> = OnceLock::new();
+    ITEM.get_or_init(|| Mutex::new(None))
+}
+
+pub fn refresh_tray_off_work_state(off_work_away: bool) {
+    let label = if off_work_away {
+        "☀️ 开工啦（打车回来）"
+    } else {
+        "🚕 下班啦（打车回家）"
+    };
+    if let Ok(guard) = off_work_menu_item().lock() {
+        if let Some(item) = guard.as_ref() {
+            let _ = item.set_text(label);
+        }
+    }
+}
+
 fn normalize_focus_mode_for_tray(mode: &str) -> &'static str {
     match mode.trim().to_ascii_lowercase().as_str() {
         "ghost" => "ghost",
@@ -95,6 +114,14 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
         .map_err(|e| format!("failed to build tray separator: {e}"))?;
     let open_hub_item = MenuItem::with_id(app, MENU_OPEN_HUB_ID, "打开养成中心", true, None::<&str>)
         .map_err(|e| format!("failed to build tray open-hub item: {e}"))?;
+    let off_work_item = MenuItem::with_id(
+        app,
+        MENU_OFF_WORK_ID,
+        "🚕 下班啦（打车回家）",
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| format!("failed to build tray off-work item: {e}"))?;
     let focus_normal_item = CheckMenuItem::with_id(
         app,
         MENU_FOCUS_NORMAL_ID,
@@ -142,6 +169,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
             &toggle_item,
             &sep_top,
             &open_hub_item,
+            &off_work_item,
             &focus_normal_item,
             &focus_ghost_item,
             &focus_hidden_item,
@@ -159,6 +187,9 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
             hidden: focus_hidden_item,
             muted: focus_muted_item,
         });
+    }
+    if let Ok(mut guard) = off_work_menu_item().lock() {
+        *guard = Some(off_work_item);
     }
 
     #[cfg(target_os = "macos")]
@@ -181,6 +212,9 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
                 tauri::async_runtime::spawn(async move {
                     let _ = hub::open_pet_hub_window(app_handle, None).await;
                 });
+            }
+            MENU_OFF_WORK_ID => {
+                let _ = pet::pet_toggle_off_work(app);
             }
             MENU_FOCUS_NORMAL_ID => {
                 let _ = pet::pet_set_focus_mode(app, "normal");

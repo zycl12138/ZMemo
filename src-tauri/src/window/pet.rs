@@ -365,6 +365,16 @@ enum AlertNext {
     IdleGreet,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaxiStage {
+    Celebrate,
+    HailTaxi,
+    BoardTaxi,
+    DriveAway,
+    DriveReturn,
+    ArriveStretch,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum PetActivity {
     Idle,
@@ -414,6 +424,15 @@ enum PetActivity {
     },
     PlayingToy,
     PerformingSkit,
+    TaxiCommute {
+        stage: TaxiStage,
+        stage_ends_at: Instant,
+        drive_dir: f64,
+        target_x: f64,
+        speed: f64,
+        phase_accum: f64,
+        phase_b: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -518,6 +537,8 @@ struct PetRuntime {
     last_skit_kind: Option<SkitKind>,
     scene_badge_clear_at: Option<Instant>,
     butterfly_toggle: bool,
+    off_work_away: bool,
+    off_work_exit_dir: f64,
 }
 
 impl PetRuntime {
@@ -620,6 +641,8 @@ impl PetRuntime {
             last_skit_kind: None,
             scene_badge_clear_at: None,
             butterfly_toggle: false,
+            off_work_away: false,
+            off_work_exit_dir: 1.0,
         }
     }
 
@@ -652,7 +675,7 @@ impl PetRuntime {
         {
             dto.active_micro_event = None;
         }
-        if self.focus_mode == PetFocusMode::Hidden {
+        if self.focus_mode == PetFocusMode::Hidden || self.off_work_away {
             dto.active_toy = None;
             dto.skit_prop = None;
             dto.scene_badge = None;
@@ -984,11 +1007,14 @@ impl PetRuntime {
         screen_locked: bool,
         has_active_reminder: bool,
     ) -> bool {
-        let is_resting =
-            self.deep_sleep_active || screen_locked || self.focus_mode == PetFocusMode::Hidden;
+        let is_resting = self.deep_sleep_active
+            || screen_locked
+            || self.focus_mode == PetFocusMode::Hidden
+            || self.off_work_away;
         let suppressed = !self.interactive_enabled
             || self.focus_mode == PetFocusMode::Muted
             || self.focus_mode == PetFocusMode::Hidden
+            || self.off_work_away
             || self.is_user_typing(now)
             || is_fullscreen
             || screen_locked
@@ -1673,7 +1699,9 @@ impl PetRuntime {
         self.scene_badge_clear_at = None;
         if matches!(
             self.activity,
-            PetActivity::PlayingToy | PetActivity::PerformingSkit
+            PetActivity::PlayingToy
+                | PetActivity::PerformingSkit
+                | PetActivity::TaxiCommute { .. }
         ) {
             self.body.vx = 0.0;
             self.body.vy = 0.0;
@@ -1688,7 +1716,7 @@ impl PetRuntime {
         }
     }
 
-    /// Clean up active toy/skit/ball when OS screen lock engages, returning an emit-ready DTO
+    /// Clean up active toy/skit/ball/taxi when OS screen lock engages, returning an emit-ready DTO
     /// so stale toys, boxes, or gifts are flushed to the WebView before sleeping on the Condvar.
     fn cleanup_on_screen_lock(
         &mut self,
@@ -1697,7 +1725,10 @@ impl PetRuntime {
     ) -> Option<DesktopPetStateDto> {
         let needs_clear = matches!(
             self.activity,
-            PetActivity::PlayingToy | PetActivity::PerformingSkit | PetActivity::PlayingBall { .. }
+            PetActivity::PlayingToy
+                | PetActivity::PerformingSkit
+                | PetActivity::PlayingBall { .. }
+                | PetActivity::TaxiCommute { .. }
         ) || self.body.active_toy.is_some()
             || self.body.skit_prop.is_some()
             || self.body.ball_active;
@@ -4132,8 +4163,375 @@ impl PetRuntime {
             self.next_mouse_sample_at = now + Duration::from_secs(2);
             self.mouse_sample_interval_secs = 2;
         }
+        if next_mode != PetFocusMode::Hidden && self.off_work_away {
+            self.off_work_away = false;
+            self.record_user_activity(now);
+        }
 
         changed
+    }
+}
+
+fn build_off_work_bubble(
+    dt: pet_memory::LocalDateTime,
+    completed_today: u32,
+    undone_count: i64,
+    bonus_coins: i64,
+) -> String {
+    let weekday = (dt.date.to_epoch_days() + 3).rem_euclid(7) + 1;
+    let base = if weekday == 5 && dt.hour >= 16 {
+        "周五下班！！这两天别碰电脑啦，叫车走起～ 🎉".to_string()
+    } else if dt.hour >= 21 || dt.hour < 5 {
+        format!(
+            "都 {:02}:{:02} 了终于收工！今天超拼，打车回家休息 🌙",
+            dt.hour, dt.minute
+        )
+    } else if dt.hour < 17 {
+        format!(
+            "才 {:02}:{:02} 就想溜？嘘，我帮你叫车望风 🤫",
+            dt.hour, dt.minute
+        )
+    } else if undone_count <= 0 && completed_today > 0 {
+        format!("今日 {completed_today} 件待办全清零！满分收工，叫车回家 ✨")
+    } else if completed_today > 0 {
+        format!("叮！下班打卡！今天干掉 {completed_today} 件事，剩下的明天再说 🎉")
+    } else {
+        "叮！准点下班打卡！工作先放一边，叫车撤啦～ 🚕".to_string()
+    };
+
+    if bonus_coins > 0 {
+        format!("{base}（全勤+{bonus_coins}🐟）")
+    } else {
+        base
+    }
+}
+
+impl PetRuntime {
+    fn start_taxi_off_work(
+        &mut self,
+        now: Instant,
+        monitors: &[MonitorRect],
+        bubble: String,
+    ) -> Option<(f64, f64, f64, f64)> {
+        self.clear_meal_bowl();
+        self.clear_toy_and_skit();
+        self.forgive_and_calm(now);
+        self.off_work_away = false;
+        self.body.chasing_cursor = false;
+        self.body.ball_active = false;
+        self.body.screen_edge_climb = None;
+        self.body.mantle = None;
+        self.body.anchored_window = None;
+        self.body.vx = 0.0;
+        self.body.vy = 0.0;
+        self.body.sleeping = false;
+        self.deep_sleep_active = false;
+
+        let mut snap_move: Option<(f64, f64, f64, f64)> = None;
+        let (drive_dir, target_x) = if let Some(idx) =
+            find_nearest_monitor_index(monitors, self.body.center_x(), self.body.center_y())
+        {
+            let mon = &monitors[idx];
+            let scale = mon.scale_factor.clamp(0.5, 4.0);
+            let pet_sz = self.body.window_size.max(PET_WINDOW_SIZE) * scale;
+            let floor_y = (mon.work_y + mon.work_height - pet_sz).max(mon.work_y);
+            let clamped_x = self
+                .body
+                .x
+                .clamp(mon.work_x, (mon.work_x + mon.work_width - pet_sz).max(mon.work_x));
+            if self.body.surface != PetSurface::Floor
+                || (self.body.y - floor_y).abs() > 2.0
+                || (self.body.x - clamped_x).abs() > 2.0
+            {
+                self.body.x = clamped_x;
+                self.body.y = floor_y;
+                self.body.current_scale = scale;
+                self.body.surface = PetSurface::Floor;
+                snap_move = Some((self.body.x, self.body.y, self.body.window_size, scale));
+            }
+            let mon_mid_x = mon.work_x + mon.work_width * 0.5;
+            if self.body.center_x() < mon_mid_x {
+                (-1.0, (mon.work_x - pet_sz * 0.25).min(self.body.x))
+            } else {
+                (1.0, (mon.work_x + mon.work_width - pet_sz * 0.75).max(self.body.x))
+            }
+        } else {
+            self.body.surface = PetSurface::Floor;
+            (1.0, self.body.x + 260.0)
+        };
+
+        self.off_work_exit_dir = drive_dir;
+        self.body.facing = if drive_dir < 0.0 {
+            PetFacing::Left
+        } else {
+            PetFacing::Right
+        };
+        self.body.mood = "excited".to_string();
+        self.body.pose = "happy".to_string();
+        self.body.anim = "stretch".to_string();
+        self.body.scene_badge = Some("confetti".to_string());
+        self.scene_badge_clear_at = Some(now + Duration::from_millis(1650));
+        self.body.skit_prop = None;
+        self.body.bubble_kind = "chat".to_string();
+        self.body.bubble_text = Some(bubble);
+        self.bubble_clear_at = Some(now + Duration::from_millis(6200));
+        self.pose_reset_at = None;
+        self.big_action_until = Some(now + Duration::from_millis(6000));
+        self.activity = PetActivity::TaxiCommute {
+            stage: TaxiStage::Celebrate,
+            stage_ends_at: now + Duration::from_millis(1650),
+            drive_dir,
+            target_x,
+            speed: 0.0,
+            phase_accum: 0.0,
+            phase_b: false,
+        };
+        snap_move
+    }
+
+    fn start_taxi_work_return(
+        &mut self,
+        now: Instant,
+        monitors: &[MonitorRect],
+    ) -> Option<(f64, f64, f64, f64)> {
+        self.clear_meal_bowl();
+        self.clear_toy_and_skit();
+        self.forgive_and_calm(now);
+        self.off_work_away = false;
+        self.body.chasing_cursor = false;
+        self.body.ball_active = false;
+        self.body.screen_edge_climb = None;
+        self.body.mantle = None;
+        self.body.anchored_window = None;
+        self.body.vx = 0.0;
+        self.body.vy = 0.0;
+        self.body.sleeping = false;
+        self.deep_sleep_active = false;
+
+        let enter_from_left = self.off_work_exit_dir < 0.0;
+        let drive_dir = if enter_from_left { 1.0 } else { -1.0 };
+
+        let (start_x, start_y, scale, target_x) = if let Some(idx) =
+            find_nearest_monitor_index(monitors, self.body.center_x(), self.body.center_y())
+                .or_else(|| if monitors.is_empty() { None } else { Some(0) })
+        {
+            let mon = &monitors[idx];
+            let s = mon.scale_factor.clamp(0.5, 4.0);
+            let pet_sz = self.body.window_size.max(PET_WINDOW_SIZE) * s;
+            let floor_y = (mon.work_y + mon.work_height - pet_sz).max(mon.work_y);
+            let inset = (mon.work_width * 0.18).clamp(110.0 * s, 260.0 * s);
+            if enter_from_left {
+                let sx = mon.work_x;
+                let tx = (mon.work_x + inset).min((mon.work_x + mon.work_width - pet_sz).max(sx));
+                (sx, floor_y, s, tx)
+            } else {
+                let sx = (mon.work_x + mon.work_width - pet_sz).max(mon.work_x);
+                let tx = (sx - inset).max(mon.work_x);
+                (sx, floor_y, s, tx)
+            }
+        } else {
+            let s = self.body.current_scale.clamp(0.5, 4.0);
+            (
+                self.body.x,
+                self.body.y,
+                s,
+                self.body.x + drive_dir * 160.0 * s,
+            )
+        };
+
+        self.body.x = start_x;
+        self.body.y = start_y;
+        self.body.current_scale = scale;
+        self.body.surface = PetSurface::Floor;
+        self.body.facing = if drive_dir < 0.0 {
+            PetFacing::Left
+        } else {
+            PetFacing::Right
+        };
+        self.body.mood = "excited".to_string();
+        self.body.pose = "happy".to_string();
+        self.body.anim = "none".to_string();
+        self.body.skit_prop = Some("taxi-ride-a".to_string());
+        self.body.scene_badge = None;
+        self.scene_badge_clear_at = None;
+        self.body.bubble_kind = "chat".to_string();
+        self.body.bubble_text = Some("滴滴～ 打车回来上班啦，今天也要加油！🚕".to_string());
+        self.bubble_clear_at = Some(now + Duration::from_millis(3600));
+        self.pose_reset_at = None;
+        self.big_action_until = Some(now + Duration::from_millis(3800));
+        self.activity = PetActivity::TaxiCommute {
+            stage: TaxiStage::DriveReturn,
+            stage_ends_at: now + Duration::from_millis(2600),
+            drive_dir,
+            target_x,
+            speed: 320.0 * scale,
+            phase_accum: 0.0,
+            phase_b: false,
+        };
+        Some((start_x, start_y, self.body.window_size, scale))
+    }
+
+    /// Step the off-work / return-to-work taxi sequence.
+    /// Returns `(window_moved, should_hide_off_work)`.
+    fn step_taxi_commute(&mut self, now: Instant, dt: f64) -> (bool, bool) {
+        let PetActivity::TaxiCommute {
+            mut stage,
+            mut stage_ends_at,
+            drive_dir,
+            target_x,
+            mut speed,
+            mut phase_accum,
+            mut phase_b,
+        } = self.activity
+        else {
+            return (false, false);
+        };
+
+        let scale = self.body.current_scale.clamp(0.5, 4.0);
+        let mut moved = false;
+
+        match stage {
+            TaxiStage::Celebrate => {
+                if now >= stage_ends_at {
+                    stage = TaxiStage::HailTaxi;
+                    stage_ends_at = now + Duration::from_millis(1150);
+                    self.body.pose = "happy".to_string();
+                    self.body.anim = "wave".to_string();
+                    self.body.skit_prop = Some("taxi-hail".to_string());
+                    self.body.scene_badge = Some("music".to_string());
+                    self.scene_badge_clear_at = Some(stage_ends_at);
+                    self.body.bubble_kind = "chat".to_string();
+                    self.body.bubble_text = Some("滴滴！师傅这边，打车回家啦～ 🚕".to_string());
+                    self.bubble_clear_at = Some(now + Duration::from_millis(3600));
+                }
+            }
+            TaxiStage::HailTaxi => {
+                if now >= stage_ends_at {
+                    stage = TaxiStage::BoardTaxi;
+                    stage_ends_at = now + Duration::from_millis(750);
+                    self.body.pose = "happy".to_string();
+                    self.body.anim = "hop".to_string();
+                    self.body.skit_prop = Some("taxi-board".to_string());
+                    self.body.scene_badge = None;
+                    self.scene_badge_clear_at = None;
+                    self.body.bubble_kind = "chat".to_string();
+                    self.body.bubble_text = Some("上车系好安全带，师傅开车！".to_string());
+                    self.bubble_clear_at = Some(now + Duration::from_millis(3200));
+                }
+            }
+            TaxiStage::BoardTaxi => {
+                if now >= stage_ends_at {
+                    stage = TaxiStage::DriveAway;
+                    stage_ends_at = now + Duration::from_millis(3800);
+                    speed = 115.0 * scale;
+                    phase_accum = 0.0;
+                    phase_b = false;
+                    self.body.pose = "happy".to_string();
+                    self.body.anim = "none".to_string();
+                    self.body.skit_prop = Some("taxi-ride-a".to_string());
+                    self.body.bubble_kind = "chat".to_string();
+                    self.body.bubble_text = Some("先溜啦，明天见！拜拜～ 💨".to_string());
+                    self.bubble_clear_at = Some(stage_ends_at);
+                }
+            }
+            TaxiStage::DriveAway => {
+                speed = (speed + 340.0 * scale * dt).min(460.0 * scale);
+                self.body.x += drive_dir * speed * dt;
+                self.body.vx = drive_dir * speed;
+                moved = true;
+
+                phase_accum += dt;
+                if phase_accum >= 0.11 {
+                    phase_accum -= 0.11;
+                    phase_b = !phase_b;
+                    self.body.skit_prop = Some(if phase_b {
+                        "taxi-ride-b".to_string()
+                    } else {
+                        "taxi-ride-a".to_string()
+                    });
+                }
+
+                let reached = (drive_dir < 0.0 && self.body.x <= target_x)
+                    || (drive_dir > 0.0 && self.body.x >= target_x)
+                    || now >= stage_ends_at;
+                if reached {
+                    self.body.x = target_x;
+                    self.body.vx = 0.0;
+                    self.body.vy = 0.0;
+                    self.body.skit_prop = None;
+                    self.body.scene_badge = None;
+                    self.scene_badge_clear_at = None;
+                    self.body.bubble_text = None;
+                    self.bubble_clear_at = None;
+                    self.big_action_until = None;
+                    self.off_work_away = true;
+                    self.activity = PetActivity::Idle;
+                    self.sedentary_tracker.note_resting(now);
+                    return (moved, true);
+                }
+            }
+            TaxiStage::DriveReturn => {
+                let remaining = (target_x - self.body.x).abs();
+                let desired_speed = (remaining * 2.2).clamp(95.0 * scale, 340.0 * scale);
+                speed = speed + (desired_speed - speed) * (dt * 6.0).min(1.0);
+                let step_px = speed * dt;
+                if remaining <= step_px + 2.0 * scale || now >= stage_ends_at {
+                    self.body.x = target_x;
+                    self.body.vx = 0.0;
+                    moved = true;
+                    stage = TaxiStage::ArriveStretch;
+                    stage_ends_at = now + Duration::from_millis(1400);
+                    self.body.skit_prop = None;
+                    self.body.pose = "happy".to_string();
+                    self.body.anim = "stretch".to_string();
+                    self.body.scene_badge = Some("sparkle".to_string());
+                    self.scene_badge_clear_at = Some(stage_ends_at);
+                    self.body.bubble_kind = "chat".to_string();
+                    self.body.bubble_text = Some("开工打卡！新的一天元气满满 ✨".to_string());
+                    self.bubble_clear_at = Some(now + Duration::from_millis(3200));
+                } else {
+                    self.body.x += drive_dir * step_px;
+                    self.body.vx = drive_dir * speed;
+                    moved = true;
+                    phase_accum += dt;
+                    if phase_accum >= 0.11 {
+                        phase_accum -= 0.11;
+                        phase_b = !phase_b;
+                        self.body.skit_prop = Some(if phase_b {
+                            "taxi-ride-b".to_string()
+                        } else {
+                            "taxi-ride-a".to_string()
+                        });
+                    }
+                }
+            }
+            TaxiStage::ArriveStretch => {
+                if now >= stage_ends_at {
+                    self.body.vx = 0.0;
+                    self.body.vy = 0.0;
+                    self.body.skit_prop = None;
+                    self.body.scene_badge = None;
+                    self.scene_badge_clear_at = None;
+                    self.big_action_until = None;
+                    self.activity = PetActivity::Idle;
+                    self.settle_to_rest(now, current_local_hour(), RestSettleKind::Natural);
+                    let delay = self.next_autonomy_delay();
+                    self.next_autonomy_at = now + delay;
+                    return (false, false);
+                }
+            }
+        }
+
+        self.activity = PetActivity::TaxiCommute {
+            stage,
+            stage_ends_at,
+            drive_dir,
+            target_x,
+            speed,
+            phase_accum,
+            phase_b,
+        };
+        (moved, false)
     }
 }
 
@@ -4220,6 +4618,9 @@ pub fn pet_set_focus_mode(app: &AppHandle, mode: &str) -> Result<AppSettingsDto,
     );
 
     crate::platform::tray::refresh_tray_focus_mode(&normalized);
+    if parsed != PetFocusMode::Hidden {
+        crate::platform::tray::refresh_tray_off_work_state(false);
+    }
     engine().wake.notify_all();
     let _ = app.emit(EVENT_SETTINGS_CHANGED, &updated);
     if let Some(dto) = maybe_dto {
@@ -5205,6 +5606,7 @@ fn destroy_desktop_pet(app: &AppHandle) {
             Err(_) => return,
         };
         rt.active = false;
+        rt.off_work_away = false;
         rt.generation = rt.generation.wrapping_add(1);
         rt.dragging = false;
         rt.activity = PetActivity::Idle;
@@ -5219,6 +5621,7 @@ fn destroy_desktop_pet(app: &AppHandle) {
         rt.body.drag_tilt_vel = 0.0;
         rt.clear_meal_bowl();
     }
+    crate::platform::tray::refresh_tray_off_work_state(false);
     PET_CLICK_THROUGH_CACHE.store(false, Ordering::Relaxed);
     platform::reset_desktop_pet_window_state();
     engine().wake.notify_all();
@@ -6016,6 +6419,79 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
         return Ok(dto);
     }
 
+    if normalized == "off-work" || normalized == "work-start" {
+        let already_away = engine()
+            .inner
+            .lock()
+            .map(|rt| rt.off_work_away)
+            .unwrap_or(false);
+        let run_return = normalized == "work-start" || already_away;
+
+        if run_return {
+            let monitors = collect_desktop_monitors(app);
+            let (dto, snap_move, should_show) = {
+                let mut rt = engine()
+                    .inner
+                    .lock()
+                    .map_err(|e| format!("pet engine lock poisoned: {e}"))?;
+                let now = Instant::now();
+                rt.record_user_activity(now);
+                let snap = rt.start_taxi_work_return(now, &monitors);
+                let show = rt.active && rt.focus_mode != PetFocusMode::Hidden;
+                (rt.dto(), snap, show)
+            };
+            crate::platform::tray::refresh_tray_off_work_state(false);
+            if let Some(win) = app.get_webview_window(DESKTOP_PET_LABEL) {
+                if let Some((x, y, win_size, cur_scale)) = snap_move {
+                    move_pet_window(&win, &monitors, x, y, win_size, cur_scale);
+                }
+                if should_show {
+                    let _ = platform::show_desktop_pet_window(&win);
+                    pet_input::reapply_for_scale_change(&win);
+                }
+            }
+            pet_memory::record_reliable_activity(app);
+            engine().wake.notify_all();
+            emit_state(app, &dto);
+            return Ok(dto);
+        }
+
+        // Departure ("off-work"): compute daily summary + once-per-day bonus outside engine lock
+        let dt = pet_memory::current_local_datetime();
+        let day_key = pet_memory::logical_day_key(dt);
+        let completed_today = pet_memory::get_pet_memory_summary(app, None)
+            .map(|s| s.today_completed)
+            .unwrap_or(0);
+        let undone_count = app
+            .try_state::<AppState>()
+            .and_then(|s| s.repo.get_tray_badge_info().ok())
+            .map(|b| b.active_undone_count)
+            .unwrap_or(0);
+        let bonus_coins = pet_rpg::claim_off_work_bonus(app, &day_key);
+        let bubble = build_off_work_bubble(dt, completed_today, undone_count, bonus_coins);
+        let monitors = collect_desktop_monitors(app);
+
+        let (dto, snap_move) = {
+            let mut rt = engine()
+                .inner
+                .lock()
+                .map_err(|e| format!("pet engine lock poisoned: {e}"))?;
+            let now = Instant::now();
+            rt.record_user_activity(now);
+            let snap = rt.start_taxi_off_work(now, &monitors, bubble);
+            (rt.dto(), snap)
+        };
+        if let (Some(win), Some((x, y, win_size, cur_scale))) =
+            (app.get_webview_window(DESKTOP_PET_LABEL), snap_move)
+        {
+            move_pet_window(&win, &monitors, x, y, win_size, cur_scale);
+        }
+        pet_memory::record_reliable_activity(app);
+        engine().wake.notify_all();
+        emit_state(app, &dto);
+        return Ok(dto);
+    }
+
     // Interaction off: left-click reactions and hover petting stay off (menu commands still run).
     {
         let rt = engine()
@@ -6268,6 +6744,19 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
     engine().wake.notify_all();
     emit_state(app, &dto);
     Ok(dto)
+}
+
+/// Toggle off-work taxi departure / return-to-work from the system tray menu.
+pub fn pet_toggle_off_work(app: &AppHandle) -> Result<DesktopPetStateDto, String> {
+    let (active, away) = engine()
+        .inner
+        .lock()
+        .map(|rt| (rt.active, rt.off_work_away))
+        .unwrap_or((false, false));
+    if !active {
+        return get_desktop_pet_state(app);
+    }
+    pet_trigger_action(app, if away { "work-start" } else { "off-work" })
 }
 
 pub fn pet_set_click_through(app: &AppHandle, enabled: bool) -> Result<(), String> {
@@ -6539,7 +7028,8 @@ fn motion_frame_interval(
         | PetActivity::ApproachCursor { .. }
         | PetActivity::ApproachReminder { .. }
         | PetActivity::PlayingToy
-        | PetActivity::PerformingSkit => Some(Duration::from_millis(33)),
+        | PetActivity::PerformingSkit
+        | PetActivity::TaxiCommute { .. } => Some(Duration::from_millis(33)),
         PetActivity::Idle
         | PetActivity::ScreenEdgePause { .. }
         | PetActivity::AlertThen { .. } => None,
@@ -6845,7 +7335,8 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                 let mut force_perch_refresh = false;
                 let system_paused = screen_locked
                     || fullscreen_active
-                    || rt.focus_mode == PetFocusMode::Hidden;
+                    || rt.focus_mode == PetFocusMode::Hidden
+                    || rt.off_work_away;
                 let sleep_paused = rt.deep_sleep_active || rt.body.sleeping;
                 let sampling_paused = system_paused || sleep_paused;
                 let mouse_charge_eligible = rt.rpg_enabled && !sampling_paused;
@@ -6855,6 +7346,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     | PetActivity::PlayingBall { .. }
                     | PetActivity::PlayingToy
                     | PetActivity::PerformingSkit
+                    | PetActivity::TaxiCommute { .. }
                     | PetActivity::Strolling { .. }
                     | PetActivity::WalkToClimb { .. }
                     | PetActivity::Climbing
@@ -7329,6 +7821,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
         let mut life_poll_request: Option<(String, bool, bool)> = None;
         let mut deferred_zmemo_jump = false;
         let mut deferred_climb_autonomy = false;
+        let mut hide_for_off_work = false;
         let has_active_reminder = crate::reminder::has_active_reminders();
         let metrics_snapshot = if need_metrics_sample && !is_fullscreen_now && !screen_locked {
             Some(platform::sample_system_metrics())
@@ -8121,6 +8614,28 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         }
                     }
                 }
+                PetActivity::TaxiCommute { .. } => {
+                    let (moved, arrived_hide) = rt.step_taxi_commute(now, dt);
+                    if moved {
+                        moved_to = Some((
+                            rt.body.x,
+                            rt.body.y,
+                            rt.body.window_size,
+                            rt.body.current_scale,
+                        ));
+                    }
+                    if arrived_hide {
+                        hide_for_off_work = true;
+                        emit_dto = Some(rt.dto());
+                    } else if !matches!(rt.activity, PetActivity::TaxiCommute { .. })
+                        || rt.body.pose != prev_pose
+                        || rt.body.anim != prev_anim
+                        || rt.body.skit_prop != prev_skit_prop
+                        || rt.body.scene_badge != prev_scene_badge
+                    {
+                        emit_dto = Some(rt.dto());
+                    }
+                }
                 PetActivity::Idle => {
                     // 0. Deliver any deferred due reminder once drag/climb/big-action finishes
                     if let Some(pending) = rt.pending_reminder {
@@ -8484,6 +8999,12 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
         {
             move_pet_window(&win, &cached_monitors, x, y, win_size, cur_scale);
         }
+        if hide_for_off_work {
+            if let Some(win) = app.get_webview_window(DESKTOP_PET_LABEL) {
+                let _ = platform::hide_desktop_pet_window(&win);
+            }
+            crate::platform::tray::refresh_tray_off_work_state(true);
+        }
         if let Some(dto) = emit_dto {
             last_gait_speed = dto.move_speed;
             emit_state(&app, &dto);
@@ -8507,6 +9028,139 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn off_work_bubble_variants_and_taxi_commute_round_trip() {
+        // Friday 18:05 -> Friday special line + bonus suffix
+        let fri = pet_memory::LocalDateTime {
+            date: CivilDate::new(2026, 12, 25).unwrap(), // 2026-12-25 is Friday
+            hour: 18,
+            minute: 5,
+            second: 0,
+            epoch_ms: 0,
+        };
+        let b_fri = build_off_work_bubble(fri, 4, 1, 8);
+        assert!(b_fri.contains("周五下班") && b_fri.contains("+8🐟"), "got: {b_fri}");
+
+        // Thursday 15:20 -> early sneak-out easter egg
+        let early = pet_memory::LocalDateTime {
+            date: CivilDate::new(2026, 12, 24).unwrap(),
+            hour: 15,
+            minute: 20,
+            second: 0,
+            epoch_ms: 0,
+        };
+        let b_early = build_off_work_bubble(early, 2, 3, 0);
+        assert!(b_early.contains("15:20") && b_early.contains("望风"), "got: {b_early}");
+
+        // Thursday 22:30 -> overtime care line
+        let late = pet_memory::LocalDateTime {
+            date: CivilDate::new(2026, 12, 24).unwrap(),
+            hour: 22,
+            minute: 30,
+            second: 0,
+            epoch_ms: 0,
+        };
+        let b_late = build_off_work_bubble(late, 5, 0, 0);
+        assert!(b_late.contains("22:30") && b_late.contains("休息"), "got: {b_late}");
+
+        // Thursday 18:10 with all done -> full-clear celebration
+        let norm_clear = pet_memory::LocalDateTime {
+            date: CivilDate::new(2026, 12, 24).unwrap(),
+            hour: 18,
+            minute: 10,
+            second: 0,
+            epoch_ms: 0,
+        };
+        let b_clear = build_off_work_bubble(norm_clear, 6, 0, 8);
+        assert!(b_clear.contains("全清零") && b_clear.contains("+8🐟"), "got: {b_clear}");
+
+        // Full TaxiCommute departure -> off_work_away -> return-to-work state machine
+        let monitors = vec![MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1440.0,
+            height: 900.0,
+            work_x: 0.0,
+            work_y: 0.0,
+            work_width: 1440.0,
+            work_height: 900.0,
+            scale_factor: 1.0,
+            is_primary: true,
+        }];
+        let mut now = Instant::now();
+        let mut rt = PetRuntime::new_at(now);
+        rt.active = true;
+        rt.body.x = 1100.0;
+        rt.body.y = 720.0;
+        rt.body.surface = PetSurface::Floor;
+
+        rt.start_taxi_off_work(now, &monitors, b_clear);
+        assert!(matches!(
+            rt.activity,
+            PetActivity::TaxiCommute {
+                stage: TaxiStage::Celebrate,
+                ..
+            }
+        ));
+        assert_eq!(rt.body.scene_badge.as_deref(), Some("confetti"));
+
+        // Advance through Celebrate -> HailTaxi -> BoardTaxi -> DriveAway -> hidden
+        now += Duration::from_millis(1700);
+        let (_, hide1) = rt.step_taxi_commute(now, 0.033);
+        assert!(!hide1);
+        assert_eq!(rt.body.skit_prop.as_deref(), Some("taxi-hail"));
+
+        now += Duration::from_millis(1200);
+        rt.step_taxi_commute(now, 0.033);
+        assert_eq!(rt.body.skit_prop.as_deref(), Some("taxi-board"));
+
+        now += Duration::from_millis(800);
+        rt.step_taxi_commute(now, 0.033);
+        assert_eq!(rt.body.skit_prop.as_deref(), Some("taxi-ride-a"));
+
+        let mut hid = false;
+        for _ in 0..120 {
+            now += Duration::from_millis(33);
+            let (_, h) = rt.step_taxi_commute(now, 0.033);
+            if h {
+                hid = true;
+                break;
+            }
+        }
+        assert!(hid, "taxi departure must reach screen edge and hide");
+        assert!(rt.off_work_away);
+        assert_eq!(rt.activity, PetActivity::Idle);
+        assert!(rt.body.skit_prop.is_none());
+
+        // Return-to-work drives taxi back inward and finishes in Idle
+        let snap = rt.start_taxi_work_return(now, &monitors);
+        assert!(snap.is_some());
+        assert!(!rt.off_work_away);
+        assert_eq!(rt.body.skit_prop.as_deref(), Some("taxi-ride-a"));
+
+        let mut reached_stretch = false;
+        for _ in 0..120 {
+            now += Duration::from_millis(33);
+            rt.step_taxi_commute(now, 0.033);
+            if matches!(
+                rt.activity,
+                PetActivity::TaxiCommute {
+                    stage: TaxiStage::ArriveStretch,
+                    ..
+                }
+            ) {
+                reached_stretch = true;
+                break;
+            }
+        }
+        assert!(reached_stretch, "return taxi must arrive and stretch");
+        assert!(rt.body.skit_prop.is_none());
+
+        now += Duration::from_millis(1500);
+        rt.step_taxi_commute(now, 0.033);
+        assert_eq!(rt.activity, PetActivity::Idle);
+    }
 
     #[test]
     fn blocked_mischief_never_leaves_a_past_deadline_and_night_sleep_is_kept() {

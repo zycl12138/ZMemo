@@ -924,7 +924,15 @@ const mockLocalAgents: DetectedAgentHookDto[] = [
     name: 'Antigravity',
     installed: true,
     hookEnabled: false,
-    configPath: '~/.gemini/antigravity/hooks.json',
+    configPath: '~/.gemini/config/hooks.json',
+    note: null
+  },
+  {
+    id: 'workbuddy',
+    name: 'WorkBuddy',
+    installed: true,
+    hookEnabled: false,
+    configPath: '~/.workbuddy/settings.json',
     note: null
   }
 ];

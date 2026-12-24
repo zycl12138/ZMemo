@@ -261,7 +261,11 @@ export type PetSkitPropKind =
   | 'plant-poke'
   | 'lamp-cozy'
   | 'book-read'
-  | 'peek-edge';
+  | 'peek-edge'
+  | 'taxi-hail'
+  | 'taxi-board'
+  | 'taxi-ride-a'
+  | 'taxi-ride-b';
 
 export interface PetMicroEventDto {
   id: string;
@@ -363,7 +367,9 @@ export type DesktopPetAction =
   | 'toy-throw'
   | 'skit-now'
   | 'toy-interact'
-  | 'trick';
+  | 'trick'
+  | 'off-work'
+  | 'work-start';
 
 export interface DiagnosticsExportDto {
   filePath: string;

@@ -115,6 +115,8 @@
         return { code: 'CU', tone: 'cursor' };
       case 'gemini_cli':
         return { code: 'GM', tone: 'gemini' };
+      case 'workbuddy':
+        return { code: 'WB', tone: 'workbuddy' };
       default:
         return { code: id.trim().slice(0, 2).toUpperCase() || 'AI', tone: 'default' };
     }

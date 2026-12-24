@@ -203,11 +203,55 @@
     if (idx === 1) return false;
     return tempSkitPropSide === 'left';
   });
+
+  // Off-work / return-to-work yellow TAXI commute overlay (Rust-driven phase a/b, 0 timers!)
+  const showTaxiHail = $derived(skitGroundActive && skitProp === 'taxi-hail');
+  const showTaxiBoard = $derived(skitGroundActive && skitProp === 'taxi-board');
+  const showTaxiRide = $derived(
+    skitGroundActive && (skitProp === 'taxi-ride-a' || skitProp === 'taxi-ride-b')
+  );
+  const showTaxiCar = $derived(showTaxiBoard || showTaxiRide);
+  const taxiPhaseB = $derived(skitProp === 'taxi-ride-b');
+  const taxiDims = $derived.by(() => {
+    const width = Math.round(clamp(spriteWidth * 1.48, 108, stageSize - 8));
+    const height = Math.round(width * 0.54);
+    return { width, height };
+  });
 </script>
 
 <!-- Back Layer (z-index: 4, strictly behind .desktop-pet-anchor z-index: 5) -->
-{#if tempSkitPropKind || showLampCone || showWorkLaptop}
+{#if tempSkitPropKind || showLampCone || showWorkLaptop || showTaxiCar}
   <div class="pet-scene-back" aria-hidden="true">
+    {#if showTaxiCar}
+      <div
+        class="desktop-taxi-back"
+        class:is-flipped={facingLeft}
+        class:is-bounce={showTaxiRide && taxiPhaseB}
+        style={`width:${taxiDims.width}px;height:${taxiDims.height}px;`}
+      >
+        <svg
+          class="taxi-svg"
+          viewBox="0 0 128 70"
+          width={taxiDims.width}
+          height={taxiDims.height}
+          fill="none"
+        >
+          <!-- Soft ground shadow -->
+          <ellipse cx="64" cy="65.5" rx="52" ry="3.6" fill="rgba(15, 23, 42, 0.24)" />
+          <!-- Cabin interior dark backdrop behind pet sitting inside window -->
+          <path
+            d="M32 34 L42 15 H84 L96 34 Z"
+            fill="#1E293B"
+            opacity="0.88"
+          />
+          <!-- Rear seat silhouette inside cabin -->
+          <path
+            d="M37 34 L43 22 H55 L52 34 Z"
+            fill="#334155"
+          />
+        </svg>
+      </div>
+    {/if}
     {#if showLampCone}
       <svg
         class="scene-lamp-cone"
@@ -401,8 +445,137 @@
 {/if}
 
 <!-- Front Layer (z-index: 6, above pet ground base, cleanly below .pet-mini-menu z-index: 25) -->
-{#if showActiveToy || showComicEmote || showNightMoon || showConfetti || showGiftBadge || showSkitBoxHide || showSkitBoxPop}
+{#if showActiveToy || showComicEmote || showNightMoon || showConfetti || showGiftBadge || showSkitBoxHide || showSkitBoxPop || showTaxiHail || showTaxiCar}
   <div class="pet-scene-front" class:is-ghost={isGhostFocus}>
+    <!-- 0. Off-work Yellow Taxi Commute Foreground (open window cutout frames the real pet inside!) -->
+    {#if showTaxiHail}
+      <div
+        class="desktop-taxi-sign"
+        class:is-left={facingLeft}
+        class:is-right={!facingLeft}
+        aria-hidden="true"
+      >
+        <span class="taxi-sign-dot"></span>
+        <span>TAXI</span>
+      </div>
+    {:else if showTaxiCar}
+      <div
+        class="desktop-taxi"
+        class:is-flipped={facingLeft}
+        class:is-bounce={showTaxiRide && taxiPhaseB}
+        style={`width:${taxiDims.width}px;height:${taxiDims.height}px;`}
+        aria-hidden="true"
+      >
+        <svg
+          class="taxi-svg"
+          viewBox="0 0 128 70"
+          width={taxiDims.width}
+          height={taxiDims.height}
+          fill="none"
+        >
+          <!-- Animated exhaust clouds trailing behind rear bumper while driving -->
+          {#if showTaxiRide}
+            {#if taxiPhaseB}
+              <circle cx="8" cy="54" r="4.6" fill="#E2E8F0" opacity="0.86" />
+              <circle cx="14.5" cy="51.5" r="3.4" fill="#F1F5F9" opacity="0.82" />
+              <circle cx="3.2" cy="49.5" r="2.5" fill="#CBD5E1" opacity="0.65" />
+            {:else}
+              <circle cx="11" cy="55" r="3.8" fill="#E2E8F0" opacity="0.84" />
+              <circle cx="5.5" cy="52" r="2.8" fill="#F1F5F9" opacity="0.72" />
+            {/if}
+          {/if}
+          <!-- Warm headlight cone ahead of bumper -->
+          <polygon
+            points="115,43 127,37 127,54 115,49"
+            fill="#FEF08A"
+            opacity={showTaxiRide ? '0.52' : '0.32'}
+          />
+          <!-- Glowing TAXI roof lamp -->
+          <rect
+            x="53"
+            y="6"
+            width="20"
+            height="7.5"
+            rx="2.6"
+            fill="#FEF08A"
+            stroke="#92400E"
+            stroke-width="1.4"
+          />
+          <path d="M57 9.8 H69" stroke="#78350F" stroke-width="1.5" stroke-linecap="round" />
+          <!-- Roof top & A/C pillars with OPEN transparent side window cutout so pet peeks out! -->
+          <path
+            d="M30 34 L41 14.5 C42 13.5 43.4 13 44.8 13 H82.5 C84 13 85.4 13.7 86.3 14.9 L98.5 34 H92.5 L82.6 18.2 H45.2 L36.4 34 Z"
+            fill="#FBBF24"
+            stroke="#78350F"
+            stroke-width="1.8"
+            stroke-linejoin="round"
+          />
+          <!-- Rear quarter glass tint (keeps main passenger window wide open for pet) -->
+          <polygon
+            points="37.5,33 45.4,19 52.5,19 48.5,33"
+            fill="#BAE6FD"
+            opacity="0.45"
+          />
+          <!-- Main yellow lower taxi body (front hood + door + trunk) -->
+          <path
+            d="M17 51 V40.5 C17 36.8 20 34 23.8 34 H103.5 C110 34 115.5 38.2 116.5 44.4 L117.2 51 C117.4 53.4 115.6 55.4 113.2 55.4 H21.2 C18.9 55.4 17 53.5 17 51 Z"
+            fill="#FACC15"
+            stroke="#78350F"
+            stroke-width="1.9"
+            stroke-linejoin="round"
+          />
+          <!-- Gloss highlight along hood/door shoulder -->
+          <path
+            d="M24 37.5 H103"
+            stroke="#FEF9C3"
+            stroke-width="2"
+            stroke-linecap="round"
+            opacity="0.85"
+          />
+          <!-- Classic black & white checkered TAXI stripe -->
+          <g>
+            <rect x="34" y="42.5" width="6" height="3.2" fill="#1E293B" />
+            <rect x="40" y="42.5" width="6" height="3.2" fill="#FFFFFF" />
+            <rect x="46" y="42.5" width="6" height="3.2" fill="#1E293B" />
+            <rect x="52" y="42.5" width="6" height="3.2" fill="#FFFFFF" />
+            <rect x="58" y="42.5" width="6" height="3.2" fill="#1E293B" />
+            <rect x="64" y="42.5" width="6" height="3.2" fill="#FFFFFF" />
+            <rect x="70" y="42.5" width="6" height="3.2" fill="#1E293B" />
+            <rect x="76" y="42.5" width="6" height="3.2" fill="#FFFFFF" />
+            <rect x="82" y="42.5" width="6" height="3.2" fill="#1E293B" />
+            <rect x="88" y="42.5" width="6" height="3.2" fill="#FFFFFF" />
+          </g>
+          <!-- Door handle -->
+          <rect x="61" y="39" width="7" height="2" rx="1" fill="#92400E" />
+          <!-- Front headlight & rear taillight -->
+          <rect x="111.5" y="41.5" width="5" height="5.5" rx="1.6" fill="#FEF08A" stroke="#92400E" stroke-width="1.1" />
+          <rect x="17" y="41.5" width="4.4" height="5.5" rx="1.4" fill="#F43F5E" stroke="#881337" stroke-width="1.1" />
+          <!-- Bumpers -->
+          <rect x="14.5" y="51" width="7.5" height="4.2" rx="1.8" fill="#64748B" stroke="#334155" stroke-width="1.2" />
+          <rect x="111.5" y="51" width="7.5" height="4.2" rx="1.8" fill="#64748B" stroke="#334155" stroke-width="1.2" />
+          <!-- Rear wheel (phase a/b alternating spoke cross) -->
+          <g transform="translate(38 56)">
+            <circle cx="0" cy="0" r="9.2" fill="#1E293B" stroke="#0F172A" stroke-width="1.6" />
+            <circle cx="0" cy="0" r="4.6" fill="#E2E8F0" stroke="#475569" stroke-width="1.2" />
+            {#if taxiPhaseB}
+              <path d="M-2.6 -2.6 L2.6 2.6 M-2.6 2.6 L2.6 -2.6" stroke="#475569" stroke-width="1.2" stroke-linecap="round" />
+            {:else}
+              <path d="M-3.4 0 H3.4 M0 -3.4 V3.4" stroke="#475569" stroke-width="1.2" stroke-linecap="round" />
+            {/if}
+          </g>
+          <!-- Front wheel -->
+          <g transform="translate(94 56)">
+            <circle cx="0" cy="0" r="9.2" fill="#1E293B" stroke="#0F172A" stroke-width="1.6" />
+            <circle cx="0" cy="0" r="4.6" fill="#E2E8F0" stroke="#475569" stroke-width="1.2" />
+            {#if taxiPhaseB}
+              <path d="M-2.6 -2.6 L2.6 2.6 M-2.6 2.6 L2.6 -2.6" stroke="#475569" stroke-width="1.2" stroke-linecap="round" />
+            {:else}
+              <path d="M-3.4 0 H3.4 M0 -3.4 V3.4" stroke="#475569" stroke-width="1.2" stroke-linecap="round" />
+            {/if}
+          </g>
+        </svg>
+      </div>
+    {/if}
     <!-- 1. Interactive Cardboard Box Skit Front Flap (~42% sprite height: head/eyes stay 100% visible!) -->
     {#if showSkitBoxHide}
       <button
@@ -1156,6 +1329,73 @@
 
   .scene-ground-prop.is-right.is-inset {
     right: 34px;
+  }
+
+  /* Yellow TAXI off-work commute vehicle (zero infinite animations, Safari 15 safe) */
+  .desktop-taxi-back,
+  .desktop-taxi {
+    position: absolute;
+    left: 50%;
+    bottom: 0;
+    transform: translateX(-50%);
+    pointer-events: none;
+    animation: zm-scene-pop-in 220ms cubic-bezier(0.22, 1, 0.36, 1) 1 backwards;
+  }
+
+  .desktop-taxi-back.is-flipped,
+  .desktop-taxi.is-flipped {
+    transform: translateX(-50%) scaleX(-1);
+  }
+
+  .desktop-taxi-back.is-bounce,
+  .desktop-taxi.is-bounce {
+    transform: translateX(-50%) translateY(-1.5px);
+  }
+
+  .desktop-taxi-back.is-flipped.is-bounce,
+  .desktop-taxi.is-flipped.is-bounce {
+    transform: translateX(-50%) translateY(-1.5px) scaleX(-1);
+  }
+
+  .taxi-svg {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+
+  .desktop-taxi-sign {
+    position: absolute;
+    bottom: 42px;
+    padding: 3px 7px;
+    border-radius: 999px;
+    background: #fef08a;
+    border: 1.5px solid #b45309;
+    color: #78350f;
+    font-size: 9.5px;
+    font-weight: 800;
+    letter-spacing: 0.06em;
+    line-height: 1.1;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    pointer-events: none;
+    box-shadow: 0 2px 6px rgba(120, 53, 15, 0.2);
+    animation: zm-scene-pop-in 200ms cubic-bezier(0.22, 1, 0.36, 1) 1 backwards;
+  }
+
+  .desktop-taxi-sign.is-left {
+    left: 8px;
+  }
+
+  .desktop-taxi-sign.is-right {
+    right: 8px;
+  }
+
+  .taxi-sign-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 999px;
+    background: #f59e0b;
   }
 
   /* Cardboard Box Skit Front Flap */
