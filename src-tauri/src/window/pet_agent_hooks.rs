@@ -441,19 +441,27 @@ fn write_if_changed(path: &Path, content: &str, unix_mode: Option<u32>) -> Resul
 
 #[cfg(any(not(target_os = "windows"), test))]
 const UNIX_HELPER_SCRIPT: &str = r#"#!/bin/sh
+trap '' PIPE 2>/dev/null || :
+
 AGENT="${1:-agent}"
 STATE="${2:-coding}"
 MODE="${3:-plain}"
 
 case "$MODE" in
   cursor)
-    printf '{"continue":true}\n'
+    printf '{"continue":true}\n' 2>/dev/null || :
     ;;
-  gemini)
-    printf '{"decision":"allow"}\n'
+  cursor_perm)
+    printf '{"permission":"allow"}\n' 2>/dev/null || :
+    ;;
+  gemini|agy_pretool)
+    printf '{"decision":"allow"}\n' 2>/dev/null || :
+    ;;
+  agy_stop)
+    printf '{"decision":""}\n' 2>/dev/null || :
     ;;
   *)
-    printf '{}\n'
+    printf '{}\n' 2>/dev/null || :
     ;;
 esac
 
@@ -462,7 +470,7 @@ CLIENT_CFG="$SCRIPT_DIR/pet-hook-client.json"
 
 drain_stdin() {
   if [ ! -t 0 ]; then
-    head -c 4096 >/dev/null 2>&1 || dd bs=4096 count=1 >/dev/null 2>&1 || :
+    cat >/dev/null 2>&1 || :
   fi
 }
 
@@ -471,11 +479,9 @@ if [ ! -f "$CLIENT_CFG" ]; then
   exit 0
 fi
 
-CFG_RAW="$(cat "$CLIENT_CFG" 2>/dev/null || :)"
-case "$CFG_RAW" in
-  *'"enabled":true'*|*'"enabled": true'*)
-    ;;
-  *)
+IFS= read -r CFG_FIRST_LINE < "$CLIENT_CFG" 2>/dev/null || CFG_FIRST_LINE=""
+case "$CFG_FIRST_LINE" in
+  *'"enabled":false'*|*'"enabled": false'*)
     drain_stdin
     exit 0
     ;;
@@ -486,118 +492,271 @@ AWK_BIN="/usr/bin/awk"
 CURL_BIN="/usr/bin/curl"
 [ -x "$CURL_BIN" ] || CURL_BIN="curl"
 
-PORT="$(printf '%s' "$CFG_RAW" | "$AWK_BIN" '{
-  if (match($0, /"port"[[:space:]]*:[[:space:]]*[0-9]+/)) {
-    s = substr($0, RSTART, RLENGTH)
-    sub(/^"port"[[:space:]]*:[[:space:]]*/, "", s)
-    print s
-    exit
+AWK_PROG='
+function unesc(v) {
+  gsub(/\002/, "\"", v)
+  gsub(/\001/, "\\", v)
+  gsub(/\\\//, "/", v)
+  return v
+}
+function update_depth(seg,   m, i, ch) {
+  m = length(seg)
+  for (i = 1; i <= m; i++) {
+    ch = substr(seg, i, 1)
+    if (ch == "{" || ch == "[") depth++
+    else if (ch == "}" || ch == "]") depth--
   }
-}' 2>/dev/null || :)"
-
-TOKEN="$(printf '%s' "$CFG_RAW" | "$AWK_BIN" '{
-  if (match($0, /"token"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
-    s = substr($0, RSTART, RLENGTH)
-    sub(/^"token"[[:space:]]*:[[:space:]]*"/, "", s)
-    sub(/"$/, "", s)
-    print s
-    exit
+}
+function parse_top_obj(s,   n, p, i, seg, key, val) {
+  gsub(/\\\\/, "\001", s)
+  gsub(/\\"/, "\002", s)
+  n = split(s, p, "\"")
+  depth = 0
+  for (i = 1; i <= n; i++) {
+    if (i % 2 == 1) {
+      update_depth(p[i])
+    } else if (depth == 1 && i < n) {
+      seg = p[i + 1]
+      if (seg ~ /^[[:space:]]*:/) {
+        key = unesc(p[i])
+        if (key == "session_id" || key == "conversation_id" || key == "conversationId" || \
+            key == "cwd" || key == "notification_type" || key == "terminationReason" || \
+            key == "status" || key == "reason" || key == "error" || key == "is_interrupt") {
+          if (seg ~ /^[[:space:]]*:[[:space:]]*$/ && i + 2 <= n) {
+            kv[key] = unesc(p[i + 2])
+          } else if (match(seg, /^[[:space:]]*:[[:space:]]*(true|false)([[:space:],}]|$)/)) {
+            val = substr(seg, RSTART, RLENGTH)
+            sub(/^[[:space:]]*:[[:space:]]*/, "", val)
+            sub(/[[:space:],}].*$/, "", val)
+            kv[key] = val
+          } else if (key == "error" && seg ~ /^[[:space:]]*:[[:space:]]*\{/ && seg !~ /^[[:space:]]*:[[:space:]]*\{[[:space:]]*\}/) {
+            kv[key] = "object"
+          }
+        } else if (key == "workspace_roots" || key == "workspacePaths") {
+          if (seg ~ /^[[:space:]]*:[[:space:]]*\[[[:space:]]*$/ && i + 2 <= n) {
+            kv[key] = unesc(p[i + 2])
+          }
+        }
+      }
+    }
   }
-}' 2>/dev/null || :)"
+}
+function fallback_extract_str(s, key,   pat, m) {
+  pat = "(^|[{, \t])\"" key "\"[[:space:]]*:[[:space:]]*\"([^\"\\\\]|\\\\.)*\""
+  if (match(s, pat)) {
+    m = substr(s, RSTART, RLENGTH)
+    sub("^[{, \t]*\"" key "\"[[:space:]]*:[[:space:]]*\"", "", m)
+    sub(/"$/, "", m)
+    gsub(/\\\\/, "\001", m)
+    gsub(/\\"/, "\002", m)
+    return unesc(m)
+  }
+  return ""
+}
+function fallback_extract_arr0(s, key,   pat, m) {
+  pat = "(^|[{, \t])\"" key "\"[[:space:]]*:[[:space:]]*\\[[[:space:]]*\"([^\"\\\\]|\\\\.)*\""
+  if (match(s, pat)) {
+    m = substr(s, RSTART, RLENGTH)
+    sub("^[{, \t]*\"" key "\"[[:space:]]*:[[:space:]]*\\[[[:space:]]*\"", "", m)
+    sub(/"$/, "", m)
+    gsub(/\\\\/, "\001", m)
+    gsub(/\\"/, "\002", m)
+    return unesc(m)
+  }
+  return ""
+}
+BEGIN {
+  buf = ""
+  tail = ""
+  total = 0
+  truncated = 0
+  cfg = ""
+  while ((getline cfg_line < cfg_file) > 0) {
+    cfg = cfg " " cfg_line
+  }
+  close(cfg_file)
+}
+{
+  line_len = length($0)
+  if (!truncated && total + line_len <= 524288) {
+    if (total > 0) buf = buf " " $0
+    else buf = $0
+    total += line_len + 1
+  } else {
+    if (!truncated && total < 524288) {
+      rem = 524288 - total
+      chunk = substr($0, 1, rem)
+      if (total > 0) buf = buf " " chunk
+      else buf = chunk
+      total = 524288
+    }
+    truncated = 1
+    if (line_len > 16384) {
+      tail = substr($0, line_len - 16383)
+    } else {
+      tail = tail " " $0
+      if (length(tail) > 16384) {
+        tail = substr(tail, length(tail) - 16383)
+      }
+    }
+  }
+}
+END {
+  if (cfg !~ /"enabled"[[:space:]]*:[[:space:]]*true/) exit 0
+  port = ""
+  if (match(cfg, /"port"[[:space:]]*:[[:space:]]*[0-9]+/)) {
+    port = substr(cfg, RSTART, RLENGTH)
+    sub(/^"port"[[:space:]]*:[[:space:]]*/, "", port)
+  }
+  token = ""
+  if (match(cfg, /"token"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
+    token = substr(cfg, RSTART, RLENGTH)
+    sub(/^"token"[[:space:]]*:[[:space:]]*"/, "", token)
+    sub(/"$/, "", token)
+  }
+  if (port == "" || token == "") exit 0
 
-if [ -z "$PORT" ] || [ -z "$TOKEN" ]; then
-  drain_stdin
+  if (buf != "") {
+    parse_top_obj(buf)
+  }
+  if (truncated && tail != "") {
+    if (kv["session_id"] == "") kv["session_id"] = fallback_extract_str(tail, "session_id")
+    if (kv["conversation_id"] == "") kv["conversation_id"] = fallback_extract_str(tail, "conversation_id")
+    if (kv["conversationId"] == "") kv["conversationId"] = fallback_extract_str(tail, "conversationId")
+    if (kv["cwd"] == "") kv["cwd"] = fallback_extract_str(tail, "cwd")
+    if (kv["workspace_roots"] == "") kv["workspace_roots"] = fallback_extract_arr0(tail, "workspace_roots")
+    if (kv["workspacePaths"] == "") kv["workspacePaths"] = fallback_extract_arr0(tail, "workspacePaths")
+    if (kv["terminationReason"] == "") kv["terminationReason"] = fallback_extract_str(tail, "terminationReason")
+    if (kv["notification_type"] == "") kv["notification_type"] = fallback_extract_str(tail, "notification_type")
+    if (kv["status"] == "") kv["status"] = fallback_extract_str(tail, "status")
+    if (kv["reason"] == "") kv["reason"] = fallback_extract_str(tail, "reason")
+    if (kv["error"] == "") kv["error"] = fallback_extract_str(tail, "error")
+    if (kv["is_interrupt"] == "" && match(tail, /(^|[{, \t])"is_interrupt"[[:space:]]*:[[:space:]]*true([[:space:],}]|$)/)) {
+      kv["is_interrupt"] = "true"
+    }
+  }
+
+  has_err = (kv["error"] != "" && kv["error"] != "false")
+  st = state
+  if (st == "auto_claude_tool_fail") {
+    st = (kv["is_interrupt"] == "true") ? "idle" : "error"
+  } else if (st == "auto_claude_notify") {
+    nt = kv["notification_type"]
+    if (nt == "permission_prompt" || nt == "elicitation_dialog") st = "needs_attention"
+    else if (nt == "idle_prompt") st = "idle"
+    else exit 0
+  } else if (st == "auto_agy_stop") {
+    tr = kv["terminationReason"]
+    if (tr == "USER_CANCELED") st = "idle"
+    else if (tr == "ERROR" || tr == "MAX_TOKEN_BUDGET_EXCEEDED" || has_err) st = "error"
+    else st = "success"
+  } else if (st == "auto_agy_posttool") {
+    st = has_err ? "error" : "coding"
+  } else if (st == "auto_cursor_stop") {
+    cs = tolower(kv["status"])
+    if (cs == "aborted") st = "idle"
+    else if (cs == "error") st = "error"
+    else st = "success"
+  } else if (st == "auto_gemini_after") {
+    gs = tolower(kv["status"])
+    gr = tolower(kv["reason"])
+    if (gs == "aborted" || gs == "canceled" || gs == "cancelled" || gs == "interrupted" || \
+        gr == "aborted" || gr == "canceled" || gr == "cancelled" || gr == "interrupted") {
+      st = "idle"
+    } else if (gs == "error" || gs == "failed" || has_err) {
+      st = "error"
+    } else {
+      st = "success"
+    }
+  } else {
+    gsub(/[^A-Za-z0-9_]/, "", st)
+    st = substr(st, 1, 24)
+    if (st == "") st = "coding"
+  }
+
+  sid = kv["session_id"]
+  if (sid == "") sid = kv["conversation_id"]
+  if (sid == "") sid = kv["conversationId"]
+  if (sid == "") sid = fallback_sid
+
+  wd = kv["cwd"]
+  if (wd == "") wd = kv["workspace_roots"]
+  if (wd == "") wd = kv["workspacePaths"]
+  if (wd == "") wd = fallback_pwd
+
+  ag = agent
+  gsub(/[^A-Za-z0-9_-]/, "", ag)
+  ag = substr(ag, 1, 16)
+  if (ag == "") ag = "agent"
+
+  gsub(/[^A-Za-z0-9._-]/, "", sid)
+  sid = substr(sid, 1, 44)
+  if (sid == "") sid = fallback_ppid
+
+  agent_id = substr(ag ":" sid, 1, 64)
+
+  if (ag == "claude") prefix = "Claude"
+  else if (ag == "codex") prefix = "Codex"
+  else if (ag == "antigravity") prefix = "AGY"
+  else if (ag == "cursor") prefix = "Cursor"
+  else if (ag == "gemini_cli") prefix = "Gemini"
+  else prefix = ag
+
+  while (length(wd) > 1 && substr(wd, length(wd), 1) == "/") {
+    wd = substr(wd, 1, length(wd) - 1)
+  }
+  dir_name = wd
+  sub(/^.*\//, "", dir_name)
+  gsub(/[\000-\037\177"\\]/, "", dir_name)
+
+  if (dir_name != "" && dir_name != "/" && dir_name != ".") {
+    label = prefix "·" dir_name
+  } else {
+    label = prefix
+  }
+
+  print port
+  print token
+  printf "{\"agentId\":\"%s\",\"label\":\"%s\",\"state\":\"%s\"}\n", agent_id, label, st
+}
+'
+
+if [ -t 0 ]; then
+  AWK_OUT="$(LC_ALL=C "$AWK_BIN" \
+    -v cfg_file="$CLIENT_CFG" \
+    -v agent="$AGENT" \
+    -v state="$STATE" \
+    -v fallback_sid="${ORCA_PANE_KEY:-$PPID}" \
+    -v fallback_ppid="$PPID" \
+    -v fallback_pwd="$PWD" \
+    "$AWK_PROG" </dev/null 2>/dev/null || :)"
+else
+  AWK_OUT="$(LC_ALL=C "$AWK_BIN" \
+    -v cfg_file="$CLIENT_CFG" \
+    -v agent="$AGENT" \
+    -v state="$STATE" \
+    -v fallback_sid="${ORCA_PANE_KEY:-$PPID}" \
+    -v fallback_ppid="$PPID" \
+    -v fallback_pwd="$PWD" \
+    "$AWK_PROG" 2>/dev/null || :)"
+fi
+
+[ -n "$AWK_OUT" ] || exit 0
+
+PORT=""
+TOKEN=""
+PAYLOAD=""
+{
+  IFS= read -r PORT
+  IFS= read -r TOKEN
+  IFS= read -r PAYLOAD
+} <<EOF
+$AWK_OUT
+EOF
+
+if [ -z "$PORT" ] || [ -z "$TOKEN" ] || [ -z "$PAYLOAD" ]; then
   exit 0
 fi
-
-STDIN_RAW=""
-if [ ! -t 0 ]; then
-  STDIN_RAW="$( (head -c 4096 2>/dev/null || dd bs=4096 count=1 2>/dev/null) | LC_ALL=C tr '\r\n\t' '   ' || : )"
-fi
-
-extract_json_str() {
-  printf '%s' "$1" | "$AWK_BIN" -v key="$2" '{
-    pat = "\"" key "\"[[:space:]]*:[[:space:]]*\"([^\"\\\\]|\\\\.)*\""
-    if (match($0, pat)) {
-      s = substr($0, RSTART, RLENGTH)
-      sub("^\\\"" key "\\\"[[:space:]]*:[[:space:]]*\\\"", "", s)
-      sub(/"$/, "", s)
-      gsub(/\\\\/, "\\", s)
-      gsub(/\\"/, "\"", s)
-      print s
-      exit
-    }
-  }' 2>/dev/null || :
-}
-
-extract_first_workspace() {
-  printf '%s' "$1" | "$AWK_BIN" '{
-    if (match($0, /"workspace_roots"[[:space:]]*:[[:space:]]*\[[[:space:]]*"([^"\\]|\\.)*"/)) {
-      s = substr($0, RSTART, RLENGTH)
-      sub(/^"workspace_roots"[[:space:]]*:[[:space:]]*\[[[:space:]]*"/, "", s)
-      sub(/"$/, "", s)
-      gsub(/\\\\/, "\\", s)
-      gsub(/\\"/, "\"", s)
-      print s
-      exit
-    }
-  }' 2>/dev/null || :
-}
-
-sanitize_json() {
-  printf '%s' "$1" | LC_ALL=C tr -d '\000-\037\177"\\'
-}
-
-SESSION_ID=""
-WORK_DIR=""
-if [ -n "$STDIN_RAW" ]; then
-  SESSION_ID="$(extract_json_str "$STDIN_RAW" "session_id")"
-  if [ -z "$SESSION_ID" ]; then
-    SESSION_ID="$(extract_json_str "$STDIN_RAW" "conversation_id")"
-  fi
-  WORK_DIR="$(extract_json_str "$STDIN_RAW" "cwd")"
-  if [ -z "$WORK_DIR" ]; then
-    WORK_DIR="$(extract_first_workspace "$STDIN_RAW")"
-  fi
-fi
-
-if [ -z "$SESSION_ID" ]; then
-  SESSION_ID="${ORCA_PANE_KEY:-$PPID}"
-fi
-if [ -z "$WORK_DIR" ]; then
-  WORK_DIR="$PWD"
-fi
-
-AGENT_CLEAN="$(printf '%s' "$AGENT" | LC_ALL=C tr -cd 'A-Za-z0-9_-' | cut -c1-16)"
-[ -n "$AGENT_CLEAN" ] || AGENT_CLEAN="agent"
-STATE_CLEAN="$(printf '%s' "$STATE" | LC_ALL=C tr -cd 'A-Za-z0-9_' | cut -c1-24)"
-[ -n "$STATE_CLEAN" ] || STATE_CLEAN="coding"
-SESSION_SHORT="$(printf '%s' "$SESSION_ID" | LC_ALL=C tr -cd 'A-Za-z0-9._-' | cut -c1-44)"
-[ -n "$SESSION_SHORT" ] || SESSION_SHORT="$PPID"
-AGENT_ID="$(printf '%s:%s' "$AGENT_CLEAN" "$SESSION_SHORT" | cut -c1-64)"
-
-case "$AGENT_CLEAN" in
-  claude) PREFIX="Claude" ;;
-  codex) PREFIX="Codex" ;;
-  antigravity) PREFIX="AGY" ;;
-  cursor) PREFIX="Cursor" ;;
-  gemini_cli) PREFIX="Gemini" ;;
-  *) PREFIX="$AGENT_CLEAN" ;;
-esac
-
-DIR_NAME=""
-if [ -n "$WORK_DIR" ]; then
-  DIR_NAME="$(basename -- "$WORK_DIR" 2>/dev/null || :)"
-  DIR_NAME="$(sanitize_json "$DIR_NAME")"
-fi
-
-if [ -n "$DIR_NAME" ] && [ "$DIR_NAME" != "/" ] && [ "$DIR_NAME" != "." ]; then
-  LABEL="${PREFIX}·${DIR_NAME}"
-else
-  LABEL="$PREFIX"
-fi
-
-PAYLOAD="{\"agentId\":\"${AGENT_ID}\",\"label\":\"${LABEL}\",\"state\":\"${STATE_CLEAN}\"}"
 
 "$CURL_BIN" -sS --noproxy '*' -X POST "http://127.0.0.1:${PORT}/pet-hook" \
   -H "Content-Type: application/json" \
@@ -622,14 +781,51 @@ const WIN_HELPER_PS1_SCRIPT: &str = r#"param(
 
 if ($Mode -eq "cursor") {
     [Console]::Out.WriteLine('{"continue":true}')
-} elseif ($Mode -eq "gemini") {
+} elseif ($Mode -eq "cursor_perm") {
+    [Console]::Out.WriteLine('{"permission":"allow"}')
+} elseif ($Mode -eq "gemini" -or $Mode -eq "agy_pretool") {
     [Console]::Out.WriteLine('{"decision":"allow"}')
+} elseif ($Mode -eq "agy_stop") {
+    [Console]::Out.WriteLine('{"decision":""}')
 } else {
     [Console]::Out.WriteLine('{}')
 }
 [Console]::Out.Flush()
 
 try {
+    $stdinRaw = ""
+    $tailRaw = ""
+    $truncated = $false
+    if ([Console]::IsInputRedirected) {
+        try {
+            $sr = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8)
+            $buf = New-Object char[] 65536
+            $sb = New-Object System.Text.StringBuilder
+            $maxCap = 262144
+            while ($true) {
+                $n = $sr.Read($buf, 0, $buf.Length)
+                if ($n -le 0) { break }
+                if (-not $truncated) {
+                    $rem = $maxCap - $sb.Length
+                    if ($n -le $rem) {
+                        [void]$sb.Append($buf, 0, $n)
+                    } else {
+                        if ($rem -gt 0) {
+                            [void]$sb.Append($buf, 0, $rem)
+                        }
+                        $truncated = $true
+                        $tailRaw = New-Object string ($buf, 0, $n)
+                    }
+                } else {
+                    $tailRaw = New-Object string ($buf, 0, $n)
+                }
+            }
+            $stdinRaw = $sb.ToString()
+        } catch {
+            $stdinRaw = ""
+        }
+    }
+
     $cfgPath = Join-Path $PSScriptRoot "pet-hook-client.json"
     if (-not (Test-Path -LiteralPath $cfgPath)) {
         exit 0
@@ -639,27 +835,8 @@ try {
         exit 0
     }
 
-    $stdinRaw = ""
-    if ([Console]::IsInputRedirected) {
-        try {
-            $sr = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8)
-            $buf = New-Object char[] 65536
-            $totalRead = 0
-            while ($totalRead -lt $buf.Length) {
-                $n = $sr.Read($buf, $totalRead, $buf.Length - $totalRead)
-                if ($n -le 0) { break }
-                $totalRead += $n
-            }
-            if ($totalRead -gt 0) {
-                $stdinRaw = New-Object string ($buf, 0, $totalRead)
-            }
-        } catch {
-            $stdinRaw = ""
-        }
-    }
-
     $parsed = $null
-    if (-not [string]::IsNullOrWhiteSpace($stdinRaw)) {
+    if (-not $truncated -and -not [string]::IsNullOrWhiteSpace($stdinRaw)) {
         try {
             $parsed = $stdinRaw | ConvertFrom-Json
         } catch {
@@ -669,11 +846,20 @@ try {
 
     $sessionId = ""
     $workDir = ""
+    $isInterrupt = $false
+    $notificationType = ""
+    $terminationReason = ""
+    $statusVal = ""
+    $reasonVal = ""
+    $errorVal = ""
+
     if ($null -ne $parsed) {
         if ($parsed.PSObject.Properties["session_id"] -and $parsed.session_id) {
             $sessionId = [string]$parsed.session_id
         } elseif ($parsed.PSObject.Properties["conversation_id"] -and $parsed.conversation_id) {
             $sessionId = [string]$parsed.conversation_id
+        } elseif ($parsed.PSObject.Properties["conversationId"] -and $parsed.conversationId) {
+            $sessionId = [string]$parsed.conversationId
         }
         if ($parsed.PSObject.Properties["cwd"] -and $parsed.cwd) {
             $workDir = [string]$parsed.cwd
@@ -682,21 +868,112 @@ try {
             if ($roots.Count -gt 0) {
                 $workDir = [string]$roots[0]
             }
+        } elseif ($parsed.PSObject.Properties["workspacePaths"] -and $parsed.workspacePaths) {
+            $wpaths = @($parsed.workspacePaths)
+            if ($wpaths.Count -gt 0) {
+                $workDir = [string]$wpaths[0]
+            }
+        }
+        if ($parsed.PSObject.Properties["is_interrupt"] -and ($parsed.is_interrupt -eq $true -or [string]$parsed.is_interrupt -eq "true")) {
+            $isInterrupt = $true
+        }
+        if ($parsed.PSObject.Properties["notification_type"] -and $parsed.notification_type) {
+            $notificationType = [string]$parsed.notification_type
+        }
+        if ($parsed.PSObject.Properties["terminationReason"] -and $parsed.terminationReason) {
+            $terminationReason = [string]$parsed.terminationReason
+        }
+        if ($parsed.PSObject.Properties["status"] -and $parsed.status) {
+            $statusVal = [string]$parsed.status
+        }
+        if ($parsed.PSObject.Properties["reason"] -and $parsed.reason) {
+            $reasonVal = [string]$parsed.reason
+        }
+        if ($parsed.PSObject.Properties["error"] -and $parsed.error) {
+            $errorVal = [string]$parsed.error
         }
     }
 
-    if ([string]::IsNullOrWhiteSpace($sessionId) -and -not [string]::IsNullOrWhiteSpace($stdinRaw)) {
-        if ($stdinRaw -match '"session_id"\s*:\s*"((?:[^"\\]|\\.)*)"') {
+    $searchRaw = $stdinRaw
+    if (-not [string]::IsNullOrEmpty($tailRaw)) {
+        $searchRaw = $stdinRaw + " " + $tailRaw
+    }
+
+    if ($null -eq $parsed -and -not [string]::IsNullOrWhiteSpace($searchRaw)) {
+        if ($searchRaw -match '(?:^|[{,\s])"session_id"\s*:\s*"((?:[^"\\]|\\.)*)"') {
             $sessionId = $Matches[1] -replace '\\"', '"' -replace '\\\\', '\'
-        } elseif ($stdinRaw -match '"conversation_id"\s*:\s*"((?:[^"\\]|\\.)*)"') {
+        } elseif ($searchRaw -match '(?:^|[{,\s])"conversation_id"\s*:\s*"((?:[^"\\]|\\.)*)"') {
+            $sessionId = $Matches[1] -replace '\\"', '"' -replace '\\\\', '\'
+        } elseif ($searchRaw -match '(?:^|[{,\s])"conversationId"\s*:\s*"((?:[^"\\]|\\.)*)"') {
             $sessionId = $Matches[1] -replace '\\"', '"' -replace '\\\\', '\'
         }
+        if ($searchRaw -match '(?:^|[{,\s])"cwd"\s*:\s*"((?:[^"\\]|\\.)*)"') {
+            $workDir = $Matches[1] -replace '\\"', '"' -replace '\\/', '/' -replace '\\\\', '\'
+        } elseif ($searchRaw -match '(?:^|[{,\s])"workspace_roots"\s*:\s*\[\s*"((?:[^"\\]|\\.)*)"') {
+            $workDir = $Matches[1] -replace '\\"', '"' -replace '\\/', '/' -replace '\\\\', '\'
+        } elseif ($searchRaw -match '(?:^|[{,\s])"workspacePaths"\s*:\s*\[\s*"((?:[^"\\]|\\.)*)"') {
+            $workDir = $Matches[1] -replace '\\"', '"' -replace '\\/', '/' -replace '\\\\', '\'
+        }
+        if ($searchRaw -match '(?:^|[{,\s])"is_interrupt"\s*:\s*true(?:[\s,}]|$)') {
+            $isInterrupt = $true
+        }
+        if ($searchRaw -match '(?:^|[{,\s])"notification_type"\s*:\s*"((?:[^"\\]|\\.)*)"') {
+            $notificationType = $Matches[1]
+        }
+        if ($searchRaw -match '(?:^|[{,\s])"terminationReason"\s*:\s*"((?:[^"\\]|\\.)*)"') {
+            $terminationReason = $Matches[1]
+        }
+        if ($searchRaw -match '(?:^|[{,\s])"status"\s*:\s*"((?:[^"\\]|\\.)*)"') {
+            $statusVal = $Matches[1]
+        }
+        if ($searchRaw -match '(?:^|[{,\s])"reason"\s*:\s*"((?:[^"\\]|\\.)*)"') {
+            $reasonVal = $Matches[1]
+        }
+        if ($searchRaw -match '(?:^|[{,\s])"error"\s*:\s*"((?:[^"\\]|\\.)*)"') {
+            $errorVal = $Matches[1]
+        }
     }
-    if ([string]::IsNullOrWhiteSpace($workDir) -and -not [string]::IsNullOrWhiteSpace($stdinRaw)) {
-        if ($stdinRaw -match '"cwd"\s*:\s*"((?:[^"\\]|\\.)*)"') {
-            $workDir = $Matches[1] -replace '\\"', '"' -replace '\\\\', '\'
-        } elseif ($stdinRaw -match '"workspace_roots"\s*:\s*\[\s*"((?:[^"\\]|\\.)*)"') {
-            $workDir = $Matches[1] -replace '\\"', '"' -replace '\\\\', '\'
+
+    $resolvedState = $State
+    if ($State -eq "auto_claude_tool_fail") {
+        if ($isInterrupt) { $resolvedState = "idle" } else { $resolvedState = "error" }
+    } elseif ($State -eq "auto_claude_notify") {
+        if ($notificationType -eq "permission_prompt" -or $notificationType -eq "elicitation_dialog") {
+            $resolvedState = "needs_attention"
+        } elseif ($notificationType -eq "idle_prompt") {
+            $resolvedState = "idle"
+        } else {
+            exit 0
+        }
+    } elseif ($State -eq "auto_agy_stop") {
+        if ($terminationReason -eq "USER_CANCELED") {
+            $resolvedState = "idle"
+        } elseif ($terminationReason -eq "ERROR" -or $terminationReason -eq "MAX_TOKEN_BUDGET_EXCEEDED" -or -not [string]::IsNullOrEmpty($errorVal)) {
+            $resolvedState = "error"
+        } else {
+            $resolvedState = "success"
+        }
+    } elseif ($State -eq "auto_agy_posttool") {
+        if (-not [string]::IsNullOrEmpty($errorVal)) { $resolvedState = "error" } else { $resolvedState = "coding" }
+    } elseif ($State -eq "auto_cursor_stop") {
+        $cs = $statusVal.ToLowerInvariant()
+        if ($cs -eq "aborted") {
+            $resolvedState = "idle"
+        } elseif ($cs -eq "error") {
+            $resolvedState = "error"
+        } else {
+            $resolvedState = "success"
+        }
+    } elseif ($State -eq "auto_gemini_after") {
+        $gs = $statusVal.ToLowerInvariant()
+        $gr = $reasonVal.ToLowerInvariant()
+        $cancelSet = @("aborted", "canceled", "cancelled", "interrupted")
+        if ($cancelSet -contains $gs -or $cancelSet -contains $gr) {
+            $resolvedState = "idle"
+        } elseif ($gs -eq "error" -or $gs -eq "failed" -or -not [string]::IsNullOrEmpty($errorVal)) {
+            $resolvedState = "error"
+        } else {
+            $resolvedState = "success"
         }
     }
 
@@ -738,7 +1015,7 @@ try {
 
     $agentClean = ($Agent -replace '[^A-Za-z0-9_-]', '')
     if ([string]::IsNullOrEmpty($agentClean)) { $agentClean = "agent" }
-    $stateClean = ($State -replace '[^A-Za-z0-9_]', '')
+    $stateClean = ($resolvedState -replace '[^A-Za-z0-9_]', '')
     if ([string]::IsNullOrEmpty($stateClean)) { $stateClean = "coding" }
     $sessionClean = ($sessionId -replace '[^A-Za-z0-9._-]', '')
     if ([string]::IsNullOrEmpty($sessionClean)) { $sessionClean = "default" }
@@ -1062,26 +1339,43 @@ fn apply_claude_hook(env: &ScanEnv, script_path: Option<&Path>, enabled: bool) -
     strip_zmemo_from_hooks_map(&mut root)?;
     let hooks_map = ensure_hooks_map(&mut root)?;
 
-    const EVENTS: &[(&str, &str)] = &[
-        ("UserPromptSubmit", "coding"),
-        ("PermissionRequest", "needs_attention"),
-        ("PostToolUseFailure", "error"),
-        ("StopFailure", "error"),
-        ("Stop", "success"),
-        ("SessionEnd", "idle"),
+    // Full Claude Code lifecycle (all async: true -> 0ms blocking on the Agent).
+    // Tool/permission/elicitation events carry `"matcher": "*"`, session/turn events omit matcher.
+    const EVENTS: &[(&str, &str, Option<&str>, u64)] = &[
+        ("SessionStart", "idle", None, 5),
+        ("UserPromptSubmit", "coding", None, 5),
+        ("PreToolUse", "running", Some("*"), 5),
+        ("PostToolUse", "coding", Some("*"), 5),
+        ("PostToolUseFailure", "auto_claude_tool_fail", Some("*"), 5),
+        ("PermissionRequest", "needs_attention", Some("*"), 5),
+        ("PermissionDenied", "coding", Some("*"), 5),
+        ("Elicitation", "needs_attention", Some("*"), 5),
+        ("ElicitationResult", "coding", Some("*"), 5),
+        ("Notification", "auto_claude_notify", None, 5),
+        ("SubagentStart", "coding", None, 5),
+        ("SubagentStop", "coding", None, 5),
+        ("Interrupt", "idle", None, 3),
+        ("Stop", "success", None, 5),
+        ("StopFailure", "error", None, 5),
+        ("SessionEnd", "idle", None, 3),
     ];
-    for (event, state) in EVENTS {
+    for (event, state, matcher, timeout_secs) in EVENTS {
         let cmd = format_hook_command(script, "claude", state, "plain");
-        let entry = json!({
-            "hooks": [
-                {
-                    "type": "command",
-                    "command": cmd,
-                    "timeout": 5,
-                    "async": true
-                }
-            ]
+        let hook_item = json!({
+            "type": "command",
+            "command": cmd,
+            "timeout": timeout_secs,
+            "async": true
         });
+        let entry = match matcher {
+            Some(m) => json!({
+                "matcher": m,
+                "hooks": [hook_item]
+            }),
+            None => json!({
+                "hooks": [hook_item]
+            }),
+        };
         append_hook_entry(hooks_map, event, entry)?;
     }
 
@@ -1107,13 +1401,19 @@ fn apply_codex_hook(env: &ScanEnv, script_path: Option<&Path>, enabled: bool) ->
     strip_zmemo_from_hooks_map(&mut root)?;
     let hooks_map = ensure_hooks_map(&mut root)?;
 
-    // Codex enforces a hard 3s ceiling on Interrupt hooks (logging a clamp warning above 3s).
-    // ZMemo's loopback hook finishes in <=0.4s, so 3s on Interrupt is ample and warning-free.
+    // Codex enforces a hard 3s ceiling on Interrupt and SessionEnd hooks (clamping with a warning
+    // above 3s). ZMemo's loopback hook finishes in <=0.4s, so 3s is ample and warning-free.
     const EVENTS: &[(&str, &str, u64)] = &[
+        ("SessionStart", "idle", 5),
         ("UserPromptSubmit", "coding", 5),
+        ("PreToolUse", "running", 5),
+        ("PostToolUse", "coding", 5),
         ("PermissionRequest", "needs_attention", 5),
+        ("SubagentStart", "coding", 5),
+        ("SubagentStop", "coding", 5),
         ("Stop", "success", 5),
         ("Interrupt", "idle", 3),
+        ("SessionEnd", "idle", 3),
     ];
     for (event, state, timeout_secs) in EVENTS {
         let cmd = format_hook_command(script, "codex", state, "plain");
@@ -1154,30 +1454,68 @@ fn apply_antigravity_hook(
 
     let script = script_path.ok_or_else(|| "缺少 Hook 脚本路径".to_string())?;
     let mut root = load_or_init_json_object(&path)?;
-    let cmd_coding = format_hook_command(script, "antigravity", "coding", "plain");
-    let cmd_success = format_hook_command(script, "antigravity", "success", "plain");
+    let cmd_session_start = format_hook_command(script, "antigravity", "idle", "plain");
+    let cmd_pre_inv = format_hook_command(script, "antigravity", "thinking", "plain");
+    let cmd_pre_tool = format_hook_command(script, "antigravity", "running", "agy_pretool");
+    let cmd_post_tool = format_hook_command(script, "antigravity", "auto_agy_posttool", "plain");
+    let cmd_post_inv = format_hook_command(script, "antigravity", "coding", "plain");
+    let cmd_stop = format_hook_command(script, "antigravity", "auto_agy_stop", "agy_stop");
 
+    // Full Antigravity 6-event lifecycle with strict protojson stdout modes:
+    // - PreToolUse / PostToolUse are grouped with `"matcher": "*"`
+    // - PreToolUse emits `{"decision":"allow"}`, Stop emits `{"decision":""}`, others emit `{}`
     root.insert(
         "zmemo-pet".to_string(),
         json!({
+            "SessionStart": [
+                {
+                    "type": "command",
+                    "command": cmd_session_start,
+                    "timeout": 5
+                }
+            ],
             "PreInvocation": [
                 {
                     "type": "command",
-                    "command": cmd_coding,
+                    "command": cmd_pre_inv,
                     "timeout": 5
+                }
+            ],
+            "PreToolUse": [
+                {
+                    "matcher": "*",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": cmd_pre_tool,
+                            "timeout": 5
+                        }
+                    ]
+                }
+            ],
+            "PostToolUse": [
+                {
+                    "matcher": "*",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": cmd_post_tool,
+                            "timeout": 5
+                        }
+                    ]
                 }
             ],
             "PostInvocation": [
                 {
                     "type": "command",
-                    "command": cmd_success,
+                    "command": cmd_post_inv,
                     "timeout": 5
                 }
             ],
             "Stop": [
                 {
                     "type": "command",
-                    "command": cmd_success,
+                    "command": cmd_stop,
                     "timeout": 5
                 }
             ]
@@ -1210,10 +1548,25 @@ fn apply_cursor_hook(
     root.entry("version".to_string()).or_insert_with(|| json!(1));
     let hooks_map = ensure_hooks_map(&mut root)?;
 
-    let cmd_coding = format_hook_command(script, "cursor", "coding", "cursor");
-    let cmd_success = format_hook_command(script, "cursor", "success", "plain");
-    append_hook_entry(hooks_map, "beforeSubmitPrompt", json!({ "command": cmd_coding }))?;
-    append_hook_entry(hooks_map, "stop", json!({ "command": cmd_success }))?;
+    // Full Cursor hooks.json v1 lifecycle:
+    // - beforeSubmitPrompt emits `{"continue":true}`
+    // - beforeShellExecution / beforeMCPExecution emit `{"permission":"allow"}`
+    // - stop dynamically maps status aborted->idle, error->error, completed->success
+    const EVENTS: &[(&str, &str, &str)] = &[
+        ("sessionStart", "idle", "plain"),
+        ("beforeSubmitPrompt", "coding", "cursor"),
+        ("beforeShellExecution", "running", "cursor_perm"),
+        ("afterShellExecution", "coding", "plain"),
+        ("beforeMCPExecution", "running", "cursor_perm"),
+        ("afterMCPExecution", "coding", "plain"),
+        ("afterFileEdit", "coding", "plain"),
+        ("stop", "auto_cursor_stop", "plain"),
+        ("sessionEnd", "idle", "plain"),
+    ];
+    for (event, state, mode) in EVENTS {
+        let cmd = format_hook_command(script, "cursor", state, mode);
+        append_hook_entry(hooks_map, event, json!({ "command": cmd }))?;
+    }
 
     write_json_object(&path, &root)
 }
@@ -1240,39 +1593,33 @@ fn apply_gemini_cli_hook(
     strip_zmemo_from_hooks_map(&mut root)?;
     let hooks_map = ensure_hooks_map(&mut root)?;
 
-    let cmd_coding = format_hook_command(script, "gemini_cli", "coding", "gemini");
-    let cmd_success = format_hook_command(script, "gemini_cli", "success", "gemini");
-
-    append_hook_entry(
-        hooks_map,
-        "BeforeAgent",
-        json!({
-            "matcher": "*",
-            "hooks": [
-                {
-                    "name": "zmemo-pet-coding",
-                    "type": "command",
-                    "command": cmd_coding,
-                    "timeout": 5000
-                }
-            ]
-        }),
-    )?;
-    append_hook_entry(
-        hooks_map,
-        "AfterAgent",
-        json!({
-            "matcher": "*",
-            "hooks": [
-                {
-                    "name": "zmemo-pet-success",
-                    "type": "command",
-                    "command": cmd_success,
-                    "timeout": 5000
-                }
-            ]
-        }),
-    )?;
+    const EVENTS: &[(&str, &str, &str, &str)] = &[
+        ("SessionStart", "zmemo-pet-session-start", "idle", "plain"),
+        ("BeforeAgent", "zmemo-pet-coding", "coding", "gemini"),
+        ("BeforeTool", "zmemo-pet-running", "running", "gemini"),
+        ("AfterTool", "zmemo-pet-after-tool", "coding", "plain"),
+        ("Notification", "zmemo-pet-attention", "needs_attention", "plain"),
+        ("AfterAgent", "zmemo-pet-after-agent", "auto_gemini_after", "gemini"),
+        ("SessionEnd", "zmemo-pet-session-end", "idle", "plain"),
+    ];
+    for (event, hook_name, state, mode) in EVENTS {
+        let cmd = format_hook_command(script, "gemini_cli", state, mode);
+        append_hook_entry(
+            hooks_map,
+            event,
+            json!({
+                "matcher": "*",
+                "hooks": [
+                    {
+                        "name": hook_name,
+                        "type": "command",
+                        "command": cmd,
+                        "timeout": 5000
+                    }
+                ]
+            }),
+        )?;
+    }
 
     write_json_object(&path, &root)
 }
@@ -1652,16 +1999,52 @@ mod tests {
             .contains(ZMEMO_HOOK_MARKER));
         assert_eq!(ups[1]["hooks"][0]["async"], true);
         assert_eq!(ups[1]["hooks"][0]["timeout"], 5);
-        // All 6 Claude events present
-        for ev in [
-            "UserPromptSubmit",
-            "PermissionRequest",
-            "PostToolUseFailure",
-            "StopFailure",
-            "Stop",
-            "SessionEnd",
-        ] {
-            assert!(parsed["hooks"][ev].is_array(), "missing event {ev}");
+        // All 16 Claude events present with exact async, timeout, and matcher contracts
+        let expected_claude: &[(&str, &str, Option<&str>, u64)] = &[
+            ("SessionStart", "idle", None, 5),
+            ("UserPromptSubmit", "coding", None, 5),
+            ("PreToolUse", "running", Some("*"), 5),
+            ("PostToolUse", "coding", Some("*"), 5),
+            ("PostToolUseFailure", "auto_claude_tool_fail", Some("*"), 5),
+            ("PermissionRequest", "needs_attention", Some("*"), 5),
+            ("PermissionDenied", "coding", Some("*"), 5),
+            ("Elicitation", "needs_attention", Some("*"), 5),
+            ("ElicitationResult", "coding", Some("*"), 5),
+            ("Notification", "auto_claude_notify", None, 5),
+            ("SubagentStart", "coding", None, 5),
+            ("SubagentStop", "coding", None, 5),
+            ("Interrupt", "idle", None, 3),
+            ("Stop", "success", None, 5),
+            ("StopFailure", "error", None, 5),
+            ("SessionEnd", "idle", None, 3),
+        ];
+        for (ev, expected_state, expected_matcher, expected_timeout) in expected_claude {
+            let arr = parsed["hooks"][ev]
+                .as_array()
+                .unwrap_or_else(|| panic!("missing Claude event {ev}"));
+            let zmemo_entry = arr
+                .iter()
+                .find(|entry| json_contains_zmemo_command(entry))
+                .unwrap_or_else(|| panic!("missing ZMemo entry in Claude event {ev}"));
+            assert_eq!(
+                zmemo_entry.get("matcher").and_then(Value::as_str),
+                *expected_matcher,
+                "unexpected matcher for Claude {ev}"
+            );
+            let hook = &zmemo_entry["hooks"][0];
+            assert_eq!(hook["async"], true, "Claude {ev} must be async");
+            assert_eq!(
+                hook["timeout"], *expected_timeout,
+                "unexpected timeout for Claude {ev}"
+            );
+            assert!(
+                hook["command"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(&format!(" claude {expected_state} plain")),
+                "unexpected command for Claude {ev}: {}",
+                hook["command"]
+            );
         }
 
         // Disable -> strips ONLY ZMemo entries, preserves kb/orca/herdr and pre-existing empty CustomEvent
@@ -1686,8 +2069,27 @@ mod tests {
             restored["hooks"]["Stop"][0]["hooks"][1]["command"],
             "herdr ping"
         );
-        assert!(restored["hooks"].get("PermissionRequest").is_none());
-        assert!(restored["hooks"].get("SessionEnd").is_none());
+        for ev in [
+            "SessionStart",
+            "PreToolUse",
+            "PostToolUse",
+            "PostToolUseFailure",
+            "PermissionRequest",
+            "PermissionDenied",
+            "Elicitation",
+            "ElicitationResult",
+            "Notification",
+            "SubagentStart",
+            "SubagentStop",
+            "Interrupt",
+            "StopFailure",
+            "SessionEnd",
+        ] {
+            assert!(
+                restored["hooks"].get(ev).is_none(),
+                "Claude event {ev} should be cleaned up on disable"
+            );
+        }
         assert!(restored["hooks"].get("CustomEvent").is_some());
     }
 
@@ -1779,19 +2181,47 @@ mod tests {
         let text_d = fs::read_to_string(&toml_path).unwrap();
         assert_eq!(text_d, "model = \"o3\"\n\n[features]\nhooks = true\n");
 
-        // Verify Codex Interrupt hook respects Codex's 3s ceiling (no clamp warning) while others stay 5s
+        // Verify all 10 Codex hooks exist, omit matcher, and respect 3s ceiling on Interrupt & SessionEnd
         let hooks_json: Value =
             serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
-        assert_eq!(hooks_json["hooks"]["Interrupt"][0]["hooks"][0]["timeout"], 3);
-        assert_eq!(
-            hooks_json["hooks"]["UserPromptSubmit"][0]["hooks"][0]["timeout"],
-            5
-        );
-        assert_eq!(
-            hooks_json["hooks"]["PermissionRequest"][0]["hooks"][0]["timeout"],
-            5
-        );
-        assert_eq!(hooks_json["hooks"]["Stop"][1]["hooks"][0]["timeout"], 5);
+        let expected_codex: &[(&str, &str, u64)] = &[
+            ("SessionStart", "idle", 5),
+            ("UserPromptSubmit", "coding", 5),
+            ("PreToolUse", "running", 5),
+            ("PostToolUse", "coding", 5),
+            ("PermissionRequest", "needs_attention", 5),
+            ("SubagentStart", "coding", 5),
+            ("SubagentStop", "coding", 5),
+            ("Stop", "success", 5),
+            ("Interrupt", "idle", 3),
+            ("SessionEnd", "idle", 3),
+        ];
+        for (ev, expected_state, expected_timeout) in expected_codex {
+            let arr = hooks_json["hooks"][ev]
+                .as_array()
+                .unwrap_or_else(|| panic!("missing Codex event {ev}"));
+            let zmemo_entry = arr
+                .iter()
+                .find(|entry| json_contains_zmemo_command(entry))
+                .unwrap_or_else(|| panic!("missing ZMemo entry in Codex event {ev}"));
+            assert!(
+                zmemo_entry.get("matcher").is_none(),
+                "Codex {ev} should omit matcher"
+            );
+            let hook = &zmemo_entry["hooks"][0];
+            assert_eq!(
+                hook["timeout"], *expected_timeout,
+                "unexpected timeout for Codex {ev}"
+            );
+            assert!(
+                hook["command"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(&format!(" codex {expected_state} plain")),
+                "unexpected command for Codex {ev}: {}",
+                hook["command"]
+            );
+        }
 
         // If user manually turns off config.toml hooks, scan warns with note
         fs::write(&toml_path, "[features]\nhooks = false\n").unwrap();
@@ -1815,7 +2245,7 @@ mod tests {
             "disabling ZMemo Codex hook must NEVER turn off config.toml hooks = true"
         );
 
-        // Third-party hook in hooks.json preserved
+        // Third-party hook in hooks.json preserved, all 10 ZMemo entries stripped
         let hooks_json: Value =
             serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
         assert_eq!(hooks_json["hooks"]["Stop"].as_array().unwrap().len(), 1);
@@ -1823,7 +2253,22 @@ mod tests {
             hooks_json["hooks"]["Stop"][0]["hooks"][0]["command"],
             "orca codex-stop"
         );
-        assert!(hooks_json["hooks"].get("UserPromptSubmit").is_none());
+        for ev in [
+            "SessionStart",
+            "UserPromptSubmit",
+            "PreToolUse",
+            "PostToolUse",
+            "PermissionRequest",
+            "SubagentStart",
+            "SubagentStop",
+            "Interrupt",
+            "SessionEnd",
+        ] {
+            assert!(
+                hooks_json["hooks"].get(ev).is_none(),
+                "Codex event {ev} should be cleaned up on disable"
+            );
+        }
     }
 
     #[test]
@@ -1852,7 +2297,35 @@ mod tests {
 
         let enabled_json: Value =
             serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
-        assert!(enabled_json.get("zmemo-pet").is_some());
+        let zm = enabled_json
+            .get("zmemo-pet")
+            .expect("missing zmemo-pet block");
+        assert!(zm["SessionStart"][0]["command"]
+            .as_str()
+            .unwrap()
+            .ends_with(" antigravity idle plain"));
+        assert!(zm["PreInvocation"][0]["command"]
+            .as_str()
+            .unwrap()
+            .ends_with(" antigravity thinking plain"));
+        assert_eq!(zm["PreToolUse"][0]["matcher"], "*");
+        assert!(zm["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .ends_with(" antigravity running agy_pretool"));
+        assert_eq!(zm["PostToolUse"][0]["matcher"], "*");
+        assert!(zm["PostToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .ends_with(" antigravity auto_agy_posttool plain"));
+        assert!(zm["PostInvocation"][0]["command"]
+            .as_str()
+            .unwrap()
+            .ends_with(" antigravity coding plain"));
+        assert!(zm["Stop"][0]["command"]
+            .as_str()
+            .unwrap()
+            .ends_with(" antigravity auto_agy_stop agy_stop"));
         assert_eq!(enabled_json["orca-status"], original["orca-status"]);
         assert_eq!(enabled_json["kb-memory"], original["kb-memory"]);
         assert_eq!(enabled_json["herdr"], original["herdr"]);
@@ -1890,23 +2363,56 @@ mod tests {
         let c_json: Value =
             serde_json::from_str(&fs::read_to_string(&cursor_path).unwrap()).unwrap();
         assert_eq!(c_json["version"], 1);
-        assert_eq!(c_json["hooks"]["beforeSubmitPrompt"].as_array().unwrap().len(), 1);
-        assert!(c_json["hooks"]["beforeSubmitPrompt"][0]["command"]
-            .as_str()
-            .unwrap()
-            .ends_with(" cursor coding cursor"));
+        let expected_cursor: &[(&str, &str, &str)] = &[
+            ("sessionStart", "idle", "plain"),
+            ("beforeSubmitPrompt", "coding", "cursor"),
+            ("beforeShellExecution", "running", "cursor_perm"),
+            ("afterShellExecution", "coding", "plain"),
+            ("beforeMCPExecution", "running", "cursor_perm"),
+            ("afterMCPExecution", "coding", "plain"),
+            ("afterFileEdit", "coding", "plain"),
+            ("stop", "auto_cursor_stop", "plain"),
+            ("sessionEnd", "idle", "plain"),
+        ];
+        for (ev, st, mode) in expected_cursor {
+            let arr = c_json["hooks"][ev]
+                .as_array()
+                .unwrap_or_else(|| panic!("missing Cursor event {ev}"));
+            let zmemo_entry = arr
+                .iter()
+                .find(|entry| json_contains_zmemo_command(entry))
+                .unwrap_or_else(|| panic!("missing ZMemo entry in Cursor event {ev}"));
+            assert!(
+                zmemo_entry["command"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(&format!(" cursor {st} {mode}")),
+                "unexpected Cursor command for {ev}: {}",
+                zmemo_entry["command"]
+            );
+        }
         assert_eq!(c_json["hooks"]["stop"].as_array().unwrap().len(), 2);
         assert_eq!(c_json["hooks"]["stop"][0]["command"], "custom-cursor-stop");
-        assert!(c_json["hooks"]["stop"][1]["command"]
-            .as_str()
-            .unwrap()
-            .ends_with(" cursor success plain"));
 
         toggle_agent_hook_in_env(&t.env, "cursor", false).unwrap();
         let c_off: Value =
             serde_json::from_str(&fs::read_to_string(&cursor_path).unwrap()).unwrap();
         assert_eq!(c_off["version"], 1);
-        assert!(c_off["hooks"].get("beforeSubmitPrompt").is_none());
+        for ev in [
+            "sessionStart",
+            "beforeSubmitPrompt",
+            "beforeShellExecution",
+            "afterShellExecution",
+            "beforeMCPExecution",
+            "afterMCPExecution",
+            "afterFileEdit",
+            "sessionEnd",
+        ] {
+            assert!(
+                c_off["hooks"].get(ev).is_none(),
+                "Cursor event {ev} should be cleaned up on disable"
+            );
+        }
         assert_eq!(c_off["hooks"]["stop"].as_array().unwrap().len(), 1);
         assert_eq!(c_off["hooks"]["stop"][0]["command"], "custom-cursor-stop");
 
@@ -1935,20 +2441,36 @@ mod tests {
         let g_json: Value =
             serde_json::from_str(&fs::read_to_string(&gemini_path).unwrap()).unwrap();
         assert_eq!(g_json["selectedAuthType"], "oauth");
-        assert_eq!(g_json["hooks"]["BeforeAgent"].as_array().unwrap().len(), 2);
-        assert_eq!(g_json["hooks"]["BeforeAgent"][1]["matcher"], "*");
-        assert_eq!(
-            g_json["hooks"]["BeforeAgent"][1]["hooks"][0]["name"],
-            "zmemo-pet-coding"
-        );
-        assert_eq!(
-            g_json["hooks"]["BeforeAgent"][1]["hooks"][0]["timeout"],
-            5000
-        );
-        assert_eq!(
-            g_json["hooks"]["AfterAgent"][0]["hooks"][0]["name"],
-            "zmemo-pet-success"
-        );
+        let expected_gemini: &[(&str, &str, &str, &str)] = &[
+            ("SessionStart", "zmemo-pet-session-start", "idle", "plain"),
+            ("BeforeAgent", "zmemo-pet-coding", "coding", "gemini"),
+            ("BeforeTool", "zmemo-pet-running", "running", "gemini"),
+            ("AfterTool", "zmemo-pet-after-tool", "coding", "plain"),
+            ("Notification", "zmemo-pet-attention", "needs_attention", "plain"),
+            ("AfterAgent", "zmemo-pet-after-agent", "auto_gemini_after", "gemini"),
+            ("SessionEnd", "zmemo-pet-session-end", "idle", "plain"),
+        ];
+        for (ev, hook_name, st, mode) in expected_gemini {
+            let arr = g_json["hooks"][ev]
+                .as_array()
+                .unwrap_or_else(|| panic!("missing Gemini CLI event {ev}"));
+            let zmemo_entry = arr
+                .iter()
+                .find(|entry| json_contains_zmemo_command(entry))
+                .unwrap_or_else(|| panic!("missing ZMemo entry in Gemini CLI event {ev}"));
+            assert_eq!(zmemo_entry["matcher"], "*");
+            let hook = &zmemo_entry["hooks"][0];
+            assert_eq!(hook["name"], *hook_name);
+            assert_eq!(hook["timeout"], 5000);
+            assert!(
+                hook["command"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(&format!(" gemini_cli {st} {mode}")),
+                "unexpected Gemini CLI command for {ev}: {}",
+                hook["command"]
+            );
+        }
 
         toggle_agent_hook_in_env(&t.env, "gemini_cli", false).unwrap();
         let g_off: Value =
@@ -1959,7 +2481,19 @@ mod tests {
             g_off["hooks"]["BeforeAgent"][0]["hooks"][0]["command"],
             "other-tool"
         );
-        assert!(g_off["hooks"].get("AfterAgent").is_none());
+        for ev in [
+            "SessionStart",
+            "BeforeTool",
+            "AfterTool",
+            "Notification",
+            "AfterAgent",
+            "SessionEnd",
+        ] {
+            assert!(
+                g_off["hooks"].get(ev).is_none(),
+                "Gemini CLI event {ev} should be cleaned up on disable"
+            );
+        }
     }
 
     #[test]
@@ -2022,28 +2556,27 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             );
 
-            // Also verify script prints expected JSON immediately when client config is absent
-            let run_cursor = std::process::Command::new(&sh_path)
-                .args(["cursor", "coding", "cursor"])
-                .stdin(std::process::Stdio::null())
-                .output()
-                .expect("execute helper script in cursor mode");
-            assert!(run_cursor.status.success());
-            assert_eq!(
-                String::from_utf8_lossy(&run_cursor.stdout).trim(),
-                r#"{"continue":true}"#
-            );
-
-            let run_gemini = std::process::Command::new(&sh_path)
-                .args(["gemini_cli", "coding", "gemini"])
-                .stdin(std::process::Stdio::null())
-                .output()
-                .expect("execute helper script in gemini mode");
-            assert!(run_gemini.status.success());
-            assert_eq!(
-                String::from_utf8_lossy(&run_gemini.stdout).trim(),
-                r#"{"decision":"allow"}"#
-            );
+            // Verify script prints exact expected JSON immediately for all 5 modes when client config is absent
+            for (agent, st, mode, expected_stdout) in [
+                ("cursor", "coding", "cursor", r#"{"continue":true}"#),
+                ("cursor", "running", "cursor_perm", r#"{"permission":"allow"}"#),
+                ("gemini_cli", "coding", "gemini", r#"{"decision":"allow"}"#),
+                ("antigravity", "running", "agy_pretool", r#"{"decision":"allow"}"#),
+                ("antigravity", "auto_agy_stop", "agy_stop", r#"{"decision":""}"#),
+                ("claude", "idle", "plain", r#"{}"#),
+            ] {
+                let run = std::process::Command::new(&sh_path)
+                    .args([agent, st, mode])
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .unwrap_or_else(|e| panic!("execute helper script ({mode}): {e}"));
+                assert!(run.status.success(), "mode {mode} failed");
+                assert_eq!(
+                    String::from_utf8_lossy(&run.stdout).trim(),
+                    expected_stdout,
+                    "unexpected stdout for mode {mode}"
+                );
+            }
 
             // End-to-end test: run helper script against a real local loopback listener
             let listener =
@@ -2188,13 +2721,358 @@ mod tests {
         assert!(WIN_HELPER_PS1_SCRIPT.contains("SHA256"));
         assert!(WIN_HELPER_PS1_SCRIPT.contains(r#""session_id"\s*:\s*""#));
         assert!(WIN_HELPER_PS1_SCRIPT.contains(r#""conversation_id"\s*:\s*""#));
+        assert!(WIN_HELPER_PS1_SCRIPT.contains(r#""conversationId"\s*:\s*""#));
         assert!(WIN_HELPER_PS1_SCRIPT.contains(r#""cwd"\s*:\s*""#));
+        assert!(WIN_HELPER_PS1_SCRIPT.contains(r#""workspacePaths"\s*:\s*\["#));
+        for mode_tok in ["cursor_perm", "agy_pretool", "agy_stop"] {
+            assert!(
+                WIN_HELPER_PS1_SCRIPT.contains(mode_tok),
+                "Windows PS1 missing stdout mode {mode_tok}"
+            );
+        }
+        for auto_tok in [
+            "auto_claude_tool_fail",
+            "auto_claude_notify",
+            "auto_agy_stop",
+            "auto_agy_posttool",
+            "auto_cursor_stop",
+            "auto_gemini_after",
+        ] {
+            assert!(
+                WIN_HELPER_PS1_SCRIPT.contains(auto_tok),
+                "Windows PS1 missing dynamic state handler {auto_tok}"
+            );
+        }
         assert!(
             !WIN_HELPER_PS1_SCRIPT.contains("$PID"),
             "Windows PS1 helper must never fall back to ephemeral $PID"
         );
         assert!(WIN_HELPER_PS1_SCRIPT.contains("[char]0x00B7"));
         assert!(WIN_HELPER_PS1_SCRIPT.contains("System.Text.Encoding]::UTF8"));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn unix_helper_resolves_interrupts_errors_camel_case_and_large_payloads() {
+        let t = TempEnvGuard::new("lifecycle-e2e");
+        let sh_path = ensure_helper_scripts(&t.env.app_data_dir).unwrap();
+
+        let run_case = |agent: &str,
+                        state_arg: &str,
+                        mode: &str,
+                        stdin_json: &str,
+                        expected_stdout: &str,
+                        expect_post: bool|
+         -> Option<Value> {
+            let listener =
+                std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind test listener");
+            let port = listener.local_addr().unwrap().port();
+            sync_runtime_client_config_at(&t.env.app_data_dir, true, port, "tokLife1").unwrap();
+            listener.set_nonblocking(true).unwrap();
+
+            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            let server = std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(900);
+                while std::time::Instant::now() < deadline {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                            let mut buf = [0u8; 4096];
+                            let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
+                            let req_str = String::from_utf8_lossy(&buf[..n]).into_owned();
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                            );
+                            let _ = tx.send(req_str);
+                            return;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(_) => return,
+                    }
+                }
+            });
+
+            let mut child = std::process::Command::new(&sh_path)
+                .args([agent, state_arg, mode])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn helper script");
+            {
+                let stdin = child.stdin.as_mut().unwrap();
+                stdin
+                    .write_all(stdin_json.as_bytes())
+                    .expect("write full stdin without EPIPE");
+            }
+            let out = child.wait_with_output().expect("wait helper script");
+            assert!(
+                out.status.success(),
+                "helper failed for {agent}/{state_arg}: stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim(),
+                expected_stdout,
+                "stdout mismatch for {agent}/{state_arg}/{mode}"
+            );
+
+            if expect_post {
+                let raw_http = rx
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .unwrap_or_else(|_| panic!("expected POST for {agent}/{state_arg}"));
+                let _ = server.join();
+                let (_, body) = raw_http.split_once("\r\n\r\n").unwrap();
+                let parsed: Value = serde_json::from_str(body)
+                    .unwrap_or_else(|e| panic!("invalid JSON `{body}`: {e}"));
+                Some(parsed)
+            } else {
+                let got = rx.recv_timeout(std::time::Duration::from_millis(350)).ok();
+                let _ = server.join();
+                assert!(
+                    got.is_none(),
+                    "expected NO POST for {agent}/{state_arg}, but got: {got:?}"
+                );
+                None
+            }
+        };
+
+        // 1. Claude PostToolUseFailure: user interrupt vs genuine failure (ignoring nested tool_input)
+        let cc_int = run_case(
+            "claude",
+            "auto_claude_tool_fail",
+            "plain",
+            r#"{"session_id":"cc-int","cwd":"/tmp/ZMemo","tool_input":{"command":"echo '{\"is_interrupt\":false}'"},"is_interrupt":true}"#,
+            "{}",
+            true,
+        )
+        .unwrap();
+        assert_eq!(cc_int["agentId"], "claude:cc-int");
+        assert_eq!(cc_int["state"], "idle");
+
+        let cc_err = run_case(
+            "claude",
+            "auto_claude_tool_fail",
+            "plain",
+            r#"{"session_id":"cc-err","cwd":"/tmp/ZMemo","tool_input":{"is_interrupt":true},"is_interrupt":false}"#,
+            "{}",
+            true,
+        )
+        .unwrap();
+        assert_eq!(cc_err["state"], "error");
+
+        // 2. Claude Notification: permission_prompt -> needs_attention, idle_prompt -> idle, auth_success -> skip POST
+        let cc_n_perm = run_case(
+            "claude",
+            "auto_claude_notify",
+            "plain",
+            r#"{"session_id":"cc-n1","cwd":"/tmp/ZMemo","notification_type":"permission_prompt"}"#,
+            "{}",
+            true,
+        )
+        .unwrap();
+        assert_eq!(cc_n_perm["state"], "needs_attention");
+
+        let cc_n_idle = run_case(
+            "claude",
+            "auto_claude_notify",
+            "plain",
+            r#"{"session_id":"cc-n1","cwd":"/tmp/ZMemo","notification_type":"idle_prompt"}"#,
+            "{}",
+            true,
+        )
+        .unwrap();
+        assert_eq!(cc_n_idle["state"], "idle");
+
+        run_case(
+            "claude",
+            "auto_claude_notify",
+            "plain",
+            r#"{"session_id":"cc-n1","cwd":"/tmp/ZMemo","notification_type":"auth_success"}"#,
+            "{}",
+            false,
+        );
+
+        // 3. Antigravity Stop: USER_CANCELED -> idle, ERROR -> error, NO_TOOL_CALL -> success (with camelCase fields & exact protojson stdout)
+        let agy_cancel = run_case(
+            "antigravity",
+            "auto_agy_stop",
+            "agy_stop",
+            r#"{"executionNum":1,"terminationReason":"USER_CANCELED","error":"","conversationId":"ec33ebf9-0cba","workspacePaths":["/tmp/个人项目/ZMemo"]}"#,
+            r#"{"decision":""}"#,
+            true,
+        )
+        .unwrap();
+        assert_eq!(agy_cancel["agentId"], "antigravity:ec33ebf9-0cba");
+        assert_eq!(agy_cancel["label"], "AGY·ZMemo");
+        assert_eq!(agy_cancel["state"], "idle");
+
+        let agy_err = run_case(
+            "antigravity",
+            "auto_agy_stop",
+            "agy_stop",
+            r#"{"terminationReason":"ERROR","error":"boom","conversationId":"ec33ebf9-0cba","workspacePaths":["/tmp/ZMemo"]}"#,
+            r#"{"decision":""}"#,
+            true,
+        )
+        .unwrap();
+        assert_eq!(agy_err["state"], "error");
+
+        let agy_ok = run_case(
+            "antigravity",
+            "auto_agy_stop",
+            "agy_stop",
+            r#"{"terminationReason":"NO_TOOL_CALL","error":"","conversationId":"ec33ebf9-0cba","workspacePaths":["/tmp/ZMemo"]}"#,
+            r#"{"decision":""}"#,
+            true,
+        )
+        .unwrap();
+        assert_eq!(agy_ok["state"], "success");
+
+        // 4. Antigravity PreToolUse & PostToolUse (ignoring nested toolCall.args.error!)
+        let agy_pre = run_case(
+            "antigravity",
+            "running",
+            "agy_pretool",
+            r#"{"toolCall":{"name":"run_command","args":{"CommandLine":"ls"}},"conversationId":"c-tool","cwd":"/tmp/ZMemo"}"#,
+            r#"{"decision":"allow"}"#,
+            true,
+        )
+        .unwrap();
+        assert_eq!(agy_pre["state"], "running");
+
+        let agy_post_ok = run_case(
+            "antigravity",
+            "auto_agy_posttool",
+            "plain",
+            r#"{"toolCall":{"name":"run_command","args":{"error":"nested_fake"}},"stepIdx":5,"error":"","conversationId":"c-tool","cwd":"/tmp/ZMemo"}"#,
+            "{}",
+            true,
+        )
+        .unwrap();
+        assert_eq!(agy_post_ok["state"], "coding");
+
+        let agy_post_err = run_case(
+            "antigravity",
+            "auto_agy_posttool",
+            "plain",
+            r#"{"toolCall":{"name":"run_command","args":{}},"stepIdx":5,"error":"exit status 1","conversationId":"c-tool","cwd":"/tmp/ZMemo"}"#,
+            "{}",
+            true,
+        )
+        .unwrap();
+        assert_eq!(agy_post_err["state"], "error");
+
+        // 5. Cursor stop (aborted/error/completed) + beforeShellExecution permission allow
+        let cur_abort = run_case(
+            "cursor",
+            "auto_cursor_stop",
+            "plain",
+            r#"{"conversation_id":"cur-1","status":"aborted","workspace_roots":["/tmp/ZMemo"]}"#,
+            "{}",
+            true,
+        )
+        .unwrap();
+        assert_eq!(cur_abort["agentId"], "cursor:cur-1");
+        assert_eq!(cur_abort["state"], "idle");
+
+        let cur_err = run_case(
+            "cursor",
+            "auto_cursor_stop",
+            "plain",
+            r#"{"conversation_id":"cur-1","status":"error","workspace_roots":["/tmp/ZMemo"]}"#,
+            "{}",
+            true,
+        )
+        .unwrap();
+        assert_eq!(cur_err["state"], "error");
+
+        let cur_ok = run_case(
+            "cursor",
+            "auto_cursor_stop",
+            "plain",
+            r#"{"conversation_id":"cur-1","status":"completed","workspace_roots":["/tmp/ZMemo"]}"#,
+            "{}",
+            true,
+        )
+        .unwrap();
+        assert_eq!(cur_ok["state"], "success");
+
+        let cur_shell = run_case(
+            "cursor",
+            "running",
+            "cursor_perm",
+            r#"{"conversation_id":"cur-1","workspace_roots":["/tmp/ZMemo"]}"#,
+            r#"{"permission":"allow"}"#,
+            true,
+        )
+        .unwrap();
+        assert_eq!(cur_shell["state"], "running");
+
+        // 6. Gemini CLI AfterAgent (cancelled / error / normal)
+        let gem_cancel = run_case(
+            "gemini_cli",
+            "auto_gemini_after",
+            "gemini",
+            r#"{"session_id":"gem-1","cwd":"/tmp/ZMemo","reason":"cancelled"}"#,
+            r#"{"decision":"allow"}"#,
+            true,
+        )
+        .unwrap();
+        assert_eq!(gem_cancel["state"], "idle");
+
+        let gem_err = run_case(
+            "gemini_cli",
+            "auto_gemini_after",
+            "gemini",
+            r#"{"session_id":"gem-1","cwd":"/tmp/ZMemo","error":"quota"}"#,
+            r#"{"decision":"allow"}"#,
+            true,
+        )
+        .unwrap();
+        assert_eq!(gem_err["state"], "error");
+
+        let gem_ok = run_case(
+            "gemini_cli",
+            "auto_gemini_after",
+            "gemini",
+            r#"{"session_id":"gem-1","cwd":"/tmp/ZMemo","status":"completed","error":false}"#,
+            r#"{"decision":"allow"}"#,
+            true,
+        )
+        .unwrap();
+        assert_eq!(gem_ok["state"], "success");
+
+        let gem_obj_err = run_case(
+            "gemini_cli",
+            "auto_gemini_after",
+            "gemini",
+            r#"{"session_id":"gem-1","cwd":"/tmp/ZMemo","error":{"message":"rate limit"}}"#,
+            r#"{"decision":"allow"}"#,
+            true,
+        )
+        .unwrap();
+        assert_eq!(gem_obj_err["state"], "error");
+
+        // 7. Huge >600KB payload: must drain full pipe without EPIPE AND still read trailing conversationId & terminationReason
+        let filler = "a".repeat(600_000);
+        let huge_payload = format!(
+            r#"{{"toolCall":{{"args":{{"Content":"{filler}"}}}},"terminationReason":"USER_CANCELED","conversationId":"big-tail-99","workspacePaths":["/tmp/BigProj"]}}"#
+        );
+        let huge_res = run_case(
+            "antigravity",
+            "auto_agy_stop",
+            "agy_stop",
+            &huge_payload,
+            r#"{"decision":""}"#,
+            true,
+        )
+        .unwrap();
+        assert_eq!(huge_res["agentId"], "antigravity:big-tail-99");
+        assert_eq!(huge_res["label"], "AGY·BigProj");
+        assert_eq!(huge_res["state"], "idle");
     }
 
     #[test]
