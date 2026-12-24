@@ -409,7 +409,12 @@
   let stickyInitialized = false;
   let lastHandledArrivalSeq = -1;
   let lastReminderSignalAt = 0;
-  let pendingReminder: { count: number; expiresAt: number } | null = null;
+  let pendingReminder: {
+    count: number;
+    message?: string;
+    isAdvance: boolean;
+    expiresAt: number;
+  } | null = null;
 
   // Pointer drag tracking
   let pointerDownActive = false;
@@ -1086,12 +1091,12 @@
       restPoseDeferred = false;
       scheduleRestPoseRotation(false);
     }
-    if (pendingReminder && !isDragging && !isAirborne && !ballActive && !isBeingPetted) {
+    if (pendingReminder && !isDragging && !isAirborne) {
       const queued = pendingReminder;
       pendingReminder = null;
       if (Date.now() <= queued.expiresAt) {
         scheduleTimer(() => {
-          triggerReminderReaction(queued.count);
+          triggerReminderReaction(queued.count, queued.message, queued.isAdvance);
         }, 80);
       }
     }
@@ -2105,22 +2110,30 @@
     }
   }
 
-  function triggerReminderReaction(count: number): void {
+  function triggerReminderReaction(
+    count: number,
+    customMessage?: string,
+    isAdvance = false
+  ): void {
     if (!species || context === 'empty' || !interactive || effectiveSleeping) return;
     const now = Date.now();
-    lastReminderSignalAt = now;
-    if (
-      isDragging ||
-      isAirborne ||
-      ballActive ||
-      isBeingPetted ||
-      now < clickState.bigActionUntil
-    ) {
-      pendingReminder = { count, expiresAt: now + 25_000 };
+    if (!isAdvance) {
+      lastReminderSignalAt = now;
+    }
+    if (isDragging || isAirborne) {
+      pendingReminder = {
+        count,
+        message: customMessage,
+        isAdvance,
+        expiresAt: now + 25_000
+      };
       return;
     }
 
     pendingReminder = null;
+    ballActive = false;
+    isBeingPetted = false;
+    clickState.bigActionUntil = 0;
     clearMealBowl();
     wakeIfAsleep();
     actionTimer = cancelTimer(actionTimer);
@@ -2128,15 +2141,16 @@
     stepTimer = cancelTimer(stepTimer);
     moveDurationMs = 0;
 
-    pose = 'happy';
-    anim = 'perk';
-    showSpeechBubble(formatReminderBubble(count), 4800);
+    pose = isAdvance ? 'stand' : 'happy';
+    anim = isAdvance ? 'alert' : 'perk';
+    const bubble = customMessage?.trim() || formatReminderBubble(count);
+    showSpeechBubble(bubble, 6500);
     actionTimer = scheduleTimer(() => {
       actionTimer = null;
       if (!petAsleep) {
         settleToRestPose('natural');
       }
-    }, 1600);
+    }, 2000);
   }
 
   function pickClickBubbleLine(isBig: boolean, actionAnim: PetAnim): string {
@@ -3238,8 +3252,8 @@
     let unlisten: UnlistenFn | null = null;
     void onPetSignal((evt) => {
       if (!active) return;
-      if (evt.signal === 'reminder') {
-        triggerReminderReaction(evt.count ?? 1);
+      if (evt.signal === 'reminder' || evt.signal === 'reminder-soon') {
+        triggerReminderReaction(evt.count ?? 1, evt.message, evt.signal === 'reminder-soon');
         return;
       }
       if (

@@ -200,6 +200,10 @@ fn update_settings_inner(
         pet_hook::sync_from_settings(app, &updated);
     }
 
+    if updated.reminder_pet_advance_minutes != previous.reminder_pet_advance_minutes {
+        crate::reminder::on_settings_changed(app);
+    }
+
     let final_settings = state.repo.get_settings().unwrap_or(updated);
     let _ = app.emit(EVENT_SETTINGS_CHANGED, &final_settings);
     Ok(final_settings)

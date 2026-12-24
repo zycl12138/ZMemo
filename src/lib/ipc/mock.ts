@@ -448,6 +448,7 @@ function normalizePetStripWidthPct(raw: unknown): number {
 }
 
 const VALID_REMINDER_DISMISS_SECONDS = new Set<number>([0, 15, 30]);
+const VALID_REMINDER_PET_ADVANCE_MINUTES = new Set<number>([0, 3, 5, 10]);
 
 function normalizeClampedFloat(raw: unknown, min: number, max: number, fallback: number): number {
   if (typeof raw === 'number' && Number.isFinite(raw)) {
@@ -494,6 +495,44 @@ function normalizeReminderAutoDismissSeconds(raw: unknown): number {
     return n;
   }
   return 0;
+}
+
+function normalizeReminderPetAdvanceMinutes(raw: unknown): number {
+  if (raw === undefined || raw === null) return 5;
+  const n = Number(raw);
+  if (Number.isFinite(n) && VALID_REMINDER_PET_ADVANCE_MINUTES.has(n)) {
+    return n;
+  }
+  return 5;
+}
+
+function normalizeMockUpdateMirrorUrl(rawInput: unknown): string {
+  const raw = String(rawInput ?? '').trim();
+  if (!raw) {
+    return '';
+  }
+  if (raw.length > 256 || /\s/.test(raw)) {
+    throw new Error('镜像地址格式无效（长度超限或包含空白字符）');
+  }
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(raw);
+  } catch {
+    throw new Error('镜像地址格式无效，请输入完整的 https:// 网址');
+  }
+  if (parsedUrl.protocol !== 'https:') {
+    throw new Error('出于安全考虑，自定义更新镜像仅支持 https:// 协议');
+  }
+  if (!parsedUrl.hostname) {
+    throw new Error('镜像地址缺少有效域名');
+  }
+  if (parsedUrl.username || parsedUrl.password) {
+    throw new Error('镜像地址不能包含账号密码');
+  }
+  if (parsedUrl.search || parsedUrl.hash) {
+    throw new Error('镜像前缀不需要包含查询参数或锚点');
+  }
+  return `${parsedUrl.href.replace(/\/+$/, '')}/`;
 }
 
 function defaultStickySize(targetType: StickyTargetType): { width: number; height: number } {
@@ -697,7 +736,8 @@ function createSeedStore(): MockStore {
       fontSizePx: 13,
       listDensity: 'comfortable',
       defaultStickyOpacity: 100,
-      reminderAutoDismissSeconds: 0
+      reminderAutoDismissSeconds: 0,
+      reminderPetAdvanceMinutes: 5
     },
     drawer: {
       collapsed: false,
@@ -890,6 +930,9 @@ function readStore(): MockStore {
             ),
             reminderAutoDismissSeconds: normalizeReminderAutoDismissSeconds(
               (parsed.settings as Partial<AppSettingsDto>).reminderAutoDismissSeconds
+            ),
+            reminderPetAdvanceMinutes: normalizeReminderPetAdvanceMinutes(
+              (parsed.settings as Partial<AppSettingsDto>).reminderPetAdvanceMinutes
             )
           };
           parsed.drawer = {
@@ -1478,21 +1521,7 @@ export async function mockUpdateSettings(input: Partial<AppSettingsDto>): Promis
     next.updateMirrorMode = mode;
   }
   if (input.updateMirrorUrl !== undefined) {
-    const raw = String(input.updateMirrorUrl).trim();
-    if (!raw) {
-      next.updateMirrorUrl = '';
-    } else {
-      let parsedUrl: URL;
-      try {
-        parsedUrl = new URL(raw);
-      } catch {
-        throw new Error('镜像地址格式无效，请输入完整的 https:// 网址');
-      }
-      if (parsedUrl.protocol !== 'https:') {
-        throw new Error('出于安全考虑，自定义更新镜像仅支持 https:// 协议');
-      }
-      next.updateMirrorUrl = `${parsedUrl.href.replace(/\/+$/, '')}/`;
-    }
+    next.updateMirrorUrl = normalizeMockUpdateMirrorUrl(input.updateMirrorUrl);
   }
   if (input.drawerWidth !== undefined) {
     next.drawerWidth = normalizeClampedFloat(input.drawerWidth, 300, 640, store.settings.drawerWidth ?? 348);
@@ -1547,6 +1576,13 @@ export async function mockUpdateSettings(input: Partial<AppSettingsDto>): Promis
       throw new Error(`invalid reminderAutoDismissSeconds: ${sec} (expected 0, 15, or 30)`);
     }
     next.reminderAutoDismissSeconds = sec;
+  }
+  if (input.reminderPetAdvanceMinutes !== undefined) {
+    const mins = assertI32('reminderPetAdvanceMinutes', input.reminderPetAdvanceMinutes);
+    if (!VALID_REMINDER_PET_ADVANCE_MINUTES.has(mins)) {
+      throw new Error(`invalid reminderPetAdvanceMinutes: ${mins} (expected 0, 3, 5, or 10)`);
+    }
+    next.reminderPetAdvanceMinutes = mins;
   }
   if (input.petSize !== undefined || input.petId !== undefined) {
     const prevSize = mockDesktopPet.windowSize ?? 156;

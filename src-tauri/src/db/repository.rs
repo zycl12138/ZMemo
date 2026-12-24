@@ -12,11 +12,12 @@ use crate::db::models::{
     is_valid_pet_desktop_zone_mode, is_valid_pet_double_click_action, is_valid_pet_event_frequency,
     is_valid_pet_focus_mode, is_valid_pet_id, is_valid_pet_mode, is_valid_pet_sedentary_minutes,
     is_valid_pet_size, is_valid_pet_strip_align, is_valid_reminder_auto_dismiss_seconds,
-    is_valid_skin_id, is_valid_update_mirror_mode, normalize_default_sticky_opacity,
-    normalize_drawer_collapsed_width, normalize_drawer_height, normalize_drawer_opacity,
-    normalize_drawer_width, normalize_font_size_px, normalize_pet_ghost_opacity,
-    normalize_pet_hook_port, normalize_pet_opacity, normalize_pet_sedentary_minutes,
-    normalize_pet_strip_width_pct, normalize_reminder_auto_dismiss_seconds,
+    is_valid_reminder_pet_advance_minutes, is_valid_skin_id, is_valid_update_mirror_mode,
+    normalize_default_sticky_opacity, normalize_drawer_collapsed_width, normalize_drawer_height,
+    normalize_drawer_opacity, normalize_drawer_width, normalize_font_size_px,
+    normalize_pet_ghost_opacity, normalize_pet_hook_port, normalize_pet_opacity,
+    normalize_pet_sedentary_minutes, normalize_pet_strip_width_pct,
+    normalize_reminder_auto_dismiss_seconds, normalize_reminder_pet_advance_minutes,
     normalize_update_check_interval_minutes, normalize_update_mirror_url, now_ms, AppSettingsDto,
     CreateGroupInput,
     CreateNoteInput, GroupDto, ListNotesQuery, NoteDto, StickyWindowDto, TrayBadgeInfo,
@@ -888,6 +889,42 @@ impl NoteRepository {
         Ok(notes)
     }
 
+    pub fn list_upcoming_reminders(
+        &self,
+        after_ms: i64,
+        up_to_ms: i64,
+    ) -> Result<Vec<NoteDto>, String> {
+        if up_to_ms <= after_ms {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, group_id, title, content, is_done, done_at, is_pinned,
+                        is_menubar_pinned, is_archived, sort_order, remind_at,
+                        created_at, updated_at, version, device_id, sync_status
+                 FROM notes
+                 WHERE deleted_at IS NULL
+                   AND is_archived = 0
+                   AND is_done = 0
+                   AND remind_at IS NOT NULL
+                   AND remind_at > ?1
+                   AND remind_at <= ?2
+                 ORDER BY remind_at ASC, created_at ASC",
+            )
+            .map_err(|e| format!("failed to prepare list_upcoming_reminders: {e}"))?;
+
+        let rows = stmt
+            .query_map(params![after_ms, up_to_ms], map_note_row)
+            .map_err(|e| format!("failed to query upcoming reminders: {e}"))?;
+
+        let mut notes = Vec::new();
+        for row in rows {
+            notes.push(row.map_err(|e| format!("failed to decode upcoming reminder row: {e}"))?);
+        }
+        Ok(notes)
+    }
+
     pub fn get_next_reminder_at(&self, watermark_ms: i64) -> Result<Option<i64>, String> {
         let conn = self.lock_conn()?;
         conn.query_row(
@@ -1303,6 +1340,8 @@ impl NoteRepository {
             normalize_default_sticky_opacity(settings.default_sticky_opacity);
         settings.reminder_auto_dismiss_seconds =
             normalize_reminder_auto_dismiss_seconds(settings.reminder_auto_dismiss_seconds);
+        settings.reminder_pet_advance_minutes =
+            normalize_reminder_pet_advance_minutes(settings.reminder_pet_advance_minutes);
         settings.resolved_platform = current_platform().to_string();
         Ok(settings)
     }
@@ -1530,6 +1569,12 @@ impl NoteRepository {
                 return Err(format!("invalid reminderAutoDismissSeconds: {seconds}"));
             }
             settings.reminder_auto_dismiss_seconds = seconds;
+        }
+        if let Some(minutes) = input.reminder_pet_advance_minutes {
+            if !is_valid_reminder_pet_advance_minutes(minutes) {
+                return Err(format!("invalid reminderPetAdvanceMinutes: {minutes}"));
+            }
+            settings.reminder_pet_advance_minutes = minutes;
         }
 
         settings.resolved_platform = current_platform().to_string();

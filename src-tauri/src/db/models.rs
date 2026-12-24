@@ -48,6 +48,7 @@ pub const VALID_PET_EVENT_FREQUENCIES: &[&str] = &["off", "low", "active"];
 pub const VALID_PET_SEDENTARY_MINUTES: &[i32] = &[0, 60, 90];
 pub const VALID_LIST_DENSITIES: &[&str] = &["compact", "comfortable", "spacious"];
 pub const VALID_REMINDER_AUTO_DISMISS_SECONDS: &[i32] = &[0, 15, 30];
+pub const VALID_REMINDER_PET_ADVANCE_MINUTES: &[i32] = &[0, 3, 5, 10];
 pub const VALID_STICKY_TARGET_TYPES: &[&str] = &["note", "group", "list", "compose"];
 
 pub fn is_valid_skin_id(skin_id: &str) -> bool {
@@ -115,6 +116,18 @@ pub fn normalize_reminder_auto_dismiss_seconds(seconds: i32) -> i32 {
         seconds
     } else {
         0
+    }
+}
+
+pub fn is_valid_reminder_pet_advance_minutes(minutes: i32) -> bool {
+    VALID_REMINDER_PET_ADVANCE_MINUTES.contains(&minutes)
+}
+
+pub fn normalize_reminder_pet_advance_minutes(minutes: i32) -> i32 {
+    if is_valid_reminder_pet_advance_minutes(minutes) {
+        minutes
+    } else {
+        default_reminder_pet_advance_minutes()
     }
 }
 
@@ -399,6 +412,12 @@ pub struct AppSettingsDto {
     pub default_sticky_opacity: i32,
     #[serde(default)]
     pub reminder_auto_dismiss_seconds: i32,
+    #[serde(default = "default_reminder_pet_advance_minutes")]
+    pub reminder_pet_advance_minutes: i32,
+}
+
+fn default_reminder_pet_advance_minutes() -> i32 {
+    5
 }
 
 fn default_skin_id() -> String {
@@ -621,6 +640,7 @@ impl Default for AppSettingsDto {
             list_density: default_list_density(),
             default_sticky_opacity: default_sticky_opacity(),
             reminder_auto_dismiss_seconds: 0,
+            reminder_pet_advance_minutes: default_reminder_pet_advance_minutes(),
         }
     }
 }
@@ -822,6 +842,8 @@ pub struct UpdateSettingsInput {
     pub default_sticky_opacity: Option<i32>,
     #[serde(default)]
     pub reminder_auto_dismiss_seconds: Option<i32>,
+    #[serde(default)]
+    pub reminder_pet_advance_minutes: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -991,6 +1013,8 @@ pub struct PetSignalPayload {
     pub signal: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

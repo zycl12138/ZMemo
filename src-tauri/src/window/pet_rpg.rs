@@ -1662,6 +1662,7 @@ pub fn get_pet_rpg_state(app: &AppHandle) -> Result<PetRpgStateDto, String> {
             PetSignalPayload {
                 signal: "pomodoro-completed".to_string(),
                 count: Some(info.coins_added),
+                message: None,
             },
         );
     }
@@ -1698,6 +1699,7 @@ pub fn check_pomodoro_completion(app: &AppHandle) -> Option<PomodoroCompletedInf
                 PetSignalPayload {
                     signal: "pomodoro-completed".to_string(),
                     count: Some(info.coins_added),
+                    message: None,
                 },
             );
         }

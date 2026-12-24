@@ -19,6 +19,9 @@ pub const EVENT_REMINDER_STATE: &str = "zmemo://reminder-state";
 pub const MAX_SLEEP_SECS: u64 = 60;
 pub const MAX_SLEEP_DURATION: Duration = Duration::from_secs(MAX_SLEEP_SECS);
 const RETRY_BACKOFF_DURATION: Duration = Duration::from_secs(5);
+const PRE_REMIND_MIN_REMAINING_MS: i64 = 30_000;
+const PRE_REMIND_MIN_RUNWAY_MS: i64 = 30_000;
+const REMINDER_BUBBLE_TITLE_MAX_CHARS: usize = 14;
 
 pub const REMINDER_CARD_WIDTH: f64 = 344.0;
 pub const REMINDER_CARD_MIN_HEIGHT: f64 = 132.0;
@@ -79,6 +82,136 @@ pub fn format_reminder_bubble_text(count: Option<i64>) -> String {
         Some(n) if n > 1 => format!("到点啦，有 {n} 件事要做哦"),
         _ => "到点啦，有件事要做哦".to_string(),
     }
+}
+
+fn truncate_reminder_title(raw: &str, max_chars: usize) -> Option<String> {
+    let compact: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = compact.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut chars = trimmed.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        Some(format!("{prefix}…"))
+    } else {
+        Some(prefix)
+    }
+}
+
+/// Format a due-time reminder bubble, optionally including a concise single-note title preview
+/// when `content_protected` is off.
+pub fn format_due_reminder_bubble(
+    items: &[ReminderCardItemDto],
+    content_protected: bool,
+) -> String {
+    if items.len() == 1 && !content_protected {
+        if let Some(short) = truncate_reminder_title(&items[0].title, REMINDER_BUBBLE_TITLE_MAX_CHARS)
+        {
+            return format!("到点啦：「{short}」");
+        }
+    }
+    format_reminder_bubble_text(Some(items.len().max(1) as i64))
+}
+
+/// Format a gentle advance pre-reminder bubble (pet-only, before the reminder card pops).
+pub fn format_pre_reminder_bubble(
+    notes: &[NoteDto],
+    now_ms: i64,
+    max_lead_minutes: i32,
+    content_protected: bool,
+) -> String {
+    let rem_ms = notes
+        .first()
+        .and_then(|n| n.remind_at)
+        .unwrap_or(now_ms)
+        .saturating_sub(now_ms)
+        .max(1);
+    let max_mins = max_lead_minutes.max(1) as i64;
+    let rem_mins = ((rem_ms + 30_000) / 60_000).clamp(1, max_mins);
+
+    if notes.len() == 1 && !content_protected {
+        if let Some(short) =
+            truncate_reminder_title(&notes[0].title, REMINDER_BUBBLE_TITLE_MAX_CHARS)
+        {
+            return format!("还有 {rem_mins} 分钟要「{short}」啦，先准备一下～");
+        }
+    }
+    if notes.len() > 1 {
+        format!("还有 {rem_mins} 分钟有 {} 件事要做哦～", notes.len())
+    } else {
+        format!("还有 {rem_mins} 分钟有件事要做哦～")
+    }
+}
+
+/// Pure in-memory advance pre-reminder check (zero DB writes, zero extra polling when no note
+/// falls inside the lead window). Returns the bounded wait duration until the next pre-reminder.
+pub fn poll_pre_reminders<F>(
+    repo: &NoteRepository,
+    pre_reminded: &mut HashMap<String, i64>,
+    watermark_ms: i64,
+    now_ms: i64,
+    advance_minutes: i32,
+    on_pre_remind: F,
+) -> Result<Option<Duration>, String>
+where
+    F: FnOnce(&[NoteDto]) -> Result<(), String>,
+{
+    pre_reminded.retain(|_, ts| *ts > now_ms);
+    if advance_minutes <= 0 {
+        return Ok(None);
+    }
+
+    let lead_ms = (advance_minutes as i64).saturating_mul(60_000);
+    let floor_ms = watermark_ms.max(now_ms);
+    let Some(next_at) = repo.get_next_reminder_at(floor_ms)? else {
+        return Ok(None);
+    };
+
+    let window_end = now_ms.saturating_add(lead_ms);
+    if next_at > window_end {
+        let fire_at = next_at.saturating_sub(lead_ms);
+        return Ok(compute_next_sleep_duration(Some(fire_at), now_ms));
+    }
+
+    let upcoming = repo.list_upcoming_reminders(floor_ms, window_end)?;
+    let mut to_notify = Vec::new();
+    for note in upcoming {
+        let Some(remind_at) = note.remind_at else {
+            continue;
+        };
+        if pre_reminded.get(&note.id) == Some(&remind_at) {
+            continue;
+        }
+        // Too close to exact due time (< 30s) -> skip pre-remind and let due card handle it.
+        if remind_at.saturating_sub(now_ms) < PRE_REMIND_MIN_REMAINING_MS {
+            pre_reminded.insert(note.id.clone(), remind_at);
+            continue;
+        }
+        // User just scheduled/rescheduled a short reminder inside the lead window -> skip so
+        // saving a 3-minute reminder does not immediately pop a pre-reminder 1 second later.
+        if remind_at.saturating_sub(note.updated_at) <= lead_ms.saturating_add(PRE_REMIND_MIN_RUNWAY_MS)
+        {
+            pre_reminded.insert(note.id.clone(), remind_at);
+            continue;
+        }
+        to_notify.push(note);
+    }
+
+    if !to_notify.is_empty() {
+        on_pre_remind(&to_notify)?;
+        for note in &to_notify {
+            if let Some(remind_at) = note.remind_at {
+                pre_reminded.insert(note.id.clone(), remind_at);
+            }
+        }
+    }
+
+    let next_beyond = repo.get_next_reminder_at(window_end)?;
+    Ok(compute_next_sleep_duration(
+        next_beyond.map(|ts| ts.saturating_sub(lead_ms)),
+        now_ms,
+    ))
 }
 
 /// Returns whether a reminder card currently holds unhandled due reminders.
@@ -423,6 +556,14 @@ pub fn on_notes_changed(app: &AppHandle) {
     }
 }
 
+/// Wake the background reminder thread after reminder settings change (e.g. pet advance lead time).
+pub fn on_settings_changed(_app: &AppHandle) {
+    if let Ok(mut rt) = engine().inner.lock() {
+        rt.wake_seq = rt.wake_seq.wrapping_add(1);
+    }
+    engine().wake.notify_all();
+}
+
 fn get_reminder_state_on_runtime<F>(
     runtime: &Mutex<ReminderRuntime>,
     repo: &NoteRepository,
@@ -716,6 +857,7 @@ fn reconcile_open_card(app: &AppHandle) {
 }
 
 fn scheduler_loop(app: AppHandle) {
+    let mut pre_reminded: HashMap<String, i64> = HashMap::new();
     loop {
         let seq_before = match engine().inner.lock() {
             Ok(rt) => rt.wake_seq,
@@ -748,7 +890,41 @@ fn scheduler_loop(app: AppHandle) {
         });
 
         let wait_opt = match result {
-            Ok(outcome) => outcome.next_wait,
+            Ok(outcome) => {
+                let settings = state.repo.get_settings().unwrap_or_default();
+                let advance_minutes = settings.reminder_pet_advance_minutes;
+                let content_protected = settings.content_protected;
+                let pre_wait = match poll_pre_reminders(
+                    &state.repo,
+                    &mut pre_reminded,
+                    outcome.watermark_ms,
+                    effective_now,
+                    advance_minutes,
+                    |upcoming| {
+                        handle_pre_remind_batch(
+                            &app,
+                            upcoming,
+                            effective_now,
+                            advance_minutes,
+                            content_protected,
+                        )
+                    },
+                ) {
+                    Ok(w) => w,
+                    Err(err) => {
+                        crate::diagnostics::record_log(
+                            "WARN",
+                            "reminder",
+                            format!("pet pre-reminder poll skipped: {err}"),
+                        );
+                        None
+                    }
+                };
+                match (outcome.next_wait, pre_wait) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                }
+            }
             Err(err) => {
                 // Never log note titles — only high-level scheduler error context.
                 crate::diagnostics::record_log(
@@ -787,6 +963,32 @@ fn scheduler_loop(app: AppHandle) {
     }
 }
 
+fn handle_pre_remind_batch(
+    app: &AppHandle,
+    upcoming_notes: &[NoteDto],
+    now_ms: i64,
+    advance_minutes: i32,
+    content_protected: bool,
+) -> Result<(), String> {
+    if upcoming_notes.is_empty() {
+        return Ok(());
+    }
+    let count = upcoming_notes.len() as i64;
+    let bubble = format_pre_reminder_bubble(
+        upcoming_notes,
+        now_ms,
+        advance_minutes,
+        content_protected,
+    );
+    crate::diagnostics::record_log(
+        "INFO",
+        "reminder",
+        format!("sent pet advance pre-reminder for {count} upcoming note(s)"),
+    );
+    let _ = pet::emit_pet_reminder(app, count, bubble, true);
+    Ok(())
+}
+
 fn handle_due_batch(app: &AppHandle, due_notes: &[NoteDto]) -> Result<(), String> {
     let state = app
         .try_state::<AppState>()
@@ -798,6 +1000,12 @@ fn handle_due_batch(app: &AppHandle, due_notes: &[NoteDto]) -> Result<(), String
         return Ok(());
     };
     let count = dto.items.len() as i64;
+    let content_protected = state
+        .repo
+        .get_settings()
+        .map(|s| s.content_protected)
+        .unwrap_or(false);
+    let bubble = format_due_reminder_bubble(&dto.items, content_protected);
 
     present_reminder_window(app, &dto)?;
 
@@ -808,7 +1016,7 @@ fn handle_due_batch(app: &AppHandle, due_notes: &[NoteDto]) -> Result<(), String
     );
 
     // Notify desktop and in-window pets gently (does not fail card delivery if pet is disabled).
-    let _ = pet::emit_pet_signal(app, "reminder", Some(count));
+    let _ = pet::emit_pet_reminder(app, count, bubble, false);
     Ok(())
 }
 
@@ -1585,5 +1793,98 @@ mod tests {
             .map(|e| e.note_id.clone())
             .collect();
         assert_eq!(final_ids, vec![old_c.id, new_b.id]);
+    }
+
+    #[test]
+    fn pet_pre_reminder_fires_once_at_lead_window_skips_short_reminders_and_rearms_on_reschedule() {
+        let repo = NoteRepository::open_in_memory().expect("open in-memory db");
+        let now = now_ms();
+        let watermark = now - 1_000;
+        ensure_watermark_initialized(&repo, watermark).unwrap();
+
+        // Long-runway note: 10 minutes from now (updated_at ~= now -> runway = 10m > 5m30s)
+        let long_due = now + 10 * 60_000;
+        let long_note = make_note(&repo, "整理项目季度汇报并同步给全体团队成员", Some(long_due));
+
+        // Short-runway note: 3 minutes from now (runway = 3m <= 5m30s -> must NOT pre-remind immediately)
+        let short_due = now + 3 * 60_000;
+        let _short_note = make_note(&repo, "立刻看一眼锅里汤", Some(short_due));
+
+        let mut pre_reminded = HashMap::new();
+
+        // At `now`, short_note is inside 5m window but skipped due to short runway; next pre-remind is long_due - 5m.
+        let mut fired_now = Vec::new();
+        let wait_now = poll_pre_reminders(&repo, &mut pre_reminded, watermark, now, 5, |notes| {
+            fired_now.extend(notes.iter().map(|n| n.id.clone()));
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            fired_now.is_empty(),
+            "short-runway reminder must not immediately trigger a pre-reminder"
+        );
+        assert_eq!(wait_now, Some(MAX_SLEEP_DURATION));
+
+        // At long_due - 5m (5 minutes before long_note), long_note pre-reminds ONCE
+        let t_pre = long_due - 5 * 60_000;
+        let mut fired_pre = Vec::new();
+        let mut bubble_text = String::new();
+        let wait_after = poll_pre_reminders(&repo, &mut pre_reminded, watermark, t_pre, 5, |notes| {
+            fired_pre.extend(notes.iter().map(|n| n.id.clone()));
+            bubble_text = format_pre_reminder_bubble(notes, t_pre, 5, false);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fired_pre, vec![long_note.id.clone()]);
+        assert_eq!(wait_after, None);
+        assert!(bubble_text.contains("还有 5 分钟要「整理项目季度汇报并同步给团队」") || bubble_text.contains("还有 5 分钟要「"));
+        assert!(bubble_text.contains("…"));
+        // Content-protected mode omits note title
+        let protected_bubble = format_pre_reminder_bubble(std::slice::from_ref(&long_note), t_pre, 5, true);
+        assert_eq!(protected_bubble, "还有 5 分钟有件事要做哦～");
+
+        // Polling again 10s later does NOT duplicate the pre-reminder
+        let mut fired_dup = Vec::new();
+        poll_pre_reminders(&repo, &mut pre_reminded, watermark, t_pre + 10_000, 5, |notes| {
+            fired_dup.extend(notes.iter().map(|n| n.id.clone()));
+            Ok(())
+        })
+        .unwrap();
+        assert!(fired_dup.is_empty(), "pre-reminder must be idempotent per (note_id, remind_at)");
+
+        // Rescheduling long_note further out (+30m) cleanly re-arms pre-reminder for the new timestamp
+        let rescheduled_due = now + 30 * 60_000;
+        repo.update_note(UpdateNoteInput {
+            id: long_note.id.clone(),
+            remind_at: Some(rescheduled_due),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut fired_rearmed = Vec::new();
+        poll_pre_reminders(
+            &repo,
+            &mut pre_reminded,
+            watermark,
+            rescheduled_due - 5 * 60_000,
+            5,
+            |notes| {
+                fired_rearmed.extend(notes.iter().map(|n| n.id.clone()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(fired_rearmed, vec![long_note.id]);
+
+        // Disabled setting (0 minutes) returns None and never fires
+        let wait_off = poll_pre_reminders(
+            &repo,
+            &mut pre_reminded,
+            watermark,
+            short_due - 60_000,
+            0,
+            |_| panic!("advance_minutes=0 must never trigger pre-reminder"),
+        )
+        .unwrap();
+        assert_eq!(wait_off, None);
     }
 }

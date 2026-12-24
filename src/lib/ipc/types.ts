@@ -111,6 +111,7 @@ export interface AppSettingsDto {
   listDensity?: ListDensity;
   defaultStickyOpacity?: number;
   reminderAutoDismissSeconds?: number;
+  reminderPetAdvanceMinutes?: number;
 }
 
 export type UpdateSettingsInput = Partial<AppSettingsDto>;
@@ -327,11 +328,13 @@ export type PetSignalKind =
   | 'overdue'
   | 'celebrate'
   | 'reminder'
+  | 'reminder-soon'
   | 'pomodoro-completed';
 
 export interface PetSignalEvent {
   signal: PetSignalKind;
   count?: number;
+  message?: string;
 }
 
 export type InWindowPetTargetKind = 'drawer' | 'compose' | 'list' | 'group' | 'note';

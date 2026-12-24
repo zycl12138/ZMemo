@@ -24,12 +24,15 @@ const BUILTIN_MIRRORS: &[(&str, &str)] = &[
 ];
 
 const DIRECT_LABEL: &str = "GitHub 直连";
+const DIRECT_LOG_LABEL: &str = "direct";
+const CUSTOM_LOG_LABEL: &str = "custom-mirror";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct UpdateSource {
     label: String,
+    log_label: String,
     mirror_prefix: Option<String>,
 }
 
@@ -37,6 +40,7 @@ impl UpdateSource {
     fn direct() -> Self {
         Self {
             label: DIRECT_LABEL.to_string(),
+            log_label: DIRECT_LOG_LABEL.to_string(),
             mirror_prefix: None,
         }
     }
@@ -64,11 +68,29 @@ fn remember_working_source(source: &UpdateSource) {
     }
 }
 
+fn resolve_mirror_settings_result(
+    result: Option<Result<(String, String), String>>,
+) -> (String, String) {
+    match result {
+        Some(Ok(pair)) => pair,
+        _ => ("direct".to_string(), String::new()),
+    }
+}
+
 fn read_mirror_settings(app: &AppHandle) -> (String, String) {
-    app.try_state::<AppState>()
-        .and_then(|st| st.repo.get_settings().ok())
-        .map(|s| (s.update_mirror_mode, s.update_mirror_url))
-        .unwrap_or_else(|| ("auto".to_string(), String::new()))
+    let raw = app.try_state::<AppState>().map(|st| {
+        st.repo
+            .get_settings()
+            .map(|s| (s.update_mirror_mode, s.update_mirror_url))
+    });
+    if !matches!(raw, Some(Ok(_))) {
+        diagnostics::record_log(
+            "WARN",
+            "updater",
+            "failed to read mirror settings; falling back to direct",
+        );
+    }
+    resolve_mirror_settings_result(raw)
 }
 
 fn custom_source_label(normalized_prefix: &str) -> String {
@@ -76,6 +98,137 @@ fn custom_source_label(normalized_prefix: &str) -> String {
         .ok()
         .and_then(|u| u.host_str().map(|h| format!("自定义镜像 ({h})")))
         .unwrap_or_else(|| "自定义镜像".to_string())
+}
+
+/// Strip `http://` / `https://` URLs before scanning for HTTP status codes so host/port digits
+/// (e.g. `https://127.0.0.1:404/...`) can never be mistaken for an HTTP status code.
+fn strip_urls_for_classification(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find("http://").or_else(|| rest.find("https://")) {
+        let pos = match (rest.find("http://"), rest.find("https://")) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => pos,
+        };
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>' | ','))
+            .unwrap_or(after.len());
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Extract an explicit HTTP 4xx/5xx status code outside URLs (never matches URL port numbers).
+fn extract_http_status_code(err_str: &str) -> Option<u16> {
+    let cleaned = strip_urls_for_classification(err_str).to_ascii_lowercase();
+    for marker in [
+        "status code ",
+        "status: ",
+        "status=",
+        "status ",
+        "http status ",
+        "http ",
+    ] {
+        let mut slice = cleaned.as_str();
+        while let Some(idx) = slice.find(marker) {
+            let after = &slice[idx + marker.len()..];
+            let trimmed = after.trim_start_matches(|c: char| matches!(c, '(' | '[' | ':'));
+            let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if digits.len() == 3 {
+                let next_ok = trimmed[3..]
+                    .chars()
+                    .next()
+                    .map(|c| !c.is_ascii_digit())
+                    .unwrap_or(true);
+                if next_ok {
+                    if let Ok(code) = digits.parse::<u16>() {
+                        if (400..=599).contains(&code) {
+                            return Some(code);
+                        }
+                    }
+                }
+            }
+            slice = after;
+        }
+    }
+    if cleaned.contains("404 not found") {
+        return Some(404);
+    }
+    None
+}
+
+/// Summarize an updater/network error for `diagnostics::record_log` using ONLY fixed ASCII
+/// category tokens and an optional HTTP status code — guaranteeing zero leakage of custom
+/// mirror hosts, ports, paths, or percent-encoded URLs into exported diagnostics.
+fn summarize_updater_error_for_log(err_str: &str) -> String {
+    let cleaned = strip_urls_for_classification(err_str).to_ascii_lowercase();
+    let status = extract_http_status_code(err_str);
+    let category = if cleaned.contains("signature")
+        || cleaned.contains("minisign")
+        || cleaned.contains("pubkey")
+        || cleaned.contains("public key")
+        || cleaned.contains("verify")
+    {
+        "signature-verify"
+    } else if cleaned.contains("timed out") || cleaned.contains("timeout") {
+        "timeout"
+    } else if cleaned.contains("tls")
+        || cleaned.contains("ssl")
+        || cleaned.contains("certificate")
+        || cleaned.contains("handshake")
+    {
+        "tls"
+    } else if cleaned.contains("dns")
+        || cleaned.contains("lookup")
+        || cleaned.contains("resolve")
+        || cleaned.contains("connection refused")
+        || cleaned.contains("connection reset")
+        || cleaned.contains("connect")
+        || cleaned.contains("network")
+        || cleaned.contains("unreachable")
+        || cleaned.contains("broken pipe")
+        || cleaned.contains("eof")
+        || cleaned.contains("error sending request")
+    {
+        "network"
+    } else if cleaned.contains("invalid canonical")
+        || cleaned.contains("invalid mirrored")
+        || cleaned.contains("invalid url")
+        || cleaned.contains("invalid endpoint")
+        || cleaned.contains("https")
+    {
+        "invalid-url"
+    } else if cleaned.contains("valid release json") {
+        "release-not-found"
+    } else if status.is_some() {
+        "http-error"
+    } else if cleaned.contains("json")
+        || cleaned.contains("deserialize")
+        || cleaned.contains("parse")
+        || cleaned.contains("decode")
+    {
+        "parse-error"
+    } else if cleaned.contains("install")
+        || cleaned.contains("permission")
+        || cleaned.contains("zip")
+        || cleaned.contains("tar")
+        || cleaned.contains("extract")
+        || cleaned.contains("io error")
+    {
+        "install-io"
+    } else {
+        "request-failed"
+    };
+
+    match status {
+        Some(code) => format!("{category} (status={code})"),
+        None => category.to_string(),
+    }
 }
 
 /// Build the ordered failover chain of update sources according to user settings.
@@ -105,6 +258,7 @@ fn build_update_sources(
             Ok(norm) if !norm.is_empty() => {
                 push_unique(UpdateSource {
                     label: custom_source_label(&norm),
+                    log_label: CUSTOM_LOG_LABEL.to_string(),
                     mirror_prefix: Some(norm),
                 });
                 true
@@ -118,6 +272,7 @@ fn build_update_sources(
     for (label, prefix) in BUILTIN_MIRRORS {
         push_unique(UpdateSource {
             label: (*label).to_string(),
+            log_label: (*label).to_string(),
             mirror_prefix: Some((*prefix).to_string()),
         });
     }
@@ -170,9 +325,11 @@ fn rewrite_release_url(canonical_url: &str, mirror_prefix: Option<&str>) -> Resu
     Url::parse(&combined).map_err(|e| format!("invalid mirrored update URL: {e}"))
 }
 
+/// Only classify a direct-mode failure as "no release published yet" when an explicit HTTP 404
+/// status is confirmed. `tauri_plugin_updater::Error::ReleaseNotFound` ("valid release JSON")
+/// is returned for all non-2xx statuses (including 403/429/5xx) and must NOT be treated as up to date.
 fn is_manifest_not_found_error(err_str: &str) -> bool {
-    let lower = err_str.to_ascii_lowercase();
-    lower.contains("404") || lower.contains("not found") || lower.contains("valid release json")
+    extract_http_status_code(err_str) == Some(404)
 }
 
 #[tauri::command]
@@ -197,7 +354,7 @@ pub async fn check_for_update(app: AppHandle) -> Result<UpdateCheckResultDto, St
     );
 
     let mut direct_not_found = false;
-    let mut last_err_msg = String::new();
+    let mut last_err_summary = String::new();
 
     for source in &sources {
         let endpoint_url = match rewrite_release_url(
@@ -206,12 +363,16 @@ pub async fn check_for_update(app: AppHandle) -> Result<UpdateCheckResultDto, St
         ) {
             Ok(u) => u,
             Err(err) => {
+                let summary = summarize_updater_error_for_log(&err);
                 diagnostics::record_log(
                     "WARN",
                     "updater",
-                    format!("skipping invalid endpoint for {}: {err}", source.label),
+                    format!(
+                        "skipping invalid endpoint for {}: {summary}",
+                        source.log_label
+                    ),
                 );
-                last_err_msg = err;
+                last_err_summary = summary;
                 continue;
             }
         };
@@ -223,13 +384,13 @@ pub async fn check_for_update(app: AppHandle) -> Result<UpdateCheckResultDto, St
         {
             Ok(u) => u,
             Err(err) => {
-                let msg = err.to_string();
+                let summary = summarize_updater_error_for_log(&err.to_string());
                 diagnostics::record_log(
                     "WARN",
                     "updater",
-                    format!("updater init failed for {}: {msg}", source.label),
+                    format!("updater init failed for {}: {summary}", source.log_label),
                 );
-                last_err_msg = msg;
+                last_err_summary = summary;
                 continue;
             }
         };
@@ -245,7 +406,7 @@ pub async fn check_for_update(app: AppHandle) -> Result<UpdateCheckResultDto, St
                     "updater",
                     format!(
                         "update available via {}: {current_version} -> {new_version}",
-                        source.label
+                        source.log_label
                     ),
                 );
                 return Ok(UpdateCheckResultDto {
@@ -263,7 +424,7 @@ pub async fn check_for_update(app: AppHandle) -> Result<UpdateCheckResultDto, St
                 diagnostics::record_log(
                     "INFO",
                     "updater",
-                    format!("application is up to date (via {})", source.label),
+                    format!("application is up to date (via {})", source.log_label),
                 );
                 return Ok(UpdateCheckResultDto {
                     current_version,
@@ -277,15 +438,16 @@ pub async fn check_for_update(app: AppHandle) -> Result<UpdateCheckResultDto, St
             }
             Err(err) => {
                 let err_str = err.to_string();
+                let summary = summarize_updater_error_for_log(&err_str);
                 if source.is_direct() && is_manifest_not_found_error(&err_str) {
                     direct_not_found = true;
                 }
                 diagnostics::record_log(
                     "WARN",
                     "updater",
-                    format!("update check via {} failed: {err_str}", source.label),
+                    format!("update check via {} failed: {summary}", source.log_label),
                 );
-                last_err_msg = err_str;
+                last_err_summary = summary;
             }
         }
     }
@@ -294,7 +456,7 @@ pub async fn check_for_update(app: AppHandle) -> Result<UpdateCheckResultDto, St
         diagnostics::record_log(
             "INFO",
             "updater",
-            format!("no published release manifest yet: {last_err_msg}"),
+            format!("no published release manifest yet: {last_err_summary}"),
         );
         return Ok(UpdateCheckResultDto {
             current_version,
@@ -332,7 +494,7 @@ pub async fn install_update(app: AppHandle) -> Result<(), String> {
     let mut resolved_update = None;
     let mut matched_source = None;
     let mut check_succeeded_none = false;
-    let mut last_check_err = String::new();
+    let mut last_check_summary = String::new();
 
     for source in &check_sources {
         let endpoint_url = match rewrite_release_url(
@@ -341,7 +503,16 @@ pub async fn install_update(app: AppHandle) -> Result<(), String> {
         ) {
             Ok(u) => u,
             Err(err) => {
-                last_check_err = err;
+                let summary = summarize_updater_error_for_log(&err);
+                diagnostics::record_log(
+                    "WARN",
+                    "updater",
+                    format!(
+                        "pre-install endpoint invalid for {}: {summary}",
+                        source.log_label
+                    ),
+                );
+                last_check_summary = summary;
                 continue;
             }
         };
@@ -353,7 +524,16 @@ pub async fn install_update(app: AppHandle) -> Result<(), String> {
         {
             Ok(u) => u,
             Err(err) => {
-                last_check_err = err.to_string();
+                let summary = summarize_updater_error_for_log(&err.to_string());
+                diagnostics::record_log(
+                    "WARN",
+                    "updater",
+                    format!(
+                        "pre-install updater init failed for {}: {summary}",
+                        source.log_label
+                    ),
+                );
+                last_check_summary = summary;
                 continue;
             }
         };
@@ -371,16 +551,16 @@ pub async fn install_update(app: AppHandle) -> Result<(), String> {
                 break;
             }
             Err(err) => {
-                let err_str = err.to_string();
+                let summary = summarize_updater_error_for_log(&err.to_string());
                 diagnostics::record_log(
                     "WARN",
                     "updater",
                     format!(
-                        "pre-install update check via {} failed: {err_str}",
-                        source.label
+                        "pre-install update check via {} failed: {summary}",
+                        source.log_label
                     ),
                 );
-                last_check_err = err_str;
+                last_check_summary = summary;
             }
         }
     }
@@ -390,7 +570,12 @@ pub async fn install_update(app: AppHandle) -> Result<(), String> {
     }
 
     let Some(update) = resolved_update else {
-        return Err(format!("安装前重新检查更新失败: {last_check_err}"));
+        diagnostics::record_log(
+            "WARN",
+            "updater",
+            format!("pre-install update check failed on all sources: {last_check_summary}"),
+        );
+        return Err("安装前重新检查更新失败，请检查网络或切换更新源后重试".to_string());
     };
 
     let canonical_download_url = update.download_url.to_string();
@@ -414,7 +599,7 @@ pub async fn install_update(app: AppHandle) -> Result<(), String> {
     }
 
     let mut verified_bytes: Option<Vec<u8>> = None;
-    let mut last_download_err = String::new();
+    let mut last_download_summary = String::new();
 
     for dl_source in &download_sources {
         let rewritten_url = match rewrite_release_url(
@@ -423,7 +608,16 @@ pub async fn install_update(app: AppHandle) -> Result<(), String> {
         ) {
             Ok(u) => u,
             Err(err) => {
-                last_download_err = err;
+                let summary = summarize_updater_error_for_log(&err);
+                diagnostics::record_log(
+                    "WARN",
+                    "updater",
+                    format!(
+                        "download endpoint invalid for {}: {summary}",
+                        dl_source.log_label
+                    ),
+                );
+                last_download_summary = summary;
                 continue;
             }
         };
@@ -431,7 +625,10 @@ pub async fn install_update(app: AppHandle) -> Result<(), String> {
         diagnostics::record_log(
             "INFO",
             "updater",
-            format!("downloading update v{} via {}", update.version, dl_source.label),
+            format!(
+                "downloading update v{} via {}",
+                update.version, dl_source.log_label
+            ),
         );
 
         let _ = app.emit(
@@ -493,7 +690,7 @@ pub async fn install_update(app: AppHandle) -> Result<(), String> {
                     format!(
                         "update v{} downloaded and signature-verified via {} ({} bytes)",
                         update.version,
-                        dl_source.label,
+                        dl_source.log_label,
                         bytes.len()
                     ),
                 );
@@ -501,24 +698,27 @@ pub async fn install_update(app: AppHandle) -> Result<(), String> {
                 break;
             }
             Err(err) => {
-                let msg = err.to_string();
+                let summary = summarize_updater_error_for_log(&err.to_string());
                 diagnostics::record_log(
                     "WARN",
                     "updater",
                     format!(
-                        "download/verify via {} failed: {msg}; trying next source",
-                        dl_source.label
+                        "download/verify via {} failed: {summary}; trying next source",
+                        dl_source.log_label
                     ),
                 );
-                last_download_err = msg;
+                last_download_summary = summary;
             }
         }
     }
 
     let Some(bytes) = verified_bytes else {
-        let msg = format!("下载或校验更新失败（所有源均失败）: {last_download_err}");
-        diagnostics::record_log("ERROR", "updater", &msg);
-        return Err(msg);
+        diagnostics::record_log(
+            "ERROR",
+            "updater",
+            format!("update download/verify failed on all sources: {last_download_summary}"),
+        );
+        return Err("下载或校验更新失败（所有源均失败），请检查网络或切换更新源后重试".to_string());
     };
 
     let _ = app.emit(
@@ -532,9 +732,9 @@ pub async fn install_update(app: AppHandle) -> Result<(), String> {
     );
 
     update.install(&bytes).map_err(|e| {
-        let msg = format!("install update failed: {e}");
-        diagnostics::record_log("ERROR", "updater", &msg);
-        msg
+        let summary = summarize_updater_error_for_log(&e.to_string());
+        diagnostics::record_log("ERROR", "updater", format!("install update failed: {summary}"));
+        format!("安装更新失败：{e}")
     })?;
 
     diagnostics::record_log("INFO", "updater", "update installed, restarting ZMemo");
@@ -563,10 +763,12 @@ mod tests {
         assert_eq!(auto[1].mirror_prefix.as_deref(), Some("https://hk.gh-proxy.com/"));
         assert_eq!(auto[2].mirror_prefix.as_deref(), Some("https://ghproxy.net/"));
         assert!(auto.last().unwrap().is_direct());
+        assert_eq!(auto.last().unwrap().log_label, DIRECT_LOG_LABEL);
 
         // Auto mode promotes previously working mirror to index 0
         let pref = UpdateSource {
             label: "ghproxy.net".to_string(),
+            log_label: "ghproxy.net".to_string(),
             mirror_prefix: Some("https://ghproxy.net/".to_string()),
         };
         let auto_pref = build_update_sources("auto", "", Some(&pref), true);
@@ -581,13 +783,14 @@ mod tests {
         assert_eq!(direct.len(), 1);
         assert!(direct[0].is_direct());
 
-        // Custom mode: custom prefix stays strictly first, deduplicated against built-ins, with fallback
+        // Custom mode: custom prefix stays strictly first, UI label keeps host while log_label is redacted
         let custom = build_update_sources("custom", "https://my.mirror.test/gh", Some(&pref), true);
         assert_eq!(
             custom[0].mirror_prefix.as_deref(),
             Some("https://my.mirror.test/gh/")
         );
         assert_eq!(custom[0].label, "自定义镜像 (my.mirror.test)");
+        assert_eq!(custom[0].log_label, CUSTOM_LOG_LABEL);
         assert_eq!(custom.len(), BUILTIN_MIRRORS.len() + 2);
         assert!(custom.last().unwrap().is_direct());
 
@@ -632,5 +835,99 @@ mod tests {
 
         // Rejects insecure http:// mirror prefixes
         assert!(rewrite_release_url(bin, Some("http://insecure.mirror/")).is_err());
+    }
+
+    #[test]
+    fn non_404_release_not_found_is_not_treated_as_up_to_date_and_db_error_falls_back_to_direct() {
+        // tauri-plugin-updater's ReleaseNotFound covers 403/429/5xx as well as 404 -> must NOT be "up to date"
+        assert!(!is_manifest_not_found_error(
+            "Could not fetch a valid release JSON from the remote"
+        ));
+        assert!(!is_manifest_not_found_error("HTTP status 403 Forbidden"));
+        assert!(!is_manifest_not_found_error("HTTP status 429 Too Many Requests"));
+        assert!(!is_manifest_not_found_error("HTTP status 502 Bad Gateway"));
+        assert!(!is_manifest_not_found_error(
+            "error sending request for url (https://127.0.0.1:404/latest.json): connection refused"
+        ));
+        // Explicit HTTP 404 outside URLs IS recognized
+        assert!(is_manifest_not_found_error("HTTP status 404 Not Found"));
+        assert!(is_manifest_not_found_error("status code 404"));
+
+        // DB/state failure reading mirror settings must safely fall back to direct (never bypass direct!)
+        assert_eq!(
+            resolve_mirror_settings_result(None),
+            ("direct".to_string(), String::new())
+        );
+        assert_eq!(
+            resolve_mirror_settings_result(Some(Err("db locked".to_string()))),
+            ("direct".to_string(), String::new())
+        );
+        assert_eq!(
+            resolve_mirror_settings_result(Some(Ok(("auto".to_string(), String::new())))),
+            ("auto".to_string(), String::new())
+        );
+    }
+
+    #[test]
+    fn custom_mirror_logs_never_leak_host_port_path_or_percent_encoded_segments() {
+        let secret_url = "https://corp-mirror.internal.test:8443/team%20alpha/secret-gw/";
+        let sources = build_update_sources("custom", secret_url, None, true);
+        let custom = &sources[0];
+        assert_eq!(custom.log_label, CUSTOM_LOG_LABEL);
+
+        let sample_errors = [
+            format!(
+                "error sending request for url ({secret_url}https://github.com/zycl12138/ZMemo-releases/releases/latest/download/latest.json): dns error: failed to lookup address information for corp-mirror.internal.test"
+            ),
+            format!("HTTP status 502 Bad Gateway for url ({secret_url}latest.json)"),
+            format!("request timed out connecting to {secret_url}"),
+            format!("TLS handshake error with corp-mirror.internal.test:8443 ({secret_url})"),
+            format!("signature verification failed for {secret_url}ZMemo.exe"),
+            "Could not fetch a valid release JSON from the remote".to_string(),
+        ];
+
+        let mut combined_logs = String::new();
+        for err in &sample_errors {
+            let summary = summarize_updater_error_for_log(err);
+            let line = format!(
+                "update check via {} failed: {summary}\n",
+                custom.log_label
+            );
+            combined_logs.push_str(&line);
+            assert!(
+                !summary.is_empty(),
+                "summary should always classify error cleanly"
+            );
+        }
+
+        // Verify exact classification on HTTP 502 and signature verification
+        assert_eq!(
+            summarize_updater_error_for_log(&sample_errors[1]),
+            "http-error (status=502)"
+        );
+        assert_eq!(
+            summarize_updater_error_for_log(&sample_errors[4]),
+            "signature-verify"
+        );
+        assert_eq!(
+            summarize_updater_error_for_log(&sample_errors[5]),
+            "release-not-found"
+        );
+
+        // Full-text privacy assertions: none of host, port, path, or percent-encoded path may appear
+        for forbidden in [
+            "corp-mirror",
+            "internal.test",
+            "8443",
+            "secret-gw",
+            "team%20alpha",
+            "team alpha",
+            "https://",
+        ] {
+            assert!(
+                !combined_logs.contains(forbidden),
+                "updater diagnostics log leaked sensitive token '{forbidden}':\n{combined_logs}"
+            );
+        }
     }
 }

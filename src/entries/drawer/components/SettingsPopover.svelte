@@ -219,6 +219,13 @@
     { value: 30, label: '30 秒' }
   ];
 
+  const REMINDER_PET_ADVANCE_OPTIONS: readonly { value: number; label: string }[] = [
+    { value: 0, label: '关闭' },
+    { value: 3, label: '3 分钟' },
+    { value: 5, label: '5 分钟' },
+    { value: 10, label: '10 分钟' }
+  ];
+
   const DOCK_SIDE_OPTIONS: readonly { id: DockSide; label: string }[] = [
     { id: 'left', label: '左侧' },
     { id: 'right', label: '右侧' }
@@ -311,6 +318,14 @@
     settings.reminderAutoDismissSeconds === 15 || settings.reminderAutoDismissSeconds === 30
       ? settings.reminderAutoDismissSeconds
       : 0
+  );
+  const currentReminderPetAdvanceMinutes = $derived<number>(
+    settings.reminderPetAdvanceMinutes === 0 ||
+      settings.reminderPetAdvanceMinutes === 3 ||
+      settings.reminderPetAdvanceMinutes === 5 ||
+      settings.reminderPetAdvanceMinutes === 10
+      ? settings.reminderPetAdvanceMinutes
+      : 5
   );
 
   const currentEdgeSensitivity = $derived<EdgeDockSensitivity>(
@@ -611,6 +626,11 @@
     await onupdatesettings({ reminderAutoDismissSeconds: seconds });
   }
 
+  async function handleSelectReminderPetAdvance(minutes: number): Promise<void> {
+    if (minutes === currentReminderPetAdvanceMinutes) return;
+    await onupdatesettings({ reminderPetAdvanceMinutes: minutes });
+  }
+
   async function handleApplySizePreset(width: number, height: number): Promise<void> {
     drawerWidthInput = width;
     drawerHeightInput = height;
@@ -817,20 +837,37 @@
   async function commitMirrorUrl(): Promise<void> {
     if (savingMirrorUrl) return;
     const trimmed = mirrorUrlInput.trim();
+    let normalized = '';
     if (trimmed) {
+      if (trimmed.length > 256 || /\s/.test(trimmed)) {
+        mirrorUrlError = '镜像地址格式无效（长度超限或包含空白字符）';
+        return;
+      }
       try {
         const parsed = new URL(trimmed);
         if (parsed.protocol !== 'https:') {
-          mirrorUrlError = '出于安全考虑，仅支持 https:// 开头的镜像前缀';
+          mirrorUrlError = '出于安全考虑，自定义更新镜像仅支持 https:// 协议';
           return;
         }
+        if (!parsed.hostname) {
+          mirrorUrlError = '镜像地址缺少有效域名';
+          return;
+        }
+        if (parsed.username || parsed.password) {
+          mirrorUrlError = '镜像地址不能包含账号密码';
+          return;
+        }
+        if (parsed.search || parsed.hash) {
+          mirrorUrlError = '镜像前缀不需要包含查询参数或锚点';
+          return;
+        }
+        normalized = `${parsed.href.replace(/\/+$/, '')}/`;
       } catch {
         mirrorUrlError = '请输入完整的 https:// 网址，例如 https://gh-proxy.com/';
         return;
       }
     }
     mirrorUrlError = null;
-    const normalized = trimmed ? `${trimmed.replace(/\/+$/, '')}/` : '';
     if (normalized === (settings.updateMirrorUrl ?? '')) {
       mirrorUrlInput = normalized;
       return;
@@ -1169,6 +1206,25 @@
               </button>
             {/each}
           </div>
+        </div>
+
+        <div class="pet-mode-box">
+          <div class="pet-mode-head">宠物提前提醒</div>
+          <div class="pet-grid-4" role="radiogroup" aria-label="宠物提前提醒">
+            {#each REMINDER_PET_ADVANCE_OPTIONS as opt (opt.value)}
+              <button
+                type="button"
+                role="radio"
+                aria-checked={currentReminderPetAdvanceMinutes === opt.value}
+                class="pet-mode-btn pet-compact-btn"
+                class:is-selected={currentReminderPetAdvanceMinutes === opt.value}
+                onclick={() => void handleSelectReminderPetAdvance(opt.value)}
+              >
+                {opt.label}
+              </button>
+            {/each}
+          </div>
+          <p class="update-auto-hint">到点前先由宠物轻声冒泡预提醒，正点时再弹出提醒卡片。</p>
         </div>
 
         <label class="toggle-row">
@@ -2431,6 +2487,16 @@
   .pet-grid-3 {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 3px;
+    padding: 3px;
+    border-radius: 8px;
+    background: var(--bg-chip);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .pet-grid-4 {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 3px;
     padding: 3px;
     border-radius: 8px;

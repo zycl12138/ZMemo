@@ -250,7 +250,8 @@
     fontSizePx: 13,
     listDensity: 'comfortable',
     defaultStickyOpacity: 100,
-    reminderAutoDismissSeconds: 0
+    reminderAutoDismissSeconds: 0,
+    reminderPetAdvanceMinutes: 5
   });
 
   let updateCheck = $state<UpdateCheckResultDto | null>(null);

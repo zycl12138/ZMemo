@@ -814,12 +814,13 @@ pub fn format_diagnostics_report(snap: &DiagnosticsSnapshot) -> String {
             format_opt_pct(snap.pet_window.pet_ghost_opacity_pct),
         ));
         out.push_str(&format!(
-            "  autoCheckUpdates={} updateCheckIntervalMinutes={} autoInstallUpdates={} updateMirrorMode={} hasCustomMirror={} launchAtLogin={} hasCustomSticker={}\n",
+            "  autoCheckUpdates={} updateCheckIntervalMinutes={} autoInstallUpdates={} updateMirrorMode={} hasCustomMirror={} reminderPetAdvanceMinutes={} launchAtLogin={} hasCustomSticker={}\n",
             cfg.auto_check_updates,
             cfg.update_check_interval_minutes,
             cfg.auto_install_updates,
             cfg.update_mirror_mode,
             !cfg.update_mirror_url.is_empty(),
+            cfg.reminder_pet_advance_minutes,
             cfg.launch_at_login,
             cfg.custom_sticker_data_url.is_some()
         ));
@@ -1886,5 +1887,53 @@ mod tests {
         assert_eq!(fs::read_to_string(&p2).unwrap(), "second");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn format_diagnostics_report_never_exposes_custom_mirror_url_or_encoded_path() {
+        let mut settings = AppSettingsDto::default();
+        settings.update_mirror_mode = "custom".to_string();
+        settings.update_mirror_url =
+            "https://corp-mirror.internal.test:8443/team%20alpha/secret-gw/".to_string();
+
+        let report_snap = DiagnosticsSnapshot {
+            app_version: "0.3.0".to_string(),
+            os: "windows".to_string(),
+            arch: "x86_64".to_string(),
+            exported_at: "2026-12-24 20:00:00.000+08:00".to_string(),
+            monitors: Vec::new(),
+            drawer_state: None,
+            drawer_rect: None,
+            open_stickies: Vec::new(),
+            settings: Some(settings),
+            pet_state: None,
+            pet_window: PetWindowDiagnostics::default(),
+            perf: PerfTelemetry::new_at(0).snapshot_at(0),
+            crash_log: None,
+            logs: vec![LogEntry {
+                timestamp: "2026-12-24 19:59:59.000+08:00".to_string(),
+                level: "WARN".to_string(),
+                source: "updater".to_string(),
+                message: "update check via custom-mirror failed: network".to_string(),
+            }],
+        };
+
+        let report = format_diagnostics_report(&report_snap);
+        assert!(report.contains("updateMirrorMode=custom hasCustomMirror=true"));
+        assert!(report.contains("reminderPetAdvanceMinutes=5"));
+        assert!(report.contains("update check via custom-mirror failed: network"));
+        for forbidden in [
+            "corp-mirror",
+            "internal.test",
+            "8443",
+            "secret-gw",
+            "team%20alpha",
+            "team alpha",
+        ] {
+            assert!(
+                !report.contains(forbidden),
+                "diagnostics report leaked sensitive custom mirror token '{forbidden}':\n{report}"
+            );
+        }
     }
 }

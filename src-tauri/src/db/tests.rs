@@ -755,10 +755,24 @@ fn v2_event_payloads_serialize_in_exact_contract_camel_case() {
     let sig = serde_json::to_value(PetSignalPayload {
         signal: "overdue".to_string(),
         count: Some(3),
+        message: None,
     })
     .unwrap();
     assert_eq!(sig["signal"], "overdue");
     assert_eq!(sig["count"], 3);
+    assert!(sig.get("message").is_none());
+
+    let sig_msg = serde_json::to_value(PetSignalPayload {
+        signal: "reminder-soon".to_string(),
+        count: Some(1),
+        message: Some("还有 5 分钟要「写周报」啦，先准备一下～".to_string()),
+    })
+    .unwrap();
+    assert_eq!(sig_msg["signal"], "reminder-soon");
+    assert_eq!(
+        sig_msg["message"],
+        "还有 5 分钟要「写周报」啦，先准备一下～"
+    );
 
     // DrawerStateDto includes `docked` in camelCase and defaults to true when missing
     let drawer_json = serde_json::to_value(crate::db::DrawerStateDto {
@@ -1973,4 +1987,37 @@ fn concurrent_update_settings_from_multiple_threads_preserves_all_patches_withou
             None
         );
     }
+}
+
+#[test]
+fn reminder_pet_advance_minutes_defaults_to_5_validates_and_persists() {
+    let repo = NoteRepository::open_in_memory().expect("open in-memory db");
+    let initial = repo.get_settings().expect("read default settings");
+    assert_eq!(initial.reminder_pet_advance_minutes, 5);
+
+    for valid in [0, 3, 5, 10] {
+        let updated = repo
+            .update_settings(UpdateSettingsInput {
+                reminder_pet_advance_minutes: Some(valid),
+                ..Default::default()
+            })
+            .expect("valid reminderPetAdvanceMinutes must save");
+        assert_eq!(updated.reminder_pet_advance_minutes, valid);
+        assert_eq!(
+            repo.get_settings().unwrap().reminder_pet_advance_minutes,
+            valid
+        );
+    }
+
+    let err = repo
+        .update_settings(UpdateSettingsInput {
+            reminder_pet_advance_minutes: Some(7),
+            ..Default::default()
+        })
+        .expect_err("invalid reminderPetAdvanceMinutes must be rejected");
+    assert!(err.contains("invalid reminderPetAdvanceMinutes"));
+    assert_eq!(
+        repo.get_settings().unwrap().reminder_pet_advance_minutes,
+        10
+    );
 }
