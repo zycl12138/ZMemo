@@ -28,6 +28,7 @@
     resizeSticky,
     setStickyAlwaysOnTop,
     setStickyBackdrop,
+    setStickyClickThrough,
     setStickySkin,
     startStickyDrag,
     toggleNoteDone,
@@ -193,11 +194,13 @@
   const effectiveSkinSetting = $derived(sticky?.skinId ?? settings.skinId);
   const resolvedSkin = $derived(resolveSkinId(effectiveSkinSetting, settings.resolvedPlatform));
   const isComposeMode = $derived(sticky?.targetType === 'compose');
+  const isClickThrough = $derived(Boolean(sticky?.clickThrough));
   const windowOpacity = $derived(
-    skinPickerOpen ||
-      composeGroupPickerOpen ||
-      resizeOrigin ||
-      (appearance.restoreOnHover && (composeHovered || cardHovered))
+    !isClickThrough &&
+      (skinPickerOpen ||
+        composeGroupPickerOpen ||
+        resizeOrigin ||
+        (appearance.restoreOnHover && (composeHovered || cardHovered)))
       ? 100
       : appearance.opacity
   );
@@ -206,7 +209,11 @@
 
   const petSpecies = $derived(resolvePetSpecies(settings.petId, resolvedSkin));
   const canShowWindowPet = $derived(
-    settingsLoaded && settings.petMode !== 'desktop' && settings.petId !== 'none' && petSpecies !== null
+    settingsLoaded &&
+      !isClickThrough &&
+      settings.petMode !== 'desktop' &&
+      settings.petId !== 'none' &&
+      petSpecies !== null
   );
   const isStickyPetHost = $derived(
     canShowWindowPet && inWindowPetHost.hostLabel === windowLabel
@@ -398,7 +405,7 @@
   });
 
   $effect(() => {
-    if (!sticky || !cardEl || runtimeKind !== 'tauri') return;
+    if (!sticky || !cardEl || runtimeKind !== 'tauri' || isClickThrough) return;
     // Re-measure after Svelte commits a skin, panel or pet change.
     void resolvedSkin;
     void showWindowPet;
@@ -507,8 +514,26 @@
 
         // Subscribe BEFORE initial fetches so startup settings / pet-host / notes events are never missed.
         const [u1, u2, u3, u4, u5, u6] = await Promise.all([
-          onNotesChanged(() => {
+          onNotesChanged((evt) => {
             if (!active) return;
+            if (evt.reason === 'sticky-windows-changed') {
+              return;
+            }
+            if (evt.reason === 'sticky-click-through-updated' && stickyId) {
+              void getStickyWindow(stickyId)
+                .then((reloaded) => {
+                  if (!active || !reloaded) return;
+                  sticky = reloaded;
+                  if (reloaded.clickThrough) {
+                    skinPickerOpen = false;
+                    composeGroupPickerOpen = false;
+                    composeHovered = false;
+                    cardHovered = false;
+                  }
+                })
+                .catch(() => {});
+              return;
+            }
             void refreshContent();
           }),
           onSettingsChanged((nextSettings) => {
@@ -990,6 +1015,18 @@
     sticky = await setStickyAlwaysOnTop(sticky.id, !sticky.alwaysOnTop);
   }
 
+  async function handleToggleClickThrough(): Promise<void> {
+    if (!sticky) return;
+    const next = !sticky.clickThrough;
+    if (next) {
+      skinPickerOpen = false;
+      composeGroupPickerOpen = false;
+      composeHovered = false;
+      cardHovered = false;
+    }
+    sticky = await setStickyClickThrough(sticky.id, next);
+  }
+
   async function handleRetrySingleNoteSave(): Promise<void> {
     if (!sticky || closingSticky) return;
     const shouldCloseAfterSave = singleSavePendingClose;
@@ -1197,10 +1234,14 @@
       <div
         bind:this={cardEl}
         class="sticky-card is-compose-card skin-surface"
-        class:is-frameless={!composeChromeVisible}
+        class:is-frameless={!composeChromeVisible || isClickThrough}
+        class:is-click-through={isClickThrough}
         class:is-picker-open={composeGroupPickerOpen}
         onmousemove={handleCardMouseMove}
       >
+        {#if isClickThrough}
+          <span class="click-through-badge" aria-label="置顶穿透中">穿透中</span>
+        {/if}
         {#if composeChromeVisible}
           <SkinDecorations
             skinId={resolvedSkin}
@@ -1270,6 +1311,19 @@
             >
               <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
                 <path d={ICONS.pin} />
+              </svg>
+            </button>
+
+            <button
+              type="button"
+              class="mini-tool is-compact-tool"
+              class:is-active={isClickThrough}
+              title={`置顶穿透（鼠标操作背后窗口 · 托盘/抽屉或 ${settings.clickThroughShortcut || '托盘'} 可恢复）`}
+              aria-label="开启置顶穿透"
+              onclick={() => void handleToggleClickThrough()}
+            >
+              <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+                <path d={ICONS.clickThrough} />
               </svg>
             </button>
 
@@ -1387,14 +1441,18 @@
       bind:this={cardEl}
       class="sticky-card skin-surface"
       class:is-list-card={isListMode}
+      class:is-click-through={isClickThrough}
       onmouseenter={() => {
-        cardHovered = true;
+        if (!isClickThrough) cardHovered = true;
       }}
       onmouseleave={() => {
         cardHovered = false;
       }}
       onmousemove={handleCardMouseMove}
     >
+      {#if isClickThrough}
+        <span class="click-through-badge" aria-label="置顶穿透中">穿透中</span>
+      {/if}
       <SkinDecorations
         skinId={resolvedSkin}
         customStickerDataUrl={settings.customStickerDataUrl}
@@ -1468,6 +1526,19 @@
           >
             <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
               <path d={ICONS.pin} />
+            </svg>
+          </button>
+
+          <button
+            type="button"
+            class="mini-tool"
+            class:is-active={isClickThrough}
+            title={`置顶穿透（鼠标操作背后窗口 · 托盘/抽屉或 ${settings.clickThroughShortcut || '托盘'} 可恢复）`}
+            aria-label="开启置顶穿透"
+            onclick={() => void handleToggleClickThrough()}
+          >
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+              <path d={ICONS.clickThrough} />
             </svg>
           </button>
 
@@ -2034,6 +2105,44 @@
 
   .sticky-card.is-compose-card.is-picker-open {
     overflow: visible;
+  }
+
+  .sticky-card.is-click-through {
+    border-style: dashed !important;
+    border-color: var(--accent) !important;
+  }
+
+  .sticky-card.is-click-through.is-compose-card.is-frameless .compose-input-row {
+    border-style: dashed;
+    border-color: var(--accent);
+  }
+
+  .sticky-card.is-click-through .toolbar-actions {
+    opacity: 0 !important;
+    pointer-events: none;
+  }
+
+  .click-through-badge {
+    position: absolute;
+    top: 6px;
+    right: 8px;
+    z-index: 20;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    border: 1px dashed var(--accent);
+    color: var(--accent);
+    font-size: 9.5px;
+    font-weight: 600;
+    line-height: 1.4;
+    pointer-events: none;
+    user-select: none;
+  }
+
+  .sticky-card.is-compose-card .click-through-badge {
+    top: auto;
+    bottom: 8px;
+    right: 12px;
   }
 
   .sticky-toolbar {

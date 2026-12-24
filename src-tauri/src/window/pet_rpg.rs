@@ -2691,6 +2691,7 @@ mod tests {
                 width: 300.0,
                 height: 240.0,
                 always_on_top: true,
+                click_through: false,
                 is_open: true,
             })
             .expect("dst sticky");

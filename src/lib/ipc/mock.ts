@@ -691,6 +691,7 @@ function createSeedStore(): MockStore {
       leaveCollapseDelayMs: 450,
       autoArchiveDoneHours: 24,
       globalShortcut: 'Alt+`',
+      clickThroughShortcut: 'Alt+Shift+P',
       soundEnabled: false,
       contentProtected: false,
       showInDockOrTaskbar: true,
@@ -1371,6 +1372,7 @@ export async function mockOpenStickyWindow(input: OpenStickyInput): Promise<Stic
       width: size.width,
       height: size.height,
       alwaysOnTop: true,
+      clickThrough: false,
       isOpen: true
     };
     store.stickies.push(sticky);
@@ -1425,6 +1427,49 @@ export async function mockSetStickyAlwaysOnTop(
   return { ...target };
 }
 
+export async function mockSetStickyClickThrough(
+  id: string,
+  clickThrough: boolean
+): Promise<StickyWindowDto> {
+  const store = readStore();
+  const target = store.stickies.find((s) => s.id === id);
+  if (!target) {
+    throw new Error(`Sticky window not found: ${id}`);
+  }
+  target.clickThrough = clickThrough;
+  if (clickThrough) {
+    target.alwaysOnTop = true;
+  }
+  persistStore(store);
+  emitEvent(EVENT_NOTES_CHANGED, { reason: 'sticky-click-through-updated' });
+  return { ...target };
+}
+
+export async function mockRestoreAllClickThrough(): Promise<number> {
+  const store = readStore();
+  let count = 0;
+  for (const sticky of store.stickies) {
+    if (sticky.isOpen && sticky.clickThrough) {
+      sticky.clickThrough = false;
+      count += 1;
+    }
+  }
+  if (
+    store.settings.petMode === 'desktop' &&
+    store.settings.petId !== 'none' &&
+    store.settings.petFocusMode === 'ghost'
+  ) {
+    store.settings.petFocusMode = 'normal';
+    count += 1;
+    emitEvent(EVENT_SETTINGS_CHANGED, { ...store.settings });
+  }
+  if (count > 0) {
+    persistStore(store);
+    emitEvent(EVENT_NOTES_CHANGED, { reason: 'sticky-click-through-updated' });
+  }
+  return count;
+}
+
 export async function mockGetSettings(): Promise<AppSettingsDto> {
   const store = readStore();
   const urlSkin = readUrlSkinOverride();
@@ -1445,6 +1490,21 @@ export async function mockUpdateSettings(input: Partial<AppSettingsDto>): Promis
     ...store.settings,
     ...input
   };
+  if (input.globalShortcut !== undefined) {
+    next.globalShortcut = String(input.globalShortcut).trim();
+  }
+  if (input.clickThroughShortcut !== undefined) {
+    next.clickThroughShortcut = String(input.clickThroughShortcut).trim();
+  }
+  const effectiveDrawerShortcut = (next.globalShortcut ?? '').trim();
+  const effectiveCtShortcut = (next.clickThroughShortcut ?? '').trim();
+  if (
+    effectiveDrawerShortcut &&
+    effectiveCtShortcut &&
+    effectiveDrawerShortcut.toLowerCase() === effectiveCtShortcut.toLowerCase()
+  ) {
+    throw new Error('一键穿透快捷键不能与全局呼出快捷键相同');
+  }
   if (input.petId !== undefined) {
     const trimmed = String(input.petId).trim();
     if (!VALID_PET_IDS.has(trimmed as PetId)) {

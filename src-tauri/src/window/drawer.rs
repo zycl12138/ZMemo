@@ -1647,7 +1647,11 @@ pub fn parse_global_shortcut(shortcut_str: &str) -> Result<Option<Shortcut>, Str
         .map_err(|e| format!("快捷键格式无效 '{trimmed}'：{e}"))
 }
 
-fn register_parsed_shortcut(app: &AppHandle, parsed: Shortcut, raw: &str) -> Result<(), String> {
+fn register_parsed_drawer_shortcut(
+    app: &AppHandle,
+    parsed: Shortcut,
+    raw: &str,
+) -> Result<(), String> {
     let manager = app.global_shortcut();
     manager
         .on_shortcut(parsed, |app_handle, _shortcut, event| {
@@ -1655,39 +1659,117 @@ fn register_parsed_shortcut(app: &AppHandle, parsed: Shortcut, raw: &str) -> Res
                 let _ = toggle_drawer(app_handle);
             }
         })
-        .map_err(|e| format!("无法注册全局快捷键 '{raw}'（可能已被其他程序占用）：{e}"))
+        .map_err(|e| format!("无法注册全局呼出快捷键 '{raw}'（可能已被其他程序占用）：{e}"))
 }
 
-/// Register the global expand/collapse hotkey without unregistering before validation succeeds.
-pub fn apply_global_shortcut(app: &AppHandle, shortcut_str: &str) -> Result<(), String> {
-    let parsed = parse_global_shortcut(shortcut_str)?;
+fn register_parsed_click_through_shortcut(
+    app: &AppHandle,
+    parsed: Shortcut,
+    raw: &str,
+) -> Result<(), String> {
+    let manager = app.global_shortcut();
+    manager
+        .on_shortcut(parsed, |app_handle, _shortcut, event| {
+            if event.state() == ShortcutState::Pressed {
+                let _ = crate::window::sticky::toggle_all_click_through_windows(app_handle);
+            }
+        })
+        .map_err(|e| format!("无法注册一键穿透快捷键 '{raw}'（可能已被其他程序占用）：{e}"))
+}
+
+/// Register both the drawer toggle shortcut and the optional click-through toggle shortcut on
+/// startup. Each shortcut is registered independently so an OS conflict on one does not break the other.
+pub fn apply_app_shortcuts_on_startup(
+    app: &AppHandle,
+    drawer_shortcut: &str,
+    click_through_shortcut: &str,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
     let manager = app.global_shortcut();
     let _ = manager.unregister_all();
 
-    if let Some(shortcut) = parsed {
-        register_parsed_shortcut(app, shortcut, shortcut_str.trim())?;
+    let parsed_drawer = match parse_global_shortcut(drawer_shortcut) {
+        Ok(s) => s,
+        Err(err) => {
+            warnings.push(err);
+            None
+        }
+    };
+    let parsed_ct = match parse_global_shortcut(click_through_shortcut) {
+        Ok(s) => s,
+        Err(err) => {
+            warnings.push(err);
+            None
+        }
+    };
+
+    if let Some(shortcut) = parsed_drawer {
+        if let Err(err) = register_parsed_drawer_shortcut(app, shortcut, drawer_shortcut.trim()) {
+            warnings.push(err);
+        }
     }
 
-    Ok(())
+    if let Some(ct_shortcut) = parsed_ct {
+        if parsed_drawer == Some(ct_shortcut) {
+            warnings.push("一键穿透快捷键与全局呼出快捷键冲突，已跳过注册".to_string());
+        } else if let Err(err) =
+            register_parsed_click_through_shortcut(app, ct_shortcut, click_through_shortcut.trim())
+        {
+            warnings.push(err);
+        }
+    }
+
+    warnings
 }
 
-/// Atomically replace the global shortcut, rolling back to `previous_shortcut` if OS registration fails.
-pub fn replace_global_shortcut(
+/// Atomically replace both global shortcuts, validating syntax & collision upfront and rolling
+/// back to `(prev_drawer, prev_click_through)` if OS registration fails.
+pub fn replace_app_shortcuts(
     app: &AppHandle,
-    new_shortcut: &str,
-    previous_shortcut: &str,
+    new_drawer: &str,
+    new_click_through: &str,
+    prev_drawer: &str,
+    prev_click_through: &str,
 ) -> Result<(), String> {
-    let parsed_new = parse_global_shortcut(new_shortcut)?;
-    let parsed_prev = parse_global_shortcut(previous_shortcut).ok().flatten();
+    let parsed_new_drawer = parse_global_shortcut(new_drawer)?;
+    let parsed_new_ct = parse_global_shortcut(new_click_through)?;
+    if let (Some(d), Some(ct)) = (parsed_new_drawer, parsed_new_ct) {
+        if d == ct {
+            return Err("一键穿透快捷键不能与全局呼出快捷键相同".to_string());
+        }
+    }
+
+    let parsed_prev_drawer = parse_global_shortcut(prev_drawer).ok().flatten();
+    let parsed_prev_ct = parse_global_shortcut(prev_click_through).ok().flatten();
 
     let manager = app.global_shortcut();
     let _ = manager.unregister_all();
 
-    if let Some(shortcut) = parsed_new {
-        if let Err(err) = register_parsed_shortcut(app, shortcut, new_shortcut.trim()) {
-            if let Some(prev) = parsed_prev {
-                let _ = register_parsed_shortcut(app, prev, previous_shortcut.trim());
+    let rollback = |mgr: &tauri_plugin_global_shortcut::GlobalShortcut<tauri::Wry>| {
+        let _ = mgr.unregister_all();
+        if let Some(prev) = parsed_prev_drawer {
+            let _ = register_parsed_drawer_shortcut(app, prev, prev_drawer.trim());
+        }
+        if let Some(prev_ct) = parsed_prev_ct {
+            if parsed_prev_drawer != Some(prev_ct) {
+                let _ =
+                    register_parsed_click_through_shortcut(app, prev_ct, prev_click_through.trim());
             }
+        }
+    };
+
+    if let Some(shortcut) = parsed_new_drawer {
+        if let Err(err) = register_parsed_drawer_shortcut(app, shortcut, new_drawer.trim()) {
+            rollback(manager);
+            return Err(err);
+        }
+    }
+
+    if let Some(ct_shortcut) = parsed_new_ct {
+        if let Err(err) =
+            register_parsed_click_through_shortcut(app, ct_shortcut, new_click_through.trim())
+        {
+            rollback(manager);
             return Err(err);
         }
     }

@@ -81,6 +81,7 @@ pub fn init_schema(conn: &mut Connection) -> Result<(), String> {
             width REAL NOT NULL,
             height REAL NOT NULL,
             always_on_top INTEGER NOT NULL DEFAULT 1,
+            click_through INTEGER NOT NULL DEFAULT 0,
             is_open INTEGER NOT NULL DEFAULT 1,
             updated_at INTEGER NOT NULL
         );
@@ -135,12 +136,13 @@ pub fn init_schema(conn: &mut Connection) -> Result<(), String> {
                     width REAL NOT NULL,
                     height REAL NOT NULL,
                     always_on_top INTEGER NOT NULL DEFAULT 1,
+                    click_through INTEGER NOT NULL DEFAULT 0,
                     is_open INTEGER NOT NULL DEFAULT 1,
                     updated_at INTEGER NOT NULL
                 );
                 INSERT INTO sticky_windows_v2
-                    (id, target_type, target_id, skin_id, x, y, width, height, always_on_top, is_open, updated_at)
-                SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, is_open, updated_at
+                    (id, target_type, target_id, skin_id, x, y, width, height, always_on_top, click_through, is_open, updated_at)
+                SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, 0, is_open, updated_at
                 FROM sticky_windows;
                 DROP TABLE sticky_windows;
                 ALTER TABLE sticky_windows_v2 RENAME TO sticky_windows;
@@ -150,6 +152,27 @@ pub fn init_schema(conn: &mut Connection) -> Result<(), String> {
             )
             .map_err(|e| format!("failed to upgrade sticky_windows target_type constraint: {e}"))?;
         }
+    }
+
+    // Idempotent column migration: add `click_through` on pre-existing v2 sticky_windows tables.
+    let has_click_through: bool = {
+        let mut stmt = tx
+            .prepare("PRAGMA table_info(sticky_windows)")
+            .map_err(|e| format!("failed to inspect sticky_windows columns: {e}"))?;
+        let cols: Result<Vec<String>, _> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| format!("failed to query sticky_windows columns: {e}"))?
+            .collect();
+        cols.map_err(|e| format!("failed to read sticky_windows columns: {e}"))?
+            .iter()
+            .any(|name| name == "click_through")
+    };
+    if !has_click_through {
+        tx.execute(
+            "ALTER TABLE sticky_windows ADD COLUMN click_through INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|e| format!("failed to add sticky_windows.click_through column: {e}"))?;
     }
 
     // Ensure stable ULID device_id in sync_meta

@@ -66,3 +66,17 @@ pub fn set_sticky_always_on_top(
 ) -> Result<StickyWindowDto, String> {
     sticky::set_sticky_always_on_top(&app, &id, always_on_top)
 }
+
+#[tauri::command]
+pub fn set_sticky_click_through(
+    app: AppHandle,
+    id: String,
+    click_through: bool,
+) -> Result<StickyWindowDto, String> {
+    sticky::set_sticky_click_through(&app, &id, click_through)
+}
+
+#[tauri::command]
+pub fn restore_all_click_through(app: AppHandle) -> Result<usize, String> {
+    sticky::restore_all_click_through_windows(&app)
+}

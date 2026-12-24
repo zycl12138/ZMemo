@@ -99,26 +99,38 @@ fn update_settings_inner(
         apply_os_autostart(app, next_autostart)?;
     }
 
-    let shortcut_changed = input
+    let next_drawer_shortcut = input
         .global_shortcut
         .as_deref()
         .map(str::trim)
-        .filter(|s| *s != previous.global_shortcut)
-        .map(str::to_string);
+        .unwrap_or(previous.global_shortcut.as_str())
+        .to_string();
+    let next_ct_shortcut = input
+        .click_through_shortcut
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or(previous.click_through_shortcut.as_str())
+        .to_string();
+    let shortcuts_changed = next_drawer_shortcut != previous.global_shortcut
+        || next_ct_shortcut != previous.click_through_shortcut;
 
-    if let Some(ref next_shortcut) = shortcut_changed {
-        if let Err(err) =
-            drawer::replace_global_shortcut(app, next_shortcut, &previous.global_shortcut)
-        {
+    if shortcuts_changed {
+        if let Err(err) = drawer::replace_app_shortcuts(
+            app,
+            &next_drawer_shortcut,
+            &next_ct_shortcut,
+            &previous.global_shortcut,
+            &previous.click_through_shortcut,
+        ) {
             if autostart_changed.is_some() {
                 let _ = apply_os_autostart(app, previous.launch_at_login);
             }
             crate::diagnostics::record_log(
                 "WARN",
                 "settings",
-                format!("failed to update global shortcut: {err}"),
+                format!("failed to update global shortcuts: {err}"),
             );
-            eprintln!("[ZMemo] warning: failed to update global shortcut: {err}");
+            eprintln!("[ZMemo] warning: failed to update global shortcuts: {err}");
             return Err(err);
         }
     }
@@ -126,8 +138,14 @@ fn update_settings_inner(
     let updated = match state.repo.update_settings(input) {
         Ok(u) => u,
         Err(err) => {
-            if shortcut_changed.is_some() {
-                let _ = drawer::apply_global_shortcut(app, &previous.global_shortcut);
+            if shortcuts_changed {
+                let _ = drawer::replace_app_shortcuts(
+                    app,
+                    &previous.global_shortcut,
+                    &previous.click_through_shortcut,
+                    &next_drawer_shortcut,
+                    &next_ct_shortcut,
+                );
             }
             if autostart_changed.is_some() {
                 let _ = apply_os_autostart(app, previous.launch_at_login);

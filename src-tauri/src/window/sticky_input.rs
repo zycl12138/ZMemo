@@ -78,6 +78,31 @@ pub use mac::remove;
 #[cfg(target_os = "windows")]
 pub use windows::remove;
 
+/// Toggle full-window click-through mode for a sticky window (`note`/`group`/`list`/`compose`).
+/// While enabled, mouse clicks pass directly to underlying windows and hover polling timers /
+/// global mouse monitors are suspended (0% idle CPU). On disable, cached hit regions & hover
+/// tracking are seamlessly restored.
+pub fn set_click_through(
+    window: &WebviewWindow,
+    enabled: bool,
+    always_on_top: bool,
+) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = always_on_top;
+        mac::set_click_through(window, enabled)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::set_click_through(window, enabled, always_on_top)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (window, enabled, always_on_top);
+        Ok(())
+    }
+}
+
 /// Re-apply cached logical sticky regions after a monitor DPI scale-factor change on Windows
 /// so compose stickies moving between 100%/150%/200% monitors re-clip accurately.
 pub fn reapply_for_scale_change(window: &WebviewWindow) {
@@ -201,7 +226,7 @@ mod mac {
     };
     use objc2_foundation::{MainThreadMarker, NSObject, NSPoint};
     use std::cell::{Cell, RefCell};
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::ptr::NonNull;
     use tauri::AppHandle;
 
@@ -366,6 +391,8 @@ mod mac {
     struct Tracking {
         normal: HashMap<String, NormalTracking>,
         passthrough: HashMap<String, PassthroughSurface>,
+        click_through: HashSet<String>,
+        cached_regions: HashMap<String, Vec<Region>>,
         monitors: Vec<Retained<AnyObject>>,
         last_refresh_at: Option<Instant>,
         last_cursor: Option<(f64, f64)>,
@@ -466,6 +493,20 @@ mod mac {
 
         TRACKING.with(|state| {
             let mut state = state.borrow_mut();
+            state.cached_regions.insert(label.clone(), regions.clone());
+
+            if state.click_through.contains(&label) {
+                if let Some(old_normal) = state.normal.remove(&label) {
+                    old_normal.detach();
+                }
+                state.passthrough.remove(&label);
+                state.teardown_monitors_if_unused();
+                if !window.ignoresMouseEvents() {
+                    window.setIgnoresMouseEvents(true);
+                }
+                return Ok(());
+            }
+
             if !needs_passthrough {
                 // Normal rectangular sticky card: never ignore mouse events, never install global
                 // MouseMoved monitor; use a zero-overhead per-window NSTrackingArea (enter/exit only).
@@ -556,9 +597,77 @@ mod mac {
         })
     }
 
+    fn set_click_through_on_main_thread(win: &WebviewWindow, enabled: bool) -> Result<(), String> {
+        let raw = win.ns_window().map_err(|e| e.to_string())?;
+        let window = unsafe { Retained::retain(raw.cast::<NSWindow>()) }.ok_or("missing window")?;
+        let label = win.label().to_owned();
+        let app = win.app_handle().clone();
+
+        if enabled {
+            let was_hovered = TRACKING.with(|state| {
+                let mut state = state.borrow_mut();
+                state.click_through.insert(label.clone());
+                let prev = state
+                    .passthrough
+                    .remove(&label)
+                    .map(|s| s.hovered.get())
+                    .or_else(|| {
+                        state.normal.remove(&label).map(|old| {
+                            old.detach();
+                            old.tracker.is_hovered()
+                        })
+                    })
+                    .unwrap_or(false);
+                state.teardown_monitors_if_unused();
+                prev
+            });
+            window.setIgnoresMouseEvents(true);
+            if was_hovered {
+                let _ = app.emit_to(
+                    &label,
+                    EVENT_STICKY_HOVER,
+                    StickyHoverPayload {
+                        label: label.clone(),
+                        hovered: false,
+                    },
+                );
+            }
+            return Ok(());
+        }
+
+        let cached_regions = TRACKING.with(|state| {
+            let mut state = state.borrow_mut();
+            state.click_through.remove(&label);
+            state.cached_regions.get(&label).cloned()
+        });
+        window.setIgnoresMouseEvents(false);
+        if let Some(regions) = cached_regions {
+            if !regions.is_empty() {
+                apply(win, regions)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_click_through(win: &WebviewWindow, enabled: bool) -> Result<(), String> {
+        if MainThreadMarker::new().is_some() {
+            return set_click_through_on_main_thread(win, enabled);
+        }
+        let win_clone = win.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        win.run_on_main_thread(move || {
+            let _ = tx.send(set_click_through_on_main_thread(&win_clone, enabled));
+        })
+        .map_err(|e| format!("failed to dispatch sticky click-through to main thread: {e}"))?;
+        rx.recv_timeout(Duration::from_secs(2))
+            .map_err(|_| "sticky click-through main-thread dispatch timed out".to_string())?
+    }
+
     pub fn remove(label: &str) {
         TRACKING.with(|state| {
             let mut state = state.borrow_mut();
+            state.click_through.remove(label);
+            state.cached_regions.remove(label);
             if let Some(old_normal) = state.normal.remove(label) {
                 old_normal.detach();
             }
@@ -572,17 +681,19 @@ mod mac {
 mod windows {
     use super::*;
     use std::cell::RefCell;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use tauri::AppHandle;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, RGN_OR,
     };
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetAncestor, GetCursorPos, IsChild, IsWindowVisible, KillTimer, SetTimer, WindowFromPoint,
-        GA_ROOT, GWL_EXSTYLE, GWL_STYLE, STYLESTRUCT, WM_NCACTIVATE, WM_NCDESTROY, WM_NCPAINT,
-        WM_SETCURSOR, WM_SHOWWINDOW, WM_STYLECHANGING, WM_TIMER,
+        GetAncestor, GetCursorPos, GetWindowThreadProcessId, IsChild, IsWindow, IsWindowVisible,
+        KillTimer, SetTimer, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, STYLESTRUCT,
+        WM_NCACTIVATE, WM_NCDESTROY, WM_NCPAINT, WM_SETCURSOR, WM_SHOWWINDOW, WM_STYLECHANGING,
+        WM_TIMER,
     };
 
     use crate::db::StickyHoverPayload;
@@ -598,6 +709,7 @@ mod windows {
         label: String,
         app: AppHandle,
         hovered: bool,
+        click_through: bool,
         timer_interval_ms: u32,
         last_cursor_pt: Option<(i32, i32)>,
         last_move_at: Instant,
@@ -607,6 +719,7 @@ mod windows {
 
     thread_local! {
         static STICKY_HOVERS: RefCell<HashMap<isize, HoverEntry>> = RefCell::new(HashMap::new());
+        static CLICK_THROUGH_LABELS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     }
 
     unsafe fn set_sticky_timer_interval(hwnd: HWND, entry: &mut HoverEntry, target_ms: u32) {
@@ -670,6 +783,10 @@ mod windows {
         let emit = STICKY_HOVERS.with(|map| {
             let mut map = map.borrow_mut();
             let entry = map.get_mut(&key)?;
+            if entry.click_through {
+                set_sticky_timer_interval(hwnd, entry, 0);
+                return None;
+            }
             if !force_probe && entry.last_cursor_pt == Some(cur_pt) {
                 // O(1) stationary early return: no WindowFromPoint, no IPC.
                 if !entry.hovered
@@ -762,7 +879,7 @@ mod windows {
                     let entry = map.get_mut(&key)?;
                     entry.last_cursor_pt = None;
                     entry.last_move_at = Instant::now();
-                    if shown {
+                    if shown && !entry.click_through {
                         set_sticky_timer_interval(hwnd, entry, HOVER_FAST_POLL_MS);
                         None
                     } else {
@@ -793,8 +910,12 @@ mod windows {
                 evaluate_sticky_hover(hwnd, false);
             }
             WM_NCDESTROY => {
+                crate::platform::windows::clear_sticky_click_through_state(hwnd);
                 STICKY_HOVERS.with(|map| {
                     if let Some(entry) = map.borrow_mut().remove(&key) {
+                        CLICK_THROUGH_LABELS.with(|set| {
+                            set.borrow_mut().remove(&entry.label);
+                        });
                         if entry.timer_interval_ms != 0 {
                             let _ = KillTimer(hwnd, HOVER_POLL_TIMER_ID);
                         }
@@ -809,12 +930,19 @@ mod windows {
 
     fn ensure_hover_tracking(window: &WebviewWindow, hwnd: HWND, regions: &[Region]) {
         let key = hwnd as isize;
+        let label = window.label().to_owned();
+        let is_ct = CLICK_THROUGH_LABELS.with(|set| set.borrow().contains(&label));
         let already_installed = STICKY_HOVERS.with(|map| {
             let mut map = map.borrow_mut();
             if let Some(entry) = map.get_mut(&key) {
                 entry.cached_regions = regions.to_vec();
+                entry.click_through = is_ct;
                 entry.last_cursor_pt = None;
-                if unsafe { IsWindowVisible(hwnd) } != 0 && entry.timer_interval_ms == 0 {
+                if is_ct {
+                    unsafe {
+                        set_sticky_timer_interval(hwnd, entry, 0);
+                    }
+                } else if unsafe { IsWindowVisible(hwnd) } != 0 && entry.timer_interval_ms == 0 {
                     unsafe {
                         set_sticky_timer_interval(hwnd, entry, HOVER_FAST_POLL_MS);
                     }
@@ -827,12 +955,12 @@ mod windows {
         if already_installed {
             return;
         }
-        let label = window.label().to_owned();
         let app = window.app_handle().clone();
         // SAFETY: synchronous `set_sticky_regions` runs on the owner UI thread; subclass forwards
         // every message and cleans itself up on `WM_NCDESTROY`.
         if unsafe { SetWindowSubclass(hwnd, Some(on_sticky_message), HOVER_SUBCLASS_ID, 0) } != 0 {
-            let initial_interval = if unsafe { IsWindowVisible(hwnd) } != 0
+            let initial_interval = if !is_ct
+                && unsafe { IsWindowVisible(hwnd) } != 0
                 && unsafe { SetTimer(hwnd, HOVER_POLL_TIMER_ID, HOVER_FAST_POLL_MS, None) } != 0
             {
                 HOVER_FAST_POLL_MS
@@ -846,6 +974,7 @@ mod windows {
                         label,
                         app,
                         hovered: false,
+                        click_through: is_ct,
                         timer_interval_ms: initial_interval,
                         last_cursor_pt: None,
                         last_move_at: Instant::now(),
@@ -972,10 +1101,130 @@ mod windows {
         }
     }
 
+    fn set_click_through_on_ui_thread(
+        window: &WebviewWindow,
+        hwnd: HWND,
+        enabled: bool,
+        always_on_top: bool,
+    ) -> Result<(), String> {
+        let key = hwnd as isize;
+        let label = window.label().to_owned();
+        if enabled {
+            let emit_leave = STICKY_HOVERS.with(|map| {
+                let mut map = map.borrow_mut();
+                let entry = map.get_mut(&key)?;
+                entry.click_through = true;
+                unsafe {
+                    set_sticky_timer_interval(hwnd, entry, 0);
+                }
+                entry.last_cursor_pt = None;
+                if entry.hovered {
+                    entry.hovered = false;
+                    Some((entry.app.clone(), entry.label.clone()))
+                } else {
+                    None
+                }
+            });
+            CLICK_THROUGH_LABELS.with(|set| {
+                set.borrow_mut().insert(label.clone());
+            });
+            if let Err(err) =
+                crate::platform::windows::set_sticky_window_click_through(window, true, true)
+            {
+                CLICK_THROUGH_LABELS.with(|set| {
+                    set.borrow_mut().remove(&label);
+                });
+                STICKY_HOVERS.with(|map| {
+                    if let Some(entry) = map.borrow_mut().get_mut(&key) {
+                        entry.click_through = false;
+                        if unsafe { IsWindowVisible(hwnd) } != 0 {
+                            unsafe {
+                                set_sticky_timer_interval(hwnd, entry, HOVER_FAST_POLL_MS);
+                            }
+                        }
+                    }
+                });
+                return Err(err);
+            }
+            if let Some((app, lbl)) = emit_leave {
+                let _ = app.emit_to(
+                    &lbl,
+                    EVENT_STICKY_HOVER,
+                    StickyHoverPayload {
+                        label: lbl.clone(),
+                        hovered: false,
+                    },
+                );
+            }
+            return Ok(());
+        }
+
+        crate::platform::windows::set_sticky_window_click_through(window, false, always_on_top)?;
+        CLICK_THROUGH_LABELS.with(|set| {
+            set.borrow_mut().remove(&label);
+        });
+        let cached_regions = STICKY_HOVERS.with(|map| {
+            let mut map = map.borrow_mut();
+            let entry = map.get_mut(&key)?;
+            entry.click_through = false;
+            entry.last_cursor_pt = None;
+            entry.last_move_at = Instant::now();
+            if unsafe { IsWindowVisible(hwnd) } != 0 {
+                unsafe {
+                    set_sticky_timer_interval(hwnd, entry, HOVER_FAST_POLL_MS);
+                }
+            }
+            Some(entry.cached_regions.clone())
+        });
+        if let Some(regions) = cached_regions {
+            if !regions.is_empty() {
+                let _ = apply_window_region(window, hwnd, &regions);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_click_through(
+        window: &WebviewWindow,
+        enabled: bool,
+        always_on_top: bool,
+    ) -> Result<(), String> {
+        let raw_hwnd = window.hwnd().map_err(|e| e.to_string())?;
+        let hwnd = raw_hwnd.0 as HWND;
+        if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
+            return Err("sticky HWND is null or invalid".into());
+        }
+        let owner_tid = unsafe { GetWindowThreadProcessId(hwnd, std::ptr::null_mut()) };
+        let current_tid = unsafe { GetCurrentThreadId() };
+        if owner_tid != 0 && owner_tid == current_tid {
+            return set_click_through_on_ui_thread(window, hwnd, enabled, always_on_top);
+        }
+        let win_clone = window.clone();
+        let hwnd_raw = hwnd as isize;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        window
+            .run_on_main_thread(move || {
+                let h = hwnd_raw as HWND;
+                let res = if !h.is_null() && unsafe { IsWindow(h) } != 0 {
+                    set_click_through_on_ui_thread(&win_clone, h, enabled, always_on_top)
+                } else {
+                    Err("sticky HWND disappeared".into())
+                };
+                let _ = tx.send(res);
+            })
+            .map_err(|e| format!("failed to dispatch sticky click-through to UI thread: {e}"))?;
+        rx.recv_timeout(Duration::from_secs(2))
+            .map_err(|_| "sticky click-through UI-thread dispatch timed out".to_string())?
+    }
+
     pub fn remove(label: &str) {
+        CLICK_THROUGH_LABELS.with(|set| {
+            set.borrow_mut().remove(label);
+        });
         STICKY_HOVERS.with(|map| {
             map.borrow_mut().retain(|&raw_hwnd, entry| {
                 if entry.label == label {
+                    crate::platform::windows::clear_sticky_click_through_state(raw_hwnd as HWND);
                     if entry.timer_interval_ms != 0 {
                         // SAFETY: `raw_hwnd` was registered by this thread's subclass and may
                         // still own the poll timer if `remove()` runs before `WM_NCDESTROY`.

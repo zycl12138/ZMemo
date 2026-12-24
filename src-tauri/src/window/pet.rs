@@ -5080,6 +5080,7 @@ pub fn pet_set_focus_mode(app: &AppHandle, mode: &str) -> Result<AppSettingsDto,
     );
 
     crate::platform::tray::refresh_tray_focus_mode(&normalized);
+    crate::platform::tray::refresh_tray_click_through_state(app);
     if was_off_work || parsed != PetFocusMode::Hidden {
         crate::platform::tray::refresh_tray_off_work_state(false);
     }
@@ -5616,6 +5617,9 @@ fn collect_inwindow_pet_targets(app: &AppHandle) -> Vec<InWindowPetTargetDto> {
 
     if let Ok(stickies) = state.repo.list_open_sticky_windows() {
         for sticky in stickies {
+            if sticky.click_through {
+                continue;
+            }
             let label = format!("sticky-{}", sticky.id);
             if app.get_webview_window(&label).is_none() {
                 continue;
@@ -5961,6 +5965,7 @@ pub fn sync_pet_settings(app: &AppHandle, settings: &AppSettingsDto) {
     if let Some((prev_focus, cleared_off_work)) = focus_transition {
         match apply_focus_mode_window(app, next_focus_mode) {
             Ok(window_present) => {
+                crate::platform::tray::refresh_tray_click_through_state(app);
                 if cleared_off_work {
                     crate::platform::tray::refresh_tray_off_work_state(false);
                 }

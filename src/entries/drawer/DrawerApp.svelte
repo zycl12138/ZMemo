@@ -36,6 +36,7 @@
     isTauriRuntime,
     listGroups,
     listNotes,
+    listStickyWindows,
     onDockProximity,
     onDrawerFocus,
     onDrawerState,
@@ -50,9 +51,11 @@
     petOpenHub,
     petSetFocusMode,
     pinNoteToMenubar,
+    restoreAllClickThrough,
     restoreNote,
     runAutoArchive,
     setNoteArchived,
+    setStickyClickThrough,
     toggleNoteDone,
     transferInWindowPet,
     updateNote,
@@ -70,6 +73,7 @@
     ListDensity,
     NativeHoverEvent,
     NoteDto,
+    StickyWindowDto,
     SyncStatusDto,
     UnlistenFn,
     UpdateCheckResultDto,
@@ -281,13 +285,16 @@
   let quickGroupOverride = $state<{ forTab: string | null; groupId: string | null } | null>(null);
   let quickGroupPickerOpen = $state(false);
   let viewMode = $state<'list' | 'archive'>('list');
-  let activePopover = $state<'none' | 'more' | 'skins' | 'settings' | 'new-group'>(
+  let activePopover = $state<'none' | 'more' | 'floating' | 'skins' | 'settings' | 'new-group'>(
     !isTauriRuntime() &&
       typeof window !== 'undefined' &&
       new URLSearchParams(window.location.search).get('openSettings') === '1'
       ? 'settings'
       : 'none'
   );
+  let openStickies = $state<StickyWindowDto[]>([]);
+  let floatingMenuEl = $state<HTMLDivElement | null>(null);
+  let floatingBtnEl = $state<HTMLButtonElement | null>(null);
   let expandedNoteId = $state<string | null>(null);
   let expandedNoteDirty = $state(false);
   let doneCollapsed = $state(false);
@@ -521,6 +528,29 @@
   const unpinnedActiveNotes = $derived(activeNotes.filter((n) => !n.isPinned));
   const activeDayGroups = $derived(groupNotesByCreatedDay(unpinnedActiveNotes, nowTick));
   const doneDayGroups = $derived(groupNotesByCreatedDay(doneNotes, nowTick));
+  const clickThroughStickies = $derived(openStickies.filter((s) => s.clickThrough));
+  const isDesktopPetGhost = $derived(
+    settings.petMode === 'desktop' &&
+      settings.petId !== 'none' &&
+      settings.petFocusMode === 'ghost'
+  );
+  const clickThroughCount = $derived(clickThroughStickies.length + (isDesktopPetGhost ? 1 : 0));
+  const showFloatingManagerBtn = $derived(openStickies.length > 0 || isDesktopPetGhost);
+
+  function stickyDisplayLabel(s: StickyWindowDto): { kind: string; title: string } {
+    if (s.targetType === 'compose') {
+      return { kind: '输入框', title: '桌面极速输入框' };
+    }
+    if (s.targetType === 'list') {
+      return { kind: '列表', title: '独立待办清单' };
+    }
+    if (s.targetType === 'group') {
+      const grp = groupMap.get(s.targetId);
+      return { kind: '分组', title: grp ? grp.name : '分组便签' };
+    }
+    const matched = notes.find((n) => n.id === s.targetId);
+    return { kind: '便签', title: matched?.title || '单条便签' };
+  }
 
   const totalUnarchivedCount = $derived(notes.filter((n) => !n.isArchived).length);
   const totalDoneCount = $derived(notes.filter((n) => !n.isArchived && n.isDone).length);
@@ -1043,14 +1073,16 @@
   });
 
   async function refreshData(): Promise<void> {
-    const [nextGroups, nextNotes, nextSync] = await Promise.all([
+    const [nextGroups, nextNotes, nextSync, allStickies] = await Promise.all([
       listGroups(),
       listNotes({ includeArchived: false }),
-      getSyncStatus()
+      getSyncStatus(),
+      listStickyWindows().catch(() => [] as StickyWindowDto[])
     ]);
     groups = nextGroups;
     notes = nextNotes;
     syncStatus = nextSync;
+    openStickies = allStickies.filter((s) => s.isOpen);
     // If a sample note's title or content was edited (e.g. inside an open sticky window),
     // immediately promote it to a user-owned note so onboarding never deletes it or closes its sticky.
     if (onboardingSessionNoteIsSample && onboardingSessionNoteId) {
@@ -2732,11 +2764,43 @@
   }
 
   function handleWindowMouseDown(event: MouseEvent): void {
-    if (activePopover !== 'more') return;
+    if (activePopover !== 'more' && activePopover !== 'floating') return;
     const target = event.target as Node | null;
     if (!target) return;
-    if (moreMenuEl?.contains(target) || moreBtnEl?.contains(target)) return;
+    if (
+      activePopover === 'more' &&
+      (moreMenuEl?.contains(target) || moreBtnEl?.contains(target))
+    ) {
+      return;
+    }
+    if (
+      activePopover === 'floating' &&
+      (floatingMenuEl?.contains(target) || floatingBtnEl?.contains(target))
+    ) {
+      return;
+    }
     activePopover = 'none';
+  }
+
+  async function handleToggleStickyClickThrough(sticky: StickyWindowDto): Promise<void> {
+    try {
+      const next = !sticky.clickThrough;
+      const updated = await setStickyClickThrough(sticky.id, next);
+      openStickies = openStickies.map((s) => (s.id === updated.id ? updated : s));
+      showToast(next ? '已开启置顶穿透（可从托盘/抽屉或快捷键恢复）' : '已恢复窗口交互操作');
+    } catch (err) {
+      showToast(formatErrorMessage(err, '切换穿透状态失败'));
+    }
+  }
+
+  async function handleRestoreAllClickThrough(): Promise<void> {
+    try {
+      const count = await restoreAllClickThrough();
+      await refreshData();
+      showToast(count > 0 ? `已恢复 ${count} 个穿透窗口` : '当前没有穿透中的窗口');
+    } catch (err) {
+      showToast(formatErrorMessage(err, '恢复穿透窗口失败'));
+    }
   }
 
   async function handleOpenPetHubFromDrawer(): Promise<void> {
@@ -2926,6 +2990,34 @@
               <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true">
                 <path d={ICONS.paw} />
               </svg>
+            </button>
+          {/if}
+
+          {#if showFloatingManagerBtn}
+            <button
+              bind:this={floatingBtnEl}
+              type="button"
+              class="tool-btn is-floating-mgr"
+              class:is-active={activePopover === 'floating' || clickThroughCount > 0}
+              title={clickThroughCount > 0
+                ? `桌面浮窗管理（${clickThroughCount} 个穿透中 · 点击一键恢复）`
+                : `桌面浮窗管理（已打开 ${openStickies.length} 个桌面窗口）`}
+              aria-label="桌面浮窗与穿透管理"
+              aria-haspopup="menu"
+              aria-expanded={activePopover === 'floating'}
+              onclick={() => {
+                activePopover = activePopover === 'floating' ? 'none' : 'floating';
+                if (activePopover === 'floating') {
+                  void refreshData();
+                }
+              }}
+            >
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d={clickThroughCount > 0 ? ICONS.clickThrough : ICONS.floatingWindows} />
+              </svg>
+              {#if clickThroughCount > 0}
+                <span class="floating-ct-badge" aria-hidden="true">{clickThroughCount}</span>
+              {/if}
             </button>
           {/if}
 
@@ -3407,6 +3499,85 @@
         </footer>
       {/if}
 
+      <!-- Floating Desktop Windows & Click-Through Manager Popover -->
+      {#if activePopover === 'floating'}
+        <div
+          bind:this={floatingMenuEl}
+          class="floating-menu"
+          role="dialog"
+          aria-label="桌面浮窗与穿透管理"
+          transition:fade={{ duration: motionDuration(140) }}
+        >
+          <div class="floating-menu-head">
+            <span class="floating-menu-title">桌面浮窗与穿透</span>
+            {#if clickThroughCount > 0}
+              <button
+                type="button"
+                class="floating-restore-all-btn"
+                onclick={() => void handleRestoreAllClickThrough()}
+              >
+                全部恢复 ({clickThroughCount})
+              </button>
+            {/if}
+          </div>
+
+          <div class="floating-menu-list zm-scroll">
+            {#each openStickies as st (st.id)}
+              {@const info = stickyDisplayLabel(st)}
+              <div class="floating-row" class:is-ct={st.clickThrough}>
+                <div class="floating-row-info">
+                  <span class="floating-kind-pill">{info.kind}</span>
+                  <span class="floating-row-title" title={info.title}>{info.title}</span>
+                </div>
+                <button
+                  type="button"
+                  class="floating-ct-toggle"
+                  class:is-ct={st.clickThrough}
+                  onclick={() => void handleToggleStickyClickThrough(st)}
+                >
+                  {st.clickThrough ? '恢复操作' : '置顶穿透'}
+                </button>
+              </div>
+            {/each}
+
+            {#if settings.petMode === 'desktop' && settings.petId !== 'none'}
+              <div class="floating-row" class:is-ct={isDesktopPetGhost}>
+                <div class="floating-row-info">
+                  <span class="floating-kind-pill">桌宠</span>
+                  <span class="floating-row-title">全桌面宠物</span>
+                </div>
+                <button
+                  type="button"
+                  class="floating-ct-toggle"
+                  class:is-ct={isDesktopPetGhost}
+                  onclick={async () => {
+                    try {
+                      const nextMode = isDesktopPetGhost ? 'normal' : 'ghost';
+                      settings = await petSetFocusMode(nextMode);
+                      showToast(
+                        nextMode === 'ghost' ? '桌宠已开启半透明穿透' : '桌宠已恢复正常交互'
+                      );
+                    } catch (err) {
+                      showToast(formatErrorMessage(err, '切换桌宠穿透状态失败'));
+                    }
+                  }}
+                >
+                  {isDesktopPetGhost ? '恢复操作' : '置顶穿透'}
+                </button>
+              </div>
+            {/if}
+          </div>
+
+          <div class="floating-menu-tip">
+            {#if settings.clickThroughShortcut}
+              快捷键 <strong>{settings.clickThroughShortcut}</strong> 可一键穿透 / 全部恢复
+            {:else}
+              可在偏好设置中开启一键穿透快捷键
+            {/if}
+          </div>
+        </div>
+      {/if}
+
       <!-- More Menu Popover -->
       {#if activePopover === 'more'}
         <div
@@ -3495,6 +3666,23 @@
             </svg>
             <span>宠物养成中心</span>
           </button>
+
+          {#if clickThroughCount > 0}
+            <button
+              type="button"
+              role="menuitem"
+              class="more-menu-item is-ct-restore"
+              onclick={() => {
+                activePopover = 'none';
+                void handleRestoreAllClickThrough();
+              }}
+            >
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d={ICONS.restore} />
+              </svg>
+              <span>恢复全部穿透窗口 ({clickThroughCount})</span>
+            </button>
+          {/if}
 
           {#if isPetStealthMode}
             <button
@@ -4385,6 +4573,158 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
+  }
+
+  .floating-ct-badge {
+    position: absolute;
+    top: -2px;
+    right: -2px;
+    min-width: 14px;
+    height: 14px;
+    padding: 0 3px;
+    border-radius: 999px;
+    background: var(--accent);
+    color: #ffffff;
+    font-size: 9px;
+    font-weight: 700;
+    line-height: 14px;
+    text-align: center;
+  }
+
+  .floating-menu {
+    position: absolute;
+    top: 42px;
+    right: 10px;
+    width: 268px;
+    max-width: calc(100% - 20px);
+    z-index: 36;
+    background: var(--bg-popover);
+    border: 1px solid var(--border-subtle);
+    border-radius: 12px;
+    box-shadow: var(--shadow-popover);
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .floating-menu-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 0 2px;
+  }
+
+  .floating-menu-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .floating-restore-all-btn {
+    border: 1px solid var(--accent);
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 8px;
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+
+  .floating-restore-all-btn:hover {
+    background: var(--accent);
+    color: #ffffff;
+  }
+
+  .floating-menu-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-height: 210px;
+    overflow-y: auto;
+  }
+
+  .floating-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 5px 7px;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-card);
+  }
+
+  .floating-row.is-ct {
+    border-style: dashed;
+    border-color: var(--accent);
+  }
+
+  .floating-row-info {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .floating-kind-pill {
+    padding: 1px 5px;
+    border-radius: 5px;
+    background: var(--bg-chip);
+    color: var(--text-muted);
+    font-size: 10px;
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+
+  .floating-row-title {
+    font-size: 11.5px;
+    color: var(--text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .floating-ct-toggle {
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 10.5px;
+    font-weight: 500;
+    padding: 3px 7px;
+    flex-shrink: 0;
+    cursor: pointer;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+  }
+
+  .floating-ct-toggle:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+    background: var(--accent-soft);
+  }
+
+  .floating-ct-toggle.is-ct {
+    border-color: var(--accent);
+    background: var(--accent);
+    color: #ffffff;
+    font-weight: 600;
+  }
+
+  .floating-menu-tip {
+    font-size: 10.5px;
+    color: var(--text-muted);
+    line-height: 1.4;
+    padding: 2px 2px 0;
+  }
+
+  .more-menu-item.is-ct-restore {
+    color: var(--accent);
+    font-weight: 600;
   }
 
   .more-menu-item {

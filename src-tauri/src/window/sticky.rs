@@ -436,8 +436,13 @@ pub fn open_sticky_window(
         if let Some(ref sid) = requested_skin {
             existing.skin_id = Some(sid.clone());
         }
+        let was_click_through = existing.click_through;
+        existing.click_through = false;
         let window = app.get_webview_window(&label);
         if let Some(win) = &window {
+            if was_click_through {
+                let _ = super::sticky_input::set_click_through(win, false, existing.always_on_top);
+            }
             win.unminimize().map_err(|e| e.to_string())?;
             reposition_sticky(win, &mut existing, &monitors)?;
             #[cfg(target_os = "windows")]
@@ -459,6 +464,17 @@ pub fn open_sticky_window(
             spawn_sticky_webview(app, &persisted)?;
         }
         crate::window::pet::sync_inwindow_pet_host(app, "sync");
+        platform::tray::refresh_tray_click_through_state(app);
+        let _ = app.emit(
+            EVENT_NOTES_CHANGED,
+            NotesChangedPayload {
+                reason: if was_click_through {
+                    "sticky-click-through-updated".to_string()
+                } else {
+                    "sticky-windows-changed".to_string()
+                },
+            },
+        );
         return Ok(persisted);
     }
 
@@ -485,12 +501,20 @@ pub fn open_sticky_window(
         width: default_w,
         height: default_h,
         always_on_top: true,
+        click_through: false,
         is_open: true,
     };
 
     let persisted = state.repo.upsert_sticky_window(&dto)?;
     spawn_sticky_webview(app, &persisted)?;
     crate::window::pet::sync_inwindow_pet_host(app, "sync");
+    platform::tray::refresh_tray_click_through_state(app);
+    let _ = app.emit(
+        EVENT_NOTES_CHANGED,
+        NotesChangedPayload {
+            reason: "sticky-windows-changed".to_string(),
+        },
+    );
     Ok(persisted)
 }
 
@@ -535,6 +559,7 @@ pub fn restore_open_stickies(app: &AppHandle) {
         }
     }
     crate::window::pet::sync_inwindow_pet_host(app, "sync");
+    platform::tray::refresh_tray_click_through_state(app);
 }
 
 pub fn close_sticky_window(app: &AppHandle, id: &str) -> Result<(), String> {
@@ -550,6 +575,13 @@ pub fn close_sticky_window(app: &AppHandle, id: &str) -> Result<(), String> {
     }
     crate::window::pet::notify_zmemo_window_changed();
     crate::window::pet::sync_inwindow_pet_host(app, "evacuate");
+    platform::tray::refresh_tray_click_through_state(app);
+    let _ = app.emit(
+        EVENT_NOTES_CHANGED,
+        NotesChangedPayload {
+            reason: "sticky-windows-changed".to_string(),
+        },
+    );
     Ok(())
 }
 
@@ -596,6 +628,145 @@ pub fn set_sticky_always_on_top(
     }
 
     Ok(updated)
+}
+
+pub fn set_sticky_click_through(
+    app: &AppHandle,
+    id: &str,
+    click_through: bool,
+) -> Result<StickyWindowDto, String> {
+    let state = app.state::<AppState>();
+    let previous = state
+        .repo
+        .get_sticky_window(id)?
+        .ok_or_else(|| format!("sticky window not found: {id}"))?;
+    let updated = state.repo.set_sticky_click_through(id, click_through)?;
+
+    let label = sticky_label(id);
+    if let Some(win) = app.get_webview_window(&label) {
+        if updated.always_on_top {
+            platform::set_tool_window_always_on_top(&win, true);
+        }
+        if let Err(err) =
+            super::sticky_input::set_click_through(&win, click_through, updated.always_on_top)
+        {
+            let _ = state.repo.upsert_sticky_window(&previous);
+            return Err(err);
+        }
+    }
+
+    if click_through {
+        crate::window::pet::sync_inwindow_pet_host(app, "evacuate");
+    } else {
+        crate::window::pet::sync_inwindow_pet_host(app, "sync");
+    }
+    platform::tray::refresh_tray_click_through_state(app);
+    let _ = app.emit(
+        EVENT_NOTES_CHANGED,
+        NotesChangedPayload {
+            reason: "sticky-click-through-updated".to_string(),
+        },
+    );
+    Ok(updated)
+}
+
+/// Restore all currently click-through desktop stickies and (if in ghost mode) the desktop pet
+/// back to interactive mode. Returns the total count of windows restored.
+pub fn restore_all_click_through_windows(app: &AppHandle) -> Result<usize, String> {
+    let state = app.state::<AppState>();
+    let open_before = state.repo.list_open_sticky_windows()?;
+    let ct_stickies: Vec<StickyWindowDto> = open_before
+        .into_iter()
+        .filter(|s| s.click_through)
+        .collect();
+
+    let mut restored_count = 0usize;
+    if !ct_stickies.is_empty() {
+        let updated_open = state.repo.set_all_open_stickies_click_through(false)?;
+        for s in &updated_open {
+            if ct_stickies.iter().any(|prev| prev.id == s.id) {
+                let label = sticky_label(&s.id);
+                if let Some(win) = app.get_webview_window(&label) {
+                    let _ = super::sticky_input::set_click_through(&win, false, s.always_on_top);
+                }
+                restored_count += 1;
+            }
+        }
+    }
+
+    let pet_is_ghost = state
+        .repo
+        .get_settings()
+        .map(|cfg| {
+            cfg.pet_mode == "desktop"
+                && cfg.pet_id != "none"
+                && cfg.pet_focus_mode.eq_ignore_ascii_case("ghost")
+        })
+        .unwrap_or(false);
+    if pet_is_ghost && crate::window::pet::pet_set_focus_mode(app, "normal").is_ok() {
+        restored_count += 1;
+    }
+
+    crate::window::pet::sync_inwindow_pet_host(app, "sync");
+    platform::tray::refresh_tray_click_through_state(app);
+    if restored_count > 0 {
+        let _ = app.emit(
+            EVENT_NOTES_CHANGED,
+            NotesChangedPayload {
+                reason: "sticky-click-through-updated".to_string(),
+            },
+        );
+    }
+    Ok(restored_count)
+}
+
+/// Unified global shortcut handler:
+/// - If any open sticky is click-through OR desktop pet is in `ghost` mode -> restore ALL.
+/// - Otherwise -> enable always-on-top click-through on ALL open stickies and switch active desktop pet to `ghost`.
+/// Returns `Ok(true)` when switched into click-through mode, `Ok(false)` when restored or nothing to toggle.
+pub fn toggle_all_click_through_windows(app: &AppHandle) -> Result<bool, String> {
+    let state = app.state::<AppState>();
+    let open_stickies = state.repo.list_open_sticky_windows()?;
+    let any_sticky_ct = open_stickies.iter().any(|s| s.click_through);
+    let settings = state.repo.get_settings()?;
+    let desktop_pet_present = settings.pet_mode == "desktop" && settings.pet_id != "none";
+    let pet_is_ghost = desktop_pet_present && settings.pet_focus_mode.eq_ignore_ascii_case("ghost");
+    let pet_can_ghost =
+        desktop_pet_present && !settings.pet_focus_mode.eq_ignore_ascii_case("hidden");
+
+    if any_sticky_ct || pet_is_ghost {
+        let _ = restore_all_click_through_windows(app)?;
+        return Ok(false);
+    }
+
+    if open_stickies.is_empty() && !pet_can_ghost {
+        return Ok(false);
+    }
+
+    if !open_stickies.is_empty() {
+        let updated_open = state.repo.set_all_open_stickies_click_through(true)?;
+        for s in &updated_open {
+            let label = sticky_label(&s.id);
+            if let Some(win) = app.get_webview_window(&label) {
+                platform::set_tool_window_always_on_top(&win, true);
+                let _ = super::sticky_input::set_click_through(&win, true, true);
+            }
+        }
+        crate::window::pet::sync_inwindow_pet_host(app, "evacuate");
+    }
+
+    if pet_can_ghost {
+        let _ = crate::window::pet::pet_set_focus_mode(app, "ghost");
+    }
+
+    platform::tray::refresh_tray_click_through_state(app);
+    let _ = app.emit(
+        EVENT_NOTES_CHANGED,
+        NotesChangedPayload {
+            reason: "sticky-click-through-updated".to_string(),
+        },
+    );
+    Ok(true)
 }
 
 fn spawn_sticky_webview(app: &AppHandle, dto: &StickyWindowDto) -> Result<WebviewWindow, String> {
@@ -689,6 +860,11 @@ fn spawn_sticky_webview(app: &AppHandle, dto: &StickyWindowDto) -> Result<Webvie
         let _ = win.show();
     }
 
+    if dto.click_through {
+        platform::set_tool_window_always_on_top(&win, true);
+        let _ = super::sticky_input::set_click_through(&win, true, true);
+    }
+
     let app_handle = app.clone();
     let sticky_id = dto.id.clone();
     let label_clone = label.clone();
@@ -727,6 +903,13 @@ fn spawn_sticky_webview(app: &AppHandle, dto: &StickyWindowDto) -> Result<Webvie
             }
             crate::window::pet::notify_zmemo_window_changed();
             crate::window::pet::sync_inwindow_pet_host(&app_handle, "evacuate");
+            platform::tray::refresh_tray_click_through_state(&app_handle);
+            let _ = app_handle.emit(
+                EVENT_NOTES_CHANGED,
+                NotesChangedPayload {
+                    reason: "sticky-windows-changed".to_string(),
+                },
+            );
         }
         _ => {}
     });
@@ -809,6 +992,7 @@ mod tests {
             width,
             height,
             always_on_top: true,
+            click_through: false,
             is_open: true,
         }
     }

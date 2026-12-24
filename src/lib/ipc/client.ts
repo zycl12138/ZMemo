@@ -55,10 +55,12 @@ import {
   mockPinNoteToMenubar,
   mockPollPetLifeEvent,
   mockResizeReminderWindow,
+  mockRestoreAllClickThrough,
   mockRestoreNote,
   mockRunAutoArchive,
   mockSetNoteArchived,
   mockSetStickyAlwaysOnTop,
+  mockSetStickyClickThrough,
   mockSetStickySkin,
   mockToggleNoteDone,
   mockTransferInWindowPet,
@@ -397,6 +399,19 @@ export async function setStickyAlwaysOnTop(
 ): Promise<StickyWindowDto> {
   if (!isTauriRuntime()) return mockSetStickyAlwaysOnTop(id, alwaysOnTop);
   return invoke<StickyWindowDto>('set_sticky_always_on_top', { id, alwaysOnTop });
+}
+
+export async function setStickyClickThrough(
+  id: string,
+  clickThrough: boolean
+): Promise<StickyWindowDto> {
+  if (!isTauriRuntime()) return mockSetStickyClickThrough(id, clickThrough);
+  return invoke<StickyWindowDto>('set_sticky_click_through', { id, clickThrough });
+}
+
+export async function restoreAllClickThrough(): Promise<number> {
+  if (!isTauriRuntime()) return mockRestoreAllClickThrough();
+  return invoke<number>('restore_all_click_through');
 }
 
 // ============================================================

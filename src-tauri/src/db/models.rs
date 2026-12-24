@@ -300,6 +300,8 @@ pub struct StickyWindowDto {
     pub width: f64,
     pub height: f64,
     pub always_on_top: bool,
+    #[serde(default)]
+    pub click_through: bool,
     pub is_open: bool,
 }
 
@@ -320,6 +322,8 @@ pub struct AppSettingsDto {
     pub auto_archive_done_hours: u64,
     #[serde(default = "default_global_shortcut")]
     pub global_shortcut: String,
+    #[serde(default = "default_click_through_shortcut")]
+    pub click_through_shortcut: String,
     #[serde(default)]
     pub sound_enabled: bool,
     #[serde(default)]
@@ -446,6 +450,10 @@ fn default_auto_archive_done_hours() -> u64 {
 
 fn default_global_shortcut() -> String {
     "Alt+`".to_string()
+}
+
+fn default_click_through_shortcut() -> String {
+    "Alt+Shift+P".to_string()
 }
 
 fn default_true() -> bool {
@@ -594,6 +602,7 @@ impl Default for AppSettingsDto {
             leave_collapse_delay_ms: default_leave_collapse_delay_ms(),
             auto_archive_done_hours: default_auto_archive_done_hours(),
             global_shortcut: default_global_shortcut(),
+            click_through_shortcut: default_click_through_shortcut(),
             sound_enabled: false,
             content_protected: false,
             show_in_dock_or_taskbar: true,
@@ -750,6 +759,8 @@ pub struct UpdateSettingsInput {
     pub auto_archive_done_hours: Option<u64>,
     #[serde(default)]
     pub global_shortcut: Option<String>,
+    #[serde(default)]
+    pub click_through_shortcut: Option<String>,
     #[serde(default)]
     pub sound_enabled: Option<bool>,
     #[serde(default)]

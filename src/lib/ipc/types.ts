@@ -54,6 +54,7 @@ export interface StickyWindowDto {
   width: number;
   height: number;
   alwaysOnTop: boolean;
+  clickThrough: boolean;
   isOpen: boolean;
 }
 
@@ -65,6 +66,7 @@ export interface AppSettingsDto {
   leaveCollapseDelayMs: number;
   autoArchiveDoneHours: number;
   globalShortcut: string;
+  clickThroughShortcut?: string;
   soundEnabled: boolean;
   contentProtected: boolean;
   showInDockOrTaskbar: boolean;

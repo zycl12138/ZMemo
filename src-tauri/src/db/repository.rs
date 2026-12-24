@@ -947,7 +947,7 @@ impl NoteRepository {
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, is_open
+                "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, click_through, is_open
                  FROM sticky_windows
                  ORDER BY updated_at DESC",
             )
@@ -968,7 +968,7 @@ impl NoteRepository {
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, is_open
+                "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, click_through, is_open
                  FROM sticky_windows
                  WHERE is_open = 1
                  ORDER BY updated_at ASC",
@@ -989,7 +989,7 @@ impl NoteRepository {
     pub fn get_sticky_window(&self, id: &str) -> Result<Option<StickyWindowDto>, String> {
         let conn = self.lock_conn()?;
         conn.query_row(
-            "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, is_open
+            "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, click_through, is_open
              FROM sticky_windows
              WHERE id = ?1",
             params![id],
@@ -1006,7 +1006,7 @@ impl NoteRepository {
     ) -> Result<Option<StickyWindowDto>, String> {
         let conn = self.lock_conn()?;
         conn.query_row(
-            "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, is_open
+            "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, click_through, is_open
              FROM sticky_windows
              WHERE target_type = ?1 AND target_id = ?2
              ORDER BY is_open DESC, updated_at DESC
@@ -1024,10 +1024,11 @@ impl NoteRepository {
     ) -> Result<StickyWindowDto, String> {
         let conn = self.lock_conn()?;
         let ts = now_ms();
+        let effective_always_on_top = sticky.always_on_top || sticky.click_through;
         conn.execute(
             "INSERT INTO sticky_windows
-                (id, target_type, target_id, skin_id, x, y, width, height, always_on_top, is_open, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                (id, target_type, target_id, skin_id, x, y, width, height, always_on_top, click_through, is_open, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(id) DO UPDATE SET
                 target_type = excluded.target_type,
                 target_id = excluded.target_id,
@@ -1037,6 +1038,7 @@ impl NoteRepository {
                 width = excluded.width,
                 height = excluded.height,
                 always_on_top = excluded.always_on_top,
+                click_through = excluded.click_through,
                 is_open = excluded.is_open,
                 updated_at = excluded.updated_at",
             params![
@@ -1048,7 +1050,8 @@ impl NoteRepository {
                 sticky.y,
                 sticky.width,
                 sticky.height,
-                bool_to_i64(sticky.always_on_top),
+                bool_to_i64(effective_always_on_top),
+                bool_to_i64(sticky.click_through),
                 bool_to_i64(sticky.is_open),
                 ts
             ],
@@ -1056,7 +1059,9 @@ impl NoteRepository {
         .map_err(|e| format!("failed to upsert sticky_window: {e}"))?;
         crate::diagnostics::record_db_write("sticky");
 
-        Ok(sticky.clone())
+        let mut saved = sticky.clone();
+        saved.always_on_top = effective_always_on_top;
+        Ok(saved)
     }
 
     pub fn update_sticky_bounds(
@@ -1121,7 +1126,7 @@ impl NoteRepository {
         crate::diagnostics::record_db_write("sticky");
 
         conn.query_row(
-            "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, is_open
+            "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, click_through, is_open
              FROM sticky_windows WHERE id = ?1",
             params![id],
             map_sticky_row,
@@ -1149,12 +1154,87 @@ impl NoteRepository {
         crate::diagnostics::record_db_write("sticky");
 
         conn.query_row(
-            "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, is_open
+            "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, click_through, is_open
              FROM sticky_windows WHERE id = ?1",
             params![id],
             map_sticky_row,
         )
         .map_err(|e| format!("failed to reload sticky window: {e}"))
+    }
+
+    pub fn set_sticky_click_through(
+        &self,
+        id: &str,
+        click_through: bool,
+    ) -> Result<StickyWindowDto, String> {
+        let conn = self.lock_conn()?;
+        let ts = now_ms();
+        let affected = if click_through {
+            conn.execute(
+                "UPDATE sticky_windows SET click_through = 1, always_on_top = 1, updated_at = ?1 WHERE id = ?2",
+                params![ts, id],
+            )
+        } else {
+            conn.execute(
+                "UPDATE sticky_windows SET click_through = 0, updated_at = ?1 WHERE id = ?2",
+                params![ts, id],
+            )
+        }
+        .map_err(|e| format!("failed to update sticky click_through: {e}"))?;
+
+        if affected == 0 {
+            return Err(format!("sticky window not found: {id}"));
+        }
+        crate::diagnostics::record_db_write("sticky");
+
+        conn.query_row(
+            "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, click_through, is_open
+             FROM sticky_windows WHERE id = ?1",
+            params![id],
+            map_sticky_row,
+        )
+        .map_err(|e| format!("failed to reload sticky window: {e}"))
+    }
+
+    pub fn set_all_open_stickies_click_through(
+        &self,
+        click_through: bool,
+    ) -> Result<Vec<StickyWindowDto>, String> {
+        let conn = self.lock_conn()?;
+        let ts = now_ms();
+        let affected = if click_through {
+            conn.execute(
+                "UPDATE sticky_windows SET click_through = 1, always_on_top = 1, updated_at = ?1 WHERE is_open = 1",
+                params![ts],
+            )
+        } else {
+            conn.execute(
+                "UPDATE sticky_windows SET click_through = 0, updated_at = ?1 WHERE is_open = 1 AND click_through = 1",
+                params![ts],
+            )
+        }
+        .map_err(|e| format!("failed to batch update sticky click_through: {e}"))?;
+
+        if affected > 0 {
+            crate::diagnostics::record_db_write("sticky");
+        }
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, click_through, is_open
+                 FROM sticky_windows
+                 WHERE is_open = 1
+                 ORDER BY updated_at ASC",
+            )
+            .map_err(|e| format!("failed to reload open sticky_windows: {e}"))?;
+        let rows = stmt
+            .query_map([], map_sticky_row)
+            .map_err(|e| format!("failed to query open sticky_windows: {e}"))?;
+        let mut list = Vec::new();
+        for row in rows {
+            list.push(row.map_err(|e| format!("failed to decode sticky_window row: {e}"))?);
+        }
+        Ok(list)
     }
 
     /// One-time transactional migration of legacy non-macOS sticky `(x, y)` coordinates
@@ -1376,6 +1456,17 @@ impl NoteRepository {
         }
         if let Some(v) = input.global_shortcut {
             settings.global_shortcut = v.trim().to_string();
+        }
+        if let Some(v) = input.click_through_shortcut {
+            settings.click_through_shortcut = v.trim().to_string();
+        }
+        if !settings.global_shortcut.is_empty()
+            && !settings.click_through_shortcut.is_empty()
+            && settings
+                .global_shortcut
+                .eq_ignore_ascii_case(&settings.click_through_shortcut)
+        {
+            return Err("一键穿透快捷键不能与全局呼出快捷键相同".to_string());
         }
         if let Some(v) = input.sound_enabled {
             settings.sound_enabled = v;
@@ -1703,7 +1794,8 @@ fn map_sticky_row(row: &Row<'_>) -> rusqlite::Result<StickyWindowDto> {
         width: row.get(6)?,
         height: row.get(7)?,
         always_on_top: row.get::<_, i64>(8)? != 0,
-        is_open: row.get::<_, i64>(9)? != 0,
+        click_through: row.get::<_, i64>(9)? != 0,
+        is_open: row.get::<_, i64>(10)? != 0,
     })
 }
 

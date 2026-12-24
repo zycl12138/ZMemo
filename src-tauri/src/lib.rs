@@ -145,7 +145,11 @@ pub fn run() {
 
             platform::set_dock_or_taskbar_visibility(&handle, settings.show_in_dock_or_taskbar);
 
-            if let Err(err) = drawer::apply_global_shortcut(&handle, &settings.global_shortcut) {
+            for err in drawer::apply_app_shortcuts_on_startup(
+                &handle,
+                &settings.global_shortcut,
+                &settings.click_through_shortcut,
+            ) {
                 diagnostics::record_log(
                     "WARN",
                     "shortcut",
@@ -156,6 +160,7 @@ pub fn run() {
 
             sticky::restore_open_stickies(&handle);
             pet::sync_desktop_pet_window(&handle);
+            platform::tray::refresh_tray_click_through_state(&handle);
             pet_rpg::init_on_startup(&handle);
             pet_hook::sync_from_settings(&handle, &settings);
             reminder::start(&handle);
@@ -200,6 +205,8 @@ pub fn run() {
             commands::sticky::close_sticky_window,
             commands::sticky::set_sticky_skin,
             commands::sticky::set_sticky_always_on_top,
+            commands::sticky::set_sticky_click_through,
+            commands::sticky::restore_all_click_through,
             commands::sticky::set_sticky_regions,
             commands::sticky::set_sticky_backdrop,
             // Desktop pet & cross-window companion signals

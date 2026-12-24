@@ -388,6 +388,7 @@ fn sticky_window_persistence_lifecycle() {
         width: 280.0,
         height: 300.0,
         always_on_top: true,
+        click_through: false,
         is_open: true,
     };
 
@@ -610,6 +611,7 @@ fn legacy_v1_sticky_windows_table_upgrades_losslessly_for_list_and_compose() {
         width: 300.0,
         height: 380.0,
         always_on_top: true,
+        click_through: false,
         is_open: true,
     };
     let compose_sticky = StickyWindowDto {
@@ -622,6 +624,7 @@ fn legacy_v1_sticky_windows_table_upgrades_losslessly_for_list_and_compose() {
         width: 336.0,
         height: 112.0,
         always_on_top: true,
+        click_through: false,
         is_open: true,
     };
     repo.upsert_sticky_window(&list_sticky)
@@ -1191,6 +1194,7 @@ fn legacy_sticky_coords_migration_is_atomic_idempotent_and_skips_empty_monitors(
         width: 280.0,
         height: 260.0,
         always_on_top: true,
+        click_through: false,
         is_open: true,
     };
     let s_right_100 = StickyWindowDto {
@@ -1203,6 +1207,7 @@ fn legacy_sticky_coords_migration_is_atomic_idempotent_and_skips_empty_monitors(
         width: 280.0,
         height: 260.0,
         always_on_top: true,
+        click_through: false,
         is_open: true,
     };
     let s_left_neg_150 = StickyWindowDto {
@@ -1215,6 +1220,7 @@ fn legacy_sticky_coords_migration_is_atomic_idempotent_and_skips_empty_monitors(
         width: 300.0,
         height: 380.0,
         always_on_top: true,
+        click_through: false,
         is_open: false, // closed sticky must also migrate!
     };
     fresh.upsert_sticky_window(&s_primary_150).expect("seed 1");
@@ -2020,4 +2026,128 @@ fn reminder_pet_advance_minutes_defaults_to_5_validates_and_persists() {
         repo.get_settings().unwrap().reminder_pet_advance_minutes,
         10
     );
+}
+
+#[test]
+fn sticky_click_through_migration_auto_pin_batch_toggle_and_shortcut_collision() {
+    // 1. Legacy v2 DB missing click_through column migrates losslessly to click_through = false
+    let temp_dir = std::env::temp_dir().join(format!("zmemo_ct_mig_{}", Ulid::new()));
+    let db_path = temp_dir.join("zmemo.db");
+    std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+    let legacy_id = Ulid::new().to_string();
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+        conn.execute_batch(
+            "
+            CREATE TABLE sticky_windows (
+                id TEXT PRIMARY KEY,
+                target_type TEXT NOT NULL CHECK (target_type IN ('note', 'group', 'list', 'compose')),
+                target_id TEXT NOT NULL,
+                skin_id TEXT,
+                x REAL NOT NULL,
+                y REAL NOT NULL,
+                width REAL NOT NULL,
+                height REAL NOT NULL,
+                always_on_top INTEGER NOT NULL DEFAULT 1,
+                is_open INTEGER NOT NULL DEFAULT 1,
+                updated_at INTEGER NOT NULL
+            );
+            ",
+        )
+        .expect("create v2 table without click_through");
+        conn.execute(
+            "INSERT INTO sticky_windows
+                (id, target_type, target_id, skin_id, x, y, width, height, always_on_top, is_open, updated_at)
+             VALUES (?1, 'compose', 'quick', NULL, 100.0, 120.0, 336.0, 144.0, 0, 1, 1000)",
+            rusqlite::params![legacy_id],
+        )
+        .expect("seed v2 compose row");
+    }
+
+    let repo = NoteRepository::open(&db_path).expect("open migrated repo");
+    let migrated = repo
+        .get_sticky_window(&legacy_id)
+        .expect("read migrated")
+        .expect("row exists");
+    assert!(!migrated.click_through);
+    assert!(!migrated.always_on_top);
+
+    // 2. Enabling click-through automatically pins always_on_top = true; disabling preserves always_on_top = true
+    let enabled = repo
+        .set_sticky_click_through(&legacy_id, true)
+        .expect("enable click_through");
+    assert!(enabled.click_through);
+    assert!(enabled.always_on_top);
+
+    let disabled = repo
+        .set_sticky_click_through(&legacy_id, false)
+        .expect("disable click_through");
+    assert!(!disabled.click_through);
+    assert!(disabled.always_on_top);
+
+    // 3. Batch toggle touches only open stickies and leaves closed stickies untouched
+    let closed_id = Ulid::new().to_string();
+    repo.upsert_sticky_window(&StickyWindowDto {
+        id: closed_id.clone(),
+        target_type: "list".to_string(),
+        target_id: "all".to_string(),
+        skin_id: None,
+        x: 200.0,
+        y: 200.0,
+        width: 300.0,
+        height: 380.0,
+        always_on_top: false,
+        click_through: false,
+        is_open: false,
+    })
+    .expect("seed closed sticky");
+
+    let all_on = repo
+        .set_all_open_stickies_click_through(true)
+        .expect("batch enable");
+    assert_eq!(all_on.len(), 1);
+    assert!(all_on[0].click_through);
+    assert!(all_on[0].always_on_top);
+    assert!(
+        !repo
+            .get_sticky_window(&closed_id)
+            .unwrap()
+            .unwrap()
+            .click_through,
+        "closed sticky must remain untouched"
+    );
+
+    let all_off = repo
+        .set_all_open_stickies_click_through(false)
+        .expect("batch disable");
+    assert_eq!(all_off.len(), 1);
+    assert!(!all_off[0].click_through);
+
+    // 4. click_through_shortcut defaults to Alt+Shift+P, can be cleared to disable, and rejects collision
+    let defaults = repo.get_settings().expect("settings");
+    assert_eq!(defaults.click_through_shortcut, "Alt+Shift+P");
+
+    let collision = repo.update_settings(UpdateSettingsInput {
+        click_through_shortcut: Some("alt+`".to_string()),
+        ..Default::default()
+    });
+    assert!(collision.is_err(), "same shortcut as global_shortcut must be rejected");
+
+    let disabled_shortcut = repo
+        .update_settings(UpdateSettingsInput {
+            click_through_shortcut: Some("   ".to_string()),
+            ..Default::default()
+        })
+        .expect("empty shortcut disables cleanly");
+    assert_eq!(disabled_shortcut.click_through_shortcut, "");
+
+    let custom_shortcut = repo
+        .update_settings(UpdateSettingsInput {
+            click_through_shortcut: Some("Ctrl+Shift+T".to_string()),
+            ..Default::default()
+        })
+        .expect("custom shortcut saves");
+    assert_eq!(custom_shortcut.click_through_shortcut, "Ctrl+Shift+T");
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
 }

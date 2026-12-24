@@ -796,8 +796,9 @@ pub fn format_diagnostics_report(snap: &DiagnosticsSnapshot) -> String {
             cfg.hover_expand_delay_ms, cfg.leave_collapse_delay_ms, cfg.auto_archive_done_hours
         ));
         out.push_str(&format!(
-            "  globalShortcut={} soundEnabled={} contentProtected={} showInDockOrTaskbar={}\n",
+            "  globalShortcut={} clickThroughShortcut={} soundEnabled={} contentProtected={} showInDockOrTaskbar={}\n",
             cfg.global_shortcut,
+            cfg.click_through_shortcut,
             cfg.sound_enabled,
             cfg.content_protected,
             cfg.show_in_dock_or_taskbar

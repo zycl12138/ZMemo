@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,9 +38,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::db::NativeHoverPayload;
 use crate::platform::{
     compute_drawer_hover_probe_point, compute_windows_drawer_taskbar_ex_style,
-    compute_windows_pet_click_through_ex_style, is_ignored_windows_overlay_class,
-    is_windows_translucent_skin, rect_covers_any_monitor_fullscreen, ExternalWindowRect,
-    SystemMetricsSnapshot,
+    compute_windows_pet_click_through_ex_style, compute_windows_sticky_click_through_ex_style,
+    is_ignored_windows_overlay_class, is_windows_translucent_skin,
+    rect_covers_any_monitor_fullscreen, ExternalWindowRect, SystemMetricsSnapshot,
 };
 use crate::state::AppState;
 use crate::window::geometry::MonitorRect;
@@ -691,6 +692,123 @@ pub fn configure_desktop_pet_window(window: &WebviewWindow) {
         );
     }
     disable_win11_dwm_border_and_rounding(hwnd);
+}
+
+fn sticky_click_through_layered_origin() -> &'static Mutex<HashMap<usize, bool>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, bool>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn clear_sticky_click_through_state(hwnd: HWND) {
+    if let Ok(mut map) = sticky_click_through_layered_origin().lock() {
+        map.remove(&(hwnd as usize));
+    }
+}
+
+/// Toggle sticky-window (`note`/`group`/`list`/`compose`) click-through safely via Win32
+/// extended styles while initializing `LWA_ALPHA=255` so WebView2 never disappears and keeping
+/// the window's CSS opacity untouched.
+pub fn set_sticky_window_click_through(
+    window: &WebviewWindow,
+    enabled: bool,
+    always_on_top: bool,
+) -> Result<(), String> {
+    let raw_hwnd = window.hwnd().map_err(|e| e.to_string())?;
+    let hwnd = raw_hwnd.0 as HWND;
+    if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
+        return Err("sticky HWND is null or invalid".into());
+    }
+    let hwnd_key = hwnd as usize;
+
+    unsafe {
+        let prev_ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let prev_had_layered = (prev_ex_style & (WS_EX_LAYERED as isize)) != 0;
+
+        let (restore_layered_on_disable, inserted_origin) =
+            if let Ok(mut map) = sticky_click_through_layered_origin().lock() {
+                if enabled {
+                    if let Some(&saved) = map.get(&hwnd_key) {
+                        (saved, false)
+                    } else {
+                        map.insert(hwnd_key, prev_had_layered);
+                        (prev_had_layered, true)
+                    }
+                } else {
+                    (map.get(&hwnd_key).copied().unwrap_or(false), false)
+                }
+            } else {
+                (false, false)
+            };
+
+        let next_ex_style = compute_windows_sticky_click_through_ex_style(
+            prev_ex_style,
+            enabled,
+            restore_layered_on_disable,
+        );
+
+        if next_ex_style != prev_ex_style {
+            if let Err(err_code) = set_window_ex_style_checked(hwnd, next_ex_style) {
+                if inserted_origin {
+                    clear_sticky_click_through_state(hwnd);
+                }
+                return Err(format!(
+                    "sticky SetWindowLongPtrW(GWL_EXSTYLE) failed (enabled={enabled}, win32={err_code})"
+                ));
+            }
+        }
+
+        if enabled || restore_layered_on_disable {
+            if let Err(err_code) = ensure_layered_full_alpha(hwnd) {
+                rollback_pet_ex_style(hwnd, prev_ex_style);
+                if inserted_origin {
+                    clear_sticky_click_through_state(hwnd);
+                }
+                return Err(format!(
+                    "sticky SetLayeredWindowAttributes(LWA_ALPHA=255) failed (enabled={enabled}, win32={err_code})"
+                ));
+            }
+        }
+
+        let z_order = if always_on_top || enabled {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        if SetWindowPos(
+            hwnd,
+            z_order,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        ) == 0
+        {
+            let err_code = GetLastError();
+            rollback_pet_ex_style(hwnd, prev_ex_style);
+            if inserted_origin {
+                clear_sticky_click_through_state(hwnd);
+            }
+            return Err(format!(
+                "sticky SetWindowPos failed after click-through update (enabled={enabled}, win32={err_code})"
+            ));
+        }
+
+        if !enabled {
+            clear_sticky_click_through_state(hwnd);
+        }
+
+        if IsWindowVisible(hwnd) != 0 {
+            let _ = RedrawWindow(
+                hwnd,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN,
+            );
+        }
+    }
+
+    Ok(())
 }
 
 /// Toggle desktop-pet click-through directly via Win32 extended styles instead of tao 0.38.0's

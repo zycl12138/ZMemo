@@ -250,6 +250,7 @@
 
   let archiveHours = $state(24);
   let shortcutText = $state('Alt+`');
+  let clickThroughShortcutText = $state('Alt+Shift+P');
   let mirrorUrlInput = $state('');
   let mirrorUrlError = $state<string | null>(null);
   let savingMirrorUrl = $state(false);
@@ -709,6 +710,7 @@
 
   let prevArchiveHours: number | undefined;
   let prevShortcut: string | undefined;
+  let prevClickThroughShortcut: string | undefined;
   let prevStripWidth: number | undefined;
   let prevPetOpacity: number | undefined;
   let prevPetGhostOpacity: number | undefined;
@@ -730,6 +732,12 @@
     if (nextShortcut !== prevShortcut) {
       prevShortcut = nextShortcut;
       shortcutText = nextShortcut;
+    }
+
+    const nextCtShortcut = settings.clickThroughShortcut ?? 'Alt+Shift+P';
+    if (nextCtShortcut !== prevClickThroughShortcut) {
+      prevClickThroughShortcut = nextCtShortcut;
+      clickThroughShortcutText = nextCtShortcut;
     }
 
     const nextStripWidth =
@@ -950,6 +958,16 @@
     }
   }
 
+  async function commitClickThroughShortcut(): Promise<void> {
+    const trimmed = clickThroughShortcutText.trim();
+    clickThroughShortcutText = trimmed;
+    const current = settings.clickThroughShortcut ?? 'Alt+Shift+P';
+    if (trimmed !== current) {
+      await onupdatesettings({ clickThroughShortcut: trimmed });
+      onnotify(trimmed ? `已更新一键穿透快捷键：${trimmed}` : '已关闭一键穿透快捷键');
+    }
+  }
+
   async function handleRunAutoArchive(): Promise<void> {
     busy = true;
     try {
@@ -1091,6 +1109,27 @@
             }}
           />
         </label>
+
+        <div class="privacy-box">
+          <label class="setting-row">
+            <span>一键穿透快捷键</span>
+            <input
+              type="text"
+              class="shortcut-input"
+              placeholder="Alt+Shift+P（留空关闭）"
+              bind:value={clickThroughShortcutText}
+              onblur={() => void commitClickThroughShortcut()}
+              onkeydown={(e) => {
+                if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+                  (e.currentTarget as HTMLInputElement).blur();
+                }
+              }}
+            />
+          </label>
+          <p class="privacy-note">
+            默认开启：按一下将桌面便签、输入框、列表和桌宠全部切为置顶穿透，再按一下全部恢复操作；留空即可关闭。
+          </p>
+        </div>
       </div>
 
       <!-- Unified Edge Docking -->

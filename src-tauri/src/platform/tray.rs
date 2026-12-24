@@ -12,6 +12,7 @@ use crate::window::{drawer, hub, pet, pet_hook, pet_memory, pet_rpg};
 
 pub const TRAY_ID: &str = "zmemo-tray";
 const MENU_TOGGLE_ID: &str = "toggle-drawer";
+const MENU_RESTORE_CLICK_THROUGH_ID: &str = "restore-click-through";
 const MENU_OPEN_HUB_ID: &str = "open-pet-hub";
 const MENU_OFF_WORK_ID: &str = "pet-off-work";
 const MENU_FOCUS_NORMAL_ID: &str = "pet-focus-normal";
@@ -65,6 +66,47 @@ fn off_work_menu_item() -> &'static Mutex<Option<MenuItem<Wry>>> {
     ITEM.get_or_init(|| Mutex::new(None))
 }
 
+fn restore_click_through_menu_item() -> &'static Mutex<Option<MenuItem<Wry>>> {
+    static ITEM: OnceLock<Mutex<Option<MenuItem<Wry>>>> = OnceLock::new();
+    ITEM.get_or_init(|| Mutex::new(None))
+}
+
+pub fn count_click_through_windows(app: &AppHandle) -> usize {
+    let Some(state) = app.try_state::<AppState>() else {
+        return 0;
+    };
+    let sticky_count = state
+        .repo
+        .list_open_sticky_windows()
+        .map(|list| list.into_iter().filter(|s| s.click_through).count())
+        .unwrap_or(0);
+    let pet_ghost = state
+        .repo
+        .get_settings()
+        .map(|cfg| {
+            cfg.pet_mode == "desktop"
+                && cfg.pet_id != "none"
+                && cfg.pet_focus_mode.eq_ignore_ascii_case("ghost")
+        })
+        .unwrap_or(false);
+    sticky_count + usize::from(pet_ghost)
+}
+
+pub fn refresh_tray_click_through_state(app: &AppHandle) {
+    let count = count_click_through_windows(app);
+    let label = if count > 0 {
+        format!("🔓 恢复全部穿透窗口 ({count})")
+    } else {
+        "🔓 恢复全部穿透窗口（暂无）".to_string()
+    };
+    if let Ok(guard) = restore_click_through_menu_item().lock() {
+        if let Some(item) = guard.as_ref() {
+            let _ = item.set_text(&label);
+            let _ = item.set_enabled(count > 0);
+        }
+    }
+}
+
 pub fn refresh_tray_off_work_state(off_work_away: bool) {
     let label = if off_work_away {
         "☀️ 开工啦（打车回来）"
@@ -110,6 +152,20 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
 
     let toggle_item = MenuItem::with_id(app, MENU_TOGGLE_ID, "展开/收起 ZMemo", true, None::<&str>)
         .map_err(|e| format!("failed to build tray toggle menu item: {e}"))?;
+    let initial_ct_count = count_click_through_windows(app);
+    let initial_ct_label = if initial_ct_count > 0 {
+        format!("🔓 恢复全部穿透窗口 ({initial_ct_count})")
+    } else {
+        "🔓 恢复全部穿透窗口（暂无）".to_string()
+    };
+    let restore_ct_item = MenuItem::with_id(
+        app,
+        MENU_RESTORE_CLICK_THROUGH_ID,
+        initial_ct_label,
+        initial_ct_count > 0,
+        None::<&str>,
+    )
+    .map_err(|e| format!("failed to build tray restore-click-through item: {e}"))?;
     let sep_top = PredefinedMenuItem::separator(app)
         .map_err(|e| format!("failed to build tray separator: {e}"))?;
     let open_hub_item = MenuItem::with_id(app, MENU_OPEN_HUB_ID, "打开养成中心", true, None::<&str>)
@@ -167,6 +223,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
         app,
         &[
             &toggle_item,
+            &restore_ct_item,
             &sep_top,
             &open_hub_item,
             &off_work_item,
@@ -191,6 +248,9 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
     if let Ok(mut guard) = off_work_menu_item().lock() {
         *guard = Some(off_work_item);
     }
+    if let Ok(mut guard) = restore_click_through_menu_item().lock() {
+        *guard = Some(restore_ct_item);
+    }
 
     #[cfg(target_os = "macos")]
     let icon = Image::from_bytes(include_bytes!("../../icons/128x128.png"))
@@ -206,6 +266,9 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
         .on_menu_event(|app, event| match event.id().as_ref() {
             MENU_TOGGLE_ID => {
                 let _ = drawer::toggle_drawer(app);
+            }
+            MENU_RESTORE_CLICK_THROUGH_ID => {
+                let _ = crate::window::sticky::restore_all_click_through_windows(app);
             }
             MENU_OPEN_HUB_ID => {
                 let app_handle = app.clone();

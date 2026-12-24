@@ -398,6 +398,24 @@ pub fn compute_windows_pet_click_through_ex_style(
     }
 }
 
+/// Compute the next Win32 `GWL_EXSTYLE` for sticky window (`note`/`group`/`list`/`compose`)
+/// click-through transitions. Unlike the desktop pet, stickies remain interactive & focusable
+/// when click-through is disabled (no `WS_EX_NOACTIVATE` forced), while staying tool windows.
+pub fn compute_windows_sticky_click_through_ex_style(
+    current_ex_style: isize,
+    enabled: bool,
+    restore_layered_on_disable: bool,
+) -> isize {
+    let base = (current_ex_style | WIN32_WS_EX_TOOLWINDOW) & !WIN32_WS_EX_APPWINDOW;
+    if enabled {
+        base | WIN32_WS_EX_LAYERED | WIN32_WS_EX_TRANSPARENT
+    } else if restore_layered_on_disable {
+        base & !WIN32_WS_EX_TRANSPARENT
+    } else {
+        base & !(WIN32_WS_EX_TRANSPARENT | WIN32_WS_EX_LAYERED)
+    }
+}
+
 /// Compute the next Win32 `GWL_EXSTYLE` for the drawer's taskbar & Win+D visibility:
 /// - `show_in_taskbar == false` (hidden from taskbar OR collapsed to edge strip): sets
 ///   `WS_EX_TOOLWINDOW` and clears `WS_EX_APPWINDOW` so Win+D does not minimize the strip and
@@ -1218,5 +1236,33 @@ mod tests {
             compute_drawer_hover_probe_point((1, 250), left_strip, false),
             Some((1, 250))
         );
+    }
+
+    #[test]
+    fn windows_sticky_click_through_ex_style_keeps_focusable_and_restores_layered_state() {
+        const WS_EX_TOPMOST_BIT: isize = 0x0000_0008;
+        let initial = WS_EX_TOPMOST_BIT | WIN32_WS_EX_APPWINDOW;
+
+        let enabled = compute_windows_sticky_click_through_ex_style(initial, true, false);
+        assert_ne!(enabled & WIN32_WS_EX_TOOLWINDOW, 0);
+        assert_eq!(enabled & WIN32_WS_EX_APPWINDOW, 0);
+        assert_ne!(enabled & WIN32_WS_EX_LAYERED, 0);
+        assert_ne!(enabled & WIN32_WS_EX_TRANSPARENT, 0);
+        assert_eq!(
+            enabled & WIN32_WS_EX_NOACTIVATE,
+            0,
+            "sticky windows must not force WS_EX_NOACTIVATE"
+        );
+
+        let disabled_no_layered =
+            compute_windows_sticky_click_through_ex_style(enabled, false, false);
+        assert_eq!(disabled_no_layered & WIN32_WS_EX_TRANSPARENT, 0);
+        assert_eq!(disabled_no_layered & WIN32_WS_EX_LAYERED, 0);
+        assert_ne!(disabled_no_layered & WIN32_WS_EX_TOOLWINDOW, 0);
+
+        let disabled_keep_layered =
+            compute_windows_sticky_click_through_ex_style(enabled, false, true);
+        assert_eq!(disabled_keep_layered & WIN32_WS_EX_TRANSPARENT, 0);
+        assert_ne!(disabled_keep_layered & WIN32_WS_EX_LAYERED, 0);
     }
 }
