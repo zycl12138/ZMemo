@@ -1107,20 +1107,22 @@ fn apply_codex_hook(env: &ScanEnv, script_path: Option<&Path>, enabled: bool) ->
     strip_zmemo_from_hooks_map(&mut root)?;
     let hooks_map = ensure_hooks_map(&mut root)?;
 
-    const EVENTS: &[(&str, &str)] = &[
-        ("UserPromptSubmit", "coding"),
-        ("PermissionRequest", "needs_attention"),
-        ("Stop", "success"),
-        ("Interrupt", "idle"),
+    // Codex enforces a hard 3s ceiling on Interrupt hooks (logging a clamp warning above 3s).
+    // ZMemo's loopback hook finishes in <=0.4s, so 3s on Interrupt is ample and warning-free.
+    const EVENTS: &[(&str, &str, u64)] = &[
+        ("UserPromptSubmit", "coding", 5),
+        ("PermissionRequest", "needs_attention", 5),
+        ("Stop", "success", 5),
+        ("Interrupt", "idle", 3),
     ];
-    for (event, state) in EVENTS {
+    for (event, state, timeout_secs) in EVENTS {
         let cmd = format_hook_command(script, "codex", state, "plain");
         let entry = json!({
             "hooks": [
                 {
                     "type": "command",
                     "command": cmd,
-                    "timeout": 5
+                    "timeout": timeout_secs
                 }
             ]
         });
@@ -1776,6 +1778,20 @@ mod tests {
         assert_eq!(codex_on.note, None);
         let text_d = fs::read_to_string(&toml_path).unwrap();
         assert_eq!(text_d, "model = \"o3\"\n\n[features]\nhooks = true\n");
+
+        // Verify Codex Interrupt hook respects Codex's 3s ceiling (no clamp warning) while others stay 5s
+        let hooks_json: Value =
+            serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
+        assert_eq!(hooks_json["hooks"]["Interrupt"][0]["hooks"][0]["timeout"], 3);
+        assert_eq!(
+            hooks_json["hooks"]["UserPromptSubmit"][0]["hooks"][0]["timeout"],
+            5
+        );
+        assert_eq!(
+            hooks_json["hooks"]["PermissionRequest"][0]["hooks"][0]["timeout"],
+            5
+        );
+        assert_eq!(hooks_json["hooks"]["Stop"][1]["hooks"][0]["timeout"], 5);
 
         // If user manually turns off config.toml hooks, scan warns with note
         fs::write(&toml_path, "[features]\nhooks = false\n").unwrap();
