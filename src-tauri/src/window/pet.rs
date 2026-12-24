@@ -348,8 +348,8 @@ const XIAOMAN_PURR_LINES: &[&str] = &[
 ];
 
 /// Single switch mirroring `src/lib/pet/xiaoman/clips.ts::XIAOMAN_ROLL_ENABLED`.
-/// Keep `false` until real rolling video frames are captured; flip to `true` to restore roll.
-const XIAOMAN_ROLL_ENABLED: bool = false;
+/// Enabled now that Xiaoman has real eye-level 8-frame belly-roll sprites.
+const XIAOMAN_ROLL_ENABLED: bool = true;
 
 const HEALING_MINI_NOTES: &[&str] = &[
     "本喵颁布：现在立刻喝一口水！",
@@ -631,6 +631,12 @@ impl PetRuntime {
     fn dto_at(&self, now: Instant, local_hour: u32) -> DesktopPetStateDto {
         let mut dto = self.body.to_dto();
         dto.focus_mode = self.focus_mode.as_str().to_string();
+        // While transitioning into an ordinary nap (playing pre-sleep yawn before `pose_reset_at`
+        // settles into `pose = "sleep"`), expose `sleeping = false` in the visual DTO so frontend
+        // sprites (e.g. `XiaomanSprite` paused={sleeping}) play the full yawn before curling up.
+        if self.body.sleeping && self.body.pose != "sleep" && self.pose_reset_at.is_some() {
+            dto.sleeping = false;
+        }
         if !self.interactive_enabled || self.focus_mode == PetFocusMode::Muted {
             dto.bubble_text = None;
         }
@@ -2732,30 +2738,7 @@ impl PetRuntime {
             }
         } else {
             // Step 4 -> full non-interruptible big action (minority of clicks), returns to original rest pose
-            let big_seq: &[(&str, &str)] = if self.is_xiaoman() && !XIAOMAN_ROLL_ENABLED {
-                &[("stand", "stretch"), ("sit", "lick-paw")]
-            } else {
-                match self.habit_profile {
-                    HabitProfile::Cat => &[
-                        ("stand", "stretch"),
-                        ("sit", "lick-paw"),
-                        ("happy", "roll"),
-                        ("happy", "hop"),
-                    ],
-                    HabitProfile::Puppy => &[
-                        ("happy", "hop"),
-                        ("happy", "chase-tail"),
-                        ("happy", "roll"),
-                        ("happy", "wag"),
-                    ],
-                    HabitProfile::Pixel => &[
-                        ("happy", "pixel-beep"),
-                        ("stand", "pixel-scan"),
-                        ("happy", "hop"),
-                        ("happy", "roll"),
-                    ],
-                }
-            };
+            let big_seq = species_big_action_sequence(self.habit_profile, self.is_xiaoman());
             let (pose, anim) = big_seq[self.big_click_cycle % big_seq.len()];
             self.big_click_cycle = self.big_click_cycle.wrapping_add(1);
             let dur_ms = anim_visual_duration_ms(anim, self.is_xiaoman());
@@ -2783,6 +2766,67 @@ impl PetRuntime {
         let delay = self.next_autonomy_delay();
         self.next_autonomy_at = now + delay;
         self.apply_affection_delta(1)
+    }
+
+    /// Execute the `"trick"` showcase menu command, rotating smoothly through all species big
+    /// actions without repeating back-to-back. Wakes cleanly from nap/sleep and hops off gracefully
+    /// if currently airborne or climbing a wall.
+    fn handle_trick_action(&mut self, now: Instant) -> i64 {
+        self.record_user_activity(now);
+        self.clear_meal_bowl();
+        self.interrupt_for_user_interaction(now);
+        self.last_explicit_interaction_at = Some(now);
+
+        if matches!(
+            self.body.surface,
+            PetSurface::Air | PetSurface::ClimbLeft | PetSurface::ClimbRight
+        ) {
+            self.body.screen_edge_climb = None;
+            self.body.anchored_window = None;
+            self.body.mantle = None;
+            self.body.surface = PetSurface::Air;
+            self.body.vx = 0.0;
+            self.body.vy = self.body.vy.max(20.0);
+            self.body.pose = "fall".to_string();
+            self.body.anim = "fall".to_string();
+            self.body.mood = "excited".to_string();
+            self.body.bubble_kind = "chat".to_string();
+            self.body.bubble_text = Some("先稳稳落下来再给你秀绝活～".to_string());
+            self.bubble_clear_at = Some(now + Duration::from_millis(2000));
+            self.pose_reset_at = None;
+            self.activity = PetActivity::Airborne {
+                allow_wall_catch: false,
+            };
+            let delay = self.next_autonomy_delay();
+            self.next_autonomy_at = now + delay;
+            return 0;
+        }
+
+        let seq = species_big_action_sequence(self.habit_profile, self.is_xiaoman());
+        let (pose, anim) = seq[self.big_click_cycle % seq.len()];
+        self.big_click_cycle = self.big_click_cycle.wrapping_add(1);
+        let dur_ms = anim_visual_duration_ms(anim, self.is_xiaoman());
+        let until = now + Duration::from_millis(dur_ms);
+
+        self.activity = PetActivity::Idle;
+        self.body.mood = match self.habit_profile {
+            HabitProfile::Puppy => "excited",
+            _ => "happy",
+        }
+        .to_string();
+        self.body.pose = pose.to_string();
+        self.body.anim = anim.to_string();
+        self.body.bubble_kind = "chat".to_string();
+        self.body.bubble_text =
+            Some(trick_bubble_for_anim(anim, self.habit_profile, self.is_xiaoman()).to_string());
+        self.bubble_clear_at = Some(now + Duration::from_millis(dur_ms.max(2400) + 700));
+        self.pose_reset_at = Some(until);
+        self.big_action_until = Some(until);
+        self.pending_reset_kind = RestSettleKind::Natural;
+        let delay = self.next_autonomy_delay();
+        self.next_autonomy_at = now + delay;
+        self.apply_affection_delta(1);
+        1
     }
 
     fn handle_species_petted(&mut self, now: Instant) -> i64 {
@@ -3006,7 +3050,10 @@ impl PetRuntime {
                         self.body.pose = habit.pose.to_string();
                     }
                     self.body.anim = habit.anim.to_string();
-                    let until = now + Duration::from_millis(habit.duration_ms);
+                    let dur_ms = habit
+                        .duration_ms
+                        .max(anim_visual_duration_ms(habit.anim, self.is_xiaoman()));
+                    let until = now + Duration::from_millis(dur_ms);
                     self.pose_reset_at = Some(until);
                     if is_big_action_anim(habit.anim) {
                         self.big_action_until = Some(until);
@@ -3127,14 +3174,25 @@ impl PetRuntime {
             HabitEffect::NapSleep => {
                 self.body.sleeping = true;
                 self.body.mood = "sleepy".to_string();
-                self.body.pose = "sleep".to_string();
+                let yawn_ms = anim_visual_duration_ms(habit.anim, self.is_xiaoman())
+                    .max(habit.duration_ms);
+                self.body.pose = if habit.anim == "yawn" {
+                    "sit".to_string()
+                } else {
+                    "sleep".to_string()
+                };
                 self.body.anim = habit.anim.to_string();
                 if let Some(txt) = line {
                     self.body.bubble_kind = "chat".to_string();
                     self.body.bubble_text = Some(txt.to_string());
                     self.bubble_clear_at = Some(now + Duration::from_millis(2800));
                 }
-                self.pose_reset_at = None;
+                self.pose_reset_at = if habit.anim == "yawn" {
+                    Some(now + Duration::from_millis(yawn_ms))
+                } else {
+                    None
+                };
+                self.pending_reset_kind = RestSettleKind::Preserve;
                 self.next_rest_pose_at = None;
                 let nap_delay = self.nap_sleep_duration();
                 self.next_autonomy_at = now + nap_delay;
@@ -3458,13 +3516,30 @@ fn anim_visual_duration_ms(anim: &str, is_xiaoman: bool) -> u64 {
         "pickup" => 190,
         "mantle" => 360,
         "alert" => 580,
-        "stretch" => 2000,
-        "lick-paw" => 2000,
-        "knead" => 2100,
+        "stretch" => {
+            if is_xiaoman {
+                2150
+            } else {
+                2000
+            }
+        }
+        "lick-paw" => {
+            if is_xiaoman {
+                1950
+            } else {
+                2000
+            }
+        }
+        "knead" => {
+            if is_xiaoman {
+                1920
+            } else {
+                2100
+            }
+        }
         "loaf" => 2550,
         "pounce" => 1400,
-        "push-ball" => 1950,
-        "bat-edge" => 1550,
+        "bat-edge" | "wave" | "push-ball" => 1550,
         "snub" => 1750,
         "chase-tail" => 1950,
         "dig" => 1550,
@@ -3477,18 +3552,138 @@ fn anim_visual_duration_ms(anim: &str, is_xiaoman: bool) -> u64 {
         "pixel-charge" => 1850,
         "roll" => {
             if is_xiaoman {
-                2450
+                2150
             } else {
                 1100
             }
         }
-        "eat" | "munch" => 1350,
-        "wave" => 1550,
-        "yawn" => 2150,
+        "eat" | "munch" => {
+            if is_xiaoman {
+                2120
+            } else {
+                1350
+            }
+        }
+        "yawn" => {
+            if is_xiaoman {
+                2350
+            } else {
+                2150
+            }
+        }
         "pout" => 1800,
         "worried-shake" => 1250,
-        "scratch" => 1650,
+        "scratch" => {
+            if is_xiaoman {
+                1750
+            } else {
+                1650
+            }
+        }
         _ => 1200,
+    }
+}
+
+fn species_big_action_sequence(
+    profile: HabitProfile,
+    is_xiaoman: bool,
+) -> &'static [(&'static str, &'static str)] {
+    if is_xiaoman && !XIAOMAN_ROLL_ENABLED {
+        return &[
+            ("stand", "stretch"),
+            ("sit", "lick-paw"),
+            ("sit", "knead"),
+            ("sit", "scratch"),
+            ("sit", "wave"),
+            ("sit", "yawn"),
+            ("stand", "pounce"),
+        ];
+    }
+    match profile {
+        HabitProfile::Cat => &[
+            ("stand", "stretch"),
+            ("sit", "lick-paw"),
+            ("happy", "roll"),
+            ("sit", "knead"),
+            ("sit", "scratch"),
+            ("sit", "wave"),
+            ("sit", "yawn"),
+            ("stand", "pounce"),
+        ],
+        HabitProfile::Puppy => &[
+            ("happy", "hop"),
+            ("happy", "chase-tail"),
+            ("happy", "roll"),
+            ("happy", "wag"),
+            ("sit", "wave"),
+            ("sit", "scratch"),
+            ("stand", "dig"),
+            ("sit", "yawn"),
+        ],
+        HabitProfile::Pixel => &[
+            ("happy", "pixel-beep"),
+            ("stand", "pixel-scan"),
+            ("happy", "hop"),
+            ("happy", "roll"),
+            ("sit", "wave"),
+            ("sit", "pixel-charge"),
+        ],
+    }
+}
+
+fn trick_bubble_for_anim(anim: &str, profile: HabitProfile, is_xiaoman: bool) -> &'static str {
+    match anim {
+        "stretch" => {
+            if is_xiaoman {
+                "小满伸个大长懒腰～"
+            } else {
+                "伸个大懒腰～骨头都松快啦"
+            }
+        }
+        "lick-paw" => {
+            if is_xiaoman {
+                "小满舔舔小肉垫，洗把脸～"
+            } else {
+                "舔舔小爪子，仪容满分！"
+            }
+        }
+        "roll" => match profile {
+            HabitProfile::Cat => {
+                if is_xiaoman {
+                    "小满翻个毛绒肚皮给你看～"
+                } else {
+                    "翻个毛绒肚皮给你看…限时三秒哦"
+                }
+            }
+            HabitProfile::Puppy => "咕噜咕噜翻肚皮！求夸夸 🐾",
+            HabitProfile::Pixel => "360° 像素翻滚特技达成 ★",
+        },
+        "knead" => "踩踩奶～给你按个软绵绵的摩～",
+        "scratch" => match profile {
+            HabitProfile::Puppy => "后腿啪嗒挠挠耳朵，好痒呀～",
+            _ => "后爪挠挠耳朵再甩甩头～",
+        },
+        "wave" => match profile {
+            HabitProfile::Puppy => "汪！举起小爪子跟你打招呼 🐾",
+            HabitProfile::Pixel => "HI PLAYER! 像素招手致意 👋",
+            HabitProfile::Cat => "招招小爪子～给你比个心！",
+        },
+        "yawn" => match profile {
+            HabitProfile::Puppy => "嗷呜——打个大哈欠，瞬间满电！",
+            _ => "啊呜——打个大哈欠，继续陪你～",
+        },
+        "pounce" => "咻！看本喵一记精准飞扑！",
+        "hop" => match profile {
+            HabitProfile::Pixel => "JUMP! 8-BIT 跳跃特技 ⬆",
+            _ => "蹦跶一下！今天活力满满 ✨",
+        },
+        "chase-tail" => "转圈圈追尾巴——差一点就咬到啦！",
+        "wag" => "尾巴摇成小风扇！随时待命 🐾",
+        "dig" => "刨刨刨！挖个好运小宝藏给你 🦴",
+        "pixel-beep" => "♪ BEEP-BOOP! 像素音效连播！",
+        "pixel-scan" => "SCANNING... 检测到超高颜值主人 ✓",
+        "pixel-charge" => "⚡ 像素核心充能 100%！",
+        _ => "看我给你秀个拿手动作 ✨",
     }
 }
 
@@ -3517,6 +3712,8 @@ fn is_big_action_anim(anim: &str) -> bool {
             | "greet"
             | "wag"
             | "wave"
+            | "yawn"
+            | "scratch"
             | "pixel-beep"
             | "pixel-scan"
             | "pixel-charge"
@@ -5877,6 +6074,9 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
             "click" => {
                 let _ = rt.handle_species_click(now);
                 bond_delta = 1;
+            }
+            "trick" => {
+                bond_delta = rt.handle_trick_action(now);
             }
             "feed" => {
                 let was_waiting = rt.is_meal_waiting() && rt.routine_enabled;
@@ -8869,9 +9069,9 @@ mod tests {
     }
 
     #[test]
-    fn xiaoman_fifty_clicks_never_roll_and_petted_stays_in_rest_pose_while_other_species_still_roll() {
+    fn xiaoman_big_clicks_unlock_all_eight_real_cat_actions_and_petted_triggers_petted_pose() {
         let t0 = Instant::now();
-        // 1. Xiaoman: 50 spaced clicks MUST NEVER emit `roll`, only stretch/lick-paw + small reactions
+        // 1. With XIAOMAN_ROLL_ENABLED=true, Xiaoman cycles through all 8 real-cat big actions!
         let mut xm = PetRuntime::new_at(t0);
         xm.pet_id = "xiaoman".to_string();
         xm.habit_profile = HabitProfile::Cat;
@@ -8880,6 +9080,7 @@ mod tests {
         xm.last_rest_pose = RestPose::Lie;
         let mut xm_big_anims: Vec<String> = Vec::new();
         let mut now = t0;
+        // 8 big actions * 5 clicks/cycle = 40 clicks; run 50 clicks to wrap around cleanly.
         for _ in 0..50 {
             if let Some(reset_at) = xm.pose_reset_at {
                 if now >= reset_at {
@@ -8888,8 +9089,10 @@ mod tests {
                 }
             }
             xm.handle_species_click(now);
-            assert_ne!(xm.body.anim, "roll", "xiaoman must never roll while XIAOMAN_ROLL_ENABLED=false");
-            assert_ne!(xm.body.pose, "petted", "xiaoman click must never enter supine petted pose");
+            assert_ne!(
+                xm.body.pose, "petted",
+                "xiaoman click must never enter supine petted pose"
+            );
             if xm.big_action_until.map(|u| now < u).unwrap_or(false) {
                 xm_big_anims.push(xm.body.anim.clone());
                 now = xm.big_action_until.unwrap() + Duration::from_millis(50);
@@ -8897,11 +9100,17 @@ mod tests {
                 now += Duration::from_millis(320);
             }
         }
-        assert!(xm_big_anims.iter().any(|a| a == "stretch"), "xiaoman should still stretch");
-        assert!(xm_big_anims.iter().any(|a| a == "lick-paw"), "xiaoman should still lick-paw");
-        assert!(xm_big_anims.iter().all(|a| a != "roll" && a != "hop"));
+        for expected in [
+            "stretch", "lick-paw", "roll", "knead", "scratch", "wave", "yawn", "pounce",
+        ] {
+            assert!(
+                xm_big_anims.iter().any(|a| a == expected),
+                "xiaoman big click cycle missing {expected}; got {:?}",
+                xm_big_anims
+            );
+        }
 
-        // 2. Xiaoman petted at high affection stays in current rest pose (`stand`/`sit`/`lie`) with anim `petted`
+        // 2. Xiaoman petted at high affection enters `petted` pose cleanly
         for start_pose in [RestPose::Stand, RestPose::Sit, RestPose::Lie] {
             let mut xp = PetRuntime::new_at(t0);
             xp.pet_id = "xiaoman".to_string();
@@ -8910,8 +9119,8 @@ mod tests {
             xp.body.pose = start_pose.as_str().to_string();
             xp.last_rest_pose = start_pose;
             xp.handle_species_petted(t0);
-            assert_eq!(xp.body.pose, start_pose.as_str(), "xiaoman petted must preserve rest pose");
-            assert_eq!(xp.body.anim, "petted");
+            assert_eq!(xp.body.pose, "petted", "xiaoman petted must enter petted pose");
+            assert_eq!(xp.body.anim, "pat");
         }
 
         // 3. Other species (`cat`, `puppy`, `pixel`) MUST still roll across 50 clicks!
@@ -8949,6 +9158,268 @@ mod tests {
             }
             assert!(saw_roll, "non-xiaoman species {pet_id} must still perform roll");
         }
+    }
+
+    #[test]
+    fn wave12_new_habits_selectable_without_duplicates_and_nap_yawns_before_sleeping() {
+        use crate::window::pet_physics::habits::HABIT_TABLE;
+        use std::collections::HashSet;
+
+        let valid_anims: HashSet<&str> = [
+            "none",
+            "walk",
+            "run",
+            "hop",
+            "celebrate",
+            "wag",
+            "tilt",
+            "shy",
+            "perk",
+            "pat",
+            "yawn",
+            "worried-shake",
+            "nod",
+            "land",
+            "type",
+            "petted",
+            "dangle",
+            "climb",
+            "eat",
+            "pout",
+            "roll",
+            "wave",
+            "mantle",
+            "pickup",
+            "alert",
+            "scratch",
+            "lick-paw",
+            "stretch",
+            "knead",
+            "loaf",
+            "pounce",
+            "bat-edge",
+            "push-ball",
+            "snub",
+            "chase-tail",
+            "dig",
+            "wait-lie",
+            "greet",
+            "fetch-ball",
+            "pixel-beep",
+            "pixel-scan",
+            "pixel-charge",
+        ]
+        .into_iter()
+        .collect();
+
+        for h in HABIT_TABLE {
+            assert!(
+                valid_anims.contains(h.anim),
+                "habit {} uses unknown PetAnim '{}'",
+                h.id,
+                h.anim
+            );
+            assert!(
+                !h.lines.is_empty(),
+                "habit {} must provide at least one bubble line",
+                h.id
+            );
+        }
+
+        let expected_new_ids: &[(HabitProfile, &[&str])] = &[
+            (
+                HabitProfile::Cat,
+                &[
+                    "cat_yawn_awake",
+                    "cat_scratch_ear",
+                    "cat_belly_roll",
+                    "cat_wave_hi",
+                    "cat_snack_nibble",
+                ],
+            ),
+            (
+                HabitProfile::Puppy,
+                &[
+                    "puppy_yawn_awake",
+                    "puppy_scratch_ear",
+                    "puppy_belly_roll",
+                    "puppy_wave_paw",
+                ],
+            ),
+            (
+                HabitProfile::Pixel,
+                &[
+                    "pixel_happy_roll",
+                    "pixel_wave_hello",
+                    "pixel_sleepy_yawn",
+                ],
+            ),
+        ];
+
+        let t0 = Instant::now();
+        for &(profile, new_ids) in expected_new_ids {
+            let ctx = HabitContext {
+                profile,
+                idle_secs: 60,
+                affection: 60,
+                mood: "cozy",
+                time_band: HabitTimeBand::Daytime,
+                location: HabitLocation::Floor,
+                has_cursor: true,
+                has_zmemo_open: false,
+                recent_return: false,
+                mischief_enabled: false,
+                user_typing: false,
+                is_in_window: true,
+            };
+
+            // Verify zero back-to-back duplicates and that every new habit is selectable
+            let mut seen: HashSet<&'static str> = HashSet::new();
+            let mut last_id: Option<&'static str> = None;
+            let cooldowns = HashMap::new();
+            for roll in 0..400_u64 {
+                let picked = select_habit(&ctx, t0, &cooldowns, last_id, roll)
+                    .expect("eligible habit");
+                if let Some(prev) = last_id {
+                    assert_ne!(
+                        picked.id, prev,
+                        "select_habit repeated {} back-to-back for {profile:?}",
+                        picked.id
+                    );
+                }
+                seen.insert(picked.id);
+                last_id = Some(picked.id);
+            }
+            for &id in new_ids {
+                assert!(
+                    seen.contains(id),
+                    "new habit {id} was never selected for {profile:?}; seen={seen:?}"
+                );
+            }
+        }
+
+        // Verify cat_nap plays yawn visually (`pose="sit", anim="yawn", dto.sleeping=false`)
+        // before settling into `pose="sleep", anim="none", dto.sleeping=true`.
+        let mut rt = PetRuntime::new_at(t0);
+        rt.pet_id = "xiaoman".to_string();
+        rt.habit_profile = HabitProfile::Cat;
+        rt.body.surface = PetSurface::Floor;
+        rt.body.pose = "sit".to_string();
+        rt.last_interaction_at = t0;
+        let t_nap = t0 + Duration::from_secs(60);
+        // Put every other cat habit on cooldown so `cat_nap` is guaranteed to fire.
+        for h in HABIT_TABLE {
+            if h.profile == HabitProfile::Cat && h.id != "cat_nap" {
+                rt.habit_cooldowns.insert(h.id, t_nap);
+            }
+        }
+        assert!(rt.trigger_species_habit(t_nap, &[], &[], false, 14));
+        assert_eq!(rt.last_habit_id, Some("cat_nap"));
+        assert!(rt.body.sleeping, "nap invariant: body.sleeping stays true");
+        assert_eq!(rt.body.pose, "sit");
+        assert_eq!(rt.body.anim, "yawn");
+        let yawn_reset = rt
+            .pose_reset_at
+            .expect("cat_nap must schedule yawn->sleep settle");
+        assert!(
+            yawn_reset.saturating_duration_since(t_nap)
+                >= Duration::from_millis(anim_visual_duration_ms("yawn", true))
+        );
+        let dto_yawn = rt.dto_at(t_nap, 14);
+        assert_eq!(dto_yawn.pose, "sit");
+        assert_eq!(dto_yawn.anim, "yawn");
+        assert!(
+            !dto_yawn.sleeping,
+            "visual DTO must stay unpaused during pre-nap yawn"
+        );
+
+        // When pose_reset_at expires, pet curls cleanly into sleep!
+        let kind = rt.pending_reset_kind;
+        rt.settle_to_rest(yawn_reset, 14, kind);
+        let dto_sleep = rt.dto_at(yawn_reset, 14);
+        assert_eq!(dto_sleep.pose, "sleep");
+        assert_eq!(dto_sleep.anim, "none");
+        assert!(dto_sleep.sleeping);
+    }
+
+    #[test]
+    fn trick_action_cycles_all_species_wakes_from_sleep_and_respects_visual_durations() {
+        assert!(
+            !quiet_ignores_action(false, "trick"),
+            "trick menu command must remain available even with interaction off"
+        );
+        assert!(is_big_action_anim("yawn"));
+        assert!(is_big_action_anim("scratch"));
+
+        let t0 = Instant::now();
+        for (pet_id, profile, expected_len) in [
+            ("xiaoman", HabitProfile::Cat, 8usize),
+            ("cat", HabitProfile::Cat, 8usize),
+            ("puppy", HabitProfile::Puppy, 8usize),
+            ("pixel", HabitProfile::Pixel, 6usize),
+        ] {
+            let mut rt = PetRuntime::new_at(t0);
+            rt.pet_id = pet_id.to_string();
+            rt.habit_profile = profile;
+            rt.body.surface = PetSurface::Floor;
+            // Start asleep / in deep sleep to verify clean wakeup
+            rt.body.sleeping = true;
+            rt.deep_sleep_active = true;
+            rt.body.pose = "sleep".to_string();
+            rt.body.anim = "none".to_string();
+
+            let mut seen_anims: Vec<String> = Vec::new();
+            let mut now = t0 + Duration::from_secs(10);
+            for step in 0..expected_len {
+                let prev_aff = rt.body.affection;
+                let delta = rt.handle_trick_action(now);
+                assert_eq!(delta, 1);
+                assert_eq!(rt.body.affection, (prev_aff + 1).min(100));
+                assert!(!rt.body.sleeping && !rt.deep_sleep_active);
+                assert_eq!(rt.activity, PetActivity::Idle);
+                assert!(rt.body.bubble_text.is_some());
+
+                let expected_dur = anim_visual_duration_ms(&rt.body.anim, pet_id == "xiaoman");
+                let expected_until = now + Duration::from_millis(expected_dur);
+                assert_eq!(rt.big_action_until, Some(expected_until));
+                assert_eq!(rt.pose_reset_at, Some(expected_until));
+                assert_eq!(rt.pending_reset_kind, RestSettleKind::Natural);
+
+                if let Some(prev) = seen_anims.last() {
+                    assert_ne!(
+                        prev, &rt.body.anim,
+                        "{pet_id} trick step {step} repeated {prev} back-to-back"
+                    );
+                }
+                seen_anims.push(rt.body.anim.clone());
+                now = expected_until + Duration::from_millis(50);
+            }
+
+            let unique: std::collections::HashSet<&str> =
+                seen_anims.iter().map(String::as_str).collect();
+            assert_eq!(
+                unique.len(),
+                expected_len,
+                "{pet_id} trick must visit all {expected_len} distinct actions; got {:?}",
+                seen_anims
+            );
+        }
+
+        // Climbing a wall -> hops off gracefully into Airborne instead of corrupting climb state
+        let mut climb_rt = PetRuntime::new_at(t0);
+        climb_rt.pet_id = "xiaoman".to_string();
+        climb_rt.habit_profile = HabitProfile::Cat;
+        climb_rt.body.surface = PetSurface::ClimbLeft;
+        climb_rt.activity = PetActivity::Climbing;
+        let delta = climb_rt.handle_trick_action(t0 + Duration::from_secs(1));
+        assert_eq!(delta, 0);
+        assert_eq!(climb_rt.body.surface, PetSurface::Air);
+        assert!(matches!(
+            climb_rt.activity,
+            PetActivity::Airborne {
+                allow_wall_catch: false
+            }
+        ));
     }
 
     #[test]
