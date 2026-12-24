@@ -23,6 +23,8 @@
     compact?: boolean;
     size?: number;
     sleeping?: boolean;
+    /** Host window is genuinely hidden/collapsed/dormant (pause immediately with 0 timers). */
+    dormant?: boolean;
     walkCycles?: number | 'infinite';
     typingPace?: 'normal' | 'fast';
     /** Perched behind an edge: photo pets show only head and chest. */
@@ -43,6 +45,7 @@
     compact = false,
     size,
     sleeping = false,
+    dormant = false,
     walkCycles = 8,
     typingPace = 'normal',
     peek = false,
@@ -203,7 +206,7 @@
     const totalDrop = Math.max(0.08, Math.abs(1 - activeEnv.syOut));
     const remainingDrop = Math.abs(morphSy - activeEnv.syOut);
     const frac = Math.max(0.45, Math.min(1, remainingDrop / totalDrop));
-    const baseMs = morphQueue.length > 1 ? 95 : 105;
+    const baseMs = morphQueue.length > 1 ? 125 : 135;
     phaseDurationMs = Math.round(baseMs * frac);
     ensureRafRunning();
   }
@@ -215,9 +218,9 @@
     startSy = morphSy;
     startY = 0;
     startRot = 0;
-    // Pass-through `sit` waypoint rebounds crisply (~115ms) so it stays clearly readable without dragging;
-    // final destination rebounds with gentle cartoon overshoot (~185ms).
-    phaseDurationMs = hasMoreSteps ? 115 : 185;
+    // Pass-through `sit` waypoint rebounds cleanly (~145ms) so stand -> sit -> lie stays unhurried;
+    // final destination rebounds with gentle cartoon overshoot (~210ms).
+    phaseDurationMs = hasMoreSteps ? 145 : 210;
     ensureRafRunning();
   }
 
@@ -630,7 +633,7 @@
       anim={mode === 'empty' ? 'none' : anim}
       width={mode === 'empty' ? 88 : renderWidth}
       height={mode === 'empty' ? 76 : renderHeight}
-      paused={sleeping}
+      paused={dormant}
       {peek}
       {moveSpeed}
     />

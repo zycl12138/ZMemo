@@ -29,8 +29,9 @@ export interface TransitionPlan {
 }
 
 const URGENT_CLIPS = new Set<ClipId>(['dangle', 'climb', 'peek']);
-const SIT_ANCHOR_CLIPS = new Set<ClipId>(['groom', 'yawn', 'bat_paw', 'scratch', 'eat']);
+const SIT_ANCHOR_CLIPS = new Set<ClipId>(['groom', 'yawn', 'bat_paw', 'scratch', 'eat', 'alert']);
 const STAND_ANCHOR_CLIPS = new Set<ClipId>(['stretch', 'pounce', 'knead', 'walk', 'trot']);
+const LOAF_ANCHOR_CLIPS = new Set<ClipId>(['belly_roll', 'pout']);
 
 function entryFrameOf(clip: ClipId): number {
   if (clip === 'sit') return 0;
@@ -58,7 +59,7 @@ function framesSegment(
 }
 
 /**
- * When leaving `walk` or `trot` mid-stride, advance 1-2 quick frames (<=110ms) to a planted
+ * When leaving `walk` or `trot` mid-stride, advance 1-2 quick frames (<=120ms) to a planted
  * 4-paw stance frame so paws never freeze mid-air before bridging into the next action.
  */
 function locomotionPlantFrames(clip: 'walk' | 'trot', curFrame: number): number[] {
@@ -68,21 +69,32 @@ function locomotionPlantFrames(clip: 'walk' | 'trot', curFrame: number): number[
     if (safeF === 6) return [7];
     if (safeF === 5) return [6, 7];
     if (safeF === 4) return [6, 7];
-    // Frames 1..3: take one quick planted step forward toward compact stance
     return [Math.min(7, safeF + 1), 7];
   }
-  // trot: compact planted frame is 7
   if (safeF === 7) return [];
   if (safeF === 6) return [7];
   if (safeF === 5) return [6, 7];
   return [Math.min(7, safeF + 1), 7];
 }
 
+function isSitTier(clip: ClipId): boolean {
+  return clip === 'sit' || SIT_ANCHOR_CLIPS.has(clip);
+}
+
+function isStandTier(clip: ClipId): boolean {
+  return clip === 'stand' || STAND_ANCHOR_CLIPS.has(clip);
+}
+
+function isLoafTier(clip: ClipId): boolean {
+  return clip === 'loaf' || LOAF_ANCHOR_CLIPS.has(clip);
+}
+
 /**
- * Plan an ultra-smooth, pose-graph-routed transition from `(fromClip, fromFrame)` -> `toClip`.
- * - Shared `sleep` atlas routes (`sit <-> loaf <-> sleep`) use 100% real frames with ZERO crossfade!
- * - `belly_roll` (F0 & F7 = grounded loaf) connects seamlessly through `sleep[2]` (loaf).
- * - Urgent states (`dangle`, `climb`, `peek`) use snappy 90ms (3-step) direct bridges.
+ * Plan a natural, real-cat-paced pose-graph transition from `(fromClip, fromFrame)` -> `toClip`.
+ * - Uses the dedicated 8-frame `stand_to_lie` atlas (F0 stand -> F3 sit -> F4..F7 crouch & lie down)
+ *   for authentic bidirectional stand <-> sit <-> loaf transitions (forward = lie down, reverse = stand up!).
+ * - Uses the 8-frame `sleep` atlas (F3..F7) to gently lower head, close eyes, and curl asleep (and reverse on wake!).
+ * - Urgent states (`dangle`, `climb`, `peek`) use snappy 90ms direct bridges.
  * - Reduced motion returns an empty instant-cut plan (0ms).
  */
 export function planTransition(
@@ -119,250 +131,230 @@ export function planTransition(
     };
   }
 
-  // 3. Leaving walk / trot: plant paws first (<=110ms), then route smoothly to target
+  // 3. Leaving walk / trot: plant paws first, then transition smoothly through `stand_to_lie` when sitting/lying
   if (fromClip === 'walk' || fromClip === 'trot') {
     const plant = locomotionPlantFrames(fromClip, fromFrame);
     const segments: TransitionSegment[] = [];
     if (plant.length > 0) {
-      segments.push(framesSegment(CLIPS[fromClip].atlas, plant, 55));
+      segments.push(framesSegment(CLIPS[fromClip].atlas, plant, 60));
     }
     if (toClip === 'stand') {
-      segments.push(bridgeSegment('stand_idle', 0, 120, 4, 'gentle'));
+      segments.push(bridgeSegment('stand_idle', 0, 125, 4, 'gentle'));
       return { segments, skipsTargetPlay: false, targetStartIdx: 0 };
     }
-    if (toClip === 'loaf') {
-      segments.push(bridgeSegment('sleep', 0, 115, 4, 'gentle'));
-      segments.push(framesSegment('sleep', [1, 2], 85));
+    if (isSitTier(toClip)) {
+      segments.push(bridgeSegment('stand_to_lie', 0, 95, 3, 'gentle'));
+      segments.push(framesSegment('stand_to_lie', [1, 2, 3], 115));
+      segments.push(bridgeSegment(targetDef.atlas, targetEntry, 95, 3, 'settle'));
+      return { segments, skipsTargetPlay: false, targetStartIdx: 0 };
+    }
+    if (isLoafTier(toClip)) {
+      segments.push(bridgeSegment('stand_to_lie', 0, 95, 3, 'gentle'));
+      segments.push(framesSegment('stand_to_lie', [1, 2, 3, 4, 5, 6, 7], 110));
+      segments.push(bridgeSegment(targetDef.atlas, targetEntry, 95, 3, 'settle'));
       return { segments, skipsTargetPlay: false, targetStartIdx: 0 };
     }
     if (toClip === 'sleep') {
-      segments.push(bridgeSegment('sleep', 0, 115, 4, 'gentle'));
-      segments.push(framesSegment('sleep', [1, 2, 3, 4, 5, 6, 7], 95));
+      segments.push(bridgeSegment('stand_to_lie', 0, 95, 3, 'gentle'));
+      segments.push(framesSegment('stand_to_lie', [1, 2, 3, 4, 5, 6, 7], 110));
+      segments.push(framesSegment('sleep', [3, 4, 5, 6, 7], 140));
       return { segments, skipsTargetPlay: true, targetStartIdx: 0 };
-    }
-    if (toClip === 'belly_roll') {
-      segments.push(bridgeSegment('sleep', 2, 130, 4, 'gentle'));
-      return { segments, skipsTargetPlay: false, targetStartIdx: 0 };
     }
     segments.push(bridgeSegment(targetDef.atlas, targetEntry, 120, 4, 'gentle'));
     return { segments, skipsTargetPlay: false, targetStartIdx: 0 };
   }
 
-  // 4. Shared `sleep` atlas real-frame pose-graph transitions (ZERO crossfade!)
-  if (fromClip === 'sit' && toClip === 'loaf') {
-    const seq = fromFrame === 0 ? [1, 2] : [0, 1, 2];
-    return {
-      segments: [framesSegment('sleep', seq, 95)],
-      skipsTargetPlay: false,
-      targetStartIdx: 0
-    };
-  }
-  if (fromClip === 'loaf' && toClip === 'sit') {
-    const seq = fromFrame === 2 ? [1, 0] : [2, 1, 0];
-    return {
-      segments: [framesSegment('sleep', seq, 90)],
-      skipsTargetPlay: false,
-      targetStartIdx: 0
-    };
-  }
-  if (fromClip === 'loaf' && toClip === 'sleep') {
-    return {
-      segments: [framesSegment('sleep', [3, 4, 5, 6, 7], 105)],
-      skipsTargetPlay: true,
-      targetStartIdx: 0
-    };
-  }
-  if (fromClip === 'sit' && toClip === 'sleep') {
-    return {
-      segments: [framesSegment('sleep', [1, 2, 3, 4, 5, 6, 7], 100)],
-      skipsTargetPlay: true,
-      targetStartIdx: 0
-    };
-  }
-  if (fromClip === 'sleep' && toClip === 'sit') {
-    return {
-      segments: [framesSegment('sleep', [6, 5, 4, 3, 2, 1, 0], 75)],
-      skipsTargetPlay: false,
-      targetStartIdx: 0
-    };
-  }
-  if (fromClip === 'sleep' && toClip === 'loaf') {
-    return {
-      segments: [framesSegment('sleep', [5, 3, 2], 75)],
-      skipsTargetPlay: false,
-      targetStartIdx: 0
-    };
-  }
-  if (fromClip === 'sleep' && toClip === 'belly_roll') {
-    return {
-      segments: [
-        framesSegment('sleep', [5, 3, 2], 75),
-        bridgeSegment('belly_roll', 0, 95, 3, 'settle')
-      ],
-      skipsTargetPlay: false,
-      targetStartIdx: 0
-    };
-  }
+  // 4. Waking up from curled `sleep`: gently lift head & open eyes first, then rise to target tier!
   if (fromClip === 'sleep') {
-    // Wake from curled sleep through sitting (`sleep[7, 4, 1, 0]`) then optical bridge to target
+    if (toClip === 'loaf') {
+      return {
+        segments: [framesSegment('sleep', [6, 5, 4, 3, 2], 115)],
+        skipsTargetPlay: false,
+        targetStartIdx: 0
+      };
+    }
+    if (isLoafTier(toClip)) {
+      return {
+        segments: [
+          framesSegment('sleep', [6, 5, 4, 3, 2], 110),
+          bridgeSegment(targetDef.atlas, targetEntry, 100, 3, 'settle')
+        ],
+        skipsTargetPlay: false,
+        targetStartIdx: 0
+      };
+    }
+    if (toClip === 'sit') {
+      return {
+        segments: [
+          framesSegment('sleep', [6, 5, 4, 3], 105),
+          bridgeSegment('stand_to_lie', 7, 80, 3, 'settle'),
+          framesSegment('stand_to_lie', [6, 5, 4, 3], 105),
+          bridgeSegment('sleep', 0, 85, 3, 'settle')
+        ],
+        skipsTargetPlay: false,
+        targetStartIdx: 0
+      };
+    }
+    if (isSitTier(toClip)) {
+      return {
+        segments: [
+          framesSegment('sleep', [6, 4, 2], 95),
+          bridgeSegment('stand_to_lie', 7, 75, 3, 'settle'),
+          framesSegment('stand_to_lie', [5, 4, 3], 95),
+          bridgeSegment(targetDef.atlas, targetEntry, 100, 3, 'gentle')
+        ],
+        skipsTargetPlay: false,
+        targetStartIdx: 0
+      };
+    }
+    // Waking into `stand` or any standing/locomotion clip: lift head -> sit -> push up to stand -> target
     return {
       segments: [
-        framesSegment('sleep', [4, 1, 0], 65),
-        bridgeSegment(targetDef.atlas, targetEntry, 120, 4, 'gentle')
+        framesSegment('sleep', [6, 4, 2], 95),
+        bridgeSegment('stand_to_lie', 7, 75, 3, 'settle'),
+        framesSegment('stand_to_lie', [6, 4, 3, 2, 1, 0], 95),
+        bridgeSegment(targetDef.atlas, targetEntry, 105, 4, 'gentle')
       ],
       skipsTargetPlay: false,
       targetStartIdx: 0
     };
   }
 
-  // 5. `belly_roll` connections (F0 and F7 are exact grounded loaf!)
-  if (fromClip === 'sit' && toClip === 'belly_roll') {
-    return {
-      segments: [
-        framesSegment('sleep', [1, 2], 85),
-        bridgeSegment('belly_roll', 0, 90, 3, 'settle')
-      ],
-      skipsTargetPlay: false,
-      targetStartIdx: 0
-    };
-  }
-  if (fromClip === 'loaf' && toClip === 'belly_roll') {
-    return {
-      segments: [bridgeSegment('belly_roll', 0, 95, 3, 'settle')],
-      skipsTargetPlay: false,
-      targetStartIdx: 0
-    };
-  }
-  if (fromClip === 'belly_roll' && toClip === 'sit') {
-    return {
-      segments: [
-        bridgeSegment('sleep', 2, 90, 3, 'settle'),
-        framesSegment('sleep', [1, 0], 85)
-      ],
-      skipsTargetPlay: false,
-      targetStartIdx: 0
-    };
-  }
-  if (fromClip === 'belly_roll' && toClip === 'loaf') {
-    return {
-      segments: [bridgeSegment('sleep', 2, 95, 3, 'settle')],
-      skipsTargetPlay: false,
-      targetStartIdx: 0
-    };
-  }
-  if (fromClip === 'belly_roll' && toClip === 'sleep') {
-    return {
-      segments: [
-        bridgeSegment('sleep', 2, 90, 3, 'settle'),
-        framesSegment('sleep', [3, 4, 5, 6, 7], 100)
-      ],
-      skipsTargetPlay: true,
-      targetStartIdx: 0
-    };
-  }
-  if (fromClip === 'belly_roll' && toClip === 'stand') {
-    return {
-      segments: [
-        bridgeSegment('sleep', 2, 85, 3, 'settle'),
-        framesSegment('sleep', [1, 0], 80),
-        bridgeSegment('stand_idle', 0, 120, 4, 'gentle')
-      ],
-      skipsTargetPlay: false,
-      targetStartIdx: 0
-    };
-  }
-
-  // 6. `stand` <-> `loaf` / `sleep` / `belly_roll`
-  if (fromClip === 'stand' && toClip === 'loaf') {
-    return {
-      segments: [
-        bridgeSegment('sleep', 0, 130, 4, 'gentle'),
-        framesSegment('sleep', [1, 2], 90)
-      ],
-      skipsTargetPlay: false,
-      targetStartIdx: 0
-    };
-  }
-  if (fromClip === 'loaf' && toClip === 'stand') {
-    return {
-      segments: [
-        framesSegment('sleep', [1, 0], 85),
-        bridgeSegment('stand_idle', 0, 130, 4, 'gentle')
-      ],
-      skipsTargetPlay: false,
-      targetStartIdx: 0
-    };
-  }
-  if (fromClip === 'stand' && toClip === 'sleep') {
-    return {
-      segments: [
-        bridgeSegment('sleep', 0, 130, 4, 'gentle'),
-        framesSegment('sleep', [1, 2, 3, 4, 5, 6, 7], 95)
-      ],
-      skipsTargetPlay: true,
-      targetStartIdx: 0
-    };
-  }
-  if (fromClip === 'stand' && toClip === 'belly_roll') {
-    return {
-      segments: [bridgeSegment('belly_roll', 0, 150, 5, 'gentle')],
-      skipsTargetPlay: false,
-      targetStartIdx: 0
-    };
-  }
-
-  // 7. Sitting-anchor clips (`groom`, `yawn`, `bat_paw`, `scratch`, `eat`) curling into `loaf`/`sleep`
-  if (SIT_ANCHOR_CLIPS.has(fromClip) && toClip === 'sleep') {
-    return {
-      segments: [
-        bridgeSegment('sleep', 0, 115, 4, 'gentle'),
-        framesSegment('sleep', [1, 2, 3, 4, 5, 6, 7], 95)
-      ],
-      skipsTargetPlay: true,
-      targetStartIdx: 0
-    };
-  }
-  if (SIT_ANCHOR_CLIPS.has(fromClip) && toClip === 'loaf') {
-    return {
-      segments: [
-        bridgeSegment('sleep', 0, 115, 4, 'gentle'),
-        framesSegment('sleep', [1, 2], 90)
-      ],
-      skipsTargetPlay: false,
-      targetStartIdx: 0
-    };
-  }
-
-  // 8. Any other clip -> `sleep`: bridge smoothly into `sleep[0]` then curl down
+  // 5. Falling asleep (`* -> sleep`): real crouch -> lie down (`stand_to_lie`) -> close eyes & curl (`sleep[3..7]`)
   if (toClip === 'sleep') {
+    if (fromClip === 'loaf') {
+      return {
+        segments: [framesSegment('sleep', [3, 4, 5, 6, 7], 150)],
+        skipsTargetPlay: true,
+        targetStartIdx: 0
+      };
+    }
+    if (isLoafTier(fromClip)) {
+      return {
+        segments: [
+          bridgeSegment('sleep', 2, 100, 3, 'settle'),
+          framesSegment('sleep', [3, 4, 5, 6, 7], 150)
+        ],
+        skipsTargetPlay: true,
+        targetStartIdx: 0
+      };
+    }
+    if (fromClip === 'sit') {
+      return {
+        segments: [
+          bridgeSegment('stand_to_lie', 3, 85, 3, 'settle'),
+          framesSegment('stand_to_lie', [4, 5, 6, 7], 135),
+          framesSegment('sleep', [3, 4, 5, 6, 7], 150)
+        ],
+        skipsTargetPlay: true,
+        targetStartIdx: 0
+      };
+    }
+    if (isSitTier(fromClip)) {
+      // E.g. `yawn -> sleep`: finish yawn -> lean forward & lie down -> close eyes & sleep!
+      return {
+        segments: [
+          bridgeSegment('stand_to_lie', 3, 105, 4, 'gentle'),
+          framesSegment('stand_to_lie', [4, 5, 6, 7], 140),
+          framesSegment('sleep', [3, 4, 5, 6, 7], 150)
+        ],
+        skipsTargetPlay: true,
+        targetStartIdx: 0
+      };
+    }
+    // From `stand` or any standing action: sit down -> crouch & lie down -> slowly fall asleep (13 real frames!)
     return {
       segments: [
-        bridgeSegment('sleep', 0, 120, 4, 'gentle'),
-        framesSegment('sleep', [1, 2, 3, 4, 5, 6, 7], 95)
+        bridgeSegment('stand_to_lie', 0, 100, 3, 'gentle'),
+        framesSegment('stand_to_lie', [1, 2, 3, 4, 5, 6, 7], 120),
+        framesSegment('sleep', [3, 4, 5, 6, 7], 145)
       ],
       skipsTargetPlay: true,
       targetStartIdx: 0
     };
   }
 
-  // 9. Shared-anchor clips (`sit <-> groom/yawn/bat_paw/scratch/eat`, `stand <-> stretch/pounce/knead/walk/trot`, `sit <-> stand`)
-  const isSharedAnchor =
-    (fromClip === 'sit' && (SIT_ANCHOR_CLIPS.has(toClip) || toClip === 'stand')) ||
-    (toClip === 'sit' && (SIT_ANCHOR_CLIPS.has(fromClip) || fromClip === 'stand')) ||
-    (fromClip === 'stand' && STAND_ANCHOR_CLIPS.has(toClip)) ||
-    (toClip === 'stand' && STAND_ANCHOR_CLIPS.has(fromClip));
-
-  if (isSharedAnchor) {
+  // 6. Stand tier -> Sit tier (bend hind legs smoothly into sit!)
+  if (isStandTier(fromClip) && isSitTier(toClip)) {
     return {
-      segments: [bridgeSegment(targetDef.atlas, targetEntry, 120, 4, 'gentle')],
+      segments: [
+        bridgeSegment('stand_to_lie', 0, 95, 3, 'gentle'),
+        framesSegment('stand_to_lie', [1, 2, 3], 120),
+        bridgeSegment(targetDef.atlas, targetEntry, 95, 3, 'settle')
+      ],
       skipsTargetPlay: false,
       targetStartIdx: 0
     };
   }
 
-  // 10. Default silky optical bridge
+  // 7. Sit tier -> Stand tier (push up cleanly onto all 4 paws!)
+  if (isSitTier(fromClip) && isStandTier(toClip)) {
+    return {
+      segments: [
+        bridgeSegment('stand_to_lie', 3, 95, 3, 'gentle'),
+        framesSegment('stand_to_lie', [2, 1, 0], 115),
+        bridgeSegment(targetDef.atlas, targetEntry, 95, 3, 'gentle')
+      ],
+      skipsTargetPlay: false,
+      targetStartIdx: 0
+    };
+  }
+
+  // 8. Sit tier -> Loaf tier (`sit/yawn/groom/... -> loaf/pout/belly_roll`): real crouch & lie-down!
+  if (isSitTier(fromClip) && isLoafTier(toClip)) {
+    return {
+      segments: [
+        bridgeSegment('stand_to_lie', 3, 90, 3, 'settle'),
+        framesSegment('stand_to_lie', [4, 5, 6, 7], 135),
+        bridgeSegment(targetDef.atlas, targetEntry, 95, 3, 'settle')
+      ],
+      skipsTargetPlay: false,
+      targetStartIdx: 0
+    };
+  }
+
+  // 9. Loaf tier -> Sit tier (`loaf/pout/belly_roll -> sit/yawn/groom/...`): rise cleanly into sit!
+  if (isLoafTier(fromClip) && isSitTier(toClip)) {
+    return {
+      segments: [
+        bridgeSegment('stand_to_lie', 7, 90, 3, 'settle'),
+        framesSegment('stand_to_lie', [6, 5, 4, 3], 125),
+        bridgeSegment(targetDef.atlas, targetEntry, 95, 3, 'settle')
+      ],
+      skipsTargetPlay: false,
+      targetStartIdx: 0
+    };
+  }
+
+  // 10. Stand tier -> Loaf tier (`stand/stretch/... -> loaf/pout/belly_roll`): full 8-frame stand -> sit -> lie!
+  if (isStandTier(fromClip) && isLoafTier(toClip)) {
+    return {
+      segments: [
+        bridgeSegment('stand_to_lie', 0, 95, 3, 'gentle'),
+        framesSegment('stand_to_lie', [1, 2, 3, 4, 5, 6, 7], 120),
+        bridgeSegment(targetDef.atlas, targetEntry, 95, 3, 'settle')
+      ],
+      skipsTargetPlay: false,
+      targetStartIdx: 0
+    };
+  }
+
+  // 11. Loaf tier -> Stand tier (`loaf/pout/belly_roll -> stand/walk/trot/stretch/...`): full rise -> sit -> stand!
+  if (isLoafTier(fromClip) && isStandTier(toClip)) {
+    return {
+      segments: [
+        bridgeSegment('stand_to_lie', 7, 90, 3, 'settle'),
+        framesSegment('stand_to_lie', [6, 5, 4, 3, 2, 1, 0], 105),
+        bridgeSegment(targetDef.atlas, targetEntry, 100, 3, 'gentle')
+      ],
+      skipsTargetPlay: false,
+      targetStartIdx: 0
+    };
+  }
+
+  // 12. Same-tier transitions (`loaf <-> pout <-> belly_roll`, `sit <-> alert/yawn/groom`, `stand <-> stretch/knead/walk`)
   return {
-    segments: [bridgeSegment(targetDef.atlas, targetEntry, 135, 4, 'gentle')],
+    segments: [bridgeSegment(targetDef.atlas, targetEntry, 125, 4, 'gentle')],
     skipsTargetPlay: false,
     targetStartIdx: 0
   };
@@ -380,8 +372,8 @@ export function planInterruptTransition(toClip: ClipId, reduced: boolean): Trans
   if (toClip === 'sleep') {
     return {
       segments: [
-        bridgeSegment('sleep', 2, 105, 3, 'settle'),
-        framesSegment('sleep', [3, 4, 5, 6, 7], 95)
+        bridgeSegment('sleep', 2, 115, 4, 'settle'),
+        framesSegment('sleep', [3, 4, 5, 6, 7], 145)
       ],
       skipsTargetPlay: true,
       targetStartIdx: 0
@@ -392,7 +384,7 @@ export function planInterruptTransition(toClip: ClipId, reduced: boolean): Trans
       bridgeSegment(
         targetDef.atlas,
         entryFrameOf(toClip),
-        isUrgent ? 90 : 120,
+        isUrgent ? 90 : 125,
         isUrgent ? 3 : 4,
         isUrgent ? 'snappy' : 'gentle'
       )

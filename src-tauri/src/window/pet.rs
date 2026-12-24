@@ -9059,11 +9059,21 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                                 >= Duration::from_secs(90)
                             && (rt.body.pose == "lie" || (rt.next_rand() % 3 == 0))
                         {
-                            // Reuse existing sleep state so pet gets drowsy more easily late at night.
+                            // Play a drowsy pre-sleep yawn first unless already lying down, so late-night
+                            // drowsiness transitions smoothly (yawn -> lie down -> curl asleep).
                             rt.body.sleeping = true;
                             rt.body.mood = "sleepy".to_string();
-                            rt.body.pose = "sleep".to_string();
-                            rt.body.anim = "none".to_string();
+                            if rt.body.pose == "lie" {
+                                rt.body.pose = "sleep".to_string();
+                                rt.body.anim = "none".to_string();
+                                rt.pose_reset_at = None;
+                            } else {
+                                let yawn_ms = anim_visual_duration_ms("yawn", rt.is_xiaoman());
+                                rt.body.pose = "sit".to_string();
+                                rt.body.anim = "yawn".to_string();
+                                rt.pose_reset_at = Some(now + Duration::from_millis(yawn_ms));
+                                rt.pending_reset_kind = RestSettleKind::Preserve;
+                            }
                             rt.next_rest_pose_at = None;
                             let delay = rt.next_autonomy_delay() + Duration::from_secs(30);
                             rt.next_autonomy_at = now + delay;

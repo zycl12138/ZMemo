@@ -3668,7 +3668,7 @@
       data-ctx="empty"
       data-active-timers="0"
     >
-      <PetSprite {species} pose="sit" mode="empty" sleeping={effectiveSleeping} />
+      <PetSprite {species} pose="sit" mode="empty" sleeping={effectiveSleeping} dormant={effectiveSleeping} />
       <p class="pet-empty-caption">{EMPTY_STATE_TEXT}</p>
     </div>
   {:else if context === 'compose'}
@@ -3846,6 +3846,7 @@
             {typingPace}
             compact={true}
             sleeping={effectiveSleeping || petAsleep}
+            dormant={effectiveSleeping}
             peek={true}
           />
         </button>
@@ -4198,6 +4199,7 @@
                   {walkCycles}
                   moveSpeed={moveSpeedPx}
                   sleeping={effectiveSleeping || petAsleep}
+                  dormant={effectiveSleeping}
                   onvisualpose={(p) => {
                     visualPose = p;
                   }}

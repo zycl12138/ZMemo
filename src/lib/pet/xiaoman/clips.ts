@@ -1,4 +1,5 @@
 import type { PetAnim, PetPose, PetSpecies } from '../species';
+import alertSheet from './assets/sheets/alert.webp';
 import batPawSheet from './assets/sheets/bat_paw.webp';
 import bellyRollSheet from './assets/sheets/belly_roll.webp';
 import climbSheet from './assets/sheets/climb.webp';
@@ -8,9 +9,11 @@ import groomSheet from './assets/sheets/groom.webp';
 import kneadSheet from './assets/sheets/knead.webp';
 import peekSheet from './assets/sheets/peek.webp';
 import pounceSheet from './assets/sheets/pounce.webp';
+import poutSheet from './assets/sheets/pout.webp';
 import scratchSheet from './assets/sheets/scratch.webp';
 import sleepSheet from './assets/sheets/sleep.webp';
 import standIdleSheet from './assets/sheets/stand_idle.webp';
+import standToLieSheet from './assets/sheets/stand_to_lie.webp';
 import stretchSheet from './assets/sheets/stretch.webp';
 import trotSheet from './assets/sheets/trot.webp';
 import walkSheet from './assets/sheets/walk.webp';
@@ -32,6 +35,7 @@ export type AtlasId =
   | 'walk'
   | 'trot'
   | 'stand_idle'
+  | 'stand_to_lie'
   | 'sleep'
   | 'stretch'
   | 'groom'
@@ -44,7 +48,9 @@ export type AtlasId =
   | 'climb'
   | 'pounce'
   | 'dangle'
-  | 'peek';
+  | 'peek'
+  | 'alert'
+  | 'pout';
 
 export interface AtlasDef {
   id: AtlasId;
@@ -73,6 +79,14 @@ export const ATLASES: Readonly<Record<AtlasId, AtlasDef>> = {
     tileSize: 256,
     core: true
   },
+  stand_to_lie: {
+    id: 'stand_to_lie',
+    src: standToLieSheet,
+    cols: 4,
+    rows: 2,
+    frameCount: 8,
+    tileSize: 256
+  },
   sleep: {
     id: 'sleep',
     src: sleepSheet,
@@ -100,7 +114,9 @@ export const ATLASES: Readonly<Record<AtlasId, AtlasDef>> = {
   climb: { id: 'climb', src: climbSheet, cols: 4, rows: 2, frameCount: 8, tileSize: 256 },
   pounce: { id: 'pounce', src: pounceSheet, cols: 4, rows: 2, frameCount: 8, tileSize: 256 },
   dangle: { id: 'dangle', src: dangleSheet, cols: 2, rows: 2, frameCount: 4, tileSize: 256 },
-  peek: { id: 'peek', src: peekSheet, cols: 2, rows: 2, frameCount: 4, tileSize: 256 }
+  peek: { id: 'peek', src: peekSheet, cols: 2, rows: 2, frameCount: 4, tileSize: 256 },
+  alert: { id: 'alert', src: alertSheet, cols: 2, rows: 2, frameCount: 4, tileSize: 256 },
+  pout: { id: 'pout', src: poutSheet, cols: 2, rows: 2, frameCount: 4, tileSize: 256 }
 };
 
 export const CORE_ATLASES: ReadonlySet<AtlasId> = new Set<AtlasId>(['stand_idle', 'sleep']);
@@ -123,7 +139,9 @@ export type ClipId =
   | 'climb'
   | 'pounce'
   | 'dangle'
-  | 'peek';
+  | 'peek'
+  | 'alert'
+  | 'pout';
 
 export type RestClipId = 'stand' | 'sit' | 'loaf';
 
@@ -294,6 +312,22 @@ export const CLIPS: Readonly<Record<ClipId, ClipDef>> = {
     durations: [520, 480, 420, 520],
     settleFrame: 0,
     loop: false
+  },
+  alert: {
+    id: 'alert',
+    atlas: 'alert',
+    frames: SEQ_4,
+    durations: [150, 130, 180, 320],
+    settleFrame: 3,
+    loop: false
+  },
+  pout: {
+    id: 'pout',
+    atlas: 'pout',
+    frames: SEQ_4,
+    durations: [220, 210, 250, 380],
+    settleFrame: 3,
+    loop: false
   }
 };
 
@@ -382,11 +416,12 @@ export function resolveClip(
       return 'pounce';
     case 'loaf':
     case 'wait-lie':
+      return 'loaf';
     case 'snub':
     case 'pout':
-      return 'loaf';
+      return 'pout';
     case 'alert':
-      return 'sit';
+      return 'alert';
     case 'tilt':
     case 'perk':
     case 'nod':
@@ -397,7 +432,8 @@ export function resolveClip(
       return restClipForPose(pose, fallbackRestClip);
   }
 
-  if (pose === 'lie' || pose === 'worried') return 'loaf';
+  if (pose === 'worried') return 'pout';
+  if (pose === 'lie') return 'loaf';
   if (pose === 'sit') return 'sit';
   return 'stand';
 }

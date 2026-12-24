@@ -2610,6 +2610,7 @@
                 moveSpeed={petState.moveSpeed}
                 typingPace={petState.typingPace ?? 'normal'}
                 sleeping={isSleeping}
+                dormant={docHidden}
                 peek={xiaomanPeekMode}
                 onvisualpose={(p) => {
                   visualPose = p;
