@@ -48,9 +48,12 @@ use crate::window::pet_hook;
 use crate::window::pet_rpg::{self, PetRpgPetSnapshot, PetRpgStateDto, PomodoroCompletedInfo};
 use crate::window::pet_skits::{
     is_gift_badge, select_next_skit, select_prop_play_target, PropPlaySelection, SkitInteractEffect,
-    SkitKind, SkitSession, ToyInteractEffect, ToySession, TOY_FLOATING_DURATION,
-    TOY_WILD_BUTTERFLY_DURATION,
+    SkitKind, SkitSession, ToyInteractEffect, ToySession, TOY_AUTONOMOUS_BUBBLES_DURATION,
+    TOY_FLOATING_DURATION, TOY_WILD_BUTTERFLY_DURATION,
 };
+
+const HOOK_ALERT_SKIT_BACKOFF: Duration = Duration::from_secs(60);
+const AUTONOMY_PLAY_PITY_THRESHOLD: u8 = 4;
 
 pub const DESKTOP_PET_LABEL: &str = "desktop-pet";
 pub const EVENT_DESKTOP_PET_STATE: &str = "zmemo://desktop-pet-state";
@@ -537,6 +540,9 @@ struct PetRuntime {
     last_skit_kind: Option<SkitKind>,
     scene_badge_clear_at: Option<Instant>,
     butterfly_toggle: bool,
+    hook_alert_since: Option<Instant>,
+    autonomy_since_last_play: u8,
+    last_autonomous_toy: u8,
     off_work_away: bool,
     off_work_exit_dir: f64,
 }
@@ -641,6 +647,9 @@ impl PetRuntime {
             last_skit_kind: None,
             scene_badge_clear_at: None,
             butterfly_toggle: false,
+            hook_alert_since: None,
+            autonomy_since_last_play: 0,
+            last_autonomous_toy: 0,
             off_work_away: false,
             off_work_exit_dir: 1.0,
         }
@@ -1776,12 +1785,19 @@ impl PetRuntime {
         is_fullscreen: bool,
         has_active_reminder: bool,
     ) -> bool {
+        let in_hook_alert_backoff = matches!(
+            self.body.hook_state.as_deref(),
+            Some("needs_attention" | "attention" | "error")
+        ) && self
+            .hook_alert_since
+            .map(|since| now.saturating_duration_since(since) < HOOK_ALERT_SKIT_BACKOFF)
+            .unwrap_or(true);
+
         self.interactive_enabled
-            && self.focus_mode == PetFocusMode::Normal
+            && matches!(self.focus_mode, PetFocusMode::Normal | PetFocusMode::Muted)
             && !self.dragging
             && self.activity == PetActivity::Idle
             && !self.deep_sleep_active
-            && !self.body.sleeping
             && !self.is_night_asleep(local_hour)
             && !is_fullscreen
             && !self.body.pomodoro_active
@@ -1789,16 +1805,74 @@ impl PetRuntime {
             && !self.is_user_typing(now)
             && !has_active_reminder
             && self.pending_reminder.is_none()
-            && !matches!(
-                self.body.hook_state.as_deref(),
-                Some("needs_attention" | "attention" | "error")
-            )
+            && !in_hook_alert_backoff
+    }
+
+    fn should_force_autonomous_play(&self, can_play: bool) -> bool {
+        can_play
+            && !self.pending_return_greeting
+            && self.autonomy_since_last_play >= AUTONOMY_PLAY_PITY_THRESHOLD
+    }
+
+    /// Launch an autonomous playful toy (wild butterfly, floating bubbles, or species throw)
+    /// or multi-stage skit while avoiding immediate repeats and resetting the anti-drought counter.
+    fn start_autonomous_play(
+        &mut self,
+        now: Instant,
+        monitors: &[MonitorRect],
+        local_hour: u32,
+    ) -> bool {
+        if self.focus_mode == PetFocusMode::Hidden {
+            self.clear_toy_and_skit();
+            return false;
+        }
+        let prev_explicit = self.last_explicit_interaction_at;
+        let branch = self.next_rand() & 1;
+        let started = if branch == 0 {
+            let pool: Vec<u8> = [1u8, 2u8, 3u8]
+                .into_iter()
+                .filter(|&c| c != self.last_autonomous_toy)
+                .collect();
+            let pick = pool[(self.next_rand() as usize) % pool.len()];
+            self.last_autonomous_toy = pick;
+            match pick {
+                1 => self.start_toy_floating(
+                    now,
+                    monitors,
+                    Some("butterfly"),
+                    TOY_WILD_BUTTERFLY_DURATION,
+                    Some("咦！飞来一只小蝴蝶 🦋"),
+                ),
+                2 => self.start_toy_floating(
+                    now,
+                    monitors,
+                    Some("bubbles"),
+                    TOY_AUTONOMOUS_BUBBLES_DURATION,
+                    Some("哇，飘来一串泡泡 🫧"),
+                ),
+                _ => self.start_toy_throw(now, monitors),
+            }
+        } else {
+            let ok = self.start_skit(now, monitors, local_hour, None);
+            if ok && self.last_skit_kind == Some(SkitKind::WildButterfly) {
+                self.last_autonomous_toy = 1;
+            }
+            ok
+        };
+        // Autonomous play must not spoof an explicit user interaction timestamp.
+        self.last_explicit_interaction_at = prev_explicit;
+        if started {
+            self.autonomy_since_last_play = 0;
+        }
+        started
     }
 
     fn prepare_for_toy_or_skit(&mut self, now: Instant, monitors: &[MonitorRect]) {
         self.clear_meal_bowl();
         self.forgive_and_calm(now);
         self.clear_toy_and_skit();
+        self.body.sleeping = false;
+        self.deep_sleep_active = false;
         self.body.chasing_cursor = false;
         self.body.ball_active = false;
         self.body.screen_edge_climb = None;
@@ -5070,6 +5144,16 @@ impl PetRuntime {
             self.body.hook_state != primary_state || self.body.hook_summary != summary;
         self.body.hook_state = primary_state.clone();
         self.body.hook_summary = summary;
+        if matches!(
+            primary_state.as_deref(),
+            Some("needs_attention" | "attention" | "error")
+        ) {
+            if self.hook_alert_since.is_none() || state_changed {
+                self.hook_alert_since = Some(now);
+            }
+        } else {
+            self.hook_alert_since = None;
+        }
 
         if apply_reaction && self.active && self.focus_mode != PetFocusMode::Hidden && !self.dragging {
             let in_toy_or_skit = matches!(
@@ -5114,14 +5198,16 @@ impl PetRuntime {
                     self.body.sleeping = false;
                     self.deep_sleep_active = false;
                     self.body.mood = "cozy".to_string();
-                    if self.activity == PetActivity::Idle
-                        && matches!(self.body.surface, PetSurface::Floor | PetSurface::WindowTop)
-                    {
-                        self.body.pose = "sit".to_string();
+                    if !in_toy_or_skit {
+                        if self.activity == PetActivity::Idle
+                            && matches!(self.body.surface, PetSurface::Floor | PetSurface::WindowTop)
+                        {
+                            self.body.pose = "sit".to_string();
+                        }
+                        self.body.anim = "perk".to_string();
+                        self.pose_reset_at = Some(now + Duration::from_millis(1600));
+                        self.pending_reset_kind = RestSettleKind::Preserve;
                     }
-                    self.body.anim = "perk".to_string();
-                    self.pose_reset_at = Some(now + Duration::from_millis(1600));
-                    self.pending_reset_kind = RestSettleKind::Preserve;
                 }
                 Some("idle") | None => {
                     if self.body.scene_badge.as_deref() == Some("work-laptop")
@@ -5872,6 +5958,16 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
                 ..Default::default()
             };
             rt.expedition_ends_at_ms = rpg_snap.expedition_ends_at_ms;
+            rt.hook_alert_since = if matches!(
+                initial_hook_state.as_deref(),
+                Some("needs_attention" | "attention" | "error")
+            ) {
+                Some(now)
+            } else {
+                None
+            };
+            rt.autonomy_since_last_play = 0;
+            rt.last_autonomous_toy = 0;
             rt.next_mouse_sample_at = now + Duration::from_secs(2);
             rt.mouse_sample_interval_secs = 2;
             rt.last_charge_cursor_pos = cursor;
@@ -6849,16 +6945,24 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
             }
             "toy-laser" => {
                 let cursor = platform::get_cursor_logical_position();
-                rt.start_toy_laser(now, &monitors, cursor);
+                if rt.start_toy_laser(now, &monitors, cursor) {
+                    rt.autonomy_since_last_play = 0;
+                }
             }
             "toy-butterfly" => {
-                rt.start_toy_floating(now, &monitors, None, TOY_FLOATING_DURATION, None);
+                if rt.start_toy_floating(now, &monitors, None, TOY_FLOATING_DURATION, None) {
+                    rt.autonomy_since_last_play = 0;
+                }
             }
             "toy-throw" => {
-                rt.start_toy_throw(now, &monitors);
+                if rt.start_toy_throw(now, &monitors) {
+                    rt.autonomy_since_last_play = 0;
+                }
             }
             "skit-now" => {
-                rt.start_skit(now, &monitors, current_local_hour(), None);
+                if rt.start_skit(now, &monitors, current_local_hour(), None) {
+                    rt.autonomy_since_last_play = 0;
+                }
             }
             "toy-interact" => {
                 bond_delta = rt.handle_toy_interact(now);
@@ -8966,58 +9070,73 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             emit_dto = Some(rt.dto());
                         } else if !is_fullscreen_now {
                             let choice = rt.next_rand() % 20;
+                            let can_play = rt.can_trigger_autonomous_skit(
+                                now,
+                                local_hour,
+                                is_fullscreen_now,
+                                has_active_reminder,
+                            );
 
-                            let triggered_habit = (rt.pending_return_greeting || choice < 7)
-                                && rt.trigger_species_habit(
-                                    now,
-                                    &cached_monitors,
-                                    &cached_zmemo,
-                                    cursor.is_some(),
-                                    local_hour,
-                                );
-
-                            if triggered_habit {
-                                emit_dto = Some(rt.dto());
-                            } else if (7..13).contains(&choice)
-                                && rt.can_trigger_autonomous_skit(
-                                    now,
-                                    local_hour,
-                                    is_fullscreen_now,
-                                    has_active_reminder,
-                                )
-                                && rt.start_skit(now, &cached_monitors, local_hour, None)
+                            if rt.should_force_autonomous_play(can_play)
+                                && rt.start_autonomous_play(now, &cached_monitors, local_hour)
                             {
                                 emit_dto = Some(rt.dto());
-                            } else if rt.zone_mode == PetDesktopZoneMode::Free
-                                && !rt.body.pomodoro_active
-                                && (13..15).contains(&choice)
-                                && !rt.is_user_typing(now)
-                            {
-                                // Enumerate ZMemo perches on-demand right before jumping (zero floor idle polling).
-                                deferred_zmemo_jump = true;
-                                let delay = rt.next_autonomy_delay();
-                                rt.next_autonomy_at = now + delay;
-                            } else if rt.zone_mode == PetDesktopZoneMode::Free
-                                && !rt.body.pomodoro_active
-                                && (15..17).contains(&choice)
-                            {
-                                // Enumerate OS windows on-demand right before an intentional climb decision.
-                                deferred_climb_autonomy = true;
-                                let delay = rt.next_autonomy_delay();
-                                rt.next_autonomy_at = now + delay;
                             } else {
-                                // Natural stroll (long enough to cross screens smoothly!)
-                                if (rt.next_rand() & 1) == 0 {
-                                    rt.body.facing = rt.body.facing.flipped();
+                                let triggered_habit = (rt.pending_return_greeting || choice < 7)
+                                    && rt.trigger_species_habit(
+                                        now,
+                                        &cached_monitors,
+                                        &cached_zmemo,
+                                        cursor.is_some(),
+                                        local_hour,
+                                    );
+
+                                if triggered_habit {
+                                    rt.autonomy_since_last_play =
+                                        rt.autonomy_since_last_play.saturating_add(1);
+                                    emit_dto = Some(rt.dto());
+                                } else if (7..13).contains(&choice)
+                                    && can_play
+                                    && rt.start_autonomous_play(now, &cached_monitors, local_hour)
+                                {
+                                    emit_dto = Some(rt.dto());
+                                } else if rt.zone_mode == PetDesktopZoneMode::Free
+                                    && !rt.body.pomodoro_active
+                                    && (13..15).contains(&choice)
+                                    && !rt.is_user_typing(now)
+                                {
+                                    rt.autonomy_since_last_play =
+                                        rt.autonomy_since_last_play.saturating_add(1);
+                                    // Enumerate ZMemo perches on-demand right before jumping (zero floor idle polling).
+                                    deferred_zmemo_jump = true;
+                                    let delay = rt.next_autonomy_delay();
+                                    rt.next_autonomy_at = now + delay;
+                                } else if rt.zone_mode == PetDesktopZoneMode::Free
+                                    && !rt.body.pomodoro_active
+                                    && (15..17).contains(&choice)
+                                {
+                                    rt.autonomy_since_last_play =
+                                        rt.autonomy_since_last_play.saturating_add(1);
+                                    // Enumerate OS windows on-demand right before an intentional climb decision.
+                                    deferred_climb_autonomy = true;
+                                    let delay = rt.next_autonomy_delay();
+                                    rt.next_autonomy_at = now + delay;
+                                } else {
+                                    rt.autonomy_since_last_play =
+                                        rt.autonomy_since_last_play.saturating_add(1);
+                                    // Natural stroll (long enough to cross screens smoothly!)
+                                    if (rt.next_rand() & 1) == 0 {
+                                        rt.body.facing = rt.body.facing.flipped();
+                                    }
+                                    let walk_ms = 3200 + (rt.next_rand() % 3400);
+                                    rt.activity = PetActivity::Strolling {
+                                        until: now + Duration::from_millis(walk_ms),
+                                    };
+                                    rt.body.sleeping = false;
+                                    rt.body.pose = "walk".to_string();
+                                    rt.body.anim = "walk".to_string();
+                                    emit_dto = Some(rt.dto());
                                 }
-                                let walk_ms = 3200 + (rt.next_rand() % 3400);
-                                rt.activity = PetActivity::Strolling {
-                                    until: now + Duration::from_millis(walk_ms),
-                                };
-                                rt.body.sleeping = false;
-                                rt.body.pose = "walk".to_string();
-                                rt.body.anim = "walk".to_string();
-                                emit_dto = Some(rt.dto());
                             }
                         } else {
                             let delay = rt.next_autonomy_delay();
@@ -12032,15 +12151,69 @@ mod tests {
         assert_eq!(rt_sleep.body.scene_badge, None);
         assert!(!rt_sleep.can_trigger_autonomous_skit(late, 14, false, false));
 
-        // 5. Fullscreen, Ghost, Muted, interactive_enabled=false all block autonomous skits
+        // 5. Fullscreen, Ghost, Hidden, interactive_enabled=false block autonomous play;
+        // Muted allows silent autonomous play (bubbles stay suppressed in DTO);
+        // NapSleep wake (body.sleeping=true, !deep_sleep_active, daytime) is NOT blocked and wakes cleanly;
+        // Hook error/needs_attention only backs off for HOOK_ALERT_SKIT_BACKOFF (60s), not the full 10m TTL.
         let mut rt_sup = PetRuntime::new_at(t0);
         assert!(rt_sup.can_trigger_autonomous_skit(t0, 14, false, false));
         assert!(!rt_sup.can_trigger_autonomous_skit(t0, 14, true, false));
         rt_sup.focus_mode = PetFocusMode::Ghost;
         assert!(!rt_sup.can_trigger_autonomous_skit(t0, 14, false, false));
-        rt_sup.focus_mode = PetFocusMode::Muted;
+        rt_sup.focus_mode = PetFocusMode::Hidden;
         assert!(!rt_sup.can_trigger_autonomous_skit(t0, 14, false, false));
+        rt_sup.focus_mode = PetFocusMode::Muted;
+        assert!(rt_sup.can_trigger_autonomous_skit(t0, 14, false, false));
+        assert!(rt_sup.start_autonomous_play(t0, &monitors, 14));
+        assert_eq!(rt_sup.dto_at(t0, 14).bubble_text, None);
+        rt_sup.clear_toy_and_skit();
+
+        // Daytime NapSleep wake must NOT block autonomous play, and starting play clears body.sleeping
         rt_sup.focus_mode = PetFocusMode::Normal;
+        rt_sup.body.sleeping = true;
+        rt_sup.deep_sleep_active = false;
+        assert!(rt_sup.can_trigger_autonomous_skit(t0, 14, false, false));
+        assert!(!rt_sup.can_trigger_autonomous_skit(t0, 23, false, false)); // late-night sleep stays protected
+        assert!(rt_sup.start_autonomous_play(t0, &monitors, 14));
+        assert!(!rt_sup.body.sleeping);
+        rt_sup.clear_toy_and_skit();
+
+        // Hook alert backoff: blocked for first 60s, allowed after 60s even while stale error slot persists
+        rt_sup.apply_hook_status(Some("error".to_string()), Some("err".to_string()), true, t0);
+        assert!(!rt_sup.can_trigger_autonomous_skit(t0 + Duration::from_secs(30), 14, false, false));
+        assert!(rt_sup.can_trigger_autonomous_skit(t0 + Duration::from_secs(61), 14, false, false));
+        rt_sup.apply_hook_status(Some("idle".to_string()), None, true, t0 + Duration::from_secs(62));
+
+        // Anti-drought pity guarantee & autonomous play variety (covers butterfly, bubbles, throw, and skits)
+        rt_sup.autonomy_since_last_play = AUTONOMY_PLAY_PITY_THRESHOLD - 1;
+        assert!(!rt_sup.should_force_autonomous_play(true));
+        rt_sup.autonomy_since_last_play = AUTONOMY_PLAY_PITY_THRESHOLD;
+        assert!(rt_sup.should_force_autonomous_play(true));
+        let mut saw_butterfly = false;
+        let mut saw_bubbles = false;
+        let mut saw_throw = false;
+        let mut saw_skit = false;
+        let prev_explicit = rt_sup.last_explicit_interaction_at;
+        for step in 0..40u64 {
+            let ts = t0 + Duration::from_secs(70 + step);
+            rt_sup.autonomy_since_last_play = AUTONOMY_PLAY_PITY_THRESHOLD;
+            assert!(rt_sup.start_autonomous_play(ts, &monitors, 14));
+            assert_eq!(rt_sup.autonomy_since_last_play, 0);
+            assert_eq!(rt_sup.last_explicit_interaction_at, prev_explicit);
+            if let Some(ref toy) = rt_sup.body.active_toy {
+                match toy.kind.as_str() {
+                    "butterfly" => saw_butterfly = true,
+                    "bubbles" => saw_bubbles = true,
+                    "paper-plane" | "frisbee" | "ufo" => saw_throw = true,
+                    _ => {}
+                }
+            } else if rt_sup.activity == PetActivity::PerformingSkit {
+                saw_skit = true;
+            }
+            rt_sup.clear_toy_and_skit();
+        }
+        assert!(saw_butterfly && saw_bubbles && saw_throw && saw_skit);
+
         rt_sup.interactive_enabled = false;
         assert!(!rt_sup.can_trigger_autonomous_skit(t0, 14, false, false));
 

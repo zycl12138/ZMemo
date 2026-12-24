@@ -11,7 +11,8 @@ use crate::window::pet_physics::{
 
 pub const TOY_LASER_DURATION: Duration = Duration::from_secs(9);
 pub const TOY_FLOATING_DURATION: Duration = Duration::from_secs(8);
-pub const TOY_WILD_BUTTERFLY_DURATION: Duration = Duration::from_secs(7);
+pub const TOY_WILD_BUTTERFLY_DURATION: Duration = Duration::from_secs(12);
+pub const TOY_AUTONOMOUS_BUBBLES_DURATION: Duration = Duration::from_secs(11);
 pub const TOY_THROW_DURATION: Duration = Duration::from_secs(5);
 pub const TOY_CAUGHT_HOLD: Duration = Duration::from_millis(650);
 pub const TOY_PHASE_INTERVAL_SECS: f64 = 0.10; // ~10 Hz discrete sprite stepping while active
