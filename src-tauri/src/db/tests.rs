@@ -927,7 +927,60 @@ fn auto_check_updates_setting_defaults_true_and_persists() {
     assert!(legacy.auto_check_updates);
     assert_eq!(legacy.update_check_interval_minutes, 10);
     assert!(!legacy.auto_install_updates);
+    assert_eq!(legacy.update_mirror_mode, "auto");
+    assert_eq!(legacy.update_mirror_url, "");
     assert!(!legacy.launch_at_login);
+
+    // Update mirror mode & custom URL normalization / validation
+    let custom_ok = repo
+        .update_settings(UpdateSettingsInput {
+            update_mirror_mode: Some("custom".to_string()),
+            update_mirror_url: Some("https://mirror.example.com/gh".to_string()),
+            ..Default::default()
+        })
+        .expect("update custom mirror");
+    assert_eq!(custom_ok.update_mirror_mode, "custom");
+    assert_eq!(custom_ok.update_mirror_url, "https://mirror.example.com/gh/");
+    let reloaded_mirror = repo.get_settings().expect("reload mirror");
+    assert_eq!(reloaded_mirror.update_mirror_mode, "custom");
+    assert_eq!(
+        reloaded_mirror.update_mirror_url,
+        "https://mirror.example.com/gh/"
+    );
+
+    assert!(repo
+        .update_settings(UpdateSettingsInput {
+            update_mirror_mode: Some("invalid-mode".to_string()),
+            ..Default::default()
+        })
+        .is_err());
+    assert!(repo
+        .update_settings(UpdateSettingsInput {
+            update_mirror_url: Some("http://insecure.example.com/".to_string()),
+            ..Default::default()
+        })
+        .is_err());
+    assert!(repo
+        .update_settings(UpdateSettingsInput {
+            update_mirror_url: Some("https://user:pass@mirror.example.com/".to_string()),
+            ..Default::default()
+        })
+        .is_err());
+    assert!(repo
+        .update_settings(UpdateSettingsInput {
+            update_mirror_url: Some("https://mirror.example.com/?token=1".to_string()),
+            ..Default::default()
+        })
+        .is_err());
+    let cleared = repo
+        .update_settings(UpdateSettingsInput {
+            update_mirror_mode: Some("direct".to_string()),
+            update_mirror_url: Some("   ".to_string()),
+            ..Default::default()
+        })
+        .expect("clear mirror");
+    assert_eq!(cleared.update_mirror_mode, "direct");
+    assert_eq!(cleared.update_mirror_url, "");
 }
 
 #[test]

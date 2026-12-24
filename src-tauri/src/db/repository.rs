@@ -12,11 +12,13 @@ use crate::db::models::{
     is_valid_pet_desktop_zone_mode, is_valid_pet_double_click_action, is_valid_pet_event_frequency,
     is_valid_pet_focus_mode, is_valid_pet_id, is_valid_pet_mode, is_valid_pet_sedentary_minutes,
     is_valid_pet_size, is_valid_pet_strip_align, is_valid_reminder_auto_dismiss_seconds,
-    is_valid_skin_id, normalize_default_sticky_opacity, normalize_drawer_collapsed_width,
-    normalize_drawer_height, normalize_drawer_opacity, normalize_drawer_width,
-    normalize_font_size_px, normalize_pet_ghost_opacity, normalize_pet_hook_port,
-    normalize_pet_opacity, normalize_pet_sedentary_minutes, normalize_pet_strip_width_pct, normalize_reminder_auto_dismiss_seconds,
-    normalize_update_check_interval_minutes, now_ms, AppSettingsDto, CreateGroupInput,
+    is_valid_skin_id, is_valid_update_mirror_mode, normalize_default_sticky_opacity,
+    normalize_drawer_collapsed_width, normalize_drawer_height, normalize_drawer_opacity,
+    normalize_drawer_width, normalize_font_size_px, normalize_pet_ghost_opacity,
+    normalize_pet_hook_port, normalize_pet_opacity, normalize_pet_sedentary_minutes,
+    normalize_pet_strip_width_pct, normalize_reminder_auto_dismiss_seconds,
+    normalize_update_check_interval_minutes, normalize_update_mirror_url, now_ms, AppSettingsDto,
+    CreateGroupInput,
     CreateNoteInput, GroupDto, ListNotesQuery, NoteDto, StickyWindowDto, TrayBadgeInfo,
     UpdateNoteInput, UpdateSettingsInput,
 };
@@ -1469,6 +1471,16 @@ impl NoteRepository {
         }
         if let Some(v) = input.auto_install_updates {
             settings.auto_install_updates = v;
+        }
+        if let Some(mode) = input.update_mirror_mode {
+            let trimmed = mode.trim().to_ascii_lowercase();
+            if !is_valid_update_mirror_mode(&trimmed) {
+                return Err(format!("invalid updateMirrorMode: {mode}"));
+            }
+            settings.update_mirror_mode = trimmed;
+        }
+        if let Some(url) = input.update_mirror_url {
+            settings.update_mirror_url = normalize_update_mirror_url(&url)?;
         }
         if let Some(v) = input.launch_at_login {
             settings.launch_at_login = v;

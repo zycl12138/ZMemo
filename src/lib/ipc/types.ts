@@ -1,6 +1,7 @@
 export type PlatformKind = 'macos' | 'windows' | 'linux';
 export type DockSide = 'left' | 'right';
 export type ListDensity = 'compact' | 'comfortable' | 'spacious';
+export type UpdateMirrorMode = 'auto' | 'direct' | 'custom';
 export type DrawerResizeEdge = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
 export type StickyTargetType = 'note' | 'group' | 'list' | 'compose';
 export type ExportFormat = 'markdown' | 'json';
@@ -94,6 +95,8 @@ export interface AppSettingsDto {
   autoCheckUpdates: boolean;
   updateCheckIntervalMinutes: number;
   autoInstallUpdates: boolean;
+  updateMirrorMode?: UpdateMirrorMode;
+  updateMirrorUrl?: string;
   launchAtLogin: boolean;
   drawerWidth?: number;
   drawerHeight?: number;
@@ -389,6 +392,7 @@ export interface UpdateCheckResultDto {
   date: string | null;
   body: string | null;
   error: string | null;
+  source?: string | null;
 }
 
 export interface UpdateProgressEvent {

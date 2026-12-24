@@ -367,6 +367,10 @@ pub struct AppSettingsDto {
     pub update_check_interval_minutes: u64,
     #[serde(default)]
     pub auto_install_updates: bool,
+    #[serde(default = "default_update_mirror_mode")]
+    pub update_mirror_mode: String,
+    #[serde(default)]
+    pub update_mirror_url: String,
     #[serde(default)]
     pub launch_at_login: bool,
     #[serde(default = "default_drawer_width")]
@@ -520,6 +524,47 @@ pub fn normalize_update_check_interval_minutes(minutes: u64) -> u64 {
     minutes.clamp(5, 1440)
 }
 
+fn default_update_mirror_mode() -> String {
+    "auto".to_string()
+}
+
+pub fn is_valid_update_mirror_mode(mode: &str) -> bool {
+    matches!(mode, "auto" | "direct" | "custom")
+}
+
+/// Validate and normalize a custom GitHub release mirror prefix URL.
+/// Empty string clears the custom mirror; non-empty values must be valid `https://` URLs
+/// without credentials, query strings, or fragments, normalized with a single trailing `/`.
+pub fn normalize_update_mirror_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.len() > 256 || trimmed.chars().any(char::is_whitespace) {
+        return Err("镜像地址格式无效（长度超限或包含空白字符）".to_string());
+    }
+    let parsed = tauri::Url::parse(trimmed)
+        .map_err(|_| "镜像地址格式无效，请输入完整的 https:// 网址".to_string())?;
+    if parsed.scheme() != "https" {
+        return Err("出于安全考虑，自定义更新镜像仅支持 https:// 协议".to_string());
+    }
+    if parsed.host_str().map(str::is_empty).unwrap_or(true) {
+        return Err("镜像地址缺少有效域名".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("镜像地址不能包含账号密码".to_string());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("镜像前缀不需要包含查询参数或锚点".to_string());
+    }
+    let mut normalized = parsed.as_str().to_string();
+    while normalized.ends_with('/') {
+        normalized.pop();
+    }
+    normalized.push('/');
+    Ok(normalized)
+}
+
 impl Default for AppSettingsDto {
     fn default() -> Self {
         Self {
@@ -560,6 +605,8 @@ impl Default for AppSettingsDto {
             auto_check_updates: true,
             update_check_interval_minutes: default_update_check_interval_minutes(),
             auto_install_updates: false,
+            update_mirror_mode: default_update_mirror_mode(),
+            update_mirror_url: String::new(),
             launch_at_login: false,
             drawer_width: default_drawer_width(),
             drawer_height: default_drawer_height(),
@@ -743,6 +790,10 @@ pub struct UpdateSettingsInput {
     pub update_check_interval_minutes: Option<u64>,
     #[serde(default)]
     pub auto_install_updates: Option<bool>,
+    #[serde(default)]
+    pub update_mirror_mode: Option<String>,
+    #[serde(default)]
+    pub update_mirror_url: Option<String>,
     #[serde(default)]
     pub launch_at_login: Option<bool>,
     #[serde(default)]
@@ -992,6 +1043,8 @@ pub struct UpdateCheckResultDto {
     pub date: Option<String>,
     pub body: Option<String>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

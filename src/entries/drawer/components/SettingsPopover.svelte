@@ -31,6 +31,7 @@
     SyncStatusDto,
     UnlistenFn,
     UpdateCheckResultDto,
+    UpdateMirrorMode,
     UpdateProgressEvent
   } from '../../../lib/ipc/types';
   import {
@@ -231,11 +232,20 @@
     { value: 1440, label: '每 24 小时' }
   ] as const;
 
+  const UPDATE_MIRROR_OPTIONS: readonly { value: UpdateMirrorMode; label: string }[] = [
+    { value: 'auto', label: '国内镜像加速（推荐）' },
+    { value: 'direct', label: 'GitHub 官方直连' },
+    { value: 'custom', label: '自定义镜像前缀' }
+  ];
+
   let activeTab = $state<SettingsTab>('general');
   let lastInitialTab: SettingsTab | 'data' | null = null;
 
   let archiveHours = $state(24);
   let shortcutText = $state('Alt+`');
+  let mirrorUrlInput = $state('');
+  let mirrorUrlError = $state<string | null>(null);
+  let savingMirrorUrl = $state(false);
   let busy = $state(false);
   let appVersion = $state('0.1.0');
   let checkingUpdate = $state(false);
@@ -353,6 +363,11 @@
   const rpgEnabled = $derived(settings.petRpgEnabled !== false);
   const systemMetricsEnabled = $derived(Boolean(settings.petSystemMetricsEnabled));
   const hookEnabled = $derived(Boolean(settings.petHookEnabled));
+  const currentUpdateMirrorMode = $derived<UpdateMirrorMode>(
+    settings.updateMirrorMode === 'direct' || settings.updateMirrorMode === 'custom'
+      ? settings.updateMirrorMode
+      : 'auto'
+  );
 
   function normalizeInitialTab(tab: SettingsTab | 'data'): SettingsTab {
     return tab === 'data' ? 'about' : tab;
@@ -682,6 +697,7 @@
   let prevDrawerOpacity: number | undefined;
   let prevStickyOpacity: number | undefined;
   let prevFontSize: number | undefined;
+  let prevMirrorUrl: string | undefined;
 
   $effect(() => {
     const nextArchiveHours = settings.autoArchiveDoneHours;
@@ -749,6 +765,13 @@
       prevFontSize = nextFontSize;
       fontSizeInput = nextFontSize;
     }
+
+    const nextMirrorUrl = settings.updateMirrorUrl ?? '';
+    if (nextMirrorUrl !== prevMirrorUrl) {
+      prevMirrorUrl = nextMirrorUrl;
+      mirrorUrlInput = nextMirrorUrl;
+      mirrorUrlError = null;
+    }
   });
 
   $effect(() => {
@@ -784,6 +807,45 @@
       clearAllPetOpacityPreview();
     };
   });
+
+  async function handleSelectUpdateMirrorMode(mode: UpdateMirrorMode): Promise<void> {
+    if (mode === currentUpdateMirrorMode) return;
+    mirrorUrlError = null;
+    await onupdatesettings({ updateMirrorMode: mode });
+  }
+
+  async function commitMirrorUrl(): Promise<void> {
+    if (savingMirrorUrl) return;
+    const trimmed = mirrorUrlInput.trim();
+    if (trimmed) {
+      try {
+        const parsed = new URL(trimmed);
+        if (parsed.protocol !== 'https:') {
+          mirrorUrlError = '出于安全考虑，仅支持 https:// 开头的镜像前缀';
+          return;
+        }
+      } catch {
+        mirrorUrlError = '请输入完整的 https:// 网址，例如 https://gh-proxy.com/';
+        return;
+      }
+    }
+    mirrorUrlError = null;
+    const normalized = trimmed ? `${trimmed.replace(/\/+$/, '')}/` : '';
+    if (normalized === (settings.updateMirrorUrl ?? '')) {
+      mirrorUrlInput = normalized;
+      return;
+    }
+    savingMirrorUrl = true;
+    try {
+      await onupdatesettings({ updateMirrorUrl: normalized });
+      mirrorUrlInput = normalized;
+      onnotify(normalized ? '已保存自定义更新镜像' : '已清空自定义镜像，将使用内置加速源');
+    } catch (err) {
+      mirrorUrlError = err instanceof Error ? err.message : '保存镜像地址失败';
+    } finally {
+      savingMirrorUrl = false;
+    }
+  }
 
   async function handleCheckUpdate(): Promise<void> {
     if (checkingUpdate || installingUpdate) return;
@@ -1799,6 +1861,65 @@
             {/if}
           {/if}
 
+          <label class="update-interval-row">
+            <span>更新加速源</span>
+            <select
+              class="update-interval-select"
+              value={currentUpdateMirrorMode}
+              onchange={(e) => {
+                const val = (e.currentTarget as HTMLSelectElement).value as UpdateMirrorMode;
+                void handleSelectUpdateMirrorMode(val);
+              }}
+            >
+              {#each UPDATE_MIRROR_OPTIONS as opt (opt.value)}
+                <option value={opt.value}>{opt.label}</option>
+              {/each}
+            </select>
+          </label>
+
+          {#if currentUpdateMirrorMode === 'custom'}
+            <div class="update-mirror-custom">
+              <input
+                type="url"
+                class="update-mirror-input"
+                placeholder="https://gh-proxy.com/"
+                bind:value={mirrorUrlInput}
+                oninput={() => {
+                  mirrorUrlError = null;
+                }}
+                onkeydown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void commitMirrorUrl();
+                  }
+                }}
+                onblur={() => void commitMirrorUrl()}
+              />
+              <button
+                type="button"
+                class="update-mirror-save-btn"
+                onclick={() => void commitMirrorUrl()}
+              >
+                保存
+              </button>
+            </div>
+            {#if mirrorUrlError}
+              <p class="update-status is-error">{mirrorUrlError}</p>
+            {:else}
+              <p class="update-auto-hint">
+                仅支持 https:// 前缀；失败会自动回退内置镜像与 GitHub 直连，安装包均经公钥签名校验。
+              </p>
+            {/if}
+          {:else if currentUpdateMirrorMode === 'auto'}
+            <p class="update-auto-hint">
+              默认优先走国内镜像加速，失败自动切换备用节点或 GitHub 直连，安装包均经公钥签名校验。
+            </p>
+          {:else}
+            <p class="update-auto-hint">
+              直接连接 GitHub Releases，不经过第三方加速节点（需网络可直连 GitHub）。
+            </p>
+          {/if}
+
           <div class="export-grid">
             <button
               type="button"
@@ -1822,8 +1943,10 @@
             <div class="update-banner">
               <div class="update-banner-head">
                 <span class="update-banner-title">发现新版本 v{updateResult.version}</span>
-                {#if updateResult.date}
-                  <span class="update-banner-date">{updateResult.date.slice(0, 10)}</span>
+                {#if updateResult.date || updateResult.source}
+                  <span class="update-banner-date">
+                    {updateResult.date ? updateResult.date.slice(0, 10) : ''}{updateResult.date && updateResult.source ? ' · ' : ''}{updateResult.source ? `经 ${updateResult.source}` : ''}
+                  </span>
                 {/if}
               </div>
               {#if updateResult.body}
@@ -1862,7 +1985,9 @@
           {:else if updateResult?.error}
             <p class="update-status is-error">{updateResult.error}</p>
           {:else if manualCheckedOnce && updateResult && !updateResult.available}
-            <p class="update-status is-ok">当前已是最新版本 v{updateResult.currentVersion || appVersion}</p>
+            <p class="update-status is-ok">
+              当前已是最新版本 v{updateResult.currentVersion || appVersion}{updateResult.source ? `（经 ${updateResult.source}）` : ''}
+            </p>
           {/if}
 
           <p class="privacy-note">
@@ -2725,6 +2850,47 @@
     color: var(--text-muted);
   }
 
+  .update-mirror-custom {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .update-mirror-input {
+    flex: 1;
+    min-width: 0;
+    border: 1px solid var(--border-subtle);
+    border-radius: 7px;
+    background: var(--bg-input);
+    color: var(--text-primary);
+    font-family: inherit;
+    font-size: 11.5px;
+    padding: 4px 8px;
+    outline: none;
+  }
+
+  .update-mirror-input:focus {
+    border-color: var(--accent);
+  }
+
+  .update-mirror-save-btn {
+    flex-shrink: 0;
+    border: 1px solid var(--border-subtle);
+    border-radius: 7px;
+    background: var(--bg-chip);
+    color: var(--text-primary);
+    font-size: 11px;
+    font-weight: 500;
+    padding: 4px 9px;
+    cursor: pointer;
+    transition: border-color 140ms ease, color 140ms ease;
+  }
+
+  .update-mirror-save-btn:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
   .update-banner {
     padding: 8px 9px;
     border-radius: 8px;
@@ -2831,6 +2997,7 @@
     .pet-option-card,
     .pet-mode-btn,
     .guide-replay-btn,
+    .update-mirror-save-btn,
     .update-install-btn,
     .update-progress-fill {
       transition-duration: 0ms;

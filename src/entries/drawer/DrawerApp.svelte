@@ -235,6 +235,8 @@
     autoCheckUpdates: true,
     updateCheckIntervalMinutes: 10,
     autoInstallUpdates: false,
+    updateMirrorMode: 'auto',
+    updateMirrorUrl: '',
     launchAtLogin: false,
     drawerWidth: 348,
     drawerHeight: 580,

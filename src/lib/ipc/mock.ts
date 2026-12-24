@@ -682,6 +682,8 @@ function createSeedStore(): MockStore {
       autoCheckUpdates: true,
       updateCheckIntervalMinutes: 10,
       autoInstallUpdates: false,
+      updateMirrorMode: 'auto',
+      updateMirrorUrl: '',
       launchAtLogin: false,
       drawerWidth: 348,
       drawerHeight: 580,
@@ -816,6 +818,15 @@ function readStore(): MockStore {
               typeof (parsed.settings as Partial<AppSettingsDto>).autoInstallUpdates === 'boolean'
                 ? Boolean((parsed.settings as Partial<AppSettingsDto>).autoInstallUpdates)
                 : false,
+            updateMirrorMode:
+              (parsed.settings as Partial<AppSettingsDto>).updateMirrorMode === 'direct' ||
+              (parsed.settings as Partial<AppSettingsDto>).updateMirrorMode === 'custom'
+                ? (parsed.settings as Partial<AppSettingsDto>).updateMirrorMode
+                : 'auto',
+            updateMirrorUrl:
+              typeof (parsed.settings as Partial<AppSettingsDto>).updateMirrorUrl === 'string'
+                ? String((parsed.settings as Partial<AppSettingsDto>).updateMirrorUrl)
+                : '',
             launchAtLogin:
               typeof (parsed.settings as Partial<AppSettingsDto>).launchAtLogin === 'boolean'
                 ? Boolean((parsed.settings as Partial<AppSettingsDto>).launchAtLogin)
@@ -1458,6 +1469,30 @@ export async function mockUpdateSettings(input: Partial<AppSettingsDto>): Promis
   }
   if (input.petSedentaryMinutes !== undefined) {
     next.petSedentaryMinutes = normalizePetSedentaryMinutes(input.petSedentaryMinutes);
+  }
+  if (input.updateMirrorMode !== undefined) {
+    const mode = String(input.updateMirrorMode).trim().toLowerCase();
+    if (mode !== 'auto' && mode !== 'direct' && mode !== 'custom') {
+      throw new Error(`invalid updateMirrorMode: ${input.updateMirrorMode}`);
+    }
+    next.updateMirrorMode = mode;
+  }
+  if (input.updateMirrorUrl !== undefined) {
+    const raw = String(input.updateMirrorUrl).trim();
+    if (!raw) {
+      next.updateMirrorUrl = '';
+    } else {
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(raw);
+      } catch {
+        throw new Error('镜像地址格式无效，请输入完整的 https:// 网址');
+      }
+      if (parsedUrl.protocol !== 'https:') {
+        throw new Error('出于安全考虑，自定义更新镜像仅支持 https:// 协议');
+      }
+      next.updateMirrorUrl = `${parsedUrl.href.replace(/\/+$/, '')}/`;
+    }
   }
   if (input.drawerWidth !== undefined) {
     next.drawerWidth = normalizeClampedFloat(input.drawerWidth, 300, 640, store.settings.drawerWidth ?? 348);
@@ -2555,13 +2590,21 @@ export async function mockGetAppVersion(): Promise<string> {
 }
 
 export async function mockCheckForUpdate(): Promise<UpdateCheckResultDto> {
+  const store = readStore();
+  const source =
+    store.settings.updateMirrorMode === 'direct'
+      ? 'GitHub 直连'
+      : store.settings.updateMirrorMode === 'custom' && store.settings.updateMirrorUrl
+        ? `自定义镜像 (${new URL(store.settings.updateMirrorUrl).host})`
+        : 'gh-proxy.com';
   return {
     currentVersion: '0.1.0',
     available: false,
     version: null,
     date: null,
     body: null,
-    error: null
+    error: null,
+    source
   };
 }
 

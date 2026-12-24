@@ -814,10 +814,12 @@ pub fn format_diagnostics_report(snap: &DiagnosticsSnapshot) -> String {
             format_opt_pct(snap.pet_window.pet_ghost_opacity_pct),
         ));
         out.push_str(&format!(
-            "  autoCheckUpdates={} updateCheckIntervalMinutes={} autoInstallUpdates={} launchAtLogin={} hasCustomSticker={}\n",
+            "  autoCheckUpdates={} updateCheckIntervalMinutes={} autoInstallUpdates={} updateMirrorMode={} hasCustomMirror={} launchAtLogin={} hasCustomSticker={}\n",
             cfg.auto_check_updates,
             cfg.update_check_interval_minutes,
             cfg.auto_install_updates,
+            cfg.update_mirror_mode,
+            !cfg.update_mirror_url.is_empty(),
             cfg.launch_at_login,
             cfg.custom_sticker_data_url.is_some()
         ));
