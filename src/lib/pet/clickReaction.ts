@@ -39,17 +39,17 @@ export function resolveAnimDurationMs(anim: PetAnim, species: PetSpecies): numbe
     case 'alert':
       return 580;
     case 'stretch':
-      return 2000;
+      return 2150;
     case 'lick-paw':
-      return 2000;
+      return 1950;
     case 'knead':
-      return 2100;
+      return 1920;
     case 'loaf':
       return 2550;
     case 'pounce':
       return 1400;
     case 'push-ball':
-      return 1950;
+      return 1550;
     case 'bat-edge':
       return 1550;
     case 'snub':
@@ -73,19 +73,19 @@ export function resolveAnimDurationMs(anim: PetAnim, species: PetSpecies): numbe
     case 'pixel-charge':
       return 1850;
     case 'roll':
-      return isXiaoman ? 2450 : 1100;
+      return isXiaoman ? 2150 : 1100;
     case 'eat':
-      return 1350;
+      return isXiaoman ? 2120 : 1350;
     case 'wave':
       return 1550;
     case 'yawn':
-      return 2150;
+      return 2350;
     case 'pout':
       return 1800;
     case 'worried-shake':
       return 1250;
     case 'scratch':
-      return 1650;
+      return 1750;
     default:
       return 1000;
   }
@@ -120,6 +120,8 @@ export function isBigActionAnim(anim: PetAnim): boolean {
     anim === 'greet' ||
     anim === 'wag' ||
     anim === 'wave' ||
+    anim === 'scratch' ||
+    anim === 'yawn' ||
     anim === 'pixel-beep' ||
     anim === 'pixel-scan' ||
     anim === 'pixel-charge'
@@ -150,19 +152,29 @@ export const BIG_CLICK_ACTIONS: Readonly<Record<HabitProfile, readonly BigClickA
     { pose: 'stand', anim: 'stretch' },
     { pose: 'sit', anim: 'lick-paw' },
     { pose: 'happy', anim: 'roll' },
-    { pose: 'happy', anim: 'hop' }
+    { pose: 'lie', anim: 'knead' },
+    { pose: 'sit', anim: 'scratch' },
+    { pose: 'sit', anim: 'wave' },
+    { pose: 'sit', anim: 'yawn' },
+    { pose: 'happy', anim: 'pounce' }
   ],
   puppy: [
     { pose: 'happy', anim: 'hop' },
     { pose: 'happy', anim: 'chase-tail' },
     { pose: 'happy', anim: 'roll' },
-    { pose: 'happy', anim: 'wag' }
+    { pose: 'happy', anim: 'wag' },
+    { pose: 'sit', anim: 'wave' },
+    { pose: 'sit', anim: 'scratch' },
+    { pose: 'stand', anim: 'dig' },
+    { pose: 'sit', anim: 'yawn' }
   ],
   pixel: [
     { pose: 'happy', anim: 'pixel-beep' },
     { pose: 'stand', anim: 'pixel-scan' },
     { pose: 'happy', anim: 'hop' },
-    { pose: 'happy', anim: 'roll' }
+    { pose: 'happy', anim: 'roll' },
+    { pose: 'sit', anim: 'wave' },
+    { pose: 'happy', anim: 'pixel-charge' }
   ]
 };
 
