@@ -147,6 +147,7 @@
 
   type MenuActionId =
     | DesktopPetAction
+    | 'trick'
     | 'toggle-chase'
     | 'toggle-mischief'
     | 'switch-pet';
@@ -2172,6 +2173,10 @@
         triggerSnackBurst();
         triggerHearts();
       }
+      if (action === 'trick') {
+        applyIncomingPetState(await petTriggerAction('trick' as DesktopPetAction));
+        return;
+      }
       applyIncomingPetState(await petTriggerAction(action));
     } catch (err) {
       console.error('[ZMemo] desktop-pet menu action failed:', err);
@@ -2507,7 +2512,7 @@
         {/key}
       {/if}
 
-      {#if effectiveBowlState !== 'none'}
+      {#if effectiveBowlState !== 'none' && !(species === 'xiaoman' && effectiveAnim === 'eat' && effectiveBowlState === 'eating')}
         <PetBowl
           {species}
           bowlState={effectiveBowlState}
@@ -2566,8 +2571,6 @@
         class:is-dragging={effectiveDragging}
         class:is-perched={isPerchedOnZmemo}
         class:is-drop-target={isDropTarget}
-        class:is-anim-hop={effectiveAnim === 'hop' && species === 'xiaoman'}
-        class:is-anim-celebrate={effectiveAnim === 'celebrate' && species === 'xiaoman'}
         class:is-anim-land={effectiveAnim === 'land'}
         style={landImpactVars}
         title={actorTitle}
@@ -2796,15 +2799,26 @@
                 <span>{throwToyMeta.label}</span>
               </button>
             </div>
-            <button
-              type="button"
-              role="menuitem"
-              class="pet-skit-btn"
-              onclick={() => void runMenuAction('skit-now')}
-            >
-              <span aria-hidden="true">🎭</span>
-              <span>来场小剧场</span>
-            </button>
+            <div class="pet-menu-split">
+              <button
+                type="button"
+                role="menuitem"
+                class="pet-skit-btn"
+                onclick={() => void runMenuAction('skit-now')}
+              >
+                <span aria-hidden="true">🎭</span>
+                <span>演小剧场</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                class="pet-skit-btn"
+                onclick={() => void runMenuAction('trick')}
+              >
+                <span aria-hidden="true">✨</span>
+                <span>秀个动作</span>
+              </button>
+            </div>
           </div>
 
           <button
@@ -4034,8 +4048,8 @@
   }
 
   .pet-skit-btn {
-    width: 100%;
-    padding: 4px 6px;
+    flex: 1;
+    padding: 4px 4px;
     font-weight: 600;
   }
 
@@ -4304,16 +4318,6 @@
   }
 
   /* Actor organic animations (strictly finite) */
-  .desktop-actor.is-anim-hop {
-    transform-origin: center bottom;
-    animation: zm-dp-hop 440ms cubic-bezier(0.34, 1.56, 0.64, 1) 2;
-  }
-
-  .desktop-actor.is-anim-celebrate {
-    transform-origin: center bottom;
-    animation: zm-dp-celebrate 920ms cubic-bezier(0.34, 1.56, 0.64, 1) 1;
-  }
-
   .desktop-actor.is-anim-land {
     transform-origin: center bottom;
     animation: zm-dp-land 340ms cubic-bezier(0.34, 1.56, 0.64, 1) 1;
@@ -4630,40 +4634,6 @@
     }
   }
 
-  @keyframes zm-dp-hop {
-    0%,
-    100% {
-      transform: translate3d(0, 0, 0) scale(1, 1);
-    }
-    20% {
-      transform: translate3d(0, 1.5px, 0) scale(1.1, 0.9);
-    }
-    52% {
-      transform: translate3d(0, -11px, 0) scale(0.94, 1.08);
-    }
-    82% {
-      transform: translate3d(0, 1px, 0) scale(1.06, 0.94);
-    }
-  }
-
-  @keyframes zm-dp-celebrate {
-    0% {
-      transform: translate3d(0, 0, 0) rotate(0deg) scale(1, 1);
-    }
-    20% {
-      transform: translate3d(0, 2px, 0) rotate(-4deg) scale(1.12, 0.88);
-    }
-    48% {
-      transform: translate3d(0, -14px, 0) rotate(-8deg) scale(0.95, 1.07);
-    }
-    70% {
-      transform: translate3d(0, -8px, 0) rotate(8deg) scale(1.02, 1.02);
-    }
-    100% {
-      transform: translate3d(0, 0, 0) rotate(0deg) scale(1, 1);
-    }
-  }
-
   @keyframes zm-dp-land {
     0% {
       transform: scale(0.94, 1.08);
@@ -4764,8 +4734,6 @@
     .heart-item,
     .snack-crumb,
     .snack-star,
-    .desktop-actor.is-anim-hop,
-    .desktop-actor.is-anim-celebrate,
     .desktop-actor.is-anim-land {
       animation: none !important;
     }

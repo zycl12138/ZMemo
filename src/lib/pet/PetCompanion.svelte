@@ -2675,7 +2675,7 @@
       if (pose === 'petted' || anim === 'petted' || anim === 'snub') {
         settleToRestPose(anim === 'snub' || xiaomanInPlacePet ? 'preserve' : 'natural');
       }
-    }, anim === 'snub' ? 1750 : xiaomanInPlacePet ? 1400 : 680);
+    }, anim === 'snub' ? 1750 : xiaomanInPlacePet ? 1400 : species === 'xiaoman' ? 2150 : 680);
   }
 
   function handleActorPointerLeave(): void {
@@ -3828,8 +3828,6 @@
           class:is-drop-target={isDropTarget}
           class:is-departing={isShuttleDeparting}
           class:is-arriving={isShuttleArriving}
-          class:is-anim-hop={anim === 'hop' && species === 'xiaoman'}
-          class:is-anim-celebrate={anim === 'celebrate' && species === 'xiaoman'}
           aria-label="桌面宠物，单击互动、摸头撒娇、拖入文本快记、右键打开互动菜单"
           tabindex={interactive && !isGhostFocus ? 0 : -1}
           onpointermove={handleActorPointerMove}
@@ -4123,7 +4121,7 @@
         {/if}
 
         <!-- Meal bowl / pixel charging dock (outside PetSprite morph wrapper so pose swaps never deform it) -->
-        {#if effectiveBowlState !== 'none'}
+        {#if effectiveBowlState !== 'none' && !(species === 'xiaoman' && anim === 'eat' && effectiveBowlState === 'eating')}
           <PetBowl
             {species}
             bowlState={effectiveBowlState}
@@ -4167,10 +4165,8 @@
           class:is-drop-target={isDropTarget}
           class:is-departing={isShuttleDeparting}
           class:is-arriving={isShuttleArriving}
-          class:is-anim-hop={anim === 'hop' && species === 'xiaoman'}
-          class:is-anim-celebrate={anim === 'celebrate' && species === 'xiaoman'}
           class:is-anim-land={anim === 'land' && !isShuttleArriving}
-          class:is-anim-yawn={anim === 'yawn'}
+          class:is-anim-yawn={anim === 'yawn' && species !== 'xiaoman'}
           aria-label="桌面宠物，单击互动、双击快捷动作、拖动拎起、摸头撒娇、拖入文本快记、右键打开菜单"
           tabindex={interactive && !isGhostFocus ? 0 : -1}
           onpointerdown={handleActorPointerDown}
@@ -5002,14 +4998,6 @@
   }
 
   /* Organic squash-and-stretch actor animations (no robotic 360-degree spins!) */
-  .pet-actor.is-anim-hop {
-    animation: zm-pet-hop 440ms cubic-bezier(0.34, 1.56, 0.64, 1) 2;
-  }
-
-  .pet-actor.is-anim-celebrate {
-    animation: zm-pet-celebrate 960ms cubic-bezier(0.34, 1.56, 0.64, 1) 1;
-  }
-
   .pet-actor.is-anim-land {
     transform-origin: center bottom;
     animation: zm-pet-land 340ms cubic-bezier(0.34, 1.56, 0.64, 1) 1;
@@ -5245,43 +5233,6 @@
     }
   }
 
-  @keyframes zm-pet-hop {
-    0%,
-    100% {
-      transform: translate3d(0, 0, 0) scale(1, 1);
-    }
-    20% {
-      transform: translate3d(0, 1.5px, 0) scale(1.1, 0.9);
-    }
-    52% {
-      transform: translate3d(0, -11px, 0) scale(0.94, 1.08);
-    }
-    82% {
-      transform: translate3d(0, 1px, 0) scale(1.06, 0.94);
-    }
-  }
-
-  @keyframes zm-pet-celebrate {
-    0% {
-      transform: translate3d(0, 0, 0) rotate(0deg) scale(1, 1);
-    }
-    18% {
-      transform: translate3d(0, 2px, 0) rotate(-4deg) scale(1.12, 0.88);
-    }
-    42% {
-      transform: translate3d(0, -14px, 0) rotate(-10deg) scale(0.94, 1.08);
-    }
-    64% {
-      transform: translate3d(0, -9px, 0) rotate(10deg) scale(1.03, 1.02);
-    }
-    84% {
-      transform: translate3d(0, 1.5px, 0) rotate(-2deg) scale(1.08, 0.92);
-    }
-    100% {
-      transform: translate3d(0, 0, 0) rotate(0deg) scale(1, 1);
-    }
-  }
-
   @keyframes zm-pet-land {
     0% {
       transform: scale(0.92, 1.1);
@@ -5359,8 +5310,6 @@
     .zzz-char,
     .pet-heart-item,
     .pet-pat-puff,
-    .pet-actor.is-anim-hop,
-    .pet-actor.is-anim-celebrate,
     .pet-actor.is-anim-land,
     .pet-actor.is-anim-yawn {
       animation: none !important;
