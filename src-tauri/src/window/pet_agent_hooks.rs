@@ -591,82 +591,207 @@ CURL_BIN="/usr/bin/curl"
 
 AWK_PROG='
 function unesc(v) {
+  gsub(/\\\\/, "\001", v)
+  gsub(/\\"/, "\002", v)
+  gsub(/\\\//, "/", v)
   gsub(/\002/, "\"", v)
   gsub(/\001/, "\\", v)
-  gsub(/\\\//, "/", v)
   return v
 }
-function update_depth(seg,   m, i, ch) {
+function want_str_key(k) {
+  return (k == "session_id" || k == "conversation_id" || k == "conversationId" || \
+          k == "cwd" || k == "notification_type" || k == "terminationReason" || \
+          k == "status" || k == "reason" || k == "error" || k == "is_interrupt")
+}
+function want_arr_key(k) {
+  return (k == "workspace_roots" || k == "workspacePaths")
+}
+function append_str(piece,   rem) {
+  if (!str_keep || piece == "") return
+  rem = 1024 - length(str_buf)
+  if (rem > 0) {
+    str_buf = str_buf substr(piece, 1, rem)
+  }
+}
+function finish_string(   v) {
+  if (str_mode == 1) {
+    cur_key = unesc(str_buf)
+    phase = 1
+  } else if (str_mode == 2) {
+    if (str_keep) {
+      v = unesc(str_buf)
+      kv[cur_key] = v
+    }
+    phase = 0
+  } else if (str_mode == 3) {
+    if (str_keep) {
+      v = unesc(str_buf)
+      kv[cur_key] = v
+    }
+    phase = 0
+  }
+  str_mode = 0
+  str_keep = 0
+  str_buf = ""
+}
+function finish_prim() {
+  if (phase != 5) return
+  if (cur_key == "is_interrupt") {
+    if (val_tok == "true" || val_tok == "false") kv["is_interrupt"] = val_tok
+  } else if (cur_key == "error") {
+    if (val_tok == "false" || val_tok == "null" || val_tok == "0") kv["error"] = ""
+    else if (val_tok != "") kv["error"] = val_tok
+  }
+  val_tok = ""
+  phase = 0
+}
+function process_non_str(seg,   m, i, ch) {
   m = length(seg)
   for (i = 1; i <= m; i++) {
     ch = substr(seg, i, 1)
-    if (ch == "{" || ch == "[") depth++
-    else if (ch == "}" || ch == "]") depth--
-  }
-}
-function parse_top_obj(s,   n, p, i, seg, key, val) {
-  gsub(/\\\\/, "\001", s)
-  gsub(/\\"/, "\002", s)
-  n = split(s, p, "\"")
-  depth = 0
-  for (i = 1; i <= n; i++) {
-    if (i % 2 == 1) {
-      update_depth(p[i])
-    } else if (depth == 1 && i < n) {
-      seg = p[i + 1]
-      if (seg ~ /^[[:space:]]*:/) {
-        key = unesc(p[i])
-        if (key == "session_id" || key == "conversation_id" || key == "conversationId" || \
-            key == "cwd" || key == "notification_type" || key == "terminationReason" || \
-            key == "status" || key == "reason" || key == "error" || key == "is_interrupt") {
-          if (seg ~ /^[[:space:]]*:[[:space:]]*$/ && i + 2 <= n) {
-            kv[key] = unesc(p[i + 2])
-          } else if (match(seg, /^[[:space:]]*:[[:space:]]*(true|false)([[:space:],}]|$)/)) {
-            val = substr(seg, RSTART, RLENGTH)
-            sub(/^[[:space:]]*:[[:space:]]*/, "", val)
-            sub(/[[:space:],}].*$/, "", val)
-            kv[key] = val
-          } else if (key == "error" && seg ~ /^[[:space:]]*:[[:space:]]*\{/ && seg !~ /^[[:space:]]*:[[:space:]]*\{[[:space:]]*\}/) {
-            kv[key] = "object"
-          }
-        } else if (key == "workspace_roots" || key == "workspacePaths") {
-          if (seg ~ /^[[:space:]]*:[[:space:]]*\[[[:space:]]*$/ && i + 2 <= n) {
-            kv[key] = unesc(p[i + 2])
-          }
+    if (ch == " " || ch == "\t" || ch == "\r" || ch == "\n") {
+      if (phase == 5) finish_prim()
+      continue
+    }
+    if (ch == "{" || ch == "[") {
+      if (phase == 5) finish_prim()
+      if (phase == 4) err_obj_has_content = 1
+      depth++
+      if (depth == 2 && phase == 2) {
+        if (ch == "[" && want_arr_key(cur_key)) {
+          phase = 3
+        } else if (cur_key == "error") {
+          phase = 4
+          err_obj_depth = 2
+          err_close_ch = (ch == "{") ? "}" : "]"
+          err_obj_has_content = 0
+        } else {
+          phase = 0
         }
+      } else if (phase == 3) {
+        phase = 0
+      }
+    } else if (ch == "}" || ch == "]") {
+      if (phase == 5) finish_prim()
+      if (phase == 4 && depth == err_obj_depth && ch == err_close_ch) {
+        kv["error"] = err_obj_has_content ? "object" : ""
+        phase = 0
+      }
+      if (depth > 0) depth--
+      if (depth <= 1 && phase == 3) phase = 0
+      if (depth == 0) phase = 0
+    } else if (ch == ":") {
+      if (phase == 4) err_obj_has_content = 1
+      else if (depth == 1 && phase == 1) phase = 2
+    } else if (ch == ",") {
+      if (phase == 5) finish_prim()
+      if (phase == 4) err_obj_has_content = 1
+      else if (depth == 1) phase = 0
+      else if (depth == 2 && phase == 3) phase = 0
+    } else {
+      if (phase == 4) {
+        err_obj_has_content = 1
+      } else if (depth == 1 && phase == 2) {
+        phase = 5
+        val_tok = ch
+      } else if (phase == 5) {
+        if (length(val_tok) < 16) val_tok = val_tok ch
+      } else if (depth == 2 && phase == 3) {
+        phase = 0
       }
     }
   }
 }
-function fallback_extract_str(s, key,   pat, m) {
-  pat = "(^|[{, \t])\"" key "\"[[:space:]]*:[[:space:]]*\"([^\"\\\\]|\\\\.)*\""
-  if (match(s, pat)) {
-    m = substr(s, RSTART, RLENGTH)
-    sub("^[{, \t]*\"" key "\"[[:space:]]*:[[:space:]]*\"", "", m)
-    sub(/"$/, "", m)
-    gsub(/\\\\/, "\001", m)
-    gsub(/\\"/, "\002", m)
-    return unesc(m)
+function feed_chunk(raw,   q, bs, k, seg, c1, nlen) {
+  while (raw != "") {
+    if (in_str) {
+      if (carry_bs) {
+        c1 = substr(raw, 1, 1)
+        raw = substr(raw, 2)
+        carry_bs = 0
+        append_str(c1)
+        continue
+      }
+      q = index(raw, "\"")
+      if (q == 0) {
+        nlen = length(raw)
+        bs = 0
+        k = nlen
+        while (k >= 1 && substr(raw, k, 1) == "\\") {
+          bs++
+          k--
+        }
+        if (bs % 2 == 1) carry_bs = 1
+        append_str(raw)
+        raw = ""
+      } else {
+        bs = 0
+        k = q - 1
+        while (k >= 1 && substr(raw, k, 1) == "\\") {
+          bs++
+          k--
+        }
+        if (bs % 2 == 1) {
+          append_str(substr(raw, 1, q))
+          raw = substr(raw, q + 1)
+        } else {
+          if (q > 1) append_str(substr(raw, 1, q - 1))
+          finish_string()
+          in_str = 0
+          raw = substr(raw, q + 1)
+        }
+      }
+    } else {
+      q = index(raw, "\"")
+      if (q == 0) {
+        process_non_str(raw)
+        raw = ""
+      } else {
+        if (q > 1) {
+          seg = substr(raw, 1, q - 1)
+          process_non_str(seg)
+        }
+        if (phase == 5) finish_prim()
+        if (phase == 4) {
+          err_obj_has_content = 1
+          str_mode = 0
+          str_keep = 0
+        } else if (depth == 1 && phase == 0) {
+          str_mode = 1
+          str_keep = 1
+          str_buf = ""
+        } else if (depth == 1 && phase == 2) {
+          str_mode = 2
+          str_keep = want_str_key(cur_key)
+          str_buf = ""
+        } else if (depth == 2 && phase == 3) {
+          str_mode = 3
+          str_keep = 1
+          str_buf = ""
+        } else {
+          str_mode = 0
+          str_keep = 0
+          str_buf = ""
+        }
+        in_str = 1
+        raw = substr(raw, q + 1)
+      }
+    }
   }
-  return ""
-}
-function fallback_extract_arr0(s, key,   pat, m) {
-  pat = "(^|[{, \t])\"" key "\"[[:space:]]*:[[:space:]]*\\[[[:space:]]*\"([^\"\\\\]|\\\\.)*\""
-  if (match(s, pat)) {
-    m = substr(s, RSTART, RLENGTH)
-    sub("^[{, \t]*\"" key "\"[[:space:]]*:[[:space:]]*\\[[[:space:]]*\"", "", m)
-    sub(/"$/, "", m)
-    gsub(/\\\\/, "\001", m)
-    gsub(/\\"/, "\002", m)
-    return unesc(m)
-  }
-  return ""
 }
 BEGIN {
-  buf = ""
-  tail = ""
-  total = 0
-  truncated = 0
+  depth = 0
+  in_str = 0
+  carry_bs = 0
+  phase = 0
+  str_mode = 0
+  str_keep = 0
+  str_buf = ""
+  cur_key = ""
+  val_tok = ""
+  err_obj_depth = 0
+  err_close_ch = "}"
+  err_obj_has_content = 0
   cfg = ""
   while ((getline cfg_line < cfg_file) > 0) {
     cfg = cfg " " cfg_line
@@ -675,30 +800,15 @@ BEGIN {
 }
 {
   line_len = length($0)
-  if (!truncated && total + line_len <= 524288) {
-    if (total > 0) buf = buf " " $0
-    else buf = $0
-    total += line_len + 1
-  } else {
-    if (!truncated && total < 524288) {
-      rem = 524288 - total
-      chunk = substr($0, 1, rem)
-      if (total > 0) buf = buf " " chunk
-      else buf = chunk
-      total = 524288
-    }
-    truncated = 1
-    if (line_len > 16384) {
-      tail = substr($0, line_len - 16383)
-    } else {
-      tail = tail " " $0
-      if (length(tail) > 16384) {
-        tail = substr(tail, length(tail) - 16383)
-      }
-    }
+  for (pos = 1; pos <= line_len; pos += 65536) {
+    feed_chunk(substr($0, pos, 65536))
+  }
+  if (!in_str) {
+    feed_chunk(" ")
   }
 }
 END {
+  finish_prim()
   if (cfg !~ /"enabled"[[:space:]]*:[[:space:]]*true/) exit 0
   port = ""
   if (match(cfg, /"port"[[:space:]]*:[[:space:]]*[0-9]+/)) {
@@ -713,27 +823,7 @@ END {
   }
   if (port == "" || token == "") exit 0
 
-  if (buf != "") {
-    parse_top_obj(buf)
-  }
-  if (truncated && tail != "") {
-    if (kv["session_id"] == "") kv["session_id"] = fallback_extract_str(tail, "session_id")
-    if (kv["conversation_id"] == "") kv["conversation_id"] = fallback_extract_str(tail, "conversation_id")
-    if (kv["conversationId"] == "") kv["conversationId"] = fallback_extract_str(tail, "conversationId")
-    if (kv["cwd"] == "") kv["cwd"] = fallback_extract_str(tail, "cwd")
-    if (kv["workspace_roots"] == "") kv["workspace_roots"] = fallback_extract_arr0(tail, "workspace_roots")
-    if (kv["workspacePaths"] == "") kv["workspacePaths"] = fallback_extract_arr0(tail, "workspacePaths")
-    if (kv["terminationReason"] == "") kv["terminationReason"] = fallback_extract_str(tail, "terminationReason")
-    if (kv["notification_type"] == "") kv["notification_type"] = fallback_extract_str(tail, "notification_type")
-    if (kv["status"] == "") kv["status"] = fallback_extract_str(tail, "status")
-    if (kv["reason"] == "") kv["reason"] = fallback_extract_str(tail, "reason")
-    if (kv["error"] == "") kv["error"] = fallback_extract_str(tail, "error")
-    if (kv["is_interrupt"] == "" && match(tail, /(^|[{, \t])"is_interrupt"[[:space:]]*:[[:space:]]*true([[:space:],}]|$)/)) {
-      kv["is_interrupt"] = "true"
-    }
-  }
-
-  has_err = (kv["error"] != "" && kv["error"] != "false")
+  has_err = (kv["error"] != "" && kv["error"] != "false" && kv["error"] != "null" && kv["error"] != "0")
   st = state
   if (st == "auto_claude_tool_fail") {
     st = (kv["is_interrupt"] == "true") ? "idle" : "error"
@@ -897,36 +987,254 @@ if ($Mode -eq "cursor") {
 [Console]::Out.Flush()
 
 try {
-    $stdinRaw = ""
-    $tailRaw = ""
-    $truncated = $false
+    function Unescape-JsonStr([string]$raw) {
+        if ([string]::IsNullOrEmpty($raw) -or $raw.IndexOf('\') -lt 0) {
+            return $raw
+        }
+        try {
+            return (('{"v":"' + $raw + '"}') | ConvertFrom-Json).v
+        } catch {
+            return ($raw -replace '\\"', '"' -replace '\\/', '/' -replace '\\\\', '\')
+        }
+    }
+
+    $kv = New-Object 'System.Collections.Generic.Dictionary[string,string]'
+    $wantStr = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($k in @("session_id", "conversation_id", "conversationId", "cwd", "notification_type", "terminationReason", "status", "reason", "error", "is_interrupt")) {
+        [void]$wantStr.Add($k)
+    }
+    $wantArr = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($k in @("workspace_roots", "workspacePaths")) {
+        [void]$wantArr.Add($k)
+    }
+
     if ([Console]::IsInputRedirected) {
         try {
             $sr = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8)
             $buf = New-Object char[] 65536
-            $sb = New-Object System.Text.StringBuilder
-            $maxCap = 262144
+            $strBuf = New-Object System.Text.StringBuilder
+            $valTok = New-Object System.Text.StringBuilder
+            $depth = 0
+            $inStr = $false
+            $carryBs = $false
+            $phase = 0
+            $strMode = 0
+            $strKeep = $false
+            $curKey = ""
+            $errObjDepth = 0
+            $errCloseCh = [char]'}'
+            $errObjHasContent = $false
+
             while ($true) {
                 $n = $sr.Read($buf, 0, $buf.Length)
                 if ($n -le 0) { break }
-                if (-not $truncated) {
-                    $rem = $maxCap - $sb.Length
-                    if ($n -le $rem) {
-                        [void]$sb.Append($buf, 0, $n)
-                    } else {
-                        if ($rem -gt 0) {
-                            [void]$sb.Append($buf, 0, $rem)
+                $chunk = New-Object string ($buf, 0, $n)
+                $pos = 0
+                while ($pos -lt $n) {
+                    if ($inStr) {
+                        if ($carryBs) {
+                            $carryBs = $false
+                            if ($strKeep -and $strBuf.Length -lt 1024) {
+                                [void]$strBuf.Append($buf[$pos])
+                            }
+                            $pos++
+                            continue
                         }
-                        $truncated = $true
-                        $tailRaw = New-Object string ($buf, 0, $n)
+                        $q = $chunk.IndexOf('"', $pos)
+                        if ($q -lt 0) {
+                            $bs = 0
+                            $k = $n - 1
+                            while ($k -ge $pos -and $buf[$k] -eq '\') {
+                                $bs++
+                                $k--
+                            }
+                            if (($bs % 2) -eq 1) { $carryBs = $true }
+                            if ($strKeep -and $strBuf.Length -lt 1024) {
+                                $take = [Math]::Min($n - $pos, 1024 - $strBuf.Length)
+                                if ($take -gt 0) { [void]$strBuf.Append($buf, $pos, $take) }
+                            }
+                            $pos = $n
+                        } else {
+                            $bs = 0
+                            $k = $q - 1
+                            while ($k -ge $pos -and $buf[$k] -eq '\') {
+                                $bs++
+                                $k--
+                            }
+                            if (($bs % 2) -eq 1) {
+                                if ($strKeep -and $strBuf.Length -lt 1024) {
+                                    $take = [Math]::Min($q - $pos + 1, 1024 - $strBuf.Length)
+                                    if ($take -gt 0) { [void]$strBuf.Append($buf, $pos, $take) }
+                                }
+                                $pos = $q + 1
+                            } else {
+                                if ($strKeep -and $strBuf.Length -lt 1024 -and $q -gt $pos) {
+                                    $take = [Math]::Min($q - $pos, 1024 - $strBuf.Length)
+                                    if ($take -gt 0) { [void]$strBuf.Append($buf, $pos, $take) }
+                                }
+                                if ($strMode -eq 1) {
+                                    $curKey = Unescape-JsonStr ($strBuf.ToString())
+                                    $phase = 1
+                                } elseif ($strMode -eq 2 -or $strMode -eq 3) {
+                                    if ($strKeep) {
+                                        $kv[$curKey] = Unescape-JsonStr ($strBuf.ToString())
+                                    }
+                                    $phase = 0
+                                }
+                                $strMode = 0
+                                $strKeep = $false
+                                [void]$strBuf.Clear()
+                                $inStr = $false
+                                $pos = $q + 1
+                            }
+                        }
+                    } else {
+                        $q = $chunk.IndexOf('"', $pos)
+                        $segEnd = if ($q -lt 0) { $n } else { $q }
+                        for ($i = $pos; $i -lt $segEnd; $i++) {
+                            $ch = $buf[$i]
+                            if ($ch -eq ' ' -or $ch -eq "`t" -or $ch -eq "`r" -or $ch -eq "`n") {
+                                if ($phase -eq 5) {
+                                    $vt = $valTok.ToString()
+                                    if ($curKey -ceq "is_interrupt") {
+                                        if ($vt -ceq "true" -or $vt -ceq "false") { $kv["is_interrupt"] = $vt }
+                                    } elseif ($curKey -ceq "error") {
+                                        if ($vt -ceq "false" -or $vt -ceq "null" -or $vt -ceq "0") { $kv["error"] = "" }
+                                        elseif ($vt.Length -gt 0) { $kv["error"] = $vt }
+                                    }
+                                    [void]$valTok.Clear()
+                                    $phase = 0
+                                }
+                                continue
+                            }
+                            if ($ch -eq '{' -or $ch -eq '[') {
+                                if ($phase -eq 5) {
+                                    $vt = $valTok.ToString()
+                                    if ($curKey -ceq "is_interrupt") {
+                                        if ($vt -ceq "true" -or $vt -ceq "false") { $kv["is_interrupt"] = $vt }
+                                    } elseif ($curKey -ceq "error") {
+                                        if ($vt -ceq "false" -or $vt -ceq "null" -or $vt -ceq "0") { $kv["error"] = "" }
+                                        elseif ($vt.Length -gt 0) { $kv["error"] = $vt }
+                                    }
+                                    [void]$valTok.Clear()
+                                    $phase = 0
+                                }
+                                if ($phase -eq 4) { $errObjHasContent = $true }
+                                $depth++
+                                if ($depth -eq 2 -and $phase -eq 2) {
+                                    if ($ch -eq '[' -and $wantArr.Contains($curKey)) {
+                                        $phase = 3
+                                    } elseif ($curKey -ceq "error") {
+                                        $phase = 4
+                                        $errObjDepth = 2
+                                        $errCloseCh = if ($ch -eq '{') { [char]'}' } else { [char]']' }
+                                        $errObjHasContent = $false
+                                    } else {
+                                        $phase = 0
+                                    }
+                                } elseif ($phase -eq 3) {
+                                    $phase = 0
+                                }
+                            } elseif ($ch -eq '}' -or $ch -eq ']') {
+                                if ($phase -eq 5) {
+                                    $vt = $valTok.ToString()
+                                    if ($curKey -ceq "is_interrupt") {
+                                        if ($vt -ceq "true" -or $vt -ceq "false") { $kv["is_interrupt"] = $vt }
+                                    } elseif ($curKey -ceq "error") {
+                                        if ($vt -ceq "false" -or $vt -ceq "null" -or $vt -ceq "0") { $kv["error"] = "" }
+                                        elseif ($vt.Length -gt 0) { $kv["error"] = $vt }
+                                    }
+                                    [void]$valTok.Clear()
+                                    $phase = 0
+                                }
+                                if ($phase -eq 4 -and $depth -eq $errObjDepth -and $ch -eq $errCloseCh) {
+                                    $kv["error"] = if ($errObjHasContent) { "object" } else { "" }
+                                    $phase = 0
+                                }
+                                if ($depth -gt 0) { $depth-- }
+                                if ($depth -le 1 -and $phase -eq 3) { $phase = 0 }
+                                if ($depth -eq 0) { $phase = 0 }
+                            } elseif ($ch -eq ':') {
+                                if ($phase -eq 4) { $errObjHasContent = $true }
+                                elseif ($depth -eq 1 -and $phase -eq 1) { $phase = 2 }
+                            } elseif ($ch -eq ',') {
+                                if ($phase -eq 5) {
+                                    $vt = $valTok.ToString()
+                                    if ($curKey -ceq "is_interrupt") {
+                                        if ($vt -ceq "true" -or $vt -ceq "false") { $kv["is_interrupt"] = $vt }
+                                    } elseif ($curKey -ceq "error") {
+                                        if ($vt -ceq "false" -or $vt -ceq "null" -or $vt -ceq "0") { $kv["error"] = "" }
+                                        elseif ($vt.Length -gt 0) { $kv["error"] = $vt }
+                                    }
+                                    [void]$valTok.Clear()
+                                    $phase = 0
+                                }
+                                if ($phase -eq 4) { $errObjHasContent = $true }
+                                elseif ($depth -eq 1) { $phase = 0 }
+                                elseif ($depth -eq 2 -and $phase -eq 3) { $phase = 0 }
+                            } else {
+                                if ($phase -eq 4) {
+                                    $errObjHasContent = $true
+                                } elseif ($depth -eq 1 -and $phase -eq 2) {
+                                    $phase = 5
+                                    [void]$valTok.Clear()
+                                    [void]$valTok.Append($ch)
+                                } elseif ($phase -eq 5) {
+                                    if ($valTok.Length -lt 16) { [void]$valTok.Append($ch) }
+                                } elseif ($depth -eq 2 -and $phase -eq 3) {
+                                    $phase = 0
+                                }
+                            }
+                        }
+                        if ($q -lt 0) {
+                            $pos = $n
+                        } else {
+                            if ($phase -eq 5) {
+                                $vt = $valTok.ToString()
+                                if ($curKey -ceq "is_interrupt") {
+                                    if ($vt -ceq "true" -or $vt -ceq "false") { $kv["is_interrupt"] = $vt }
+                                } elseif ($curKey -ceq "error") {
+                                    if ($vt -ceq "false" -or $vt -ceq "null" -or $vt -ceq "0") { $kv["error"] = "" }
+                                    elseif ($vt.Length -gt 0) { $kv["error"] = $vt }
+                                }
+                                [void]$valTok.Clear()
+                                $phase = 0
+                            }
+                            [void]$strBuf.Clear()
+                            if ($phase -eq 4) {
+                                $errObjHasContent = $true
+                                $strMode = 0
+                                $strKeep = $false
+                            } elseif ($depth -eq 1 -and $phase -eq 0) {
+                                $strMode = 1
+                                $strKeep = $true
+                            } elseif ($depth -eq 1 -and $phase -eq 2) {
+                                $strMode = 2
+                                $strKeep = $wantStr.Contains($curKey)
+                            } elseif ($depth -eq 2 -and $phase -eq 3) {
+                                $strMode = 3
+                                $strKeep = $true
+                            } else {
+                                $strMode = 0
+                                $strKeep = $false
+                            }
+                            $inStr = $true
+                            $pos = $q + 1
+                        }
                     }
-                } else {
-                    $tailRaw = New-Object string ($buf, 0, $n)
                 }
             }
-            $stdinRaw = $sb.ToString()
+            if ($phase -eq 5) {
+                $vt = $valTok.ToString()
+                if ($curKey -ceq "is_interrupt") {
+                    if ($vt -ceq "true" -or $vt -ceq "false") { $kv["is_interrupt"] = $vt }
+                } elseif ($curKey -ceq "error") {
+                    if ($vt -ceq "false" -or $vt -ceq "null" -or $vt -ceq "0") { $kv["error"] = "" }
+                    elseif ($vt.Length -gt 0) { $kv["error"] = $vt }
+                }
+            }
         } catch {
-            $stdinRaw = ""
+            # Ignore malformed stdin and fall back to env/cwd
         }
     }
 
@@ -939,104 +1247,31 @@ try {
         exit 0
     }
 
-    $parsed = $null
-    if (-not $truncated -and -not [string]::IsNullOrWhiteSpace($stdinRaw)) {
-        try {
-            $parsed = $stdinRaw | ConvertFrom-Json
-        } catch {
-            $parsed = $null
-        }
-    }
-
     $sessionId = ""
+    if ($kv.ContainsKey("session_id") -and $kv["session_id"]) {
+        $sessionId = $kv["session_id"]
+    } elseif ($kv.ContainsKey("conversation_id") -and $kv["conversation_id"]) {
+        $sessionId = $kv["conversation_id"]
+    } elseif ($kv.ContainsKey("conversationId") -and $kv["conversationId"]) {
+        $sessionId = $kv["conversationId"]
+    }
+
     $workDir = ""
-    $isInterrupt = $false
-    $notificationType = ""
-    $terminationReason = ""
-    $statusVal = ""
-    $reasonVal = ""
-    $errorVal = ""
-
-    if ($null -ne $parsed) {
-        if ($parsed.PSObject.Properties["session_id"] -and $parsed.session_id) {
-            $sessionId = [string]$parsed.session_id
-        } elseif ($parsed.PSObject.Properties["conversation_id"] -and $parsed.conversation_id) {
-            $sessionId = [string]$parsed.conversation_id
-        } elseif ($parsed.PSObject.Properties["conversationId"] -and $parsed.conversationId) {
-            $sessionId = [string]$parsed.conversationId
-        }
-        if ($parsed.PSObject.Properties["cwd"] -and $parsed.cwd) {
-            $workDir = [string]$parsed.cwd
-        } elseif ($parsed.PSObject.Properties["workspace_roots"] -and $parsed.workspace_roots) {
-            $roots = @($parsed.workspace_roots)
-            if ($roots.Count -gt 0) {
-                $workDir = [string]$roots[0]
-            }
-        } elseif ($parsed.PSObject.Properties["workspacePaths"] -and $parsed.workspacePaths) {
-            $wpaths = @($parsed.workspacePaths)
-            if ($wpaths.Count -gt 0) {
-                $workDir = [string]$wpaths[0]
-            }
-        }
-        if ($parsed.PSObject.Properties["is_interrupt"] -and ($parsed.is_interrupt -eq $true -or [string]$parsed.is_interrupt -eq "true")) {
-            $isInterrupt = $true
-        }
-        if ($parsed.PSObject.Properties["notification_type"] -and $parsed.notification_type) {
-            $notificationType = [string]$parsed.notification_type
-        }
-        if ($parsed.PSObject.Properties["terminationReason"] -and $parsed.terminationReason) {
-            $terminationReason = [string]$parsed.terminationReason
-        }
-        if ($parsed.PSObject.Properties["status"] -and $parsed.status) {
-            $statusVal = [string]$parsed.status
-        }
-        if ($parsed.PSObject.Properties["reason"] -and $parsed.reason) {
-            $reasonVal = [string]$parsed.reason
-        }
-        if ($parsed.PSObject.Properties["error"] -and $parsed.error) {
-            $errorVal = [string]$parsed.error
-        }
+    if ($kv.ContainsKey("cwd") -and $kv["cwd"]) {
+        $workDir = $kv["cwd"]
+    } elseif ($kv.ContainsKey("workspace_roots") -and $kv["workspace_roots"]) {
+        $workDir = $kv["workspace_roots"]
+    } elseif ($kv.ContainsKey("workspacePaths") -and $kv["workspacePaths"]) {
+        $workDir = $kv["workspacePaths"]
     }
 
-    $searchRaw = $stdinRaw
-    if (-not [string]::IsNullOrEmpty($tailRaw)) {
-        $searchRaw = $stdinRaw + " " + $tailRaw
-    }
-
-    if ($null -eq $parsed -and -not [string]::IsNullOrWhiteSpace($searchRaw)) {
-        if ($searchRaw -match '(?:^|[{,\s])"session_id"\s*:\s*"((?:[^"\\]|\\.)*)"') {
-            $sessionId = $Matches[1] -replace '\\"', '"' -replace '\\\\', '\'
-        } elseif ($searchRaw -match '(?:^|[{,\s])"conversation_id"\s*:\s*"((?:[^"\\]|\\.)*)"') {
-            $sessionId = $Matches[1] -replace '\\"', '"' -replace '\\\\', '\'
-        } elseif ($searchRaw -match '(?:^|[{,\s])"conversationId"\s*:\s*"((?:[^"\\]|\\.)*)"') {
-            $sessionId = $Matches[1] -replace '\\"', '"' -replace '\\\\', '\'
-        }
-        if ($searchRaw -match '(?:^|[{,\s])"cwd"\s*:\s*"((?:[^"\\]|\\.)*)"') {
-            $workDir = $Matches[1] -replace '\\"', '"' -replace '\\/', '/' -replace '\\\\', '\'
-        } elseif ($searchRaw -match '(?:^|[{,\s])"workspace_roots"\s*:\s*\[\s*"((?:[^"\\]|\\.)*)"') {
-            $workDir = $Matches[1] -replace '\\"', '"' -replace '\\/', '/' -replace '\\\\', '\'
-        } elseif ($searchRaw -match '(?:^|[{,\s])"workspacePaths"\s*:\s*\[\s*"((?:[^"\\]|\\.)*)"') {
-            $workDir = $Matches[1] -replace '\\"', '"' -replace '\\/', '/' -replace '\\\\', '\'
-        }
-        if ($searchRaw -match '(?:^|[{,\s])"is_interrupt"\s*:\s*true(?:[\s,}]|$)') {
-            $isInterrupt = $true
-        }
-        if ($searchRaw -match '(?:^|[{,\s])"notification_type"\s*:\s*"((?:[^"\\]|\\.)*)"') {
-            $notificationType = $Matches[1]
-        }
-        if ($searchRaw -match '(?:^|[{,\s])"terminationReason"\s*:\s*"((?:[^"\\]|\\.)*)"') {
-            $terminationReason = $Matches[1]
-        }
-        if ($searchRaw -match '(?:^|[{,\s])"status"\s*:\s*"((?:[^"\\]|\\.)*)"') {
-            $statusVal = $Matches[1]
-        }
-        if ($searchRaw -match '(?:^|[{,\s])"reason"\s*:\s*"((?:[^"\\]|\\.)*)"') {
-            $reasonVal = $Matches[1]
-        }
-        if ($searchRaw -match '(?:^|[{,\s])"error"\s*:\s*"((?:[^"\\]|\\.)*)"') {
-            $errorVal = $Matches[1]
-        }
-    }
+    $isInterrupt = ($kv.ContainsKey("is_interrupt") -and $kv["is_interrupt"] -ceq "true")
+    $notificationType = if ($kv.ContainsKey("notification_type")) { $kv["notification_type"] } else { "" }
+    $terminationReason = if ($kv.ContainsKey("terminationReason")) { $kv["terminationReason"] } else { "" }
+    $statusVal = if ($kv.ContainsKey("status")) { $kv["status"] } else { "" }
+    $reasonVal = if ($kv.ContainsKey("reason")) { $kv["reason"] } else { "" }
+    $errorVal = if ($kv.ContainsKey("error")) { $kv["error"] } else { "" }
+    $hasErr = (-not [string]::IsNullOrEmpty($errorVal) -and $errorVal -cne "false" -and $errorVal -cne "null" -and $errorVal -cne "0")
 
     $resolvedState = $State
     if ($State -eq "auto_claude_tool_fail") {
@@ -1052,13 +1287,13 @@ try {
     } elseif ($State -eq "auto_agy_stop") {
         if ($terminationReason -eq "USER_CANCELED") {
             $resolvedState = "idle"
-        } elseif ($terminationReason -eq "ERROR" -or $terminationReason -eq "MAX_TOKEN_BUDGET_EXCEEDED" -or -not [string]::IsNullOrEmpty($errorVal)) {
+        } elseif ($terminationReason -eq "ERROR" -or $terminationReason -eq "MAX_TOKEN_BUDGET_EXCEEDED" -or $hasErr) {
             $resolvedState = "error"
         } else {
             $resolvedState = "success"
         }
     } elseif ($State -eq "auto_agy_posttool") {
-        if (-not [string]::IsNullOrEmpty($errorVal)) { $resolvedState = "error" } else { $resolvedState = "coding" }
+        if ($hasErr) { $resolvedState = "error" } else { $resolvedState = "coding" }
     } elseif ($State -eq "auto_cursor_stop") {
         $cs = $statusVal.ToLowerInvariant()
         if ($cs -eq "aborted") {
@@ -1074,7 +1309,7 @@ try {
         $cancelSet = @("aborted", "canceled", "cancelled", "interrupted")
         if ($cancelSet -contains $gs -or $cancelSet -contains $gr) {
             $resolvedState = "idle"
-        } elseif ($gs -eq "error" -or $gs -eq "failed" -or -not [string]::IsNullOrEmpty($errorVal)) {
+        } elseif ($gs -eq "error" -or $gs -eq "failed" -or $hasErr) {
             $resolvedState = "error"
         } else {
             $resolvedState = "success"
@@ -2923,11 +3158,23 @@ mod tests {
         assert!(WIN_HELPER_PS1_SCRIPT.contains("WT_SESSION"));
         assert!(WIN_HELPER_PS1_SCRIPT.contains("TERM_SESSION_ID"));
         assert!(WIN_HELPER_PS1_SCRIPT.contains("SHA256"));
-        assert!(WIN_HELPER_PS1_SCRIPT.contains(r#""session_id"\s*:\s*""#));
-        assert!(WIN_HELPER_PS1_SCRIPT.contains(r#""conversation_id"\s*:\s*""#));
-        assert!(WIN_HELPER_PS1_SCRIPT.contains(r#""conversationId"\s*:\s*""#));
-        assert!(WIN_HELPER_PS1_SCRIPT.contains(r#""cwd"\s*:\s*""#));
-        assert!(WIN_HELPER_PS1_SCRIPT.contains(r#""workspacePaths"\s*:\s*\["#));
+        assert!(WIN_HELPER_PS1_SCRIPT.contains("Unescape-JsonStr"));
+        assert!(WIN_HELPER_PS1_SCRIPT.contains("$chunk.IndexOf('\"', $pos)"));
+        for key_tok in [
+            "\"session_id\"",
+            "\"conversation_id\"",
+            "\"conversationId\"",
+            "\"cwd\"",
+            "\"workspace_roots\"",
+            "\"workspacePaths\"",
+            "\"is_interrupt\"",
+            "\"error\"",
+        ] {
+            assert!(
+                WIN_HELPER_PS1_SCRIPT.contains(key_tok),
+                "Windows PS1 missing streaming key {key_tok}"
+            );
+        }
         for mode_tok in ["cursor_perm", "agy_pretool", "agy_stop"] {
             assert!(
                 WIN_HELPER_PS1_SCRIPT.contains(mode_tok),
@@ -3279,6 +3526,104 @@ mod tests {
         assert_eq!(huge_res["agentId"], "antigravity:big-tail-99");
         assert_eq!(huge_res["label"], "AGY·BigProj");
         assert_eq!(huge_res["state"], "idle");
+
+        // 7b. Bug #2 regression: 700KB payload with `is_interrupt: true` in the MIDDLE (560KB + 140KB)
+        // must NOT be dropped by chunk truncation!
+        let mid_a = "z".repeat(560_000);
+        let mid_b = "z".repeat(140_000);
+        let huge_mid_payload = format!(
+            r#"{{"session_id":"mid-700k","cwd":"/tmp/MidProj","a":"{mid_a}","is_interrupt":true,"b":"{mid_b}"}}"#
+        );
+        let huge_mid_res = run_case(
+            "claude",
+            "auto_claude_tool_fail",
+            "plain",
+            &huge_mid_payload,
+            "{}",
+            true,
+        )
+        .unwrap();
+        assert_eq!(huge_mid_res["agentId"], "claude:mid-700k");
+        assert_eq!(huge_mid_res["label"], "Claude·MidProj");
+        assert_eq!(huge_mid_res["state"], "idle");
+
+        // 7c. 64KB chunk-seam split across key name, `true` boolean, and escaped `\"` + nested fake keys!
+        // Place `\"` right on byte 65536 (escaped quote split across chunk 1 & chunk 2),
+        // split `"is_interrupt":true` across chunk 2 & chunk 3, and add nested `{"is_interrupt":false,"error":"fake"}`.
+        let pad_seam1 = "x".repeat(65_500);
+        let seam1_prefix = format!(r#"{{"session_id":"seam-1","a":"{pad_seam1}"#);
+        let extra_to_65535 = 65_535usize.saturating_sub(seam1_prefix.len());
+        let seam_quote_fill = "q".repeat(extra_to_65535);
+        // Right after `\"` at 65535..65537, pad to split `true` across 131072 (chunk 2 -> chunk 3)
+        let part2_head = format!(r#"{seam1_prefix}{seam_quote_fill}\"after","nested":{{"is_interrupt":false,"error":"fake"}},"b":""#);
+        // Make `"is_interrupt":tr` end at byte 131072 so `ue` lands at start of chunk 3!
+        let tail_key = r#"","is_interrupt":tr"#;
+        let pad_seam2_len = 131_072usize.saturating_sub(part2_head.len() + tail_key.len());
+        let pad_seam2 = "y".repeat(pad_seam2_len);
+        let seam_payload = format!(
+            r#"{part2_head}{pad_seam2}{tail_key}ue,"error":{{}},"cwd":"/tmp/SeamProj"}}"#
+        );
+        let seam_res = run_case(
+            "claude",
+            "auto_claude_tool_fail",
+            "plain",
+            &seam_payload,
+            "{}",
+            true,
+        )
+        .unwrap();
+        assert_eq!(seam_res["agentId"], "claude:seam-1");
+        assert_eq!(seam_res["label"], "Claude·SeamProj");
+        assert_eq!(seam_res["state"], "idle");
+
+        // 7d. Empty `"error":{}` + nested `"error":"fake"` must NOT trigger error state
+        let empty_err_res = run_case(
+            "antigravity",
+            "auto_agy_posttool",
+            "plain",
+            r#"{"nested":{"error":"fake"},"error":{},"conversationId":"empty-err-1","cwd":"/tmp/ZMemo"}"#,
+            "{}",
+            true,
+        )
+        .unwrap();
+        assert_eq!(empty_err_res["state"], "coding");
+
+        // 7e. Nested `is_interrupt: true` inside >600KB payload must NOT falsely mark top-level as idle,
+        // and key name `"is_interrupt"` split across the 64KB chunk seam MUST still parse!
+        let nested_pad = "n".repeat(320_000);
+        let nested_fake_interrupt = format!(
+            r#"{{"session_id":"nest-1","cwd":"/tmp/ZMemo","a":"{nested_pad}","tool_input":{{"is_interrupt":true}},"b":"{nested_pad}"}}"#
+        );
+        let nested_res = run_case(
+            "claude",
+            "auto_claude_tool_fail",
+            "plain",
+            &nested_fake_interrupt,
+            "{}",
+            true,
+        )
+        .unwrap();
+        assert_eq!(nested_res["state"], "error");
+
+        let key_head = r#"{"session_id":"key-seam","a":""#;
+        let split_key_prefix = r#"","is_int"#;
+        let pad_key_len = 65_536usize.saturating_sub(key_head.len() + split_key_prefix.len());
+        let pad_key = "k".repeat(pad_key_len);
+        let key_seam_payload = format!(
+            r#"{key_head}{pad_key}{split_key_prefix}errupt":true,"cwd":"/tmp/KeySeam"}}"#
+        );
+        let key_seam_res = run_case(
+            "claude",
+            "auto_claude_tool_fail",
+            "plain",
+            &key_seam_payload,
+            "{}",
+            true,
+        )
+        .unwrap();
+        assert_eq!(key_seam_res["agentId"], "claude:key-seam");
+        assert_eq!(key_seam_res["label"], "Claude·KeySeam");
+        assert_eq!(key_seam_res["state"], "idle");
 
         // 8. WorkBuddy Notification & FinalStop dynamic state resolution
         let wb_input = run_case(

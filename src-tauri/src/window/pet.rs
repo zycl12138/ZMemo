@@ -4100,6 +4100,7 @@ impl PetRuntime {
 
         if matches!(next_mode, PetFocusMode::Ghost | PetFocusMode::Hidden) {
             let was_dragging = self.dragging || self.body.surface == PetSurface::Drag;
+            let was_taxi = matches!(self.activity, PetActivity::TaxiCommute { .. });
             self.dragging = false;
             self.drag_started_at = None;
             self.drag_prev_cursor = None;
@@ -4138,6 +4139,13 @@ impl PetRuntime {
                 self.activity = PetActivity::Airborne {
                     allow_wall_catch: false,
                 };
+            } else if was_taxi {
+                self.body.bubble_text = None;
+                self.body.bubble_kind = "chat".to_string();
+                self.bubble_clear_at = None;
+                self.big_action_until = None;
+                self.activity = PetActivity::Idle;
+                self.settle_to_rest(now, current_local_hour(), RestSettleKind::Preserve);
             } else if matches!(
                 self.activity,
                 PetActivity::Chasing { .. }
@@ -4163,12 +4171,76 @@ impl PetRuntime {
             self.next_mouse_sample_at = now + Duration::from_secs(2);
             self.mouse_sample_interval_secs = 2;
         }
-        if next_mode != PetFocusMode::Hidden && self.off_work_away {
+        // Only clear `off_work_away` when focus mode actually transitions (or Hidden supersedes it);
+        // same-focus settings sync (e.g. resizing pet / changing skin while off-work) must preserve it.
+        if self.off_work_away && (changed || next_mode == PetFocusMode::Hidden) {
             self.off_work_away = false;
-            self.record_user_activity(now);
+            if next_mode != PetFocusMode::Hidden {
+                self.record_user_activity(now);
+            }
         }
 
         changed
+    }
+
+    fn is_taxi_commuting(&self) -> bool {
+        matches!(self.activity, PetActivity::TaxiCommute { .. })
+    }
+
+    fn can_start_off_work(&self) -> bool {
+        self.active
+            && self.focus_mode != PetFocusMode::Hidden
+            && !self.off_work_away
+            && !self.is_taxi_commuting()
+    }
+
+    fn can_start_work_return(&self) -> bool {
+        self.active
+            && self.focus_mode != PetFocusMode::Hidden
+            && self.off_work_away
+            && !self.is_taxi_commuting()
+    }
+
+    fn resolve_tray_off_work_action(&self) -> Option<&'static str> {
+        if !self.active || self.focus_mode == PetFocusMode::Hidden || self.is_taxi_commuting() {
+            return None;
+        }
+        Some(if self.off_work_away {
+            "work-start"
+        } else {
+            "off-work"
+        })
+    }
+
+    fn off_work_away_wait_timeout(
+        &self,
+        now_wall_ms: i64,
+        next_hook_change_ms: Option<i64>,
+    ) -> Option<Duration> {
+        let mut away_wait: Option<Duration> = None;
+        if self.body.pomodoro_active && self.body.pomodoro_ends_at_ms > 0 {
+            let rem_ms = self
+                .body
+                .pomodoro_ends_at_ms
+                .saturating_sub(now_wall_ms)
+                .max(1) as u64;
+            let d = Duration::from_millis(rem_ms);
+            away_wait = Some(away_wait.map_or(d, |cur| cur.min(d)));
+        }
+        if self.body.expedition_active && self.expedition_ends_at_ms > 0 {
+            let rem_ms = self
+                .expedition_ends_at_ms
+                .saturating_sub(now_wall_ms)
+                .max(1) as u64;
+            let d = Duration::from_millis(rem_ms);
+            away_wait = Some(away_wait.map_or(d, |cur| cur.min(d)));
+        }
+        if let Some(hook_change_ms) = next_hook_change_ms {
+            let rem_ms = hook_change_ms.saturating_sub(now_wall_ms).max(1) as u64;
+            let d = Duration::from_millis(rem_ms);
+            away_wait = Some(away_wait.map_or(d, |cur| cur.min(d)));
+        }
+        away_wait
     }
 }
 
@@ -4550,11 +4622,22 @@ pub fn pet_set_focus_mode(app: &AppHandle, mode: &str) -> Result<AppSettingsDto,
         .ok_or_else(|| "application state not initialized".to_string())?;
     let prev_settings = state.repo.get_settings()?;
     let prev_mode = PetFocusMode::parse(&prev_settings.pet_focus_mode);
+    let was_off_work = engine()
+        .inner
+        .lock()
+        .map(|rt| rt.off_work_away)
+        .unwrap_or(false);
 
     let window_present = match apply_focus_mode_window(app, parsed) {
         Ok(present) => present,
         Err(err) => {
-            let _ = apply_focus_mode_window(app, prev_mode);
+            if was_off_work {
+                if let Some(win) = app.get_webview_window(DESKTOP_PET_LABEL) {
+                    let _ = platform::hide_desktop_pet_window(&win);
+                }
+            } else {
+                let _ = apply_focus_mode_window(app, prev_mode);
+            }
             crate::platform::tray::refresh_tray_focus_mode(prev_mode.as_str());
             crate::diagnostics::record_log(
                 "WARN",
@@ -4576,7 +4659,13 @@ pub fn pet_set_focus_mode(app: &AppHandle, mode: &str) -> Result<AppSettingsDto,
     }) {
         Ok(u) => u,
         Err(err) => {
-            let _ = apply_focus_mode_window(app, prev_mode);
+            if was_off_work {
+                if let Some(win) = app.get_webview_window(DESKTOP_PET_LABEL) {
+                    let _ = platform::hide_desktop_pet_window(&win);
+                }
+            } else {
+                let _ = apply_focus_mode_window(app, prev_mode);
+            }
             crate::platform::tray::refresh_tray_focus_mode(prev_mode.as_str());
             crate::diagnostics::record_log(
                 "WARN",
@@ -4597,7 +4686,16 @@ pub fn pet_set_focus_mode(app: &AppHandle, mode: &str) -> Result<AppSettingsDto,
             .inner
             .lock()
             .map_err(|e| format!("pet engine lock poisoned: {e}"))?;
-        rt.apply_focus_mode_transition(parsed, Instant::now());
+        let now = Instant::now();
+        rt.apply_focus_mode_transition(parsed, now);
+        // Explicit user focus-mode selection from tray/settings always cancels off-work away
+        // (even when re-selecting the same non-Hidden mode, since `apply_focus_mode_window` just showed it).
+        if rt.off_work_away {
+            rt.off_work_away = false;
+            if parsed != PetFocusMode::Hidden {
+                rt.record_user_activity(now);
+            }
+        }
         if rt.active {
             Some(rt.dto())
         } else {
@@ -4618,7 +4716,7 @@ pub fn pet_set_focus_mode(app: &AppHandle, mode: &str) -> Result<AppSettingsDto,
     );
 
     crate::platform::tray::refresh_tray_focus_mode(&normalized);
-    if parsed != PetFocusMode::Hidden {
+    if was_off_work || parsed != PetFocusMode::Hidden {
         crate::platform::tray::refresh_tray_off_work_state(false);
     }
     engine().wake.notify_all();
@@ -5407,7 +5505,9 @@ pub fn sync_pet_settings(app: &AppHandle, settings: &AppSettingsDto) {
         rt.strip_align = next_strip_align;
 
         let prev_focus = rt.focus_mode;
+        let was_off_work = rt.off_work_away;
         let focus_changed = rt.apply_focus_mode_transition(next_focus_mode, now);
+        let cleared_off_work = was_off_work && !rt.off_work_away;
 
         let next_activity_level = PetActivityLevel::parse(&settings.pet_activity_level);
 
@@ -5475,16 +5575,19 @@ pub fn sync_pet_settings(app: &AppHandle, settings: &AppSettingsDto) {
             move_args,
             dto,
             if focus_changed {
-                Some(prev_focus)
+                Some((prev_focus, cleared_off_work))
             } else {
                 None
             },
         )
     };
 
-    if let Some(prev_focus) = focus_transition {
+    if let Some((prev_focus, cleared_off_work)) = focus_transition {
         match apply_focus_mode_window(app, next_focus_mode) {
             Ok(window_present) => {
+                if cleared_off_work {
+                    crate::platform::tray::refresh_tray_off_work_state(false);
+                }
                 crate::diagnostics::record_log(
                     "INFO",
                     "desktop-pet",
@@ -5498,7 +5601,13 @@ pub fn sync_pet_settings(app: &AppHandle, settings: &AppSettingsDto) {
                 );
             }
             Err(err) => {
-                let _ = apply_focus_mode_window(app, prev_focus);
+                if cleared_off_work {
+                    if let Some(win) = app.get_webview_window(DESKTOP_PET_LABEL) {
+                        let _ = platform::hide_desktop_pet_window(&win);
+                    }
+                } else {
+                    let _ = apply_focus_mode_window(app, prev_focus);
+                }
                 crate::diagnostics::record_log(
                     "WARN",
                     "desktop-pet",
@@ -5511,6 +5620,9 @@ pub fn sync_pet_settings(app: &AppHandle, settings: &AppSettingsDto) {
                 );
                 if let Ok(mut rt) = engine().inner.lock() {
                     rt.apply_focus_mode_transition(prev_focus, Instant::now());
+                    if cleared_off_work {
+                        rt.off_work_away = true;
+                    }
                     if rt.active {
                         maybe_dto = Some(rt.dto());
                     }
@@ -5524,6 +5636,9 @@ pub fn sync_pet_settings(app: &AppHandle, settings: &AppSettingsDto) {
                     }
                 }
                 crate::platform::tray::refresh_tray_focus_mode(prev_focus.as_str());
+                if cleared_off_work {
+                    crate::platform::tray::refresh_tray_off_work_state(true);
+                }
                 let _ = app.emit(
                     EVENT_PET_FOCUS_CHANGED,
                     PetFocusChangedPayload {
@@ -6419,41 +6534,14 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
         return Ok(dto);
     }
 
-    if normalized == "off-work" || normalized == "work-start" {
-        let already_away = engine()
+    if normalized == "off-work" {
+        let can_depart = engine()
             .inner
             .lock()
-            .map(|rt| rt.off_work_away)
+            .map(|rt| rt.can_start_off_work())
             .unwrap_or(false);
-        let run_return = normalized == "work-start" || already_away;
-
-        if run_return {
-            let monitors = collect_desktop_monitors(app);
-            let (dto, snap_move, should_show) = {
-                let mut rt = engine()
-                    .inner
-                    .lock()
-                    .map_err(|e| format!("pet engine lock poisoned: {e}"))?;
-                let now = Instant::now();
-                rt.record_user_activity(now);
-                let snap = rt.start_taxi_work_return(now, &monitors);
-                let show = rt.active && rt.focus_mode != PetFocusMode::Hidden;
-                (rt.dto(), snap, show)
-            };
-            crate::platform::tray::refresh_tray_off_work_state(false);
-            if let Some(win) = app.get_webview_window(DESKTOP_PET_LABEL) {
-                if let Some((x, y, win_size, cur_scale)) = snap_move {
-                    move_pet_window(&win, &monitors, x, y, win_size, cur_scale);
-                }
-                if should_show {
-                    let _ = platform::show_desktop_pet_window(&win);
-                    pet_input::reapply_for_scale_change(&win);
-                }
-            }
-            pet_memory::record_reliable_activity(app);
-            engine().wake.notify_all();
-            emit_state(app, &dto);
-            return Ok(dto);
+        if !can_depart {
+            return get_desktop_pet_state(app);
         }
 
         // Departure ("off-work"): compute daily summary + once-per-day bonus outside engine lock
@@ -6471,20 +6559,77 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
         let bubble = build_off_work_bubble(dt, completed_today, undone_count, bonus_coins);
         let monitors = collect_desktop_monitors(app);
 
-        let (dto, snap_move) = {
+        let (started, dto, snap_move) = {
             let mut rt = engine()
                 .inner
                 .lock()
                 .map_err(|e| format!("pet engine lock poisoned: {e}"))?;
-            let now = Instant::now();
-            rt.record_user_activity(now);
-            let snap = rt.start_taxi_off_work(now, &monitors, bubble);
-            (rt.dto(), snap)
+            if !rt.can_start_off_work() {
+                (false, rt.dto(), None)
+            } else {
+                let now = Instant::now();
+                rt.record_user_activity(now);
+                let snap = rt.start_taxi_off_work(now, &monitors, bubble);
+                (true, rt.dto(), snap)
+            }
         };
+        if !started {
+            return Ok(dto);
+        }
         if let (Some(win), Some((x, y, win_size, cur_scale))) =
             (app.get_webview_window(DESKTOP_PET_LABEL), snap_move)
         {
             move_pet_window(&win, &monitors, x, y, win_size, cur_scale);
+        }
+        pet_memory::record_reliable_activity(app);
+        engine().wake.notify_all();
+        emit_state(app, &dto);
+        return Ok(dto);
+    }
+
+    if normalized == "work-start" {
+        let can_return = engine()
+            .inner
+            .lock()
+            .map(|rt| rt.can_start_work_return())
+            .unwrap_or(false);
+        if !can_return {
+            return get_desktop_pet_state(app);
+        }
+
+        let monitors = collect_desktop_monitors(app);
+        let (started, dto, snap_move, should_show, ghost_mode) = {
+            let mut rt = engine()
+                .inner
+                .lock()
+                .map_err(|e| format!("pet engine lock poisoned: {e}"))?;
+            if !rt.can_start_work_return() {
+                (false, rt.dto(), None, false, false)
+            } else {
+                let now = Instant::now();
+                rt.record_user_activity(now);
+                let snap = rt.start_taxi_work_return(now, &monitors);
+                let show = rt.active && rt.focus_mode != PetFocusMode::Hidden;
+                let ghost = rt.focus_mode == PetFocusMode::Ghost;
+                (true, rt.dto(), snap, show, ghost)
+            }
+        };
+        if !started {
+            return Ok(dto);
+        }
+        crate::platform::tray::refresh_tray_off_work_state(false);
+        if let Some(win) = app.get_webview_window(DESKTOP_PET_LABEL) {
+            if let Some((x, y, win_size, cur_scale)) = snap_move {
+                move_pet_window(&win, &monitors, x, y, win_size, cur_scale);
+            }
+            if should_show {
+                let _ = platform::show_desktop_pet_window(&win);
+                if ghost_mode {
+                    let _ = apply_desktop_pet_click_through(&win, true, false);
+                } else {
+                    pet_input::reapply_for_scale_change(&win);
+                }
+            }
         }
         pet_memory::record_reliable_activity(app);
         engine().wake.notify_all();
@@ -6748,15 +6893,15 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
 
 /// Toggle off-work taxi departure / return-to-work from the system tray menu.
 pub fn pet_toggle_off_work(app: &AppHandle) -> Result<DesktopPetStateDto, String> {
-    let (active, away) = engine()
+    let action = engine()
         .inner
         .lock()
-        .map(|rt| (rt.active, rt.off_work_away))
-        .unwrap_or((false, false));
-    if !active {
+        .ok()
+        .and_then(|rt| rt.resolve_tray_off_work_action());
+    let Some(action) = action else {
         return get_desktop_pet_state(app);
-    }
-    pet_trigger_action(app, if away { "work-start" } else { "off-work" })
+    };
+    pet_trigger_action(app, action)
 }
 
 pub fn pet_set_click_through(app: &AppHandle, enabled: bool) -> Result<(), String> {
@@ -6778,6 +6923,7 @@ pub fn pet_set_hit_regions(app: &AppHandle, regions: Vec<PetHitRegion>) -> Resul
             rt.dragging
                 || rt.focus_mode == PetFocusMode::Ghost
                 || rt.focus_mode == PetFocusMode::Hidden
+                || rt.off_work_away
                 || PET_CLICK_THROUGH_CACHE.load(Ordering::Relaxed)
         })
         .unwrap_or(false);
@@ -7232,6 +7378,34 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             );
             if hook_changed {
                 hook_refresh_due = true;
+            }
+
+            // Off-work away mode: park silently on Condvar (0 periodic idle wakeups),
+            // waking ONLY for explicit user actions or active Pomodoro / Expedition / Hook deadlines.
+            if rt.off_work_away {
+                rt.sedentary_tracker.note_resting(now);
+                rt.defer_system_paused_deadlines(now);
+                if pomodoro_due_check || expedition_due_check || hook_refresh_due {
+                    drop(rt);
+                    if pomodoro_due_check || expedition_due_check {
+                        let _ = pet_rpg::check_pomodoro_completion(&app);
+                    }
+                    if hook_refresh_due {
+                        let (next_state, next_summary) =
+                            pet_hook::refresh_lazy_on_pet_wake(&app);
+                        sync_hook_status_to_pet(&app, next_state, next_summary, false);
+                    }
+                    last_tick = Instant::now();
+                    continue;
+                }
+                if let Some(dur) = rt.off_work_away_wait_timeout(now_wall_ms, next_hook_change_ms)
+                {
+                    drop(engine().wake.wait_timeout(rt, dur));
+                } else {
+                    drop(engine().wake.wait(rt));
+                }
+                last_tick = Instant::now();
+                continue;
             }
 
             // Detect OS sleep/wake jumps (> 2 min wall-clock gap) so meals expire & life checks catch up cleanly.
@@ -9001,6 +9175,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
         }
         if hide_for_off_work {
             if let Some(win) = app.get_webview_window(DESKTOP_PET_LABEL) {
+                let _ = pet_input::set_menu_open(&win, false);
                 let _ = platform::hide_desktop_pet_window(&win);
             }
             crate::platform::tray::refresh_tray_off_work_state(true);
@@ -9160,6 +9335,119 @@ mod tests {
         now += Duration::from_millis(1500);
         rt.step_taxi_commute(now, 0.033);
         assert_eq!(rt.activity, PetActivity::Idle);
+    }
+
+    #[test]
+    fn off_work_same_focus_sync_dedup_ghost_hidden_and_away_wait() {
+        let monitors = vec![MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1440.0,
+            height: 900.0,
+            work_x: 0.0,
+            work_y: 0.0,
+            work_width: 1440.0,
+            work_height: 900.0,
+            scale_factor: 1.0,
+            is_primary: true,
+        }];
+        let mut now = Instant::now();
+        let mut rt = PetRuntime::new_at(now);
+        rt.active = true;
+        rt.body.x = 1100.0;
+        rt.body.y = 720.0;
+        rt.body.surface = PetSurface::Floor;
+
+        // 1. On desktop: only off-work is eligible, work-start is a no-op
+        assert!(rt.can_start_off_work());
+        assert!(!rt.can_start_work_return());
+        assert_eq!(rt.resolve_tray_off_work_action(), Some("off-work"));
+
+        // 2. Mid-departure: both explicit actions & tray toggle deduplicate cleanly
+        rt.start_taxi_off_work(now, &monitors, "bye".to_string());
+        assert!(!rt.can_start_off_work());
+        assert!(!rt.can_start_work_return());
+        assert_eq!(rt.resolve_tray_off_work_action(), None);
+
+        // Advance to full off_work_away
+        now += Duration::from_millis(1700);
+        rt.step_taxi_commute(now, 0.033);
+        now += Duration::from_millis(1200);
+        rt.step_taxi_commute(now, 0.033);
+        now += Duration::from_millis(800);
+        rt.step_taxi_commute(now, 0.033);
+        let mut hid = false;
+        for _ in 0..150 {
+            now += Duration::from_millis(33);
+            if rt.step_taxi_commute(now, 0.033).1 {
+                hid = true;
+                break;
+            }
+        }
+        assert!(hid && rt.off_work_away);
+
+        // 3. Bug #1 regression: same-focus settings sync (e.g. pet_size / skin change) MUST keep off_work_away = true
+        // so the VERY FIRST tray click immediately resolves to "work-start"!
+        let changed = rt.apply_focus_mode_transition(PetFocusMode::Normal, now);
+        assert!(!changed);
+        assert!(
+            rt.off_work_away,
+            "same-focus settings sync must not silently clear off_work_away"
+        );
+        assert!(!rt.can_start_off_work());
+        assert!(rt.can_start_work_return());
+        assert_eq!(rt.resolve_tray_off_work_action(), Some("work-start"));
+
+        // 4. Off-work away wait parks indefinitely (None) when no Pomodoro/Expedition/Hook is active,
+        // and wakes precisely at the earliest active deadline when one exists.
+        assert_eq!(rt.off_work_away_wait_timeout(10_000, None), None);
+        rt.body.pomodoro_active = true;
+        rt.body.pomodoro_ends_at_ms = 25_000;
+        assert_eq!(
+            rt.off_work_away_wait_timeout(10_000, Some(18_000)),
+            Some(Duration::from_millis(8_000))
+        );
+        rt.body.pomodoro_active = false;
+        rt.body.pomodoro_ends_at_ms = 0;
+
+        // 5. Return-to-work transition also deduplicates both actions & tray toggle
+        rt.start_taxi_work_return(now, &monitors);
+        assert!(!rt.off_work_away);
+        assert!(!rt.can_start_off_work());
+        assert!(!rt.can_start_work_return());
+        assert_eq!(rt.resolve_tray_off_work_action(), None);
+
+        // 6. Switching to Ghost mid-HailTaxi cancels commute AND clears lingering wave anim + hail bubble
+        let mut rt_ghost = PetRuntime::new_at(now);
+        rt_ghost.active = true;
+        rt_ghost.body.x = 1100.0;
+        rt_ghost.body.y = 720.0;
+        rt_ghost.body.surface = PetSurface::Floor;
+        rt_ghost.start_taxi_off_work(now, &monitors, "bye".to_string());
+        let hail_t = now + Duration::from_millis(1700);
+        rt_ghost.step_taxi_commute(hail_t, 0.033);
+        assert_eq!(rt_ghost.body.anim, "wave");
+        assert!(rt_ghost.body.bubble_text.is_some());
+        assert!(rt_ghost.apply_focus_mode_transition(PetFocusMode::Ghost, hail_t));
+        assert_eq!(rt_ghost.activity, PetActivity::Idle);
+        assert!(rt_ghost.body.skit_prop.is_none());
+        assert!(rt_ghost.body.bubble_text.is_none());
+        assert!(rt_ghost.bubble_clear_at.is_none());
+        assert_ne!(rt_ghost.body.anim, "wave");
+
+        // 7. Actual focus change (Normal -> Ghost or Normal -> Hidden) clears off_work_away,
+        // and Hidden blocks both off-work & work-start (no bonus / no hidden commute).
+        let mut rt_focus = PetRuntime::new_at(now);
+        rt_focus.active = true;
+        rt_focus.off_work_away = true;
+        assert!(rt_focus.apply_focus_mode_transition(PetFocusMode::Ghost, now));
+        assert!(!rt_focus.off_work_away);
+        rt_focus.off_work_away = true;
+        assert!(rt_focus.apply_focus_mode_transition(PetFocusMode::Hidden, now));
+        assert!(!rt_focus.off_work_away);
+        assert!(!rt_focus.can_start_off_work());
+        assert!(!rt_focus.can_start_work_return());
+        assert_eq!(rt_focus.resolve_tray_off_work_action(), None);
     }
 
     #[test]
