@@ -49,6 +49,7 @@ fn should_handle_tray_left_click(
     true
 }
 
+#[derive(Clone)]
 struct TrayFocusMenuItems {
     normal: CheckMenuItem<Wry>,
     ghost: CheckMenuItem<Wry>,
@@ -99,11 +100,15 @@ pub fn refresh_tray_click_through_state(app: &AppHandle) {
     } else {
         "🔓 恢复全部穿透窗口（暂无）".to_string()
     };
-    if let Ok(guard) = restore_click_through_menu_item().lock() {
-        if let Some(item) = guard.as_ref() {
-            let _ = item.set_text(&label);
-            let _ = item.set_enabled(count > 0);
-        }
+    // Clone handle out before dropping lock: `set_text` / `set_enabled` block on the main
+    // thread and would AB-BA deadlock if a main-thread event concurrently acquires this lock.
+    let item = restore_click_through_menu_item()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    if let Some(item) = item {
+        let _ = item.set_text(&label);
+        let _ = item.set_enabled(count > 0);
     }
 }
 
@@ -113,10 +118,12 @@ pub fn refresh_tray_off_work_state(off_work_away: bool) {
     } else {
         "🚕 下班啦（打车回家）"
     };
-    if let Ok(guard) = off_work_menu_item().lock() {
-        if let Some(item) = guard.as_ref() {
-            let _ = item.set_text(label);
-        }
+    let item = off_work_menu_item()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    if let Some(item) = item {
+        let _ = item.set_text(label);
     }
 }
 
@@ -132,13 +139,15 @@ fn normalize_focus_mode_for_tray(mode: &str) -> &'static str {
 /// Synchronize the 4 mutually-exclusive `CheckMenuItem` checkmarks in the system tray menu.
 pub fn refresh_tray_focus_mode(mode: &str) {
     let active = normalize_focus_mode_for_tray(mode);
-    if let Ok(guard) = focus_menu_items().lock() {
-        if let Some(items) = guard.as_ref() {
-            let _ = items.normal.set_checked(active == "normal");
-            let _ = items.ghost.set_checked(active == "ghost");
-            let _ = items.hidden.set_checked(active == "hidden");
-            let _ = items.muted.set_checked(active == "muted");
-        }
+    let items = focus_menu_items()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    if let Some(items) = items {
+        let _ = items.normal.set_checked(active == "normal");
+        let _ = items.ghost.set_checked(active == "ghost");
+        let _ = items.hidden.set_checked(active == "hidden");
+        let _ = items.muted.set_checked(active == "muted");
     }
 }
 

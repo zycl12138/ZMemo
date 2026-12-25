@@ -776,7 +776,7 @@
     if (!hookTtlOn) {
       hookExpirySyncedKey = '';
     }
-    if (!pomoOn && !expOn && !hookTtlOn) {
+    if (docHidden || (!pomoOn && !expOn && !hookTtlOn)) {
       return;
     }
     let effectAlive = true;

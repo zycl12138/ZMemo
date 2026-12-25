@@ -28,6 +28,8 @@
     drawerSetPeek,
     drawerSetPinned,
     emitPetSignal,
+    emitUpdateDraftProbe,
+    emitUpdateDraftReply,
     getDrawerState,
     getInWindowPetHost,
     getSettings,
@@ -46,6 +48,9 @@
     onPetFocusChanged,
     onPetSignal,
     onSettingsChanged,
+    onUpdateDraftProbe,
+    onUpdateDraftReady,
+    onUpdateDraftReply,
     onUpdateProgress,
     openStickyWindow,
     petOpenHub,
@@ -89,7 +94,19 @@
     playSkinSound,
     resolveSkinId
   } from '../../lib/skins';
+  import { createLocalDayWatcher } from '../../lib/utils/dayClock';
   import { groupNotesByCreatedDay } from '../../lib/utils/format';
+  import {
+    getDirtyNoteFields,
+    isNoteConflictError,
+    resolveDraftRemindAt
+  } from '../../lib/utils/notePatch';
+  import {
+    evaluateDrawerDraftSafety,
+    formatUpdateDeferredMessage,
+    isUpdateDeferredError,
+    probeWindowsDraftSafety
+  } from '../../lib/utils/updateGuard';
   import ArchiveView from './components/ArchiveView.svelte';
   import Onboarding, {
     type OnboardingStep,
@@ -97,7 +114,7 @@
   } from './components/Onboarding.svelte';
   import SettingsPopover from './components/SettingsPopover.svelte';
   import SkinGalleryPopover from './components/SkinGalleryPopover.svelte';
-  import TodoItem from './components/TodoItem.svelte';
+  import TodoItem, { type InlineEditSession } from './components/TodoItem.svelte';
 
   const GROUP_COLOR_PRESETS = [
     '#5AC8FA',
@@ -296,7 +313,41 @@
   let floatingMenuEl = $state<HTMLDivElement | null>(null);
   let floatingBtnEl = $state<HTMLButtonElement | null>(null);
   let expandedNoteId = $state<string | null>(null);
-  let expandedNoteDirty = $state(false);
+  let inlineEditSession = $state<InlineEditSession | null>(null);
+  let inlineEditSaving = $state(false);
+  let activeInlineFlusher:
+    | ((opts?: { force?: boolean; closeOnSuccess?: boolean }) => Promise<boolean>)
+    | null = null;
+  const expandedNoteDirty = $derived.by(() => {
+    if (!expandedNoteId || !inlineEditSession || inlineEditSession.noteId !== expandedNoteId) {
+      return false;
+    }
+    return (
+      getDirtyNoteFields(
+        {
+          title: inlineEditSession.draftTitle,
+          content: inlineEditSession.draftContent,
+          groupId: inlineEditSession.draftGroupId || null,
+          remindAt: resolveDraftRemindAt(
+            inlineEditSession.draftRemind,
+            inlineEditSession.snapshot.remindAt
+          )
+        },
+        inlineEditSession.snapshot
+      ).length > 0
+    );
+  });
+
+  function registerInlineFlusher(
+    fn: (opts?: { force?: boolean; closeOnSuccess?: boolean }) => Promise<boolean>
+  ): () => void {
+    activeInlineFlusher = fn;
+    return () => {
+      if (activeInlineFlusher === fn) {
+        activeInlineFlusher = null;
+      }
+    };
+  }
   let doneCollapsed = $state(false);
   let quickInput = $state('');
   let isComposingInput = $state(false);
@@ -395,11 +446,16 @@
   let collapseAnimTimer: ReturnType<typeof setTimeout> | null = null;
   let updateCheckTimer: ReturnType<typeof setTimeout> | null = null;
   let autoUpdateTimer: ReturnType<typeof setTimeout> | null = null;
+  let deferredRetryTimer: ReturnType<typeof setTimeout> | null = null;
   let hasRunInitialUpdateCheck = false;
   let updateCheckInFlight = false;
+  let autoInstallProbing = false;
   let autoInstallingUpdate = false;
   let autoInstallAttemptedVersion: string | null = null;
   let autoInstallCancelledVersion: string | null = null;
+  let deferredAutoUpdateVersion = $state<string | null>(null);
+  let updateProbeSeq = 0;
+  let wasDrawerUnsafeForDeferred = false;
   let promptedUpdateVersion: string | null = null;
   let stripPopTimer: ReturnType<typeof setTimeout> | null = null;
   let onboardingAdvanceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -415,7 +471,7 @@
   let resizeStartPromise: Promise<void> | null = null;
   let resizeMoveInFlight = false;
   let resizeMoveQueued = false;
-  let lastBackdropVibrancy = true;
+  let lastBackdropVibrancy: boolean | null = null;
   let dragPointerDown = false;
   let activeDragPointerId = -1;
   let dragDownClientX = 0;
@@ -884,11 +940,13 @@
 
   // Synchronize native OS vibrancy with drawer opacity (deduplicated: 0 redundant IPC calls)
   $effect(() => {
-    if (runtimeKind !== 'tauri' || drawerState.collapsed) return;
+    if (runtimeKind !== 'tauri' || !settingsLoaded || drawerState.collapsed) return;
     const wantVibrancy = effectiveDrawerOpacity >= 100;
     if (wantVibrancy === lastBackdropVibrancy) return;
     lastBackdropVibrancy = wantVibrancy;
-    void drawerSetBackdropVibrancy(wantVibrancy).catch(() => {});
+    void drawerSetBackdropVibrancy(wantVibrancy).catch(() => {
+      lastBackdropVibrancy = null;
+    });
   });
 
   // Schedule at most one one-shot timer for the earliest upcoming active reminder so overdue badges
@@ -941,7 +999,7 @@
       viewMode = 'list';
       selectedGroupId = null;
       expandedNoteId = null;
-      expandedNoteDirty = false;
+      inlineEditSession = null;
       emitPet({ type: 'onboarding', step: 1 });
     } else if (!prevOnboardingDone && doneNow) {
       clearOnboardingTimers();
@@ -977,7 +1035,7 @@
     }
     if (expandedNoteId !== null) {
       expandedNoteId = null;
-      expandedNoteDirty = false;
+      inlineEditSession = null;
     }
     if (
       ((stepNow === 2 && onboardingStep2TargetNote?.isDone) ||
@@ -1100,6 +1158,11 @@
     if (selectedGroupId && !nextGroups.some((g) => g.id === selectedGroupId)) {
       selectedGroupId = null;
     }
+    if (expandedNoteId && !nextNotes.some((n) => n.id === expandedNoteId)) {
+      expandedNoteId = null;
+      inlineEditSession = null;
+      inlineEditSaving = false;
+    }
     archiveRefreshToken += 1;
     if (!drawerState.collapsed) {
       checkAndEmitOverdue();
@@ -1180,6 +1243,7 @@
     const handleDrawerFocusGained = (): void => {
       winBlurred = false;
       nowTick = Date.now();
+      heroDateText = formatHeroDate(new Date(nowTick));
       if (blurCollapseTimer) {
         clearTimeout(blurCollapseTimer);
         blurCollapseTimer = null;
@@ -1195,6 +1259,25 @@
     window.addEventListener('blur', handleWindowBlur);
     window.addEventListener('focus', handleWindowFocus);
 
+    const dayWatcher = createLocalDayWatcher({
+      onDayRollover: (nowMs) => {
+        if (!active) return;
+        nowTick = nowMs;
+        heroDateText = formatHeroDate(new Date(nowMs));
+        if (!drawerState.collapsed) {
+          checkAndEmitOverdue();
+        }
+      },
+      onWakeCalibrate: (nowMs) => {
+        if (!active) return;
+        nowTick = nowMs;
+        heroDateText = formatHeroDate(new Date(nowMs));
+        if (!drawerState.collapsed) {
+          checkAndEmitOverdue();
+        }
+      }
+    });
+
     void (async () => {
       try {
         let gotSettingsEvent = false;
@@ -1202,10 +1285,13 @@
         let gotPetHostEvent = false;
 
         // Subscribe BEFORE initial fetches so startup settings / pet-host / drawer-state events are never missed.
-        const [u1, u2, u3, u4, u5, u6, u7, u8, u9] = await Promise.all([
+        const [u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11] = await Promise.all([
           onNotesChanged(() => {
             if (!active) return;
             void refreshData();
+            if (deferredAutoUpdateVersion && settings.autoInstallUpdates) {
+              scheduleDeferredAutoUpdateRetry(1800);
+            }
           }),
           onDrawerState((nextState) => {
             if (!active) return;
@@ -1261,6 +1347,22 @@
             if (evt.signal === 'reminder') {
               nowTick = Date.now();
             }
+          }),
+          onUpdateDraftProbe((probe) => {
+            if (!active || !probe?.requestId) return;
+            const safety = getDrawerDraftSafety();
+            void emitUpdateDraftReply({
+              requestId: probe.requestId,
+              windowLabel: 'drawer',
+              safe: safety.safe,
+              reason: safety.reason
+            }).catch(() => {});
+          }),
+          onUpdateDraftReady(() => {
+            if (!active) return;
+            if (deferredAutoUpdateVersion && settings.autoInstallUpdates) {
+              scheduleDeferredAutoUpdateRetry(1200);
+            }
           })
         ]);
 
@@ -1274,9 +1376,11 @@
           u7();
           u8();
           u9();
+          u10();
+          u11();
           return;
         }
-        unlisteners.push(u1, u2, u3, u4, u5, u6, u7, u8, u9);
+        unlisteners.push(u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11);
 
         const [initialDrawer, initialSettings, initialPetHost] = await Promise.all([
           getDrawerState(),
@@ -1322,6 +1426,7 @@
 
     return () => {
       active = false;
+      dayWatcher.destroy();
       document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('blur', handleWindowBlur);
       window.removeEventListener('focus', handleWindowFocus);
@@ -1338,6 +1443,7 @@
     if (celebrateTimer) clearTimeout(celebrateTimer);
     if (updateCheckTimer) clearTimeout(updateCheckTimer);
     if (autoUpdateTimer) clearTimeout(autoUpdateTimer);
+    if (deferredRetryTimer) clearTimeout(deferredRetryTimer);
     if (cascadeTimer) clearTimeout(cascadeTimer);
     if (completingTimer) clearTimeout(completingTimer);
     if (expandAnimTimer) clearTimeout(expandAnimTimer);
@@ -1356,6 +1462,7 @@
     celebrateTimer = null;
     updateCheckTimer = null;
     autoUpdateTimer = null;
+    deferredRetryTimer = null;
     cascadeTimer = null;
     completingTimer = null;
     expandAnimTimer = null;
@@ -1368,43 +1475,201 @@
     resizeRaf = null;
   }
 
-  function isSafeForAutoUpdateRestart(): boolean {
-    return (
-      !onboardingActive &&
-      !isComposingInput &&
-      quickInput.trim().length === 0 &&
-      !expandedNoteDirty
-    );
+  function getDrawerDraftSafety() {
+    return evaluateDrawerDraftSafety({
+      onboardingActive,
+      isComposingInput,
+      quickInput,
+      expandedNoteDirty,
+      expandedNoteSaving: inlineEditSaving,
+      hasInlineConflict: Boolean(inlineEditSession?.conflictMessage),
+      newGroupDraft: activePopover === 'new-group' ? newGroupName : ''
+    });
   }
 
-  function scheduleAutoInstall(version: string): void {
+  async function checkAllWindowsSafeForUpdate(
+    version: string
+  ): Promise<{ safe: boolean; reason: string | null }> {
+    const localSafety = getDrawerDraftSafety();
+    if (!localSafety.safe) {
+      return {
+        safe: false,
+        reason: localSafety.reason ?? '检测到未保存草稿，已暂缓自动更新'
+      };
+    }
+
+    let openStickyList: StickyWindowDto[];
+    try {
+      const allStickies = await listStickyWindows();
+      openStickyList = allStickies.filter((s) => s.isOpen);
+    } catch {
+      return {
+        safe: false,
+        reason: '检查桌面便签草稿状态失败，已安全暂缓更新'
+      };
+    }
+
+    const expectedWindowLabels = openStickyList.map((s) => `sticky-${s.id}`);
+    if (expectedWindowLabels.length === 0) {
+      return { safe: true, reason: null };
+    }
+
+    const probeResult = await probeWindowsDraftSafety({
+      requestId: `pre-download-${Date.now()}-${++updateProbeSeq}`,
+      version,
+      phase: 'pre-download',
+      expectedWindowLabels,
+      timeoutMs: 1800,
+      emitProbe: emitUpdateDraftProbe,
+      listenReply: onUpdateDraftReply
+    });
+
+    if (!probeResult.safe) {
+      return {
+        safe: false,
+        reason: probeResult.deferredReason ?? '检测到其他窗口存在未保存草稿，已暂缓自动更新'
+      };
+    }
+
+    return { safe: true, reason: null };
+  }
+
+  function scheduleDeferredAutoUpdateRetry(delayMs = 1500): void {
+    const targetVersion = deferredAutoUpdateVersion;
     if (
+      !targetVersion ||
       !isTauriRuntime() ||
       !settings.autoInstallUpdates ||
       autoInstallingUpdate ||
-      autoInstallAttemptedVersion === version ||
+      modalInstallingUpdate ||
+      autoInstallCancelledVersion === targetVersion
+    ) {
+      return;
+    }
+    if (deferredRetryTimer) {
+      clearTimeout(deferredRetryTimer);
+    }
+    deferredRetryTimer = setTimeout(() => {
+      deferredRetryTimer = null;
+      const ver = deferredAutoUpdateVersion;
+      if (!ver || !settings.autoInstallUpdates || autoInstallCancelledVersion === ver) return;
+      void scheduleAutoInstall(ver);
+    }, delayMs);
+  }
+
+  function deferAutoInstall(version: string, reason: string, afterDownload = false): void {
+    autoInstallAttemptedVersion = null;
+    deferredAutoUpdateVersion = version;
+    const msg = afterDownload
+      ? `${reason}（v${version}），稍后将重新下载安装`
+      : `${reason}（v${version}）`;
+    showToast(msg, {
+      undoLabel: '重试',
+      durationMs: 4800,
+      onUndo: async () => {
+        autoInstallCancelledVersion = null;
+        void scheduleAutoInstall(version, { immediate: true });
+      }
+    });
+  }
+
+  async function scheduleAutoInstall(
+    version: string,
+    opts?: { immediate?: boolean }
+  ): Promise<void> {
+    if (
+      !isTauriRuntime() ||
+      !settings.autoInstallUpdates ||
+      autoInstallProbing ||
+      autoInstallingUpdate ||
+      modalInstallingUpdate ||
       autoInstallCancelledVersion === version
     ) {
+      return;
+    }
+    if (!opts?.immediate && autoInstallAttemptedVersion === version) {
       return;
     }
     if (autoUpdateTimer) {
       clearTimeout(autoUpdateTimer);
       autoUpdateTimer = null;
     }
-    if (!isSafeForAutoUpdateRestart()) {
-      autoUpdateTimer = setTimeout(() => {
-        autoUpdateTimer = null;
-        scheduleAutoInstall(version);
-      }, 5000);
+    if (deferredRetryTimer) {
+      clearTimeout(deferredRetryTimer);
+      deferredRetryTimer = null;
+    }
+
+    autoInstallProbing = true;
+    let preCheck: { safe: boolean; reason: string | null };
+    try {
+      preCheck = await checkAllWindowsSafeForUpdate(version);
+    } finally {
+      autoInstallProbing = false;
+    }
+    if (
+      !settings.autoInstallUpdates ||
+      autoInstallingUpdate ||
+      modalInstallingUpdate ||
+      autoInstallCancelledVersion === version
+    ) {
+      return;
+    }
+    if (!preCheck.safe) {
+      deferAutoInstall(version, preCheck.reason ?? '检测到未保存草稿，已暂缓自动更新');
       return;
     }
 
     autoInstallAttemptedVersion = version;
+    deferredAutoUpdateVersion = null;
+
+    const runDownloadAndConfirmedInstall = async (): Promise<void> => {
+      if (!settings.autoInstallUpdates || autoInstallCancelledVersion === version) {
+        autoInstallAttemptedVersion = null;
+        return;
+      }
+      const secondCheck = await checkAllWindowsSafeForUpdate(version);
+      if (!secondCheck.safe) {
+        deferAutoInstall(version, secondCheck.reason ?? '检测到未保存草稿，已暂缓自动更新');
+        return;
+      }
+
+      autoInstallingUpdate = true;
+      showToast(`正在后台下载并安装 v${version}…`, { durationMs: 4000 });
+      try {
+        await installUpdate({
+          confirmBeforeInstall: true
+        });
+      } catch (err) {
+        if (isUpdateDeferredError(err)) {
+          deferAutoInstall(version, formatUpdateDeferredMessage(err), true);
+        } else {
+          autoInstallAttemptedVersion = null;
+          deferredAutoUpdateVersion = version;
+          showToast(formatErrorMessage(err, '自动更新失败，请稍后重试'), {
+            undoLabel: '重试',
+            durationMs: 4800,
+            onUndo: async () => {
+              autoInstallCancelledVersion = null;
+              void scheduleAutoInstall(version, { immediate: true });
+            }
+          });
+        }
+      } finally {
+        autoInstallingUpdate = false;
+      }
+    };
+
+    if (opts?.immediate) {
+      await runDownloadAndConfirmedInstall();
+      return;
+    }
+
     showToast(`发现新版本 v${version}，3 秒后自动下载更新`, {
       undoLabel: '暂不',
       durationMs: 3200,
       onUndo: async () => {
         autoInstallCancelledVersion = version;
+        deferredAutoUpdateVersion = null;
         if (autoUpdateTimer) {
           clearTimeout(autoUpdateTimer);
           autoUpdateTimer = null;
@@ -1415,25 +1680,25 @@
 
     autoUpdateTimer = setTimeout(() => {
       autoUpdateTimer = null;
-      if (!settings.autoInstallUpdates || autoInstallCancelledVersion === version) return;
-      if (!isSafeForAutoUpdateRestart()) {
-        autoInstallAttemptedVersion = null;
-        scheduleAutoInstall(version);
-        return;
-      }
-      autoInstallingUpdate = true;
-      showToast(`正在后台下载并安装 v${version}…`, { durationMs: 4000 });
-      void installUpdate()
-        .catch((err) => {
-          showToast(formatErrorMessage(err, '自动更新失败，请稍后手动检查更新'), {
-            durationMs: 4000
-          });
-        })
-        .finally(() => {
-          autoInstallingUpdate = false;
-        });
+      void runDownloadAndConfirmedInstall();
     }, 3000);
   }
+
+  // Event-driven retry (zero idle polling): when Drawer's own draft clears while an auto-update is
+  // deferred, trigger one debounced re-check.
+  $effect(() => {
+    const pendingVer = deferredAutoUpdateVersion;
+    const autoOn = settings.autoInstallUpdates;
+    const safeNow = getDrawerDraftSafety().safe;
+    if (!pendingVer || !autoOn) {
+      wasDrawerUnsafeForDeferred = false;
+      return;
+    }
+    if (wasDrawerUnsafeForDeferred && safeNow) {
+      scheduleDeferredAutoUpdateRetry(1500);
+    }
+    wasDrawerUnsafeForDeferred = !safeNow;
+  });
 
   function openSettingsPopover(
     tab: 'general' | 'appearance' | 'pet' | 'about' = 'general'
@@ -1450,6 +1715,14 @@
 
   async function handleModalInstallUpdate(): Promise<void> {
     if (modalInstallingUpdate || autoInstallingUpdate) return;
+    if (autoUpdateTimer) {
+      clearTimeout(autoUpdateTimer);
+      autoUpdateTimer = null;
+    }
+    if (deferredRetryTimer) {
+      clearTimeout(deferredRetryTimer);
+      deferredRetryTimer = null;
+    }
     modalInstallingUpdate = true;
     modalUpdateProgress = { phase: 'downloading', downloaded: 0, total: null, percent: 0 };
     let unlisten: UnlistenFn | null = null;
@@ -1481,7 +1754,7 @@
       }
       if (res.available && res.version) {
         if (settings.autoInstallUpdates) {
-          scheduleAutoInstall(res.version);
+          void scheduleAutoInstall(res.version);
         } else if (promptedUpdateVersion !== res.version && !onboardingActive) {
           promptedUpdateVersion = res.version;
           updateModalOpen = true;
@@ -1561,7 +1834,7 @@
   // If user turns on auto-install when an update is already known, schedule it safely
   $effect(() => {
     if (settings.autoInstallUpdates && updateCheck?.available && updateCheck.version) {
-      scheduleAutoInstall(updateCheck.version);
+      void scheduleAutoInstall(updateCheck.version);
     }
   });
 
@@ -2223,14 +2496,16 @@
     await collapseWithAnimation();
   }
 
-  async function handleUpdateSettings(patch: Partial<AppSettingsDto>): Promise<void> {
+  async function handleUpdateSettings(patch: Partial<AppSettingsDto>): Promise<boolean> {
     try {
       settings = await updateSettings(patch);
       lastSettingsErrorAt = 0;
+      return true;
     } catch (err) {
       lastSettingsErrorAt = Date.now();
       settings = { ...settings };
       showToast(formatErrorMessage(err, '保存设置失败'));
+      return false;
     } finally {
       clearAppearancePreview();
     }
@@ -2317,7 +2592,7 @@
     if (liveNote && sampleId) {
       if (expandedNoteId === sampleId) {
         expandedNoteId = null;
-        expandedNoteDirty = false;
+        inlineEditSession = null;
       }
       await deleteNote(sampleId).catch(() => {});
       deletedNoteId = sampleId;
@@ -2568,8 +2843,30 @@
     }
   }
 
+  async function ensureExpandedNoteSavedBeforeSwitch(noteId: string): Promise<boolean> {
+    if (expandedNoteId !== noteId) return true;
+    const needsSave =
+      expandedNoteDirty ||
+      Boolean(inlineEditSession?.noteId === noteId && inlineEditSession.conflictMessage) ||
+      Boolean(inlineEditSession?.noteId === noteId && inlineEditSession.saveError);
+    if (!needsSave) return true;
+    if (!activeInlineFlusher) {
+      showToast('请先保存或处理当前草稿');
+      return false;
+    }
+    const saved = await activeInlineFlusher({ closeOnSuccess: false });
+    if (!saved) {
+      showToast('草稿尚未保存成功，已保留编辑内容');
+      return false;
+    }
+    return true;
+  }
+
   // Note operations
   async function handleToggleDone(note: NoteDto): Promise<void> {
+    const saved = await ensureExpandedNoteSavedBeforeSwitch(note.id);
+    if (!saved) return;
+
     if (!note.isDone) {
       completingNoteId = note.id;
       if (completingTimer) clearTimeout(completingTimer);
@@ -2581,6 +2878,10 @@
     }
     try {
       const updated = await toggleNoteDone(note.id);
+      if (expandedNoteId === note.id) {
+        expandedNoteId = null;
+        inlineEditSession = null;
+      }
       const isOnboardingCompleteStep =
         onboardingActive &&
         onboardingStep === 2 &&
@@ -2622,19 +2923,27 @@
     }
   }
 
-  async function handleUpdateNote(input: UpdateNoteInput): Promise<void> {
-    const updated = await updateNote(input);
-    if (
-      onboardingSessionNoteIsSample &&
-      onboardingSessionNoteId === updated.id &&
-      onboardingSampleInitialTitle !== null &&
-      (updated.title !== onboardingSampleInitialTitle ||
-        updated.content !== onboardingSampleInitialContent)
-    ) {
-      onboardingSessionNoteIsSample = false;
-      onboardingPracticeStickyId = null;
+  async function handleUpdateNote(input: UpdateNoteInput): Promise<NoteDto> {
+    try {
+      const updated = await updateNote(input);
+      if (
+        onboardingSessionNoteIsSample &&
+        onboardingSessionNoteId === updated.id &&
+        onboardingSampleInitialTitle !== null &&
+        (updated.title !== onboardingSampleInitialTitle ||
+          updated.content !== onboardingSampleInitialContent)
+      ) {
+        onboardingSessionNoteIsSample = false;
+        onboardingPracticeStickyId = null;
+      }
+      await refreshData();
+      return updated;
+    } catch (err) {
+      if (isNoteConflictError(err)) {
+        void refreshData().catch(() => {});
+      }
+      throw err;
     }
-    await refreshData();
   }
 
   async function handleTearOffNote(note: NoteDto): Promise<void> {
@@ -2684,67 +2993,111 @@
   }
 
   async function handlePinMenubar(note: NoteDto): Promise<void> {
-    const nextId = note.isMenubarPinned ? null : note.id;
-    await pinNoteToMenubar(nextId);
-    await refreshData();
-    showToast(nextId ? '已钉在菜单栏顶部' : '已取消菜单栏置顶');
+    try {
+      const nextId = note.isMenubarPinned ? null : note.id;
+      await pinNoteToMenubar(nextId);
+      await refreshData();
+      showToast(nextId ? '已钉在菜单栏顶部' : '已取消菜单栏置顶');
+    } catch (err) {
+      showToast(formatErrorMessage(err, '更新菜单栏置顶失败'));
+    }
   }
 
   async function handlePinTop(note: NoteDto): Promise<void> {
-    await updateNote({ id: note.id, isPinned: !note.isPinned });
-    await refreshData();
+    const saved = await ensureExpandedNoteSavedBeforeSwitch(note.id);
+    if (!saved) return;
+    try {
+      await updateNote({ id: note.id, isPinned: !note.isPinned });
+      await refreshData();
+    } catch (err) {
+      showToast(formatErrorMessage(err, '更新置顶状态失败'));
+    }
   }
 
   async function handleArchiveNote(note: NoteDto): Promise<void> {
-    await setNoteArchived(note.id, true);
-    await refreshData();
-    showToast('已移入历史归档', {
-      undoLabel: '撤回',
-      onUndo: async () => {
-        await setNoteArchived(note.id, false);
-        await refreshData();
+    try {
+      await setNoteArchived(note.id, true);
+      if (expandedNoteId === note.id) {
+        expandedNoteId = null;
+        inlineEditSession = null;
+        inlineEditSaving = false;
       }
-    });
+      await refreshData();
+      showToast('已移入历史归档', {
+        undoLabel: '撤回',
+        onUndo: async () => {
+          try {
+            await setNoteArchived(note.id, false);
+            await refreshData();
+          } catch (err) {
+            showToast(formatErrorMessage(err, '撤回归档失败'));
+          }
+        }
+      });
+    } catch (err) {
+      showToast(formatErrorMessage(err, '归档备忘失败'));
+    }
   }
 
   async function handleDeleteNote(note: NoteDto): Promise<void> {
-    if (expandedNoteId === note.id) {
-      expandedNoteId = null;
-      expandedNoteDirty = false;
-    }
-    await deleteNote(note.id);
-    await refreshData();
-    emitPet({ type: 'note-deleted' });
-    showToast(`已删除「${note.title.slice(0, 14)}」`, {
-      undoLabel: '撤回',
-      onUndo: async () => {
-        await restoreNote(note.id);
-        await refreshData();
+    try {
+      await deleteNote(note.id);
+      if (expandedNoteId === note.id) {
+        expandedNoteId = null;
+        inlineEditSession = null;
+        inlineEditSaving = false;
       }
-    });
+      await refreshData();
+      emitPet({ type: 'note-deleted' });
+      showToast(`已删除「${note.title.slice(0, 14)}」`, {
+        undoLabel: '撤回',
+        onUndo: async () => {
+          try {
+            await restoreNote(note.id);
+            await refreshData();
+          } catch (err) {
+            showToast(formatErrorMessage(err, '撤回删除失败'));
+          }
+        }
+      });
+    } catch (err) {
+      showToast(formatErrorMessage(err, '删除备忘失败'));
+    }
   }
 
   async function handleCreateGroup(): Promise<void> {
     const name = newGroupName.trim();
     if (!name) return;
-    const created = await createGroup({ name, color: newGroupColor });
-    newGroupName = '';
-    activePopover = 'none';
-    selectedGroupId = created.id;
-    await refreshData();
+    try {
+      const created = await createGroup({ name, color: newGroupColor });
+      newGroupName = '';
+      activePopover = 'none';
+      selectedGroupId = created.id;
+      await refreshData();
+    } catch (err) {
+      showToast(formatErrorMessage(err, '新建分组失败'));
+    }
   }
 
   async function handleDeleteGroup(group: GroupDto): Promise<void> {
-    await deleteGroup(group.id);
-    if (selectedGroupId === group.id) selectedGroupId = null;
-    await refreshData();
-    showToast(`已移除分组「${group.name}」`);
+    try {
+      await deleteGroup(group.id);
+      if (selectedGroupId === group.id) selectedGroupId = null;
+      await refreshData();
+      showToast(`已移除分组「${group.name}」`);
+    } catch (err) {
+      showToast(formatErrorMessage(err, '删除分组失败'));
+    }
   }
 
   async function handleRestoreFromArchive(note: NoteDto): Promise<void> {
-    await setNoteArchived(note.id, false);
-    await refreshData();
-    showToast('已恢复到主清单');
+    try {
+      await setNoteArchived(note.id, false);
+      await refreshData();
+      showToast('已恢复到主清单');
+    } catch (err) {
+      showToast(formatErrorMessage(err, '恢复备忘失败'));
+    }
   }
 
   function handleWindowKeydown(event: KeyboardEvent): void {
@@ -2757,6 +3110,7 @@
         activePopover = 'none';
       } else if (expandedNoteId !== null) {
         expandedNoteId = null;
+        inlineEditSession = null;
       } else if (viewMode === 'archive') {
         viewMode = 'list';
       }
@@ -3099,6 +3453,7 @@
         <ArchiveView
           {groups}
           refreshToken={archiveRefreshToken}
+          {nowTick}
           onrestore={handleRestoreFromArchive}
           ondelete={handleDeleteNote}
           onclose={() => {
@@ -3308,12 +3663,28 @@
             skinId={resolvedSkin}
             {nowTick}
             expanded={expandedNoteId === note.id}
-            onexpand={(id) => {
-              expandedNoteId = id;
-              if (id === null) expandedNoteDirty = false;
+            draftSession={expandedNoteId === note.id ? inlineEditSession : null}
+            ondraftsessionchange={(session) => {
+              if (expandedNoteId === note.id) {
+                inlineEditSession = session;
+              }
             }}
-            ondirtychange={(dirty) => {
-              if (expandedNoteId === note.id) expandedNoteDirty = dirty;
+            onregisterflusher={registerInlineFlusher}
+            onsavingchange={(savingState) => {
+              if (expandedNoteId === note.id) {
+                inlineEditSaving = savingState;
+              }
+            }}
+            onexpand={(id) => {
+              if (id !== expandedNoteId) {
+                inlineEditSession = null;
+                inlineEditSaving = false;
+              }
+              expandedNoteId = id;
+              if (id === null) {
+                inlineEditSession = null;
+                inlineEditSaving = false;
+              }
             }}
             ontoggle={(n) => void handleToggleDone(n)}
             onupdate={handleUpdateNote}
@@ -3758,7 +4129,9 @@
       {#if activePopover === 'skins'}
         <SkinGalleryPopover
           {settings}
-          onupdatesettings={handleUpdateSettings}
+          onupdatesettings={async (patch) => {
+            await handleUpdateSettings(patch);
+          }}
           onclose={() => {
             activePopover = 'none';
           }}

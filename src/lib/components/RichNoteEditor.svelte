@@ -4,11 +4,12 @@
     RICH_FONT_SIZES,
     RICH_HIGHLIGHT_COLORS,
     RICH_TEXT_COLORS,
+    escapePlainTextToHtml,
     normalizeNoteHtml,
-    richHtmlToPlainText,
     sanitizeHighlightColor,
     sanitizeRichHtml,
     sanitizeTextColor,
+    serializeEditorHtml,
     type RichFontSize
   } from '../utils/richtext';
 
@@ -55,7 +56,8 @@
   let activeHighlight = $state<string | null>(null);
 
   let initialized = false;
-  let lastEmittedHtml = '';
+  let lastExternalRaw = '';
+  let lastEmittedValue = '';
   let isComposing = false;
   let blurRaf: number | null = null;
 
@@ -67,28 +69,38 @@
     const incomingRaw = value;
     if (!el) return;
 
-    const incoming = normalizeNoteHtml(incomingRaw);
+    if (initialized && incomingRaw === lastExternalRaw) {
+      return;
+    }
+
+    const incomingDom = normalizeNoteHtml(incomingRaw);
+    const incomingCanonical = serializeEditorHtml(incomingDom);
+
     if (!initialized) {
-      el.innerHTML = incoming;
-      lastEmittedHtml = incoming;
-      isEmpty = incoming === '';
+      el.innerHTML = incomingDom;
+      lastExternalRaw = incomingRaw;
+      lastEmittedValue = incomingCanonical;
+      isEmpty = incomingCanonical === '';
       initialized = true;
       return;
     }
 
-    if (incoming === lastEmittedHtml) {
+    if (incomingCanonical === lastEmittedValue) {
+      lastExternalRaw = incomingRaw;
       return;
     }
 
-    const currentNormalized = normalizeNoteHtml(el.innerHTML);
-    if (focused && incoming === currentNormalized) {
-      lastEmittedHtml = incoming;
+    const currentCanonical = serializeEditorHtml(el.innerHTML);
+    if (focused && incomingCanonical === currentCanonical) {
+      lastExternalRaw = incomingRaw;
+      lastEmittedValue = incomingCanonical;
       return;
     }
 
-    el.innerHTML = incoming;
-    lastEmittedHtml = incoming;
-    isEmpty = incoming === '';
+    el.innerHTML = incomingDom;
+    lastExternalRaw = incomingRaw;
+    lastEmittedValue = incomingCanonical;
+    isEmpty = incomingCanonical === '';
   });
 
   // Track selection changes ONLY while focused (0% idle CPU when unfocused)
@@ -303,11 +315,12 @@
 
   function emitCurrentHtml(): void {
     if (!editorEl) return;
-    const normalized = normalizeNoteHtml(editorEl.innerHTML);
-    isEmpty = normalized === '';
-    if (normalized !== lastEmittedHtml) {
-      lastEmittedHtml = normalized;
-      onchange(normalized);
+    const serialized = serializeEditorHtml(editorEl.innerHTML);
+    isEmpty = serialized === '';
+    if (serialized !== lastEmittedValue) {
+      lastEmittedValue = serialized;
+      lastExternalRaw = serialized;
+      onchange(serialized);
     }
   }
 
@@ -748,7 +761,9 @@
 
     // Strip inline styles/tags inside selected range
     if (!range.collapsed) {
-      const plain = richHtmlToPlainText(sanitizeRichHtml(range.cloneContents().textContent ?? ''));
+      const plain = (range.cloneContents().textContent ?? '')
+        .replace(/\u200B/g, '')
+        .replace(/\u00A0/g, ' ');
       const frag = range.extractContents();
       const targets = Array.from(
         frag.querySelectorAll('b, strong, i, em, u, s, del, strike, code, mark, span, font')
@@ -792,7 +807,7 @@
       cleanHtml = sanitizeRichHtml(htmlData, { fromPaste: true });
     }
     if (!cleanHtml && textData) {
-      cleanHtml = normalizeNoteHtml(textData);
+      cleanHtml = escapePlainTextToHtml(textData);
     }
     if (!cleanHtml) return;
 

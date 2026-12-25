@@ -24,10 +24,10 @@ const DEFAULT_GROUPS: &[(&str, &str, f64)] = &[
 pub fn init_schema(conn: &mut Connection) -> Result<(), String> {
     conn.execute_batch(
         "
+        PRAGMA busy_timeout = 5000;
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
         PRAGMA foreign_keys = ON;
-        PRAGMA busy_timeout = 5000;
         ",
     )
     .map_err(|e| format!("failed to configure SQLite pragmas: {e}"))?;

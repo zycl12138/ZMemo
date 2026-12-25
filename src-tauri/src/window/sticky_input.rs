@@ -104,16 +104,17 @@ pub fn set_click_through(
 }
 
 /// Re-apply cached logical sticky regions after a monitor DPI scale-factor change on Windows
-/// so compose stickies moving between 100%/150%/200% monitors re-clip accurately.
-pub fn reapply_for_scale_change(window: &WebviewWindow) {
+/// so custom-region stickies (e.g. compose capsules) moving between 100%/150%/200% monitors
+/// re-clip accurately using the event's `scale_factor` without re-classifying normal cards.
+pub fn reapply_for_scale_change(window: &WebviewWindow, scale_factor: f64) {
     #[cfg(target_os = "windows")]
     {
-        windows::reapply_for_scale_change(window);
+        windows::reapply_for_scale_change(window, scale_factor);
     }
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = window;
+        let _ = (window, scale_factor);
     }
 }
 
@@ -172,6 +173,26 @@ fn compute_win32_round_rect_bounds(r: &Region, scale: f64) -> (i32, i32, i32, i3
     (left, top, right, bottom, diameter)
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn should_reapply_custom_region_on_scale_change(
+    has_custom_region: bool,
+    cached_regions: &[Region],
+) -> bool {
+    has_custom_region && !cached_regions.is_empty()
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn resolve_scale_change_factor(event_scale_factor: f64, fallback_scale: f64) -> f64 {
+    let raw = if event_scale_factor.is_finite() && event_scale_factor > 0.0 {
+        event_scale_factor
+    } else if fallback_scale.is_finite() && fallback_scale > 0.0 {
+        fallback_scale
+    } else {
+        1.0
+    };
+    raw.max(0.5)
+}
+
 #[cfg(any(target_os = "macos", test))]
 fn point_in_frame(cursor: (f64, f64), frame: (f64, f64, f64, f64)) -> bool {
     let (cx, cy) = cursor;
@@ -204,8 +225,13 @@ fn should_skip_passthrough_move(
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn should_query_occlusion(now: Instant, was_hovered: bool, last_check: Option<Instant>) -> bool {
-    if !was_hovered {
+fn should_query_occlusion(
+    now: Instant,
+    was_in_hit_surface: bool,
+    last_check: Option<Instant>,
+    force_recheck: bool,
+) -> bool {
+    if force_recheck || !was_in_hit_surface {
         return true;
     }
     match last_check {
@@ -323,12 +349,19 @@ mod mac {
         window: Retained<NSWindow>,
         regions: Vec<Region>,
         hovered: Cell<bool>,
+        in_hit_surface: Cell<bool>,
         last_occluded: Cell<bool>,
         last_occlusion_check_at: Cell<Option<Instant>>,
     }
 
     impl PassthroughSurface {
-        fn refresh(&self, mouse_loc: NSPoint, now: Instant, mtm: Option<MainThreadMarker>) {
+        fn refresh(
+            &self,
+            mouse_loc: NSPoint,
+            now: Instant,
+            mtm: Option<MainThreadMarker>,
+            force_occlusion_check: bool,
+        ) {
             let frame = self.window.frame();
             let px = mouse_loc.x - frame.origin.x;
             let py_bottom = mouse_loc.y - frame.origin.y;
@@ -344,17 +377,24 @@ mod mac {
 
             let visible_hit = hit_surface && self.window.isVisible();
             let hovered = if !visible_hit {
+                self.in_hit_surface.set(false);
                 self.last_occlusion_check_at.set(None);
                 self.last_occluded.set(false);
                 false
             } else if was_ignoring {
                 // Window just flipped ignoresMouseEvents true -> false; verify occlusion on next tick.
+                self.in_hit_surface.set(true);
                 self.last_occlusion_check_at.set(None);
                 self.last_occluded.set(false);
                 true
             } else {
-                let was_hovered = self.hovered.get();
-                if should_query_occlusion(now, was_hovered, self.last_occlusion_check_at.get()) {
+                let was_in_hit_surface = self.in_hit_surface.replace(true);
+                if should_query_occlusion(
+                    now,
+                    was_in_hit_surface,
+                    self.last_occlusion_check_at.get(),
+                    force_occlusion_check,
+                ) {
                     let occluded = if let Some(mtm) = mtm {
                         crate::diagnostics::record_sticky_hover_rpc();
                         let top_num = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(
@@ -453,7 +493,10 @@ mod mac {
                     return;
                 }
                 let bypass = st.passthrough.values().any(|surface| {
-                    if surface.hovered.get() || surface.window.ignoresMouseEvents() {
+                    if surface.hovered.get()
+                        || surface.in_hit_surface.get()
+                        || surface.window.ignoresMouseEvents()
+                    {
                         return true;
                     }
                     let f = surface.window.frame();
@@ -473,8 +516,9 @@ mod mac {
                 st.last_refresh_at = Some(now);
                 st.last_cursor = Some(cursor);
             }
+            let force_occlusion_check = !is_mouse_move;
             for surface in state.borrow().passthrough.values() {
-                surface.refresh(mouse_loc, now, mtm);
+                surface.refresh(mouse_loc, now, mtm, force_occlusion_check);
             }
         });
     }
@@ -586,12 +630,13 @@ mod mac {
                 window,
                 regions,
                 hovered: Cell::new(prev_hovered),
+                in_hit_surface: Cell::new(false),
                 last_occluded: Cell::new(false),
                 last_occlusion_check_at: Cell::new(None),
             };
             let now = Instant::now();
             let mouse_loc = NSEvent::mouseLocation();
-            surface.refresh(mouse_loc, now, mtm);
+            surface.refresh(mouse_loc, now, mtm, true);
             state.passthrough.insert(label, surface);
             Ok(())
         })
@@ -683,27 +728,27 @@ mod windows {
     use std::cell::RefCell;
     use std::collections::{HashMap, HashSet};
     use tauri::AppHandle;
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, RGN_OR,
     };
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetAncestor, GetCursorPos, GetWindowThreadProcessId, IsChild, IsWindow, IsWindowVisible,
-        KillTimer, SetTimer, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, STYLESTRUCT,
-        WM_NCACTIVATE, WM_NCDESTROY, WM_NCPAINT, WM_SETCURSOR, WM_SHOWWINDOW, WM_STYLECHANGING,
-        WM_TIMER,
+        GetAncestor, GetCursorPos, GetWindowRect, GetWindowThreadProcessId, IsChild, IsWindow,
+        IsWindowVisible, KillTimer, SetTimer, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GWL_STYLE,
+        STYLESTRUCT, WM_NCACTIVATE, WM_NCDESTROY, WM_NCPAINT, WM_SETCURSOR, WM_SHOWWINDOW,
+        WM_STYLECHANGING, WM_TIMER,
     };
 
     use crate::db::StickyHoverPayload;
+    use crate::platform::{
+        point_in_windows_rect, WindowsHoverPollState, WINDOWS_HOVER_FAST_POLL_MS,
+    };
     use crate::window::pet_input::{strip_borderless_popup_ex_style, strip_borderless_popup_style};
 
     const HOVER_SUBCLASS_ID: usize = 2;
     const HOVER_POLL_TIMER_ID: usize = 0x5A4D;
-    const HOVER_FAST_POLL_MS: u32 = 80;
-    const HOVER_IDLE_POLL_MS: u32 = 250;
-    const HOVER_STATIONARY_BACKOFF: Duration = Duration::from_secs(3);
 
     struct HoverEntry {
         label: String,
@@ -711,8 +756,7 @@ mod windows {
         hovered: bool,
         click_through: bool,
         timer_interval_ms: u32,
-        last_cursor_pt: Option<(i32, i32)>,
-        last_move_at: Instant,
+        poll_state: WindowsHoverPollState,
         cached_regions: Vec<Region>,
         has_custom_region: bool,
     }
@@ -753,7 +797,7 @@ mod windows {
                 let mut map = map.borrow_mut();
                 let entry = map.get_mut(&key)?;
                 set_sticky_timer_interval(hwnd, entry, 0);
-                entry.last_cursor_pt = None;
+                entry.poll_state.reset(Instant::now());
                 if entry.hovered {
                     entry.hovered = false;
                     return Some((entry.app.clone(), entry.label.clone()));
@@ -779,6 +823,18 @@ mod windows {
         }
         let cur_pt = (pt.x, pt.y);
         let now = Instant::now();
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        let (cur_rect, cursor_in_rect) = if GetWindowRect(hwnd, &mut rect) != 0 {
+            let r = (rect.left, rect.top, rect.right, rect.bottom);
+            (Some(r), point_in_windows_rect(cur_pt, r))
+        } else {
+            (None, true)
+        };
 
         let emit = STICKY_HOVERS.with(|map| {
             let mut map = map.borrow_mut();
@@ -787,20 +843,24 @@ mod windows {
                 set_sticky_timer_interval(hwnd, entry, 0);
                 return None;
             }
-            if !force_probe && entry.last_cursor_pt == Some(cur_pt) {
-                // O(1) stationary early return: no WindowFromPoint, no IPC.
-                if !entry.hovered
-                    && now.duration_since(entry.last_move_at) >= HOVER_STATIONARY_BACKOFF
-                {
-                    set_sticky_timer_interval(hwnd, entry, HOVER_IDLE_POLL_MS);
-                }
+            let decision = entry.poll_state.evaluate(
+                now,
+                cur_pt,
+                cur_rect,
+                cursor_in_rect,
+                entry.hovered,
+                force_probe,
+            );
+            set_sticky_timer_interval(hwnd, entry, decision.target_interval_ms);
+            if !decision.should_probe {
                 return None;
             }
-            entry.last_cursor_pt = Some(cur_pt);
-            entry.last_move_at = now;
-            set_sticky_timer_interval(hwnd, entry, HOVER_FAST_POLL_MS);
 
-            let over = is_cursor_over_root_at(hwnd, pt);
+            let over = if cur_rect.is_some() && !cursor_in_rect {
+                false
+            } else {
+                is_cursor_over_root_at(hwnd, pt)
+            };
             if over != entry.hovered {
                 entry.hovered = over;
                 return Some((entry.app.clone(), entry.label.clone(), over));
@@ -877,10 +937,9 @@ mod windows {
                 let emit_leave = STICKY_HOVERS.with(|map| {
                     let mut map = map.borrow_mut();
                     let entry = map.get_mut(&key)?;
-                    entry.last_cursor_pt = None;
-                    entry.last_move_at = Instant::now();
+                    entry.poll_state.reset(Instant::now());
                     if shown && !entry.click_through {
-                        set_sticky_timer_interval(hwnd, entry, HOVER_FAST_POLL_MS);
+                        set_sticky_timer_interval(hwnd, entry, WINDOWS_HOVER_FAST_POLL_MS);
                         None
                     } else {
                         set_sticky_timer_interval(hwnd, entry, 0);
@@ -937,14 +996,14 @@ mod windows {
             if let Some(entry) = map.get_mut(&key) {
                 entry.cached_regions = regions.to_vec();
                 entry.click_through = is_ct;
-                entry.last_cursor_pt = None;
+                entry.poll_state.reset(Instant::now());
                 if is_ct {
                     unsafe {
                         set_sticky_timer_interval(hwnd, entry, 0);
                     }
                 } else if unsafe { IsWindowVisible(hwnd) } != 0 && entry.timer_interval_ms == 0 {
                     unsafe {
-                        set_sticky_timer_interval(hwnd, entry, HOVER_FAST_POLL_MS);
+                        set_sticky_timer_interval(hwnd, entry, WINDOWS_HOVER_FAST_POLL_MS);
                     }
                 }
                 true
@@ -961,9 +1020,10 @@ mod windows {
         if unsafe { SetWindowSubclass(hwnd, Some(on_sticky_message), HOVER_SUBCLASS_ID, 0) } != 0 {
             let initial_interval = if !is_ct
                 && unsafe { IsWindowVisible(hwnd) } != 0
-                && unsafe { SetTimer(hwnd, HOVER_POLL_TIMER_ID, HOVER_FAST_POLL_MS, None) } != 0
+                && unsafe { SetTimer(hwnd, HOVER_POLL_TIMER_ID, WINDOWS_HOVER_FAST_POLL_MS, None) }
+                    != 0
             {
-                HOVER_FAST_POLL_MS
+                WINDOWS_HOVER_FAST_POLL_MS
             } else {
                 0
             };
@@ -976,8 +1036,7 @@ mod windows {
                         hovered: false,
                         click_through: is_ct,
                         timer_interval_ms: initial_interval,
-                        last_cursor_pt: None,
-                        last_move_at: Instant::now(),
+                        poll_state: WindowsHoverPollState::new(Instant::now()),
                         cached_regions: regions.to_vec(),
                         has_custom_region: false,
                     },
@@ -986,44 +1045,12 @@ mod windows {
         }
     }
 
-    fn apply_window_region(
-        window: &WebviewWindow,
+    fn apply_custom_window_region(
         hwnd: HWND,
         regions: &[Region],
+        scale: f64,
     ) -> Result<(), String> {
-        let scale = window.scale_factor().map_err(|e| e.to_string())?.max(0.5);
-        let size = window
-            .outer_size()
-            .or_else(|_| window.inner_size())
-            .map_err(|e| e.to_string())?;
-        let frame_w = size.width as f64 / scale;
-        let frame_h = size.height as f64 / scale;
-
         let key = hwnd as isize;
-        if !regions_need_passthrough(regions, frame_w, frame_h) {
-            // Normal rectangular resizable sticky card: NEVER touch SetWindowRgn unless a custom
-            // region was previously applied to this HWND.
-            let had_custom_region = STICKY_HOVERS.with(|map| {
-                map.borrow()
-                    .get(&key)
-                    .map(|entry| entry.has_custom_region)
-                    .unwrap_or(false)
-            });
-            if had_custom_region {
-                unsafe {
-                    if SetWindowRgn(hwnd, std::ptr::null_mut(), 1) != 0 {
-                        STICKY_HOVERS.with(|map| {
-                            if let Some(entry) = map.borrow_mut().get_mut(&key) {
-                                entry.has_custom_region = false;
-                            }
-                        });
-                        crate::platform::windows::ensure_transparent_dwm_background(hwnd);
-                    }
-                }
-            }
-            return Ok(());
-        }
-
         // SAFETY: the OS takes ownership of the combined HRGN only on success.
         // All intermediate and failed regions are freed here.
         unsafe {
@@ -1074,6 +1101,47 @@ mod windows {
         Ok(())
     }
 
+    fn apply_window_region(
+        window: &WebviewWindow,
+        hwnd: HWND,
+        regions: &[Region],
+    ) -> Result<(), String> {
+        let scale = window.scale_factor().map_err(|e| e.to_string())?.max(0.5);
+        let size = window
+            .outer_size()
+            .or_else(|_| window.inner_size())
+            .map_err(|e| e.to_string())?;
+        let frame_w = size.width as f64 / scale;
+        let frame_h = size.height as f64 / scale;
+
+        let key = hwnd as isize;
+        if !regions_need_passthrough(regions, frame_w, frame_h) {
+            // Normal rectangular resizable sticky card: NEVER touch SetWindowRgn unless a custom
+            // region was previously applied to this HWND.
+            let had_custom_region = STICKY_HOVERS.with(|map| {
+                map.borrow()
+                    .get(&key)
+                    .map(|entry| entry.has_custom_region)
+                    .unwrap_or(false)
+            });
+            if had_custom_region {
+                unsafe {
+                    if SetWindowRgn(hwnd, std::ptr::null_mut(), 1) != 0 {
+                        STICKY_HOVERS.with(|map| {
+                            if let Some(entry) = map.borrow_mut().get_mut(&key) {
+                                entry.has_custom_region = false;
+                            }
+                        });
+                        crate::platform::windows::ensure_transparent_dwm_background(hwnd);
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        apply_custom_window_region(hwnd, regions, scale)
+    }
+
     pub fn apply(window: &WebviewWindow, regions: &[Region]) -> Result<(), String> {
         let raw_hwnd = window.hwnd().map_err(|e| e.to_string())?;
         let hwnd = raw_hwnd.0 as HWND;
@@ -1081,7 +1149,7 @@ mod windows {
         apply_window_region(window, hwnd, regions)
     }
 
-    pub fn reapply_for_scale_change(window: &WebviewWindow) {
+    pub fn reapply_for_scale_change(window: &WebviewWindow, scale_factor: f64) {
         let Ok(raw_hwnd) = window.hwnd() else {
             return;
         };
@@ -1089,15 +1157,24 @@ mod windows {
         if hwnd.is_null() {
             return;
         }
+        // Only re-apply `SetWindowRgn` when this sticky ALREADY uses a custom region (e.g.
+        // compose capsule). Never re-classify normal resizable cards against potentially stale
+        // `outer_size()` during `WM_DPICHANGED`, which would strip `WS_THICKFRAME`.
         let cached = STICKY_HOVERS.with(|map| {
             map.borrow()
                 .get(&(hwnd as isize))
+                .filter(|entry| {
+                    should_reapply_custom_region_on_scale_change(
+                        entry.has_custom_region,
+                        &entry.cached_regions,
+                    )
+                })
                 .map(|entry| entry.cached_regions.clone())
         });
         if let Some(regions) = cached {
-            if !regions.is_empty() {
-                let _ = apply_window_region(window, hwnd, &regions);
-            }
+            let scale =
+                resolve_scale_change_factor(scale_factor, window.scale_factor().unwrap_or(1.0));
+            let _ = apply_custom_window_region(hwnd, &regions, scale);
         }
     }
 
@@ -1117,7 +1194,7 @@ mod windows {
                 unsafe {
                     set_sticky_timer_interval(hwnd, entry, 0);
                 }
-                entry.last_cursor_pt = None;
+                entry.poll_state.reset(Instant::now());
                 if entry.hovered {
                     entry.hovered = false;
                     Some((entry.app.clone(), entry.label.clone()))
@@ -1139,7 +1216,7 @@ mod windows {
                         entry.click_through = false;
                         if unsafe { IsWindowVisible(hwnd) } != 0 {
                             unsafe {
-                                set_sticky_timer_interval(hwnd, entry, HOVER_FAST_POLL_MS);
+                                set_sticky_timer_interval(hwnd, entry, WINDOWS_HOVER_FAST_POLL_MS);
                             }
                         }
                     }
@@ -1167,11 +1244,10 @@ mod windows {
             let mut map = map.borrow_mut();
             let entry = map.get_mut(&key)?;
             entry.click_through = false;
-            entry.last_cursor_pt = None;
-            entry.last_move_at = Instant::now();
+            entry.poll_state.reset(Instant::now());
             if unsafe { IsWindowVisible(hwnd) } != 0 {
                 unsafe {
-                    set_sticky_timer_interval(hwnd, entry, HOVER_FAST_POLL_MS);
+                    set_sticky_timer_interval(hwnd, entry, WINDOWS_HOVER_FAST_POLL_MS);
                 }
             }
             Some(entry.cached_regions.clone())
@@ -1340,6 +1416,34 @@ mod tests {
     }
 
     #[test]
+    fn scale_change_reapply_only_runs_for_existing_custom_regions_and_uses_event_scale() {
+        let normal_card = vec![Region {
+            x: 0.0,
+            y: 0.0,
+            width: 280.0,
+            height: 300.0,
+            radius: 14.0,
+        }];
+        // Normal resizable card (`has_custom_region == false`) MUST NOT re-apply SetWindowRgn
+        assert!(!should_reapply_custom_region_on_scale_change(
+            false,
+            &normal_card
+        ));
+        assert!(!should_reapply_custom_region_on_scale_change(true, &[]));
+        // Custom-region compose sticky (`has_custom_region == true`) re-applies cleanly
+        assert!(should_reapply_custom_region_on_scale_change(
+            true,
+            &normal_card
+        ));
+
+        // Event scale factor wins over stale window fallback; invalid values fall back safely
+        assert_eq!(resolve_scale_change_factor(1.5, 1.0), 1.5);
+        assert_eq!(resolve_scale_change_factor(0.25, 2.0), 0.5);
+        assert_eq!(resolve_scale_change_factor(0.0, 1.25), 1.25);
+        assert_eq!(resolve_scale_change_factor(f64::NAN, 0.0), 1.0);
+    }
+
+    #[test]
     fn passthrough_move_throttle_and_occlusion_recheck_gating_work() {
         let t0 = Instant::now();
         // First move never skipped
@@ -1388,18 +1492,51 @@ mod tests {
         assert!(!point_in_frame((99.9, 150.0), (100.0, 100.0, 336.0, 128.0)));
         assert!(!point_in_frame((436.0, 150.0), (100.0, 100.0, 336.0, 128.0)));
 
-        // Occlusion RPC runs on enter transition (!was_hovered), skips < 250ms while hovered,
-        // and re-runs at >= 250ms
-        assert!(should_query_occlusion(t0, false, Some(t0)));
+        // Occlusion RPC runs immediately on entering hit surface (!was_in_hit_surface),
+        // throttles < 250ms while staying inside the hit surface even when occluded (hovered=false),
+        // re-runs at >= 250ms, and runs immediately on mouse-up (force_recheck) or after
+        // ignoresMouseEvents transitions (last_check=None).
+        assert!(should_query_occlusion(t0, false, None, false));
+        assert!(should_query_occlusion(t0, false, Some(t0), false));
+        // Staying inside hit surface (whether hovered or occluded): throttled < 250ms
         assert!(!should_query_occlusion(
-            t0 + Duration::from_millis(100),
+            t0 + Duration::from_millis(16),
             true,
-            Some(t0)
+            Some(t0),
+            false
         ));
+        assert!(!should_query_occlusion(
+            t0 + Duration::from_millis(249),
+            true,
+            Some(t0),
+            false
+        ));
+        // At >= 250ms -> allowed
         assert!(should_query_occlusion(
             t0 + Duration::from_millis(250),
             true,
-            Some(t0)
+            Some(t0),
+            false
+        ));
+        // Leaving and re-entering boundary immediately queries even < 250ms
+        assert!(should_query_occlusion(
+            t0 + Duration::from_millis(20),
+            false,
+            None,
+            false
+        ));
+        // Explicit recheck (e.g. MouseUp) or post-ignoresMouseEvents flip (last_check=None)
+        assert!(should_query_occlusion(
+            t0 + Duration::from_millis(10),
+            true,
+            Some(t0),
+            true
+        ));
+        assert!(should_query_occlusion(
+            t0 + Duration::from_millis(10),
+            true,
+            None,
+            false
         ));
     }
 }

@@ -27,7 +27,7 @@ export const RICH_HIGHLIGHT_COLORS = [
   { label: '淡蓝', value: 'rgba(147, 197, 253, 0.38)', rgb: '147,197,253' }
 ] as const;
 
-const ALLOWED_TAGS = new Set([
+const RICH_FORMAT_TAGS = new Set([
   'b',
   'strong',
   'i',
@@ -40,12 +40,11 @@ const ALLOWED_TAGS = new Set([
   'ul',
   'ol',
   'li',
-  'br',
-  'p',
-  'div',
   'mark',
   'span'
 ]);
+
+const ALLOWED_TAGS = new Set([...RICH_FORMAT_TAGS, 'br', 'p', 'div']);
 
 const DROP_WITH_CONTENT_TAGS = new Set([
   'script',
@@ -102,8 +101,13 @@ const SAFE_RGB_RE =
 const SAFE_RGBA_RE =
   /^rgba\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(0(?:\.\d+)?|1(?:\.0+)?|\.\d+)\s*\)$/i;
 
+// Matches closing tags `</tag>`, bare/self-closing tags `<tag>` / `<tag/>`, or opening tags
+// with valid `name=value` HTML attributes — never plain-text comparisons like `if (x<b && y>0)`.
 const WHITELISTED_HTML_TAG_RE =
-  /<\/?(?:b|strong|i|em|u|s|del|strike|code|blockquote|ul|ol|li|br|p|div|mark|span|font)(?:\s+[^>]*)?\s*\/?>/i;
+  /(?:<\/(?:b|strong|i|em|u|s|del|strike|code|blockquote|ul|ol|li|br|p|div|mark|span|font)\s*>|<(?:b|strong|i|em|u|s|del|strike|code|blockquote|ul|ol|li|br|p|div|mark|span|font)(?:\s+[a-zA-Z_:][a-zA-Z0-9_.:-]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))*\s*\/?>)/i;
+
+const RICH_FORMAT_TAG_RE =
+  /<\/?(?:b|strong|i|em|u|s|del|code|blockquote|ul|ol|li|mark|span)(?:\s[^>]*)?>/i;
 
 export interface SanitizeRichHtmlOptions {
   /** When true (e.g. external clipboard paste), drops opaque neutral page backgrounds. */
@@ -183,6 +187,51 @@ function escapeHtml(text: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+function decodeHtmlEntities(text: string): string {
+  return text.replace(
+    /&(?:nbsp|lt|gt|quot|apos|amp|#\d+|#x[0-9a-fA-F]+);/gi,
+    (entity) => {
+      const lower = entity.toLowerCase();
+      if (lower === '&nbsp;') return ' ';
+      if (lower === '&lt;') return '<';
+      if (lower === '&gt;') return '>';
+      if (lower === '&quot;') return '"';
+      if (lower === '&apos;' || lower === '&#39;' || lower === '&#x27;') return "'";
+      if (lower === '&amp;') return '&';
+      if (lower.startsWith('&#x')) {
+        const cp = Number.parseInt(lower.slice(3, -1), 16);
+        return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : entity;
+      }
+      if (lower.startsWith('&#')) {
+        const cp = Number.parseInt(lower.slice(2, -1), 10);
+        return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : entity;
+      }
+      return entity;
+    }
+  );
+}
+
+/**
+ * Escapes raw plain text into safe HTML suitable for `contenteditable` insertion or rendering,
+ * preserving line breaks, leading/trailing spaces, and consecutive spaces without ever
+ * interpreting HTML-like substrings as markup.
+ */
+export function escapePlainTextToHtml(text: string): string {
+  if (!text) return '';
+  const cleaned = text.replace(/\u200B/g, '').replace(/\r\n?/g, '\n');
+  return cleaned
+    .split('\n')
+    .map((line) => {
+      const normalizedSpaces = line.replace(/\u00A0/g, ' ');
+      const escaped = escapeHtml(normalizedSpaces);
+      return escaped
+        .replace(/^ +/, (m) => '&nbsp;'.repeat(m.length))
+        .replace(/ +$/, (m) => '&nbsp;'.repeat(m.length))
+        .replace(/ {2,}/g, (m) => ` ${'&nbsp;'.repeat(m.length - 1)}`);
+    })
+    .join('<br>');
 }
 
 function parseInlineStyle(styleAttr: string): Map<string, string> {
@@ -347,6 +396,194 @@ function fallbackSanitizeRichHtml(raw: string): string {
   });
 }
 
+function hasRichFormattingElements(root: Element): boolean {
+  for (let child = root.firstChild; child !== null; child = child.nextSibling) {
+    if (child.nodeType !== 1 /* ELEMENT_NODE */) continue;
+    const el = child as Element;
+    if (RICH_FORMAT_TAGS.has(el.tagName.toLowerCase())) {
+      return true;
+    }
+    if (hasRichFormattingElements(el)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isEmptyPlaceholderBlock(el: Element): boolean {
+  let brCount = 0;
+  for (let child = el.firstChild; child !== null; child = child.nextSibling) {
+    if (child.nodeType === 3 /* TEXT_NODE */) {
+      if ((child.textContent ?? '').replace(/\u200B/g, '') !== '') {
+        return false;
+      }
+    } else if (child.nodeType === 1 && (child as Element).tagName.toLowerCase() === 'br') {
+      brCount += 1;
+      if (brCount > 1) return false;
+    } else {
+      return false;
+    }
+  }
+  return brCount === 1;
+}
+
+function isLastMeaningfulChild(parent: Element, target: Node): boolean {
+  for (let sib = target.nextSibling; sib !== null; sib = sib.nextSibling) {
+    if (sib.nodeType === 3 /* TEXT_NODE */) {
+      if ((sib.textContent ?? '').replace(/\u200B/g, '') !== '') {
+        return false;
+      }
+    } else if (sib.nodeType === 1 /* ELEMENT_NODE */) {
+      return false;
+    }
+  }
+  return parent.firstChild !== null;
+}
+
+function extractPlainTextFromDom(root: Element): string {
+  const lines: string[] = [''];
+  let afterBlock = false;
+  let hasInlineOnCurrentLine = false;
+
+  const pushNewLine = (): void => {
+    lines.push('');
+    hasInlineOnCurrentLine = false;
+    afterBlock = false;
+  };
+
+  const walk = (node: Node, insideBlock: Element | null): void => {
+    if (node.nodeType === 3 /* TEXT_NODE */) {
+      const text = (node.textContent ?? '').replace(/\u200B/g, '').replace(/\u00A0/g, ' ');
+      if (!text) return;
+      if (afterBlock) {
+        pushNewLine();
+      }
+      lines[lines.length - 1] += text;
+      hasInlineOnCurrentLine = true;
+      return;
+    }
+    if (node.nodeType !== 1 /* ELEMENT_NODE */) return;
+
+    const el = node as Element;
+    const tag = el.tagName.toLowerCase();
+    if (DROP_WITH_CONTENT_TAGS.has(tag)) return;
+
+    if (tag === 'br') {
+      // A single trailing <br> at the end of a non-empty block is a browser line-end sentinel
+      if (insideBlock !== null && isLastMeaningfulChild(insideBlock, el)) {
+        return;
+      }
+      pushNewLine();
+      return;
+    }
+
+    if (BLOCK_TAGS.has(tag)) {
+      if (hasInlineOnCurrentLine || afterBlock) {
+        pushNewLine();
+      }
+      if (isEmptyPlaceholderBlock(el)) {
+        afterBlock = true;
+        return;
+      }
+      for (let child = el.firstChild; child !== null; child = child.nextSibling) {
+        walk(child, el);
+      }
+      afterBlock = true;
+      return;
+    }
+
+    for (let child = el.firstChild; child !== null; child = child.nextSibling) {
+      walk(child, insideBlock);
+    }
+  };
+
+  for (let child = root.firstChild; child !== null; child = child.nextSibling) {
+    walk(child, null);
+  }
+
+  return lines.join('\n');
+}
+
+function extractPlainTextFromFallbackHtml(raw: string): string {
+  const withoutDangerous = raw
+    .replace(/<(script|style|iframe|object|embed|svg|math|noscript|template)[^>]*>[\s\S]*?<\/\1>/gi, '')
+    .replace(/<(script|style|iframe|object|embed|svg|math|noscript|template)[^>]*\/?>/gi, '');
+
+  const normalized = withoutDangerous
+    .replace(/<(div|p)(?:\s[^>]*)?><br\s*\/?><\/\1>/gi, '<zm-empty-block>')
+    .replace(/<br\s*\/?>(?=<\/(?:div|p|li)>)/gi, '');
+
+  const lines: string[] = [''];
+  let afterBlock = false;
+  let hasInlineOnCurrentLine = false;
+
+  const pushNewLine = (): void => {
+    lines.push('');
+    hasInlineOnCurrentLine = false;
+    afterBlock = false;
+  };
+
+  const tokens = normalized.split(/(<[^>]+>)/g);
+  for (const token of tokens) {
+    if (!token) continue;
+    if (token.startsWith('<') && token.endsWith('>')) {
+      const lower = token.toLowerCase();
+      if (lower === '<zm-empty-block>') {
+        if (hasInlineOnCurrentLine || afterBlock) {
+          pushNewLine();
+        }
+        afterBlock = true;
+        continue;
+      }
+      if (/^<br\b/.test(lower)) {
+        pushNewLine();
+        continue;
+      }
+      const openMatch = /^<([a-z0-9-]+)\b/.exec(lower);
+      if (openMatch && BLOCK_TAGS.has(openMatch[1])) {
+        if (hasInlineOnCurrentLine || afterBlock) {
+          pushNewLine();
+        }
+        continue;
+      }
+      const closeMatch = /^<\/([a-z0-9-]+)\s*>$/.exec(lower);
+      if (closeMatch && BLOCK_TAGS.has(closeMatch[1])) {
+        afterBlock = true;
+      }
+      continue;
+    }
+
+    const decoded = decodeHtmlEntities(token).replace(/\u200B/g, '').replace(/\u00A0/g, ' ');
+    if (!decoded) continue;
+    if (afterBlock) {
+      pushNewLine();
+    }
+    lines[lines.length - 1] += decoded;
+    hasInlineOnCurrentLine = true;
+  }
+
+  return lines.join('\n');
+}
+
+function sanitizeToDomContainer(
+  raw: string,
+  options?: SanitizeRichHtmlOptions
+): Element {
+  const parser = new DOMParser();
+  const parsed = parser.parseFromString(raw, 'text/html');
+  const outDoc = parser.parseFromString('', 'text/html');
+  const container = outDoc.createElement('div');
+
+  for (let child = parsed.body.firstChild; child !== null; child = child.nextSibling) {
+    const clean = sanitizeNode(child, outDoc, options);
+    if (clean) {
+      container.appendChild(clean);
+    }
+  }
+
+  return container;
+}
+
 /**
  * Sanitizes rich HTML using a strict DOM-based whitelist (tags & inline styles).
  * Uses DOMParser so scripts and event handlers never execute during parsing.
@@ -355,22 +592,59 @@ export function sanitizeRichHtml(raw: string, options?: SanitizeRichHtmlOptions)
   if (!raw) return '';
 
   if (typeof DOMParser !== 'undefined') {
-    const parser = new DOMParser();
-    const parsed = parser.parseFromString(raw, 'text/html');
-    const outDoc = parser.parseFromString('', 'text/html');
-    const container = outDoc.createElement('div');
-
-    for (let child = parsed.body.firstChild; child !== null; child = child.nextSibling) {
-      const clean = sanitizeNode(child, outDoc, options);
-      if (clean) {
-        container.appendChild(clean);
-      }
-    }
-
-    return container.innerHTML;
+    return sanitizeToDomContainer(raw, options).innerHTML;
   }
 
   return fallbackSanitizeRichHtml(raw);
+}
+
+/**
+ * Serializes `contenteditable` DOM HTML (`editorEl.innerHTML`) into the canonical stored note format.
+ * - Always sanitizes directly as HTML (NEVER misclassifies tag-free DOM HTML like `A &amp; B` as plain text).
+ * - When the sanitized DOM has NO rich formatting elements (only plain text + `<br>`/`<div>`/`<p>`),
+ *   serializes cleanly back to plain text (preserving spaces & line breaks) unless the decoded text
+ *   itself looks like whitelisted HTML tags (in which case it stays HTML-encoded inside a whitelisted tag).
+ * - Empty / whitespace-only DOM normalizes to `""`.
+ */
+export function serializeEditorHtml(editorInnerHtml: string): string {
+  if (!editorInnerHtml) return '';
+
+  if (typeof DOMParser !== 'undefined') {
+    const container = sanitizeToDomContainer(editorInnerHtml);
+    if (hasRichFormattingElements(container)) {
+      if (extractPlainTextFromDom(container).trim() === '') {
+        return '';
+      }
+      return container.innerHTML;
+    }
+
+    const plain = extractPlainTextFromDom(container);
+    if (plain.trim() === '') {
+      return '';
+    }
+    if (hasRichHtmlMarkup(plain)) {
+      const sanitized = container.innerHTML;
+      return hasRichHtmlMarkup(sanitized) ? sanitized : `<div>${sanitized}</div>`;
+    }
+    return plain;
+  }
+
+  const sanitized = fallbackSanitizeRichHtml(editorInnerHtml);
+  if (RICH_FORMAT_TAG_RE.test(sanitized)) {
+    if (extractPlainTextFromFallbackHtml(sanitized).trim() === '') {
+      return '';
+    }
+    return sanitized;
+  }
+
+  const plain = extractPlainTextFromFallbackHtml(sanitized);
+  if (plain.trim() === '') {
+    return '';
+  }
+  if (hasRichHtmlMarkup(plain)) {
+    return hasRichHtmlMarkup(sanitized) ? sanitized : `<div>${sanitized}</div>`;
+  }
+  return plain;
 }
 
 /**
@@ -394,68 +668,23 @@ export function richHtmlToPlainText(raw: string): string {
   if (typeof DOMParser !== 'undefined') {
     const parser = new DOMParser();
     const parsed = parser.parseFromString(raw, 'text/html');
-    const parts: string[] = [];
-
-    const walk = (node: Node): void => {
-      if (node.nodeType === 3 /* TEXT_NODE */) {
-        const text = (node.textContent ?? '').replace(/\u200B/g, '').replace(/\u00A0/g, ' ');
-        if (text) parts.push(text);
-        return;
-      }
-      if (node.nodeType !== 1 /* ELEMENT_NODE */) return;
-
-      const el = node as Element;
-      const tag = el.tagName.toLowerCase();
-      if (DROP_WITH_CONTENT_TAGS.has(tag)) return;
-
-      if (tag === 'br') {
-        parts.push('\n');
-        return;
-      }
-
-      const isBlock = BLOCK_TAGS.has(tag);
-      if (isBlock && parts.length > 0 && !parts[parts.length - 1].endsWith('\n')) {
-        parts.push('\n');
-      }
-
-      for (let child = el.firstChild; child !== null; child = child.nextSibling) {
-        walk(child);
-      }
-
-      if (isBlock && parts.length > 0 && !parts[parts.length - 1].endsWith('\n')) {
-        parts.push('\n');
-      }
-    };
-
-    walk(parsed.body);
-
-    return parts
-      .join('')
+    return extractPlainTextFromDom(parsed.body)
       .replace(/[ \t]+\n/g, '\n')
       .replace(/\n{3,}/g, '\n\n')
       .trim();
   }
 
-  return raw
-    .replace(/<(script|style|iframe)[^>]*>[\s\S]*?<\/\1>/gi, '')
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/(?:p|div|li|blockquote)>/gi, '\n')
-    .replace(/<[^>]+>/g, '')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
-    .replace(/\u200B/g, '')
+  return extractPlainTextFromFallbackHtml(raw)
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
 
 /**
- * Backwards-compatible note normalizer:
- * - Plain text (no whitelisted HTML tags) -> escapes HTML entities and converts `\n` to `<br>`.
+ * Backwards-compatible note normalizer for rendering into `contenteditable`:
+ * - Plain text (no whitelisted HTML tags) -> escapes HTML entities, preserves spaces, and converts `\n` to `<br>`.
  * - Rich HTML -> runs through `sanitizeRichHtml`.
- * - Empty / whitespace-only HTML (`<br>`, `<div><br></div>`, `<p></p>`) -> normalizes to `""`.
+ * - Empty / whitespace-only content (`""`, `"   "`, `<br>`, `<div><br></div>`, `<p></p>`) -> normalizes to `""`.
  */
 export function normalizeNoteHtml(raw: string): string {
   if (!raw) return '';
@@ -465,7 +694,7 @@ export function normalizeNoteHtml(raw: string): string {
     if (cleaned.replace(/\u00A0/g, ' ').trim() === '') {
       return '';
     }
-    return escapeHtml(cleaned).replace(/\n/g, '<br>');
+    return escapePlainTextToHtml(cleaned);
   }
 
   const sanitized = sanitizeRichHtml(raw);

@@ -9,6 +9,9 @@ import {
   EVENT_PET_SIGNAL,
   EVENT_REMINDER_STATE,
   EVENT_SETTINGS_CHANGED,
+  EVENT_UPDATE_DRAFT_PROBE,
+  EVENT_UPDATE_DRAFT_READY,
+  EVENT_UPDATE_DRAFT_REPLY,
   type AppSettingsDto,
   type CreateGroupInput,
   type CreateNoteInput,
@@ -26,6 +29,7 @@ import {
   type InWindowPetHostDto,
   type InWindowPetTargetDto,
   type InWindowPetTargetKind,
+  type InstallUpdateOptions,
   type ListDensity,
   type ListNotesQuery,
   type NoteDto,
@@ -57,6 +61,9 @@ import {
   type SyncStatusDto,
   type UnlistenFn,
   type UpdateCheckResultDto,
+  type UpdateDraftProbePayload,
+  type UpdateDraftReadyPayload,
+  type UpdateDraftReplyPayload,
   type UpdateNoteInput,
   type UpdatePetDatesInput
 } from './types';
@@ -1115,23 +1122,99 @@ export async function mockCreateNote(input: CreateNoteInput): Promise<NoteDto> {
 
 export async function mockUpdateNote(input: UpdateNoteInput): Promise<NoteDto> {
   const store = readStore();
-  const target = store.notes.find((n) => n.id === input.id);
+  const target = store.notes.find((n) => n.id === input.id && n.deletedAt === null);
   if (!target) {
     throw new Error(`Note not found: ${input.id}`);
   }
-  if (input.title !== undefined) target.title = input.title;
-  if (input.content !== undefined) target.content = input.content;
+
+  let nextTitle: string | undefined;
+  if (input.title !== undefined) {
+    const trimmed = input.title.trim();
+    if (!trimmed) {
+      throw new Error('note title cannot be empty');
+    }
+    nextTitle = trimmed;
+  }
+
+  const hasGroupPatch = Boolean(input.clearGroup) || input.groupId !== undefined;
+  let nextGroupId: string | null | undefined;
   if (input.clearGroup) {
-    target.groupId = null;
+    nextGroupId = null;
   } else if (input.groupId !== undefined) {
-    target.groupId = input.groupId;
+    const trimmed = input.groupId ? input.groupId.trim() : '';
+    nextGroupId = trimmed ? trimmed : null;
   }
+
+  const hasRemindPatch = Boolean(input.clearRemind) || input.remindAt !== undefined;
+  const nextRemindAt: number | null | undefined = input.clearRemind
+    ? null
+    : input.remindAt !== undefined
+      ? input.remindAt
+      : undefined;
+
+  if (input.expectedVersion !== undefined && target.version !== input.expectedVersion) {
+    const hasFieldBases =
+      input.baseTitle !== undefined ||
+      input.baseContent !== undefined ||
+      input.baseGroupId !== undefined ||
+      input.baseRemindAt !== undefined ||
+      input.baseIsPinned !== undefined;
+
+    if (!hasFieldBases) {
+      throw new Error('NOTE_CONFLICT: 该备忘已在其他窗口修改，已保留当前草稿');
+    }
+
+    const conflictingFields: string[] = [];
+    if (nextTitle !== undefined) {
+      const conflicted =
+        input.baseTitle !== undefined
+          ? target.title !== input.baseTitle && target.title !== nextTitle
+          : target.title !== nextTitle;
+      if (conflicted) conflictingFields.push('标题');
+    }
+    if (input.content !== undefined) {
+      const conflicted =
+        input.baseContent !== undefined
+          ? target.content !== input.baseContent && target.content !== input.content
+          : target.content !== input.content;
+      if (conflicted) conflictingFields.push('内容');
+    }
+    if (hasGroupPatch) {
+      const incoming = nextGroupId ?? null;
+      const conflicted =
+        input.baseGroupId !== undefined
+          ? target.groupId !== input.baseGroupId && target.groupId !== incoming
+          : target.groupId !== incoming;
+      if (conflicted) conflictingFields.push('分组');
+    }
+    if (hasRemindPatch) {
+      const incoming = nextRemindAt ?? null;
+      const conflicted =
+        input.baseRemindAt !== undefined
+          ? target.remindAt !== input.baseRemindAt && target.remindAt !== incoming
+          : target.remindAt !== incoming;
+      if (conflicted) conflictingFields.push('提醒');
+    }
+    if (input.isPinned !== undefined) {
+      const conflicted =
+        input.baseIsPinned !== undefined
+          ? target.isPinned !== input.baseIsPinned && target.isPinned !== input.isPinned
+          : target.isPinned !== input.isPinned;
+      if (conflicted) conflictingFields.push('置顶状态');
+    }
+
+    if (conflictingFields.length > 0) {
+      throw new Error(
+        `NOTE_CONFLICT: 该备忘的${conflictingFields.join('、')}已在其他窗口修改，已保留当前草稿`
+      );
+    }
+  }
+
+  if (nextTitle !== undefined) target.title = nextTitle;
+  if (input.content !== undefined) target.content = input.content;
+  if (hasGroupPatch) target.groupId = nextGroupId ?? null;
   if (input.isPinned !== undefined) target.isPinned = input.isPinned;
-  if (input.clearRemind) {
-    target.remindAt = null;
-  } else if (input.remindAt !== undefined) {
-    target.remindAt = input.remindAt;
-  }
+  if (hasRemindPatch) target.remindAt = nextRemindAt ?? null;
   target.updatedAt = Date.now();
   target.version += 1;
   target.syncStatus = 'pending';
@@ -2704,8 +2787,20 @@ export async function mockCheckForUpdate(): Promise<UpdateCheckResultDto> {
   };
 }
 
-export async function mockInstallUpdate(): Promise<void> {
+export async function mockInstallUpdate(_options?: InstallUpdateOptions): Promise<void> {
   // No-op in browser preview
+}
+
+export function mockEmitUpdateDraftProbe(payload: UpdateDraftProbePayload): void {
+  emitEvent(EVENT_UPDATE_DRAFT_PROBE, payload);
+}
+
+export function mockEmitUpdateDraftReply(payload: UpdateDraftReplyPayload): void {
+  emitEvent(EVENT_UPDATE_DRAFT_REPLY, payload);
+}
+
+export function mockEmitUpdateDraftReady(payload: UpdateDraftReadyPayload): void {
+  emitEvent(EVENT_UPDATE_DRAFT_READY, payload);
 }
 
 let mockInWindowHost: InWindowPetHostDto = {

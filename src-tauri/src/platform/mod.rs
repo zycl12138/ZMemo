@@ -433,6 +433,126 @@ pub fn compute_windows_drawer_taskbar_ex_style(
     }
 }
 
+/// Compute whether a point lies inside a Win32 `RECT` `(left, top, right, bottom)`.
+pub fn point_in_windows_rect(pt: (i32, i32), rect: (i32, i32, i32, i32)) -> bool {
+    let (left, top, right, bottom) = rect;
+    right > left && bottom > top && pt.0 >= left && pt.0 < right && pt.1 >= top && pt.1 < bottom
+}
+
+pub const WINDOWS_HOVER_FAST_POLL_MS: u32 = 80;
+pub const WINDOWS_HOVER_IDLE_POLL_MS: u32 = 400;
+pub const WINDOWS_HOVER_STATIONARY_BACKOFF: std::time::Duration =
+    std::time::Duration::from_secs(2);
+pub const WINDOWS_HOVER_OCCLUSION_RECHECK_INTERVAL: std::time::Duration =
+    std::time::Duration::from_millis(800);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowsHoverPollDecision {
+    pub should_probe: bool,
+    pub target_interval_ms: u32,
+}
+
+/// Shared pure state machine for Windows `WM_TIMER` hover tracking (drawer & stickies):
+/// - Uses 80ms fast polling while the cursor is moving for responsive enter/leave detection.
+/// - Backs off to 400ms after 2s stationary regardless of whether the cursor is over the window.
+/// - While stationary, rechecks occlusion via `WindowFromPoint` every 800ms only when currently
+///   hovered or inside the window's rect (catching Alt+Tab / z-order changes without global hooks),
+///   and immediately re-probes if the window's own rect/visibility changes.
+/// - Performs zero `WindowFromPoint` calls when stationary outside the window and not hovered.
+#[derive(Debug, Clone, Copy)]
+pub struct WindowsHoverPollState {
+    last_cursor_pt: Option<(i32, i32)>,
+    last_window_rect: Option<(i32, i32, i32, i32)>,
+    last_move_at: std::time::Instant,
+    last_probe_at: Option<std::time::Instant>,
+}
+
+impl WindowsHoverPollState {
+    pub fn new(now: std::time::Instant) -> Self {
+        Self {
+            last_cursor_pt: None,
+            last_window_rect: None,
+            last_move_at: now,
+            last_probe_at: None,
+        }
+    }
+
+    pub fn reset(&mut self, now: std::time::Instant) {
+        self.last_cursor_pt = None;
+        self.last_window_rect = None;
+        self.last_move_at = now;
+        self.last_probe_at = None;
+    }
+
+    pub fn evaluate(
+        &mut self,
+        now: std::time::Instant,
+        cur_pt: (i32, i32),
+        cur_rect: Option<(i32, i32, i32, i32)>,
+        cursor_in_rect: bool,
+        currently_hovered: bool,
+        force_probe: bool,
+    ) -> WindowsHoverPollDecision {
+        let cursor_moved = self.last_cursor_pt != Some(cur_pt);
+        let rect_changed = self.last_window_rect != cur_rect;
+
+        if cursor_moved {
+            self.last_cursor_pt = Some(cur_pt);
+            self.last_window_rect = cur_rect;
+            self.last_move_at = now;
+            let should_probe = force_probe || cursor_in_rect || currently_hovered;
+            if should_probe {
+                self.last_probe_at = Some(now);
+            }
+            return WindowsHoverPollDecision {
+                should_probe,
+                target_interval_ms: WINDOWS_HOVER_FAST_POLL_MS,
+            };
+        }
+
+        self.last_window_rect = cur_rect;
+        let stationary_long_enough = now.saturating_duration_since(self.last_move_at)
+            >= WINDOWS_HOVER_STATIONARY_BACKOFF;
+        let target_interval_ms = if stationary_long_enough {
+            WINDOWS_HOVER_IDLE_POLL_MS
+        } else {
+            WINDOWS_HOVER_FAST_POLL_MS
+        };
+
+        if force_probe || rect_changed {
+            let should_probe = force_probe || cursor_in_rect || currently_hovered;
+            if should_probe {
+                self.last_probe_at = Some(now);
+            }
+            return WindowsHoverPollDecision {
+                should_probe,
+                target_interval_ms,
+            };
+        }
+
+        if currently_hovered || cursor_in_rect {
+            let due_for_recheck = match self.last_probe_at {
+                None => true,
+                Some(prev) => {
+                    now.saturating_duration_since(prev) >= WINDOWS_HOVER_OCCLUSION_RECHECK_INTERVAL
+                }
+            };
+            if due_for_recheck {
+                self.last_probe_at = Some(now);
+                return WindowsHoverPollDecision {
+                    should_probe: true,
+                    target_interval_ms,
+                };
+            }
+        }
+
+        WindowsHoverPollDecision {
+            should_probe: false,
+            target_interval_ms,
+        }
+    }
+}
+
 /// Compute the Win32 `WindowFromPoint` probe coordinate for the drawer HWND.
 /// When `collapsed_docked` is true, allows a `2px` horizontal screen-edge tolerance so resting
 /// the cursor flush against `x == monitor.left` or `x == monitor.right - 1` still hits reliably,
@@ -504,8 +624,7 @@ pub fn hide_desktop_pet_window(window: &WebviewWindow) -> Result<(), String> {
 pub fn show_desktop_pet_window(window: &WebviewWindow) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        macos::show_window_no_activate(window);
-        Ok(())
+        macos::show_window_no_activate(window)
     }
 
     #[cfg(target_os = "windows")]
@@ -529,6 +648,20 @@ pub fn reset_desktop_pet_window_state() {
     }
 }
 
+/// Clear cached per-HWND click-through origin state for a closing/destroyed sticky window,
+/// even if its native hover subclass was never installed.
+pub fn clear_sticky_click_through_state_for_window(window: &WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        windows::clear_sticky_click_through_state_for_window(window);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
+    }
+}
+
 pub fn configure_reminder_window(window: &WebviewWindow, skin_id: &str) {
     #[cfg(target_os = "macos")]
     {
@@ -546,20 +679,22 @@ pub fn configure_reminder_window(window: &WebviewWindow, skin_id: &str) {
     }
 }
 
-pub fn show_window_no_activate(window: &WebviewWindow) {
+pub fn show_window_no_activate(window: &WebviewWindow) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        macos::show_window_no_activate(window);
+        macos::show_window_no_activate(window)
     }
 
     #[cfg(target_os = "windows")]
     {
-        windows::show_window_no_activate(window);
+        windows::show_window_no_activate(window)
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let _ = window.show();
+        window
+            .show()
+            .map_err(|e| format!("failed to show window: {e}"))
     }
 }
 
@@ -573,7 +708,7 @@ pub fn show_tool_window_no_activate(window: &WebviewWindow) {
 
     #[cfg(target_os = "macos")]
     {
-        macos::show_window_no_activate(window);
+        let _ = macos::show_window_no_activate(window);
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -1264,5 +1399,183 @@ mod tests {
             compute_windows_sticky_click_through_ex_style(enabled, false, true);
         assert_eq!(disabled_keep_layered & WIN32_WS_EX_TRANSPARENT, 0);
         assert_ne!(disabled_keep_layered & WIN32_WS_EX_LAYERED, 0);
+    }
+
+    #[test]
+    fn windows_hover_poll_backs_off_when_stationary_and_rechecks_occlusion_and_rect_changes() {
+        use std::time::{Duration, Instant};
+
+        let rect = Some((100, 100, 380, 400));
+        let t0 = Instant::now();
+        let mut poll = WindowsHoverPollState::new(t0);
+
+        // 1. Cursor moves into window -> immediate probe + 80ms fast poll
+        let d_enter = poll.evaluate(t0, (200, 200), rect, true, false, false);
+        assert_eq!(
+            d_enter,
+            WindowsHoverPollDecision {
+                should_probe: true,
+                target_interval_ms: WINDOWS_HOVER_FAST_POLL_MS,
+            }
+        );
+
+        // 2. Stationary OVER window (< 800ms): no probe yet, still 80ms before 2s backoff
+        let d_wait = poll.evaluate(
+            t0 + Duration::from_millis(400),
+            (200, 200),
+            rect,
+            true,
+            true,
+            false,
+        );
+        assert_eq!(
+            d_wait,
+            WindowsHoverPollDecision {
+                should_probe: false,
+                target_interval_ms: WINDOWS_HOVER_FAST_POLL_MS,
+            }
+        );
+
+        // 3. Stationary OVER window at 800ms -> low-frequency occlusion recheck fires
+        let d_recheck_1 = poll.evaluate(
+            t0 + Duration::from_millis(800),
+            (200, 200),
+            rect,
+            true,
+            true,
+            false,
+        );
+        assert_eq!(
+            d_recheck_1,
+            WindowsHoverPollDecision {
+                should_probe: true,
+                target_interval_ms: WINDOWS_HOVER_FAST_POLL_MS,
+            }
+        );
+
+        // 4. Stationary OVER window at >= 2s -> backs off to 400ms idle poll (no longer stuck at 80ms!)
+        let d_backoff = poll.evaluate(
+            t0 + Duration::from_millis(2_000),
+            (200, 200),
+            rect,
+            true,
+            true,
+            false,
+        );
+        assert_eq!(
+            d_backoff,
+            WindowsHoverPollDecision {
+                should_probe: true, // 2000 - 800 = 1200ms >= 800ms
+                target_interval_ms: WINDOWS_HOVER_IDLE_POLL_MS,
+            }
+        );
+
+        // 5. Next idle tick 400ms later (2400ms): stays 400ms, skips probe (< 800ms since 2000ms)
+        let d_idle_skip = poll.evaluate(
+            t0 + Duration::from_millis(2_400),
+            (200, 200),
+            rect,
+            true,
+            true,
+            false,
+        );
+        assert_eq!(
+            d_idle_skip,
+            WindowsHoverPollDecision {
+                should_probe: false,
+                target_interval_ms: WINDOWS_HOVER_IDLE_POLL_MS,
+            }
+        );
+
+        // 6. Stationary occluded over window rect (currently_hovered=false, cursor_in_rect=true)
+        //    at 2800ms -> still rechecks occlusion so uncovering via Alt+Tab is detected!
+        let d_occluded_recheck = poll.evaluate(
+            t0 + Duration::from_millis(2_800),
+            (200, 200),
+            rect,
+            true,
+            false,
+            false,
+        );
+        assert_eq!(
+            d_occluded_recheck,
+            WindowsHoverPollDecision {
+                should_probe: true,
+                target_interval_ms: WINDOWS_HOVER_IDLE_POLL_MS,
+            }
+        );
+
+        // 7. Window moves/resizes under stationary cursor -> immediate re-probe even within 800ms
+        let moved_rect = Some((120, 100, 400, 400));
+        let d_rect_change = poll.evaluate(
+            t0 + Duration::from_millis(2_900),
+            (200, 200),
+            moved_rect,
+            true,
+            true,
+            false,
+        );
+        assert_eq!(
+            d_rect_change,
+            WindowsHoverPollDecision {
+                should_probe: true,
+                target_interval_ms: WINDOWS_HOVER_IDLE_POLL_MS,
+            }
+        );
+
+        // 8. Cursor moves out of window -> immediate leave probe + switches back to 80ms fast poll
+        let d_leave = poll.evaluate(
+            t0 + Duration::from_millis(3_100),
+            (50, 50),
+            moved_rect,
+            false,
+            true,
+            false,
+        );
+        assert_eq!(
+            d_leave,
+            WindowsHoverPollDecision {
+                should_probe: true,
+                target_interval_ms: WINDOWS_HOVER_FAST_POLL_MS,
+            }
+        );
+
+        // 9. Moving elsewhere outside window while not hovered -> 80ms fast poll, ZERO WindowFromPoint
+        let d_outside_move = poll.evaluate(
+            t0 + Duration::from_millis(3_200),
+            (40, 40),
+            moved_rect,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            d_outside_move,
+            WindowsHoverPollDecision {
+                should_probe: false,
+                target_interval_ms: WINDOWS_HOVER_FAST_POLL_MS,
+            }
+        );
+
+        // 10. Stationary outside window after 2s -> 400ms idle poll, ZERO WindowFromPoint forever
+        let d_outside_idle = poll.evaluate(
+            t0 + Duration::from_millis(6_000),
+            (40, 40),
+            moved_rect,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            d_outside_idle,
+            WindowsHoverPollDecision {
+                should_probe: false,
+                target_interval_ms: WINDOWS_HOVER_IDLE_POLL_MS,
+            }
+        );
+
+        assert!(point_in_windows_rect((100, 100), (100, 100, 380, 400)));
+        assert!(!point_in_windows_rect((380, 100), (100, 100, 380, 400)));
+        assert!(!point_in_windows_rect((100, 400), (100, 100, 380, 400)));
     }
 }

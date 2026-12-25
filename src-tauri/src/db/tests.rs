@@ -82,6 +82,7 @@ fn note_crud_ulid_soft_delete_restore_and_version_tracking() {
             is_pinned: Some(true),
             remind_at: None,
             clear_remind: Some(true),
+            ..Default::default()
         })
         .expect("update note");
 
@@ -2150,4 +2151,315 @@ fn sticky_click_through_migration_auto_pin_batch_toggle_and_shortcut_collision()
     assert_eq!(custom_shortcut.click_through_shortcut, "Ctrl+Shift+T");
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn update_note_optimistic_field_conflict_merges_unrelated_fields_and_blocks_same_field_overwrite() {
+    let repo = NoteRepository::open_in_memory().expect("in-memory repo");
+    let groups = repo.list_groups().expect("groups");
+    let work_id = groups[0].id.clone();
+    let life_id = groups[1].id.clone();
+
+    let note = repo
+        .create_note(CreateNoteInput {
+            title: "初始标题".to_string(),
+            content: Some("初始正文".to_string()),
+            group_id: Some(work_id.clone()),
+            remind_at: None,
+        })
+        .expect("create note");
+    assert_eq!(note.version, 1);
+
+    // Window B edits ONLY title (v1 -> v2)
+    let after_b = repo
+        .update_note(UpdateNoteInput {
+            id: note.id.clone(),
+            title: Some("窗口B改过的标题".to_string()),
+            expected_version: Some(1),
+            base_title: Some("初始标题".to_string()),
+            ..Default::default()
+        })
+        .expect("window B title update");
+    assert_eq!(after_b.version, 2);
+    assert_eq!(after_b.title, "窗口B改过的标题");
+    assert_eq!(after_b.content, "初始正文");
+
+    // Window A (started at v1) edits ONLY content -> unrelated field change merges cleanly (v2 -> v3)
+    let after_a = repo
+        .update_note(UpdateNoteInput {
+            id: note.id.clone(),
+            content: Some("窗口A改过的正文".to_string()),
+            expected_version: Some(1),
+            base_content: Some("初始正文".to_string()),
+            ..Default::default()
+        })
+        .expect("window A unrelated content update should merge");
+    assert_eq!(after_a.version, 3);
+    assert_eq!(after_a.title, "窗口B改过的标题");
+    assert_eq!(after_a.content, "窗口A改过的正文");
+
+    // Window C (started at v1) tries to overwrite title -> SAME FIELD CONFLICT!
+    let conflict = repo
+        .update_note(UpdateNoteInput {
+            id: note.id.clone(),
+            title: Some("窗口C旧快照标题".to_string()),
+            expected_version: Some(1),
+            base_title: Some("初始标题".to_string()),
+            ..Default::default()
+        })
+        .expect_err("same-field concurrent edit must fail with conflict");
+    assert!(
+        conflict.starts_with("NOTE_CONFLICT:"),
+        "expected NOTE_CONFLICT prefix, got: {conflict}"
+    );
+    assert!(conflict.contains("标题"));
+
+    // Verify DB row was NOT modified by rejected conflict
+    let unchanged = repo.get_note(&note.id).unwrap().unwrap();
+    assert_eq!(unchanged.version, 3);
+    assert_eq!(unchanged.title, "窗口B改过的标题");
+    assert_eq!(unchanged.content, "窗口A改过的正文");
+
+    // Strict version check without base_* rejects stale expectedVersion
+    let strict_conflict = repo
+        .update_note(UpdateNoteInput {
+            id: note.id.clone(),
+            group_id: Some(life_id.clone()),
+            expected_version: Some(1),
+            ..Default::default()
+        })
+        .expect_err("stale expectedVersion without base fields must fail");
+    assert!(strict_conflict.starts_with("NOTE_CONFLICT:"));
+
+    // JSON deserialization with baseGroupId: null and baseRemindAt: null works via double-option
+    let json_patch: UpdateNoteInput = serde_json::from_str(&format!(
+        r#"{{
+            "id": "{}",
+            "groupId": "{}",
+            "expectedVersion": 1,
+            "baseGroupId": "{}",
+            "remindAt": 1900000000000,
+            "baseRemindAt": null
+        }}"#,
+        note.id, life_id, work_id
+    ))
+    .expect("deserialize camelCase UpdateNoteInput with base fields");
+    let merged_group_remind = repo
+        .update_note(json_patch)
+        .expect("group and remind untouched since v1 should merge");
+    assert_eq!(merged_group_remind.version, 4);
+    assert_eq!(merged_group_remind.group_id.as_deref(), Some(life_id.as_str()));
+    assert_eq!(merged_group_remind.remind_at, Some(1_900_000_000_000));
+
+    // Legacy caller omitting expectedVersion remains 100% compatible (explicit overwrite / pin)
+    let legacy_force = repo
+        .update_note(UpdateNoteInput {
+            id: note.id.clone(),
+            title: Some("用户确认覆盖标题".to_string()),
+            ..Default::default()
+        })
+        .expect("legacy update without expectedVersion succeeds");
+    assert_eq!(legacy_force.version, 5);
+    assert_eq!(legacy_force.title, "用户确认覆盖标题");
+    assert_eq!(legacy_force.content, "窗口A改过的正文");
+}
+
+#[test]
+fn mark_note_done_is_atomic_idempotent_and_skips_write_when_already_done() {
+    let repo = NoteRepository::open_in_memory().expect("in-memory repo");
+    assert_eq!(repo.mark_note_done("non-existent-id").unwrap(), None);
+
+    let created = repo
+        .create_note(CreateNoteInput {
+            title: "原子完成测试".to_string(),
+            content: None,
+            group_id: None,
+            remind_at: None,
+        })
+        .expect("create note");
+    assert_eq!(created.version, 1);
+    assert!(!created.is_done);
+
+    // First transition: undone -> done (increments version & sets done_at)
+    let t1 = 1_800_000_000_000_i64;
+    let (done_note, transitioned, prev_done_at) = repo
+        .mark_note_done_at(&created.id, t1)
+        .expect("mark done #1")
+        .expect("note exists");
+    assert!(transitioned);
+    assert_eq!(prev_done_at, None);
+    assert!(done_note.is_done);
+    assert_eq!(done_note.done_at, Some(t1));
+    assert_eq!(done_note.version, 2);
+
+    // Second call on already-done note: ZERO write, version and done_at stay unchanged
+    let t2 = t1 + 60_000;
+    let (still_done, transitioned_again, prev_done_at_2) = repo
+        .mark_note_done_at(&created.id, t2)
+        .expect("mark done #2")
+        .expect("note exists");
+    assert!(!transitioned_again);
+    assert_eq!(prev_done_at_2, Some(t1));
+    assert!(still_done.is_done);
+    assert_eq!(still_done.done_at, Some(t1));
+    assert_eq!(still_done.version, 2);
+
+    // Soft-deleted note returns None
+    repo.delete_note(&created.id).expect("soft delete");
+    assert_eq!(repo.mark_note_done_at(&created.id, t2 + 1_000).unwrap(), None);
+}
+
+#[test]
+fn auto_archive_hours_clamps_and_handles_huge_u64_without_i64_wrap() {
+    let repo = NoteRepository::open_in_memory().expect("in-memory repo");
+    let note = repo
+        .create_note(CreateNoteInput {
+            title: "刚完成一小时的便签".to_string(),
+            content: None,
+            group_id: None,
+            remind_at: None,
+        })
+        .expect("create note");
+
+    let now: i64 = 1_800_000_000_000;
+    repo.toggle_note_done_at(&note.id, now - 3_600_000)
+        .expect("mark done 1h ago");
+
+    // Huge u64 values must NEVER wrap negative as i64 and prematurely archive recent done notes
+    assert_eq!(repo.run_auto_archive_at(now, u64::MAX).expect("u64::MAX"), 0);
+    assert_eq!(
+        repo.run_auto_archive_at(now, (i64::MAX as u64) + 1)
+            .expect("i64::MAX + 1"),
+        0
+    );
+    assert!(
+        !repo.get_note(&note.id).unwrap().unwrap().is_archived,
+        "huge hours threshold must not archive recent done note"
+    );
+
+    // update_settings clamps auto_archive_done_hours to 87_600
+    let clamped = repo
+        .update_settings(UpdateSettingsInput {
+            auto_archive_done_hours: Some(u64::MAX),
+            ..Default::default()
+        })
+        .expect("update settings with huge auto_archive_done_hours");
+    assert_eq!(clamped.auto_archive_done_hours, 87_600);
+
+    // Persisted out-of-range JSON also clamps on get_settings
+    repo.set_meta(META_APP_SETTINGS_JSON, r#"{"autoArchiveDoneHours": 999999}"#)
+        .expect("seed out-of-range autoArchiveDoneHours");
+    assert_eq!(repo.get_settings().unwrap().auto_archive_done_hours, 87_600);
+}
+
+#[test]
+fn set_sticky_always_on_top_enforces_click_through_invariant() {
+    let repo = NoteRepository::open_in_memory().expect("in-memory repo");
+    let id = Ulid::new().to_string();
+    repo.upsert_sticky_window(&StickyWindowDto {
+        id: id.clone(),
+        target_type: "note".to_string(),
+        target_id: Ulid::new().to_string(),
+        skin_id: None,
+        x: 100.0,
+        y: 120.0,
+        width: 280.0,
+        height: 300.0,
+        always_on_top: true,
+        click_through: true,
+        is_open: true,
+    })
+    .expect("upsert click-through sticky");
+
+    // Attempting to unpin while click_through == true must keep always_on_top == true
+    let still_pinned = repo
+        .set_sticky_always_on_top(&id, false)
+        .expect("set always_on_top false while click_through");
+    assert!(still_pinned.click_through);
+    assert!(
+        still_pinned.always_on_top,
+        "click_through sticky must remain always_on_top"
+    );
+
+    // After disabling click_through, unpinning succeeds normally
+    repo.set_sticky_click_through(&id, false)
+        .expect("disable click_through");
+    let unpinned = repo
+        .set_sticky_always_on_top(&id, false)
+        .expect("unpin after disabling click_through");
+    assert!(!unpinned.click_through);
+    assert!(!unpinned.always_on_top);
+}
+
+#[test]
+fn get_settings_normalizes_corrupt_skin_dock_side_and_mirror_fields() {
+    let repo = NoteRepository::open_in_memory().expect("in-memory repo");
+    repo.set_meta(
+        META_APP_SETTINGS_JSON,
+        r#"{
+            "skinId": "   ",
+            "dockSide": "bottom",
+            "updateMirrorMode": "invalid-mode",
+            "updateMirrorUrl": "http://insecure.example.test/mirror"
+        }"#,
+    )
+    .expect("seed corrupt settings json");
+
+    let sanitized = repo.get_settings().expect("read sanitized settings");
+    assert_eq!(sanitized.skin_id, "auto");
+    assert_eq!(sanitized.dock_side, "right");
+    assert_eq!(sanitized.update_mirror_mode, "auto");
+    assert_eq!(sanitized.update_mirror_url, "");
+
+    repo.set_meta(
+        META_APP_SETTINGS_JSON,
+        r#"{
+            "skinId": "  cloud-cat  ",
+            "dockSide": " LEFT ",
+            "updateMirrorMode": " CUSTOM ",
+            "updateMirrorUrl": "https://mirror.example.test/gh"
+        }"#,
+    )
+    .expect("seed untrimmed valid settings json");
+
+    let normalized = repo.get_settings().expect("read normalized settings");
+    assert_eq!(normalized.skin_id, "cloud-cat");
+    assert_eq!(normalized.dock_side, "left");
+    assert_eq!(normalized.update_mirror_mode, "custom");
+    assert_eq!(
+        normalized.update_mirror_url,
+        "https://mirror.example.test/gh/"
+    );
+}
+
+#[test]
+fn export_notes_markdown_preserves_orphaned_group_notes_under_fallback_section() {
+    let repo = NoteRepository::open_in_memory().expect("in-memory repo");
+    let groups = repo.list_groups().expect("groups");
+    let work_id = groups[0].id.clone();
+
+    let normal = repo
+        .create_note(CreateNoteInput {
+            title: "正常分组备忘".to_string(),
+            content: None,
+            group_id: Some(work_id),
+            remind_at: None,
+        })
+        .expect("create normal note");
+    let mut orphaned = repo
+        .create_note(CreateNoteInput {
+            title: "孤立分组备忘".to_string(),
+            content: Some("绝不能在导出时静默丢失".to_string()),
+            group_id: None,
+            remind_at: None,
+        })
+        .expect("create orphaned note");
+    orphaned.group_id = Some("deleted-group-id".to_string());
+
+    let md = crate::db::repository::render_markdown_export(&groups, &[normal, orphaned]);
+    assert!(md.contains("## 工作 (#5AC8FA)"));
+    assert!(md.contains("- [ ] **正常分组备忘**"));
+    assert!(md.contains("## 未分组"));
+    assert!(md.contains("- [ ] **孤立分组备忘**"));
+    assert!(md.contains("  绝不能在导出时静默丢失"));
 }

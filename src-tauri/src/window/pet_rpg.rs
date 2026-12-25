@@ -874,7 +874,7 @@ impl PetRpgCore {
         self.settle_lazy_timers(now_ts_ms);
         let coins_added = 8_i64;
         self.store.coins = self.store.coins.saturating_add(coins_added);
-        self.store.bond = (self.store.bond + 2).clamp(0, 100);
+        self.store.bond = self.store.bond.saturating_add(2);
         self.store.add_xp(10);
         self.store.last_off_work_bonus_day = Some(trimmed.to_string());
         self.dirty = true;
@@ -2002,10 +2002,10 @@ pub fn pet_complete_pomodoro_note(
     let mut completed_note = false;
     if let Some(ref nid) = target_note_id {
         if let Some(state) = app.try_state::<AppState>() {
-            if let Ok(Some(existing)) = state.repo.get_note(nid) {
-                if !existing.is_done {
-                    let prev_done_at = existing.done_at;
-                    let note = state.repo.toggle_note_done(nid)?;
+            if let Some((note, transitioned_to_done, prev_done_at)) =
+                state.repo.mark_note_done(nid)?
+            {
+                if transitioned_to_done {
                     crate::window::pet_memory::record_note_done_toggle(
                         app,
                         note.is_done,
@@ -2954,5 +2954,30 @@ mod tests {
         assert_eq!(core.store.coins, coins_before + 10);
         let db_after = repo2.get_meta(META_PET_RPG_JSON).expect("read after");
         assert_eq!(db_before, db_after, "hook success must write 0 bytes to SQLite immediately");
+    }
+
+    #[test]
+    fn claim_off_work_bonus_preserves_uncapped_bond_above_100() {
+        let repo = NoteRepository::open_in_memory().expect("in-memory repo");
+        let t0 = 1_760_000_000_000_i64;
+        let mut core = PetRpgCore::load_from_repo_at(&repo, t0);
+        core.store.bond = 250;
+
+        let (coins_added, dto) = core
+            .claim_off_work_bonus_at(&repo, "2026-12-25", t0 + 1000)
+            .expect("claim off-work bonus");
+        assert_eq!(coins_added, 8);
+        assert_eq!(dto.bond, 252);
+        assert_eq!(core.store.bond, 252);
+        assert_eq!(repo.get_pet_affection(), 100);
+
+        let (coins_repeat, dto_repeat) = core
+            .claim_off_work_bonus_at(&repo, "2026-12-25", t0 + 2000)
+            .expect("repeat off-work claim same day");
+        assert_eq!(coins_repeat, 0);
+        assert_eq!(dto_repeat.bond, 252);
+
+        let reloaded = PetRpgCore::load_from_repo_at(&repo, t0 + 3000);
+        assert_eq!(reloaded.store.bond, 252);
     }
 }

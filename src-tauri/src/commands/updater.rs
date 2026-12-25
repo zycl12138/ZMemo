@@ -1,9 +1,13 @@
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-use tauri::{AppHandle, Emitter, Manager, Url};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Listener, Manager, Url};
 use tauri_plugin_updater::UpdaterExt;
+use ulid::Ulid;
 
 use crate::db::{
     normalize_update_mirror_url, UpdateCheckResultDto, UpdateProgressPayload,
@@ -12,6 +16,10 @@ use crate::diagnostics;
 use crate::state::AppState;
 
 pub const EVENT_UPDATE_PROGRESS: &str = "zmemo://update-progress";
+pub const EVENT_UPDATE_DRAFT_PROBE: &str = "zmemo://update-draft-probe";
+pub const EVENT_UPDATE_DRAFT_REPLY: &str = "zmemo://update-draft-reply";
+
+const PRE_INSTALL_PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
 
 const CANONICAL_RELEASES_PREFIX: &str = "https://github.com/zycl12138/ZMemo-releases/";
 const CANONICAL_LATEST_MANIFEST_URL: &str =
@@ -28,6 +36,27 @@ const DIRECT_LOG_LABEL: &str = "direct";
 const CUSTOM_LOG_LABEL: &str = "custom-mirror";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_UPDATE_REDIRECT_HOPS: usize = 10;
+const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
+
+static INSTALL_UPDATE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct InstallInFlightGuard;
+
+impl InstallInFlightGuard {
+    fn try_acquire() -> Option<Self> {
+        INSTALL_UPDATE_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for InstallInFlightGuard {
+    fn drop(&mut self) {
+        INSTALL_UPDATE_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct UpdateSource {
@@ -65,6 +94,212 @@ fn read_last_working_source() -> Option<UpdateSource> {
 fn remember_working_source(source: &UpdateSource) {
     if let Ok(mut guard) = last_working_source().lock() {
         *guard = Some(source.clone());
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateDraftProbePayload {
+    request_id: String,
+    version: String,
+    phase: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateDraftReplyPayload {
+    request_id: String,
+    window_label: String,
+    safe: bool,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DraftSafetyDecision {
+    Safe,
+    Unsafe {
+        window_label: String,
+        reason: Option<String>,
+    },
+    Timeout {
+        missing_windows: Vec<String>,
+    },
+}
+
+fn is_draft_relevant_window(label: &str) -> bool {
+    label == "drawer" || label.starts_with("sticky-")
+}
+
+struct DraftSafetyTracker {
+    request_id: String,
+    expected_windows: HashSet<String>,
+    confirmed_safe: HashSet<String>,
+}
+
+impl DraftSafetyTracker {
+    fn new(request_id: String, expected_windows: HashSet<String>) -> Self {
+        Self {
+            request_id,
+            expected_windows,
+            confirmed_safe: HashSet::new(),
+        }
+    }
+
+    fn observe(&mut self, reply: UpdateDraftReplyPayload) -> Option<DraftSafetyDecision> {
+        if reply.request_id != self.request_id {
+            return None;
+        }
+        if !reply.safe {
+            return Some(DraftSafetyDecision::Unsafe {
+                window_label: reply.window_label,
+                reason: reply.reason,
+            });
+        }
+        if self.expected_windows.contains(&reply.window_label) {
+            self.confirmed_safe.insert(reply.window_label);
+        }
+        if self.confirmed_safe.len() >= self.expected_windows.len() {
+            return Some(DraftSafetyDecision::Safe);
+        }
+        None
+    }
+
+    fn timeout_decision(&self) -> DraftSafetyDecision {
+        let mut missing: Vec<String> = self
+            .expected_windows
+            .difference(&self.confirmed_safe)
+            .cloned()
+            .collect();
+        missing.sort();
+        DraftSafetyDecision::Timeout {
+            missing_windows: missing,
+        }
+    }
+}
+
+fn wait_for_draft_safety(
+    rx: mpsc::Receiver<UpdateDraftReplyPayload>,
+    mut tracker: DraftSafetyTracker,
+    timeout: Duration,
+) -> DraftSafetyDecision {
+    if tracker.expected_windows.is_empty() {
+        return DraftSafetyDecision::Safe;
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return tracker.timeout_decision();
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(reply) => {
+                if let Some(decision) = tracker.observe(reply) {
+                    return decision;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return tracker.timeout_decision();
+            }
+        }
+    }
+}
+
+async fn confirm_all_windows_safe_before_install(
+    app: &AppHandle,
+    version: &str,
+) -> Result<(), String> {
+    let expected_windows: HashSet<String> = app
+        .webview_windows()
+        .keys()
+        .filter(|label| is_draft_relevant_window(label))
+        .cloned()
+        .collect();
+    if expected_windows.is_empty() {
+        return Ok(());
+    }
+
+    let request_id = Ulid::new().to_string();
+    let expected_count = expected_windows.len();
+    let tracker = DraftSafetyTracker::new(request_id.clone(), expected_windows);
+    let (tx, rx) = mpsc::channel::<UpdateDraftReplyPayload>();
+
+    let listener_id = app.listen(EVENT_UPDATE_DRAFT_REPLY, move |event| {
+        if let Ok(reply) = serde_json::from_str::<UpdateDraftReplyPayload>(event.payload()) {
+            let _ = tx.send(reply);
+        }
+    });
+
+    if let Err(err) = app.emit(
+        EVENT_UPDATE_DRAFT_PROBE,
+        UpdateDraftProbePayload {
+            request_id,
+            version: version.to_string(),
+            phase: "pre-install".to_string(),
+        },
+    ) {
+        app.unlisten(listener_id);
+        diagnostics::record_log(
+            "WARN",
+            "updater",
+            format!("pre-install draft probe emit failed: {err}"),
+        );
+        return Err("UPDATE_DEFERRED: 发送安装前草稿确认失败，已安全暂缓更新".to_string());
+    }
+
+    let decision = tauri::async_runtime::spawn_blocking(move || {
+        wait_for_draft_safety(rx, tracker, PRE_INSTALL_PROBE_TIMEOUT)
+    })
+    .await;
+    app.unlisten(listener_id);
+
+    match decision {
+        Ok(DraftSafetyDecision::Safe) => {
+            diagnostics::record_log(
+                "INFO",
+                "updater",
+                format!(
+                    "pre-install draft safety confirmed across {expected_count} window(s) for v{version}"
+                ),
+            );
+            Ok(())
+        }
+        Ok(DraftSafetyDecision::Unsafe {
+            window_label,
+            reason,
+        }) => {
+            diagnostics::record_log(
+                "INFO",
+                "updater",
+                format!(
+                    "auto-install deferred before restart: unsaved draft in window '{window_label}'"
+                ),
+            );
+            let msg = reason
+                .map(|r| r.trim().to_string())
+                .filter(|r| !r.is_empty())
+                .unwrap_or_else(|| "检测到未保存草稿，已暂缓自动安装更新".to_string());
+            Err(format!("UPDATE_DEFERRED: {msg}"))
+        }
+        Ok(DraftSafetyDecision::Timeout { missing_windows }) => {
+            diagnostics::record_log(
+                "WARN",
+                "updater",
+                format!(
+                    "auto-install deferred before restart: draft probe timed out waiting for {}",
+                    missing_windows.join(",")
+                ),
+            );
+            Err("UPDATE_DEFERRED: 等待窗口确认草稿状态超时，已安全暂缓更新".to_string())
+        }
+        Err(_) => {
+            diagnostics::record_log(
+                "WARN",
+                "updater",
+                "auto-install deferred before restart: draft probe task failed",
+            );
+            Err("UPDATE_DEFERRED: 安装前确认异常，已安全暂缓更新".to_string())
+        }
     }
 }
 
@@ -175,6 +410,10 @@ fn summarize_updater_error_for_log(err_str: &str) -> String {
         || cleaned.contains("verify")
     {
         "signature-verify"
+    } else if cleaned.contains("redirect") {
+        "redirect-blocked"
+    } else if cleaned.contains("size limit") || cleaned.contains("exceeded max download") {
+        "size-limit"
     } else if cleaned.contains("timed out") || cleaned.contains("timeout") {
         "timeout"
     } else if cleaned.contains("tls")
@@ -296,13 +535,159 @@ fn build_update_sources(
     list
 }
 
+fn is_allowed_canonical_release_url(url: &Url) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    if url.port().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("github.com") {
+        return url.as_str().starts_with(CANONICAL_RELEASES_PREFIX);
+    }
+    host.eq_ignore_ascii_case("objects.githubusercontent.com")
+        || host.eq_ignore_ascii_case("release-assets.githubusercontent.com")
+}
+
+fn is_disallowed_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+    let is_zero_net = octets[0] == 0;
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_link_local()
+        || ip.is_private()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || is_cgnat
+        || is_zero_net
+}
+
+fn is_disallowed_ipv6(ip: Ipv6Addr) -> bool {
+    let segs = ip.segments();
+    if segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 {
+        // Check IPv4-mapped (`::ffff:a.b.c.d`) and IPv4-compatible (`::a.b.c.d`, excluding `::` / `::1`)
+        if segs[5] == 0xffff || (segs[5] == 0 && (segs[6] != 0 || segs[7] > 1)) {
+            let [a, b] = segs[6].to_be_bytes();
+            let [c, d] = segs[7].to_be_bytes();
+            return is_disallowed_ipv4(Ipv4Addr::new(a, b, c, d));
+        }
+    }
+    let seg0 = segs[0];
+    let is_unique_local = (seg0 & 0xfe00) == 0xfc00; // fc00::/7
+    let is_link_local = (seg0 & 0xffc0) == 0xfe80; // fe80::/10
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || is_unique_local
+        || is_link_local
+}
+
+fn validate_redirect_url(url: &Url) -> Result<(), &'static str> {
+    if url.scheme() != "https" {
+        return Err("redirect blocked: non-https scheme");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("redirect blocked: embedded credentials");
+    }
+    let Some(raw_host) = url.host_str() else {
+        return Err("redirect blocked: missing host");
+    };
+    let trimmed_host = raw_host.trim_end_matches('.');
+    if trimmed_host.is_empty() {
+        return Err("redirect blocked: empty host");
+    }
+
+    let ip_candidate = trimmed_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed_host);
+    if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
+        let disallowed = match ip {
+            IpAddr::V4(v4) => is_disallowed_ipv4(v4),
+            IpAddr::V6(v6) => is_disallowed_ipv6(v6),
+        };
+        if disallowed {
+            return Err("redirect blocked: private or loopback IP");
+        }
+        return Ok(());
+    }
+
+    let lower_host = trimmed_host.to_ascii_lowercase();
+    if lower_host == "localhost"
+        || lower_host.ends_with(".localhost")
+        || lower_host == "local"
+        || lower_host.ends_with(".local")
+    {
+        return Err("redirect blocked: local hostname");
+    }
+
+    Ok(())
+}
+
+fn build_updater_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() > MAX_UPDATE_REDIRECT_HOPS {
+            return attempt.error("redirect blocked: too many redirects");
+        }
+        match validate_redirect_url(attempt.url()) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(reason),
+        }
+    })
+}
+
+fn build_updater_for_endpoint(
+    app: &AppHandle,
+    endpoint_url: Url,
+    timeout: Duration,
+) -> Result<tauri_plugin_updater::Updater, String> {
+    let app_for_exit = app.clone();
+    app.updater_builder()
+        .endpoints(vec![endpoint_url])
+        .and_then(|builder| {
+            builder
+                .timeout(timeout)
+                .configure_client(|client_builder| {
+                    client_builder
+                        .https_only(true)
+                        .referer(false)
+                        .redirect(build_updater_redirect_policy())
+                })
+                .on_before_exit(move || {
+                    crate::flush_state_before_exit(&app_for_exit);
+                    app_for_exit.cleanup_before_exit();
+                })
+                .build()
+        })
+        .map_err(|e| e.to_string())
+}
+
+fn is_download_size_exceeded(content_length: Option<u64>, downloaded: u64) -> bool {
+    content_length.is_some_and(|len| len > MAX_UPDATE_DOWNLOAD_BYTES)
+        || downloaded > MAX_UPDATE_DOWNLOAD_BYTES
+}
+
 /// Rewrite a canonical `ZMemo-releases` GitHub URL with an optional HTTPS mirror prefix.
-/// URLs outside `CANONICAL_RELEASES_PREFIX` are never blindly prefixed.
+/// Strictly allowlists official `ZMemo-releases` and GitHub release-asset hosts, and never
+/// blindly prefixes non-`CANONICAL_RELEASES_PREFIX` asset URLs.
 fn rewrite_release_url(canonical_url: &str, mirror_prefix: Option<&str>) -> Result<Url, String> {
     let parsed_canonical = Url::parse(canonical_url)
         .map_err(|e| format!("invalid canonical update URL: {e}"))?;
     if parsed_canonical.scheme() != "https" {
-        return Err("canonical update URL must use https".to_string());
+        return Err("invalid canonical update URL: must use https".to_string());
+    }
+    if !parsed_canonical.username().is_empty() || parsed_canonical.password().is_some() {
+        return Err("invalid canonical update URL: credentials are not allowed".to_string());
+    }
+    if !is_allowed_canonical_release_url(&parsed_canonical) {
+        return Err("invalid canonical update URL: untrusted release host".to_string());
     }
 
     let Some(raw_prefix) = mirror_prefix else {
@@ -377,14 +762,10 @@ pub async fn check_for_update(app: AppHandle) -> Result<UpdateCheckResultDto, St
             }
         };
 
-        let updater = match app
-            .updater_builder()
-            .endpoints(vec![endpoint_url])
-            .and_then(|builder| builder.timeout(CHECK_TIMEOUT).build())
-        {
+        let updater = match build_updater_for_endpoint(&app, endpoint_url, CHECK_TIMEOUT) {
             Ok(u) => u,
             Err(err) => {
-                let summary = summarize_updater_error_for_log(&err.to_string());
+                let summary = summarize_updater_error_for_log(&err);
                 diagnostics::record_log(
                     "WARN",
                     "updater",
@@ -397,7 +778,19 @@ pub async fn check_for_update(app: AppHandle) -> Result<UpdateCheckResultDto, St
 
         match updater.check().await {
             Ok(Some(update)) => {
-                remember_working_source(source);
+                if let Err(err) = rewrite_release_url(update.download_url.as_str(), None) {
+                    let summary = summarize_updater_error_for_log(&err);
+                    diagnostics::record_log(
+                        "WARN",
+                        "updater",
+                        format!(
+                            "update check via {} returned untrusted download URL: {summary}",
+                            source.log_label
+                        ),
+                    );
+                    last_err_summary = summary;
+                    continue;
+                }
                 let new_version = update.version.clone();
                 let date = update.date.map(|d| d.to_string());
                 let body = update.body.clone();
@@ -420,7 +813,6 @@ pub async fn check_for_update(app: AppHandle) -> Result<UpdateCheckResultDto, St
                 });
             }
             Ok(None) => {
-                remember_working_source(source);
                 diagnostics::record_log(
                     "INFO",
                     "updater",
@@ -486,240 +878,25 @@ pub async fn check_for_update(app: AppHandle) -> Result<UpdateCheckResultDto, St
 }
 
 #[tauri::command]
-pub async fn install_update(app: AppHandle) -> Result<(), String> {
-    let (mirror_mode, mirror_url) = read_mirror_settings(&app);
-    let preferred = read_last_working_source();
-    let check_sources = build_update_sources(&mirror_mode, &mirror_url, preferred.as_ref(), true);
+pub async fn install_update(
+    app: AppHandle,
+    confirm_before_install: Option<bool>,
+) -> Result<(), String> {
+    let _in_flight_guard = InstallInFlightGuard::try_acquire()
+        .ok_or_else(|| "已有更新任务正在进行中，请稍候".to_string())?;
+    let need_confirm = confirm_before_install.unwrap_or(false);
+    let (update, bytes) = download_and_verify_update(&app).await?;
 
-    let mut resolved_update = None;
-    let mut matched_source = None;
-    let mut check_succeeded_none = false;
-    let mut last_check_summary = String::new();
-
-    for source in &check_sources {
-        let endpoint_url = match rewrite_release_url(
-            CANONICAL_LATEST_MANIFEST_URL,
-            source.mirror_prefix.as_deref(),
-        ) {
-            Ok(u) => u,
-            Err(err) => {
-                let summary = summarize_updater_error_for_log(&err);
-                diagnostics::record_log(
-                    "WARN",
-                    "updater",
-                    format!(
-                        "pre-install endpoint invalid for {}: {summary}",
-                        source.log_label
-                    ),
-                );
-                last_check_summary = summary;
-                continue;
-            }
-        };
-
-        let updater = match app
-            .updater_builder()
-            .endpoints(vec![endpoint_url])
-            .and_then(|builder| builder.timeout(CHECK_TIMEOUT).build())
-        {
-            Ok(u) => u,
-            Err(err) => {
-                let summary = summarize_updater_error_for_log(&err.to_string());
-                diagnostics::record_log(
-                    "WARN",
-                    "updater",
-                    format!(
-                        "pre-install updater init failed for {}: {summary}",
-                        source.log_label
-                    ),
-                );
-                last_check_summary = summary;
-                continue;
-            }
-        };
-
-        match updater.check().await {
-            Ok(Some(update)) => {
-                remember_working_source(source);
-                resolved_update = Some(update);
-                matched_source = Some(source.clone());
-                break;
-            }
-            Ok(None) => {
-                remember_working_source(source);
-                check_succeeded_none = true;
-                break;
-            }
-            Err(err) => {
-                let summary = summarize_updater_error_for_log(&err.to_string());
-                diagnostics::record_log(
-                    "WARN",
-                    "updater",
-                    format!(
-                        "pre-install update check via {} failed: {summary}",
-                        source.log_label
-                    ),
-                );
-                last_check_summary = summary;
-            }
-        }
+    if need_confirm {
+        // Re-confirm all draft-bearing windows right before installing; on deferral, `bytes`
+        // drops immediately so no multi-megabyte installer payload stays resident in RAM.
+        confirm_all_windows_safe_before_install(&app, &update.version).await?;
     }
 
-    if check_succeeded_none {
-        return Err("当前已是最新版本，无需更新".to_string());
-    }
-
-    let Some(update) = resolved_update else {
-        diagnostics::record_log(
-            "WARN",
-            "updater",
-            format!("pre-install update check failed on all sources: {last_check_summary}"),
-        );
-        return Err("安装前重新检查更新失败，请检查网络或切换更新源后重试".to_string());
-    };
-
-    let canonical_download_url = update.download_url.to_string();
-    let mut download_sources = build_update_sources(
-        &mirror_mode,
-        &mirror_url,
-        matched_source.as_ref(),
-        false,
-    );
-    // Always try the source that just delivered `latest.json` first for downloading the bundle.
-    if let Some(ref matched) = matched_source {
-        if let Some(idx) = download_sources
-            .iter()
-            .position(|item| item.mirror_prefix == matched.mirror_prefix)
-        {
-            if idx > 0 {
-                let chosen = download_sources.remove(idx);
-                download_sources.insert(0, chosen);
-            }
-        }
-    }
-
-    let mut verified_bytes: Option<Vec<u8>> = None;
-    let mut last_download_summary = String::new();
-
-    for dl_source in &download_sources {
-        let rewritten_url = match rewrite_release_url(
-            &canonical_download_url,
-            dl_source.mirror_prefix.as_deref(),
-        ) {
-            Ok(u) => u,
-            Err(err) => {
-                let summary = summarize_updater_error_for_log(&err);
-                diagnostics::record_log(
-                    "WARN",
-                    "updater",
-                    format!(
-                        "download endpoint invalid for {}: {summary}",
-                        dl_source.log_label
-                    ),
-                );
-                last_download_summary = summary;
-                continue;
-            }
-        };
-
-        diagnostics::record_log(
-            "INFO",
-            "updater",
-            format!(
-                "downloading update v{} via {}",
-                update.version, dl_source.log_label
-            ),
-        );
-
-        let _ = app.emit(
-            EVENT_UPDATE_PROGRESS,
-            UpdateProgressPayload {
-                phase: "downloading".to_string(),
-                downloaded: 0,
-                total: None,
-                percent: Some(0),
-            },
-        );
-
-        let mut candidate = update.clone();
-        candidate.download_url = rewritten_url;
-        candidate.timeout = Some(DOWNLOAD_TIMEOUT);
-
-        let downloaded_acc = Arc::new(AtomicU64::new(0));
-        let last_pct = Arc::new(AtomicU64::new(u64::MAX));
-        let progress_app = app.clone();
-        let downloaded_for_cb = Arc::clone(&downloaded_acc);
-        let last_pct_for_cb = Arc::clone(&last_pct);
-
-        // `candidate.download` streams the artifact AND verifies its Minisign signature
-        // against the embedded `pubkey` before returning `Ok(bytes)`.
-        match candidate
-            .download(
-                move |chunk_len, content_len| {
-                    let total_done = downloaded_for_cb
-                        .fetch_add(chunk_len as u64, Ordering::Relaxed)
-                        .saturating_add(chunk_len as u64);
-                    let pct = content_len.and_then(|total| {
-                        total_done
-                            .saturating_mul(100)
-                            .checked_div(total)
-                            .map(|p| p.min(100) as u8)
-                    });
-                    let key = pct.map(u64::from).unwrap_or(total_done / (128 * 1024));
-                    if last_pct_for_cb.swap(key, Ordering::Relaxed) != key {
-                        let _ = progress_app.emit(
-                            EVENT_UPDATE_PROGRESS,
-                            UpdateProgressPayload {
-                                phase: "downloading".to_string(),
-                                downloaded: total_done,
-                                total: content_len,
-                                percent: pct,
-                            },
-                        );
-                    }
-                },
-                || {},
-            )
-            .await
-        {
-            Ok(bytes) => {
-                remember_working_source(dl_source);
-                diagnostics::record_log(
-                    "INFO",
-                    "updater",
-                    format!(
-                        "update v{} downloaded and signature-verified via {} ({} bytes)",
-                        update.version,
-                        dl_source.log_label,
-                        bytes.len()
-                    ),
-                );
-                verified_bytes = Some(bytes);
-                break;
-            }
-            Err(err) => {
-                let summary = summarize_updater_error_for_log(&err.to_string());
-                diagnostics::record_log(
-                    "WARN",
-                    "updater",
-                    format!(
-                        "download/verify via {} failed: {summary}; trying next source",
-                        dl_source.log_label
-                    ),
-                );
-                last_download_summary = summary;
-            }
-        }
-    }
-
-    let Some(bytes) = verified_bytes else {
-        diagnostics::record_log(
-            "ERROR",
-            "updater",
-            format!("update download/verify failed on all sources: {last_download_summary}"),
-        );
-        return Err("下载或校验更新失败（所有源均失败），请检查网络或切换更新源后重试".to_string());
-    };
+    // Flush deferred in-memory state (sticky bounds, pet RPG/memory) and stop the local pet
+    // hook server before `update.install(&bytes)`: on Windows, `update.install` launches the
+    // installer and exits via `std::process::exit(0)` without firing Tauri's `RunEvent::Exit`.
+    crate::flush_state_before_exit(&app);
 
     let _ = app.emit(
         EVENT_UPDATE_PROGRESS,
@@ -748,6 +925,369 @@ pub async fn install_update(app: AppHandle) -> Result<(), String> {
         },
     );
     app.restart();
+}
+
+enum ManifestCheckOutcome<U> {
+    Update(U),
+    UpToDate,
+    Failed(String),
+}
+
+async fn download_candidate_with_limit(
+    app: &AppHandle,
+    candidate: tauri_plugin_updater::Update,
+) -> Result<Vec<u8>, String> {
+    let downloaded_acc = Arc::new(AtomicU64::new(0));
+    let last_pct = Arc::new(AtomicU64::new(u64::MAX));
+    let size_exceeded = Arc::new(AtomicBool::new(false));
+    let (abort_tx, mut abort_rx) = tauri::async_runtime::channel::<()>(1);
+
+    let progress_app = app.clone();
+    let downloaded_for_cb = Arc::clone(&downloaded_acc);
+    let last_pct_for_cb = Arc::clone(&last_pct);
+    let size_exceeded_for_cb = Arc::clone(&size_exceeded);
+
+    // `candidate.download` streams the artifact AND verifies its Minisign signature
+    // against the embedded `pubkey` before returning `Ok(bytes)`.
+    let download_task = tauri::async_runtime::spawn(async move {
+        candidate
+            .download(
+                move |chunk_len, content_len| {
+                    let total_done = downloaded_for_cb
+                        .fetch_add(chunk_len as u64, Ordering::Relaxed)
+                        .saturating_add(chunk_len as u64);
+                    if is_download_size_exceeded(content_len, total_done) {
+                        if !size_exceeded_for_cb.swap(true, Ordering::AcqRel) {
+                            let _ = abort_tx.try_send(());
+                        }
+                        return;
+                    }
+                    let pct = content_len.and_then(|total| {
+                        total_done
+                            .saturating_mul(100)
+                            .checked_div(total)
+                            .map(|p| p.min(100) as u8)
+                    });
+                    let key = pct.map(u64::from).unwrap_or(total_done / (128 * 1024));
+                    if last_pct_for_cb.swap(key, Ordering::Relaxed) != key {
+                        let _ = progress_app.emit(
+                            EVENT_UPDATE_PROGRESS,
+                            UpdateProgressPayload {
+                                phase: "downloading".to_string(),
+                                downloaded: total_done,
+                                total: content_len,
+                                percent: pct,
+                            },
+                        );
+                    }
+                },
+                || {},
+            )
+            .await
+    });
+
+    let abort_handle = download_task.inner().abort_handle();
+    let watcher_task = tauri::async_runtime::spawn(async move {
+        if abort_rx.recv().await.is_some() {
+            abort_handle.abort();
+        }
+    });
+
+    let join_result = download_task.await;
+    watcher_task.abort();
+
+    if size_exceeded.load(Ordering::Acquire) {
+        return Err(format!(
+            "download exceeded max download size limit ({MAX_UPDATE_DOWNLOAD_BYTES} bytes)"
+        ));
+    }
+
+    match join_result {
+        Ok(Ok(bytes)) => {
+            if bytes.len() as u64 > MAX_UPDATE_DOWNLOAD_BYTES {
+                return Err(format!(
+                    "download exceeded max download size limit ({MAX_UPDATE_DOWNLOAD_BYTES} bytes)"
+                ));
+            }
+            Ok(bytes)
+        }
+        Ok(Err(err)) => Err(err.to_string()),
+        Err(err) => Err(format!("download task failed: {err}")),
+    }
+}
+
+async fn run_manifest_download_failover<U, FCheck, FCheckFut, FDownload, FDownloadFut>(
+    check_sources: &[UpdateSource],
+    mirror_mode: &str,
+    mirror_url: &str,
+    mut check_manifest: FCheck,
+    mut try_download: FDownload,
+) -> Result<(U, Vec<u8>, UpdateSource), (bool, bool, String)>
+where
+    U: Clone,
+    FCheck: FnMut(UpdateSource) -> FCheckFut,
+    FCheckFut: std::future::Future<Output = ManifestCheckOutcome<U>>,
+    FDownload: FnMut(U, UpdateSource) -> FDownloadFut,
+    FDownloadFut: std::future::Future<Output = Result<Vec<u8>, String>>,
+{
+    let mut saw_up_to_date = false;
+    let mut saw_manifest_with_failed_download = false;
+    let mut last_err_summary = String::new();
+
+    for source in check_sources {
+        let update = match check_manifest(source.clone()).await {
+            ManifestCheckOutcome::Update(u) => u,
+            ManifestCheckOutcome::UpToDate => {
+                saw_up_to_date = true;
+                if source.is_direct() {
+                    break;
+                }
+                continue;
+            }
+            ManifestCheckOutcome::Failed(summary) => {
+                last_err_summary = summary;
+                continue;
+            }
+        };
+
+        let mut download_sources =
+            build_update_sources(mirror_mode, mirror_url, Some(source), false);
+        // Always try the source that just delivered `latest.json` first for downloading the bundle.
+        if let Some(idx) = download_sources
+            .iter()
+            .position(|item| item.mirror_prefix == source.mirror_prefix)
+        {
+            if idx > 0 {
+                let chosen = download_sources.remove(idx);
+                download_sources.insert(0, chosen);
+            }
+        }
+
+        let mut last_download_summary = String::new();
+        for dl_source in &download_sources {
+            match try_download(update.clone(), dl_source.clone()).await {
+                Ok(bytes) => {
+                    return Ok((update, bytes, dl_source.clone()));
+                }
+                Err(summary) => {
+                    last_download_summary = summary;
+                }
+            }
+        }
+
+        // All download sources failed for this manifest (e.g. corrupt/stale `latest.json`,
+        // 404 asset, or bad Minisign signature). Continue the outer loop to fetch a fresh
+        // manifest from the next source all the way to direct GitHub.
+        saw_manifest_with_failed_download = true;
+        last_err_summary = last_download_summary;
+        diagnostics::record_log(
+            "WARN",
+            "updater",
+            format!(
+                "all download sources failed for manifest from {} ({last_err_summary}); trying next manifest source",
+                source.log_label
+            ),
+        );
+    }
+
+    Err((
+        saw_up_to_date,
+        saw_manifest_with_failed_download,
+        last_err_summary,
+    ))
+}
+
+async fn download_and_verify_update(
+    app: &AppHandle,
+) -> Result<(tauri_plugin_updater::Update, Vec<u8>), String> {
+    let (mirror_mode, mirror_url) = read_mirror_settings(app);
+    let preferred = read_last_working_source();
+    let check_sources = build_update_sources(&mirror_mode, &mirror_url, preferred.as_ref(), true);
+
+    let app_for_check = app.clone();
+    let app_for_download = app.clone();
+
+    let outcome = run_manifest_download_failover(
+        &check_sources,
+        &mirror_mode,
+        &mirror_url,
+        move |source| {
+            let app = app_for_check.clone();
+            async move {
+                let endpoint_url = match rewrite_release_url(
+                    CANONICAL_LATEST_MANIFEST_URL,
+                    source.mirror_prefix.as_deref(),
+                ) {
+                    Ok(u) => u,
+                    Err(err) => {
+                        let summary = summarize_updater_error_for_log(&err);
+                        diagnostics::record_log(
+                            "WARN",
+                            "updater",
+                            format!(
+                                "pre-install endpoint invalid for {}: {summary}",
+                                source.log_label
+                            ),
+                        );
+                        return ManifestCheckOutcome::Failed(summary);
+                    }
+                };
+
+                let updater = match build_updater_for_endpoint(&app, endpoint_url, CHECK_TIMEOUT) {
+                    Ok(u) => u,
+                    Err(err) => {
+                        let summary = summarize_updater_error_for_log(&err);
+                        diagnostics::record_log(
+                            "WARN",
+                            "updater",
+                            format!(
+                                "pre-install updater init failed for {}: {summary}",
+                                source.log_label
+                            ),
+                        );
+                        return ManifestCheckOutcome::Failed(summary);
+                    }
+                };
+
+                match updater.check().await {
+                    Ok(Some(update)) => {
+                        if let Err(err) = rewrite_release_url(update.download_url.as_str(), None) {
+                            let summary = summarize_updater_error_for_log(&err);
+                            diagnostics::record_log(
+                                "WARN",
+                                "updater",
+                                format!(
+                                    "manifest from {} contained untrusted download URL: {summary}; trying next manifest source",
+                                    source.log_label
+                                ),
+                            );
+                            return ManifestCheckOutcome::Failed(summary);
+                        }
+                        ManifestCheckOutcome::Update(update)
+                    }
+                    Ok(None) => ManifestCheckOutcome::UpToDate,
+                    Err(err) => {
+                        let summary = summarize_updater_error_for_log(&err.to_string());
+                        diagnostics::record_log(
+                            "WARN",
+                            "updater",
+                            format!(
+                                "pre-install update check via {} failed: {summary}",
+                                source.log_label
+                            ),
+                        );
+                        ManifestCheckOutcome::Failed(summary)
+                    }
+                }
+            }
+        },
+        move |update, dl_source| {
+            let app = app_for_download.clone();
+            async move {
+                let canonical_download_url = update.download_url.to_string();
+                let rewritten_url = match rewrite_release_url(
+                    &canonical_download_url,
+                    dl_source.mirror_prefix.as_deref(),
+                ) {
+                    Ok(u) => u,
+                    Err(err) => {
+                        let summary = summarize_updater_error_for_log(&err);
+                        diagnostics::record_log(
+                            "WARN",
+                            "updater",
+                            format!(
+                                "download endpoint invalid for {}: {summary}",
+                                dl_source.log_label
+                            ),
+                        );
+                        return Err(summary);
+                    }
+                };
+
+                let version = update.version.clone();
+                diagnostics::record_log(
+                    "INFO",
+                    "updater",
+                    format!(
+                        "downloading update v{version} via {}",
+                        dl_source.log_label
+                    ),
+                );
+
+                let _ = app.emit(
+                    EVENT_UPDATE_PROGRESS,
+                    UpdateProgressPayload {
+                        phase: "downloading".to_string(),
+                        downloaded: 0,
+                        total: None,
+                        percent: Some(0),
+                    },
+                );
+
+                let mut candidate = update;
+                candidate.download_url = rewritten_url;
+                candidate.timeout = Some(DOWNLOAD_TIMEOUT);
+
+                match download_candidate_with_limit(&app, candidate).await {
+                    Ok(bytes) => {
+                        diagnostics::record_log(
+                            "INFO",
+                            "updater",
+                            format!(
+                                "update v{version} downloaded and signature-verified via {} ({} bytes)",
+                                dl_source.log_label,
+                                bytes.len()
+                            ),
+                        );
+                        Ok(bytes)
+                    }
+                    Err(err) => {
+                        let summary = summarize_updater_error_for_log(&err);
+                        diagnostics::record_log(
+                            "WARN",
+                            "updater",
+                            format!(
+                                "download/verify via {} failed: {summary}; trying next source",
+                                dl_source.log_label
+                            ),
+                        );
+                        Err(summary)
+                    }
+                }
+            }
+        },
+    )
+    .await;
+
+    match outcome {
+        Ok((update, bytes, verified_source)) => {
+            remember_working_source(&verified_source);
+            Ok((update, bytes))
+        }
+        Err((saw_up_to_date, saw_manifest_with_failed_download, last_err_summary)) => {
+            if saw_up_to_date && !saw_manifest_with_failed_download {
+                return Err("当前已是最新版本，无需更新".to_string());
+            }
+            if saw_manifest_with_failed_download {
+                diagnostics::record_log(
+                    "ERROR",
+                    "updater",
+                    format!(
+                        "update download/verify failed across all manifest sources: {last_err_summary}"
+                    ),
+                );
+                return Err(
+                    "下载或校验更新失败（所有源均失败），请检查网络或切换更新源后重试".to_string(),
+                );
+            }
+            diagnostics::record_log(
+                "WARN",
+                "updater",
+                format!("pre-install update check failed on all sources: {last_err_summary}"),
+            );
+            Err("安装前重新检查更新失败，请检查网络或切换更新源后重试".to_string())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -929,5 +1469,271 @@ mod tests {
                 "updater diagnostics log leaked sensitive token '{forbidden}':\n{combined_logs}"
             );
         }
+    }
+
+    #[test]
+    fn draft_safety_tracker_covers_drawer_and_stickies_defers_on_unsafe_or_timeout() {
+        assert!(is_draft_relevant_window("drawer"));
+        assert!(is_draft_relevant_window("sticky-01ABC"));
+        assert!(!is_draft_relevant_window("desktop-pet"));
+        assert!(!is_draft_relevant_window("pet-hub"));
+        assert!(!is_draft_relevant_window("reminder-card"));
+
+        // 1. All relevant windows reply safe -> Safe (ignoring stale requestId)
+        let expected: HashSet<String> = ["drawer", "sticky-note-1", "sticky-compose-2"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let (tx, rx) = mpsc::channel();
+        tx.send(UpdateDraftReplyPayload {
+            request_id: "stale-req".to_string(),
+            window_label: "sticky-note-1".to_string(),
+            safe: false,
+            reason: Some("old".to_string()),
+        })
+        .unwrap();
+        tx.send(UpdateDraftReplyPayload {
+            request_id: "req-1".to_string(),
+            window_label: "drawer".to_string(),
+            safe: true,
+            reason: None,
+        })
+        .unwrap();
+        tx.send(UpdateDraftReplyPayload {
+            request_id: "req-1".to_string(),
+            window_label: "sticky-note-1".to_string(),
+            safe: true,
+            reason: None,
+        })
+        .unwrap();
+        tx.send(UpdateDraftReplyPayload {
+            request_id: "req-1".to_string(),
+            window_label: "sticky-compose-2".to_string(),
+            safe: true,
+            reason: None,
+        })
+        .unwrap();
+        let decision = wait_for_draft_safety(
+            rx,
+            DraftSafetyTracker::new("req-1".to_string(), expected.clone()),
+            Duration::from_millis(200),
+        );
+        assert_eq!(decision, DraftSafetyDecision::Safe);
+
+        // 2. Any sticky reporting unsaved quickAdd / note draft immediately returns Unsafe
+        let (tx2, rx2) = mpsc::channel();
+        tx2.send(UpdateDraftReplyPayload {
+            request_id: "req-2".to_string(),
+            window_label: "drawer".to_string(),
+            safe: true,
+            reason: None,
+        })
+        .unwrap();
+        tx2.send(UpdateDraftReplyPayload {
+            request_id: "req-2".to_string(),
+            window_label: "sticky-compose-2".to_string(),
+            safe: false,
+            reason: Some("速记输入框有未保存草稿".to_string()),
+        })
+        .unwrap();
+        let decision2 = wait_for_draft_safety(
+            rx2,
+            DraftSafetyTracker::new("req-2".to_string(), expected.clone()),
+            Duration::from_millis(200),
+        );
+        assert_eq!(
+            decision2,
+            DraftSafetyDecision::Unsafe {
+                window_label: "sticky-compose-2".to_string(),
+                reason: Some("速记输入框有未保存草稿".to_string()),
+            }
+        );
+
+        // 3. Missing window reply times out safely and reports missing window label
+        let (tx3, rx3) = mpsc::channel();
+        tx3.send(UpdateDraftReplyPayload {
+            request_id: "req-3".to_string(),
+            window_label: "drawer".to_string(),
+            safe: true,
+            reason: None,
+        })
+        .unwrap();
+        let decision3 = wait_for_draft_safety(
+            rx3,
+            DraftSafetyTracker::new("req-3".to_string(), expected),
+            Duration::from_millis(40),
+        );
+        assert_eq!(
+            decision3,
+            DraftSafetyDecision::Timeout {
+                missing_windows: vec![
+                    "sticky-compose-2".to_string(),
+                    "sticky-note-1".to_string(),
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn install_in_flight_guard_prevents_concurrent_installs_and_releases_on_drop() {
+        let guard = InstallInFlightGuard::try_acquire().expect("first acquire must succeed");
+        assert!(
+            InstallInFlightGuard::try_acquire().is_none(),
+            "second concurrent acquire must be rejected"
+        );
+        drop(guard);
+        assert!(
+            InstallInFlightGuard::try_acquire().is_some(),
+            "acquire must succeed again after guard drop"
+        );
+    }
+
+    #[test]
+    fn rewrite_release_url_strictly_allowlists_official_hosts_and_rejects_untrusted_urls() {
+        // Allowed official GitHub release asset hosts pass through without mirror prefixing
+        let asset_url = "https://release-assets.githubusercontent.com/github-production-release-asset/123/ZMemo.dmg";
+        assert_eq!(
+            rewrite_release_url(asset_url, Some("https://gh-proxy.com/"))
+                .unwrap()
+                .as_str(),
+            asset_url
+        );
+
+        // Reject arbitrary external hosts, other GitHub repos, path traversal, credentials,
+        // http://, loopback, private IPs, and non-default ports
+        for forbidden in [
+            "https://evil.example.com/ZMemo.exe",
+            "https://github.com/otheruser/otherrepo/releases/download/v1.0/app.exe",
+            "https://github.com/zycl12138/ZMemo-releases/../../other/repo/app.exe",
+            "https://user:pass@github.com/zycl12138/ZMemo-releases/releases/latest/download/latest.json",
+            "https://token@objects.githubusercontent.com/some/asset.tar.gz",
+            "http://github.com/zycl12138/ZMemo-releases/releases/latest/download/latest.json",
+            "https://127.0.0.1/latest.json",
+            "https://[::1]/latest.json",
+            "https://192.168.1.10/ZMemo.exe",
+            "https://github.com:8443/zycl12138/ZMemo-releases/releases/latest/download/latest.json",
+        ] {
+            assert!(
+                rewrite_release_url(forbidden, None).is_err(),
+                "rewrite_release_url must reject untrusted URL: {forbidden}"
+            );
+            assert!(
+                rewrite_release_url(forbidden, Some("https://gh-proxy.com/")).is_err(),
+                "rewrite_release_url with mirror must reject untrusted URL: {forbidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn redirect_policy_and_download_size_limit_block_unsafe_targets_and_oversized_payloads() {
+        let _policy = build_updater_redirect_policy();
+
+        for allowed in [
+            "https://github.com/zycl12138/ZMemo-releases/releases/download/v0.3.1/ZMemo.dmg",
+            "https://objects.githubusercontent.com/github-production-release-asset/123",
+            "https://release-assets.githubusercontent.com/asset.exe",
+            "https://172.32.0.1/public-cdn.bin",
+        ] {
+            let parsed = Url::parse(allowed).unwrap();
+            assert!(
+                validate_redirect_url(&parsed).is_ok(),
+                "expected redirect target to be allowed: {allowed}"
+            );
+        }
+
+        for blocked in [
+            "http://github.com/zycl12138/ZMemo-releases/releases/latest/download/latest.json",
+            "https://user:pass@objects.githubusercontent.com/asset.bin",
+            "https://127.0.0.1/secret",
+            "https://127.5.6.7:443/secret",
+            "https://[::1]/secret",
+            "https://0.0.0.0/secret",
+            "https://[::]/secret",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.1/internal",
+            "https://172.16.0.1/internal",
+            "https://172.31.255.254/internal",
+            "https://192.168.1.1/internal",
+            "https://[fc00::1]/internal",
+            "https://[fd12:3456::1]/internal",
+            "https://[fe80::1]/link-local",
+            "https://[::ffff:127.0.0.1]/mapped-loopback",
+            "https://[::ffff:169.254.169.254]/mapped-link-local",
+            "https://localhost/admin",
+            "https://api.localhost/admin",
+            "https://printer.local/firmware",
+        ] {
+            let parsed = Url::parse(blocked).unwrap();
+            assert!(
+                validate_redirect_url(&parsed).is_err(),
+                "expected redirect target to be blocked: {blocked}"
+            );
+        }
+
+        assert_eq!(
+            summarize_updater_error_for_log("redirect blocked: private or loopback IP for https://127.0.0.1/secret"),
+            "redirect-blocked"
+        );
+        assert_eq!(
+            summarize_updater_error_for_log("download exceeded max download size limit (268435456 bytes)"),
+            "size-limit"
+        );
+
+        assert!(!is_download_size_exceeded(Some(MAX_UPDATE_DOWNLOAD_BYTES), MAX_UPDATE_DOWNLOAD_BYTES));
+        assert!(is_download_size_exceeded(Some(MAX_UPDATE_DOWNLOAD_BYTES + 1), 1024));
+        assert!(is_download_size_exceeded(None, MAX_UPDATE_DOWNLOAD_BYTES + 1));
+    }
+
+    #[test]
+    fn manifest_download_failover_continues_past_corrupt_mirror_manifest_to_next_source() {
+        let sources = build_update_sources("auto", "", None, false);
+        assert!(sources.len() >= 2);
+        let bad_mirror_prefix = sources[0].mirror_prefix.clone();
+        let good_direct = UpdateSource::direct();
+
+        let checked_labels = Arc::new(Mutex::new(Vec::<String>::new()));
+        let checked_for_cb = Arc::clone(&checked_labels);
+
+        let result = tauri::async_runtime::block_on(run_manifest_download_failover(
+            &sources,
+            "auto",
+            "",
+            move |src| {
+                let checked = Arc::clone(&checked_for_cb);
+                let bad_prefix = bad_mirror_prefix.clone();
+                async move {
+                    checked.lock().unwrap().push(src.log_label.clone());
+                    if src.mirror_prefix == bad_prefix {
+                        // First mirror returns a corrupt/stale manifest ("bad-manifest")
+                        ManifestCheckOutcome::Update("bad-manifest".to_string())
+                    } else if src.is_direct() {
+                        // Direct GitHub returns the valid manifest ("good-manifest")
+                        ManifestCheckOutcome::Update("good-manifest".to_string())
+                    } else {
+                        // Intermediate mirrors simulate stale "no update" cache
+                        ManifestCheckOutcome::UpToDate
+                    }
+                }
+            },
+            move |manifest_tag, dl_source| async move {
+                if manifest_tag == "bad-manifest" {
+                    // Bad manifest fails Minisign verification on EVERY download source
+                    Err("signature-verify".to_string())
+                } else if dl_source.is_direct() {
+                    Ok(b"verified-installer-bytes".to_vec())
+                } else {
+                    Err("network".to_string())
+                }
+            },
+        ));
+
+        let (manifest, bytes, verified_source) =
+            result.expect("must fall through corrupt manifest to direct GitHub");
+        assert_eq!(manifest, "good-manifest");
+        assert_eq!(bytes, b"verified-installer-bytes");
+        assert_eq!(verified_source, good_direct);
+        let checked = checked_labels.lock().unwrap();
+        assert_eq!(checked.first().map(String::as_str), Some("gh-proxy.com"));
+        assert_eq!(checked.last().map(String::as_str), Some(DIRECT_LOG_LABEL));
     }
 }

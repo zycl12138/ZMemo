@@ -7,13 +7,23 @@ pub mod state;
 pub mod sync;
 pub mod window;
 
-use tauri::{Emitter, Manager, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 
 use crate::db::NoteRepository;
 use crate::state::AppState;
 use crate::window::drawer::{self, DRAWER_LABEL};
 use crate::window::geometry::DockSide;
 use crate::window::{pet, pet_hook, pet_memory, pet_rpg, sticky};
+
+/// Idempotently flush all deferred in-memory state (pending sticky window bounds,
+/// dirty pet RPG/memory caches) and stop the local pet hook listener before app exit
+/// or installer-driven exit on Windows.
+pub fn flush_state_before_exit(app: &AppHandle) {
+    sticky::flush_all_pending_sticky_bounds(app);
+    pet_rpg::flush_pet_rpg_if_dirty(app);
+    pet_memory::flush_pet_memory_if_dirty(app);
+    pet_hook::stop();
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -276,10 +286,7 @@ pub fn run() {
                 event,
                 tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
             ) {
-                sticky::flush_all_pending_sticky_bounds(app_handle);
-                pet_rpg::flush_pet_rpg_if_dirty(app_handle);
-                pet_memory::flush_pet_memory_if_dirty(app_handle);
-                pet_hook::stop();
+                flush_state_before_exit(app_handle);
             }
         });
 }

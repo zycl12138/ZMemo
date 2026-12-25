@@ -2066,24 +2066,189 @@ fn apply_workbuddy_hook(
 // Surgical Codex config.toml [features] hooks = true Helper
 // ============================================================================
 
-fn strip_toml_comment(line: &str) -> &str {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TomlMultilineState {
+    None,
+    Basic,   // inside """ ... """
+    Literal, // inside ''' ... '''
+}
+
+/// Advance multiline string tracking across a single TOML line (without EOL).
+fn scan_toml_line_for_multiline(line: &str, state: &mut TomlMultilineState) {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
     let mut in_single = false;
     let mut in_double = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
+    while i < len {
+        match *state {
+            TomlMultilineState::Basic => {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    let start = i;
+                    while i < len && bytes[i] == b'"' {
+                        i += 1;
+                    }
+                    if i - start >= 3 {
+                        *state = TomlMultilineState::None;
+                    }
+                    continue;
+                }
+                i += 1;
+            }
+            TomlMultilineState::Literal => {
+                if bytes[i] == b'\'' {
+                    let start = i;
+                    while i < len && bytes[i] == b'\'' {
+                        i += 1;
+                    }
+                    if i - start >= 3 {
+                        *state = TomlMultilineState::None;
+                    }
+                    continue;
+                }
+                i += 1;
+            }
+            TomlMultilineState::None => {
+                if in_double {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        in_double = false;
+                    }
+                    i += 1;
+                } else if in_single {
+                    if bytes[i] == b'\'' {
+                        in_single = false;
+                    }
+                    i += 1;
+                } else if bytes[i] == b'#' {
+                    break;
+                } else if bytes[i] == b'"' {
+                    if i + 2 < len && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
+                        *state = TomlMultilineState::Basic;
+                        i += 3;
+                    } else {
+                        in_double = true;
+                        i += 1;
+                    }
+                } else if bytes[i] == b'\'' {
+                    if i + 2 < len && bytes[i + 1] == b'\'' && bytes[i + 2] == b'\'' {
+                        *state = TomlMultilineState::Literal;
+                        i += 3;
+                    } else {
+                        in_single = true;
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
         }
-        match ch {
-            '\\' if in_double => escaped = true,
-            '"' if !in_single => in_double = !in_double,
-            '\'' if !in_double => in_single = !in_single,
-            '#' if !in_single && !in_double => return &line[..idx],
-            _ => {}
+    }
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut ml = TomlMultilineState::None;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < len {
+        match ml {
+            TomlMultilineState::Basic => {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    let start = i;
+                    while i < len && bytes[i] == b'"' {
+                        i += 1;
+                    }
+                    if i - start >= 3 {
+                        ml = TomlMultilineState::None;
+                    }
+                    continue;
+                }
+                i += 1;
+            }
+            TomlMultilineState::Literal => {
+                if bytes[i] == b'\'' {
+                    let start = i;
+                    while i < len && bytes[i] == b'\'' {
+                        i += 1;
+                    }
+                    if i - start >= 3 {
+                        ml = TomlMultilineState::None;
+                    }
+                    continue;
+                }
+                i += 1;
+            }
+            TomlMultilineState::None => {
+                if in_double {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        in_double = false;
+                    }
+                    i += 1;
+                } else if in_single {
+                    if bytes[i] == b'\'' {
+                        in_single = false;
+                    }
+                    i += 1;
+                } else if bytes[i] == b'#' {
+                    return &line[..i];
+                } else if bytes[i] == b'"' {
+                    if i + 2 < len && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
+                        ml = TomlMultilineState::Basic;
+                        i += 3;
+                    } else {
+                        in_double = true;
+                        i += 1;
+                    }
+                } else if bytes[i] == b'\'' {
+                    if i + 2 < len && bytes[i + 1] == b'\'' && bytes[i + 2] == b'\'' {
+                        ml = TomlMultilineState::Literal;
+                        i += 3;
+                    } else {
+                        in_single = true;
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
         }
     }
     line
+}
+
+fn unquote_toml_key_segment(raw: &str) -> &str {
+    let s = raw.trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        let inner = &s[1..s.len() - 1];
+        if !inner.contains('"') && !inner.contains('\\') {
+            return inner;
+        }
+    }
+    if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+        let inner = &s[1..s.len() - 1];
+        if !inner.contains('\'') {
+            return inner;
+        }
+    }
+    s
 }
 
 fn parse_toml_section_header(line: &str) -> Option<&str> {
@@ -2092,20 +2257,299 @@ fn parse_toml_section_header(line: &str) -> Option<&str> {
         if code.starts_with("[[") && code.ends_with("]]") {
             return Some("");
         }
-        return Some(code[1..code.len() - 1].trim());
+        let inner = code[1..code.len() - 1].trim();
+        return Some(unquote_toml_key_segment(inner));
     }
     None
 }
 
+fn find_toml_kv_equals(code: &str) -> Option<usize> {
+    let bytes = code.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if in_double {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if bytes[i] == b'\'' {
+                in_single = false;
+            }
+        } else {
+            match bytes[i] {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'=' => return Some(i),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_toml_key_segments(key: &str) -> Vec<&str> {
+    let bytes = key.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if in_double {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if bytes[i] == b'\'' {
+                in_single = false;
+            }
+        } else {
+            match bytes[i] {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'.' => {
+                    parts.push(unquote_toml_key_segment(&key[start..i]));
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    parts.push(unquote_toml_key_segment(&key[start..]));
+    parts
+}
+
 fn parse_toml_key_value(line: &str) -> Option<(&str, &str)> {
     let code = strip_toml_comment(line);
-    let (k, v) = code.split_once('=')?;
-    let key = k.trim();
-    let val = v.trim();
+    let eq = find_toml_kv_equals(code)?;
+    let key = code[..eq].trim();
+    let val = code[eq + 1..].trim();
     if key.is_empty() {
         return None;
     }
     Some((key, val))
+}
+
+fn line_opens_unclosed_bracket(val: &str) -> bool {
+    let bytes = val.as_bytes();
+    let mut depth: i32 = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if in_double {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if bytes[i] == b'\'' {
+                in_single = false;
+            }
+        } else {
+            match bytes[i] {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'[' => depth += 1,
+                b']' => depth -= 1,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    depth > 0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InlineTableHooksState {
+    Enabled,
+    NeedsFlip {
+        val_start: usize,
+        val_end: usize,
+    },
+    EmptyTable {
+        open_abs: usize,
+        close_abs: usize,
+    },
+    MissingHooks {
+        insert_at: usize,
+        trailing_comma: bool,
+    },
+    Unsupported,
+}
+
+/// Inspect a single-line root `features = { ... }` assignment (without EOL).
+fn inspect_toml_inline_table_hooks(body_no_eol: &str) -> InlineTableHooksState {
+    let code = strip_toml_comment(body_no_eol);
+    let Some(eq) = find_toml_kv_equals(code) else {
+        return InlineTableHooksState::Unsupported;
+    };
+    let rhs_raw = &code[eq + 1..];
+    let ws_len = rhs_raw
+        .bytes()
+        .take_while(|b| *b == b' ' || *b == b'\t')
+        .count();
+    let open_abs = eq + 1 + ws_len;
+    let val_slice = &code[open_abs..];
+    if !val_slice.starts_with('{') {
+        return InlineTableHooksState::Unsupported;
+    }
+
+    let bytes = val_slice.as_bytes();
+    let mut brace_depth: i32 = 0;
+    let mut bracket_depth: i32 = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut close_rel: Option<usize> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if in_double {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if bytes[i] == b'\'' {
+                in_single = false;
+            }
+        } else {
+            match bytes[i] {
+                b'"' => {
+                    if i + 2 < bytes.len() && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
+                        return InlineTableHooksState::Unsupported;
+                    }
+                    in_double = true;
+                }
+                b'\'' => {
+                    if i + 2 < bytes.len() && bytes[i + 1] == b'\'' && bytes[i + 2] == b'\'' {
+                        return InlineTableHooksState::Unsupported;
+                    }
+                    in_single = true;
+                }
+                b'{' => brace_depth += 1,
+                b'}' => {
+                    brace_depth -= 1;
+                    if brace_depth == 0 && bracket_depth == 0 {
+                        close_rel = Some(i);
+                        break;
+                    }
+                }
+                b'[' => bracket_depth += 1,
+                b']' => bracket_depth -= 1,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+
+    let Some(close_rel) = close_rel else {
+        return InlineTableHooksState::Unsupported;
+    };
+    if !val_slice[close_rel + 1..].trim().is_empty() {
+        return InlineTableHooksState::Unsupported;
+    }
+
+    let close_abs = open_abs + close_rel;
+    let inner = &code[open_abs + 1..close_abs];
+    if inner.trim().is_empty() {
+        return InlineTableHooksState::EmptyTable {
+            open_abs,
+            close_abs,
+        };
+    }
+
+    // Split top-level comma-separated entries inside `{ ... }`.
+    let inner_bytes = inner.as_bytes();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut seg_start = 0;
+    let mut b_depth: i32 = 0;
+    let mut sq_depth: i32 = 0;
+    let mut s_q = false;
+    let mut d_q = false;
+    let mut idx = 0;
+    while idx < inner_bytes.len() {
+        if d_q {
+            if inner_bytes[idx] == b'\\' {
+                idx += 2;
+                continue;
+            }
+            if inner_bytes[idx] == b'"' {
+                d_q = false;
+            }
+        } else if s_q {
+            if inner_bytes[idx] == b'\'' {
+                s_q = false;
+            }
+        } else {
+            match inner_bytes[idx] {
+                b'"' => d_q = true,
+                b'\'' => s_q = true,
+                b'{' => b_depth += 1,
+                b'}' => b_depth -= 1,
+                b'[' => sq_depth += 1,
+                b']' => sq_depth -= 1,
+                b',' if b_depth == 0 && sq_depth == 0 => {
+                    ranges.push((seg_start, idx));
+                    seg_start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+        idx += 1;
+    }
+    ranges.push((seg_start, inner_bytes.len()));
+
+    for (rel_start, rel_end) in ranges {
+        let entry = &inner[rel_start..rel_end];
+        if entry.trim().is_empty() {
+            continue;
+        }
+        let Some(entry_eq) = find_toml_kv_equals(entry) else {
+            return InlineTableHooksState::Unsupported;
+        };
+        let ekey = entry[..entry_eq].trim();
+        let segs = split_toml_key_segments(ekey);
+        if segs.len() == 1 && segs[0] == "hooks" {
+            let erhs = &entry[entry_eq + 1..];
+            let lead_ws = erhs
+                .bytes()
+                .take_while(|b| *b == b' ' || *b == b'\t')
+                .count();
+            let trimmed_val = erhs[lead_ws..].trim_end_matches(&[' ', '\t'][..]);
+            if trimmed_val == "true" {
+                return InlineTableHooksState::Enabled;
+            }
+            let val_start = open_abs + 1 + rel_start + entry_eq + 1 + lead_ws;
+            let val_end = val_start + trimmed_val.len();
+            return InlineTableHooksState::NeedsFlip { val_start, val_end };
+        }
+    }
+
+    let trimmed_end = inner.trim_end_matches(&[' ', '\t'][..]).len();
+    let trailing_comma = inner[..trimmed_end].ends_with(',');
+    let insert_at = open_abs + 1 + trimmed_end;
+    InlineTableHooksState::MissingHooks {
+        insert_at,
+        trailing_comma,
+    }
 }
 
 fn codex_config_toml_has_hooks_enabled(path: &Path) -> bool {
@@ -2114,18 +2558,31 @@ fn codex_config_toml_has_hooks_enabled(path: &Path) -> bool {
     };
     let mut in_features = false;
     let mut seen_any_section = false;
+    let mut ml_state = TomlMultilineState::None;
     for line in raw.lines() {
+        let started_in_multiline = ml_state != TomlMultilineState::None;
+        scan_toml_line_for_multiline(line, &mut ml_state);
+        if started_in_multiline {
+            continue;
+        }
         if let Some(section) = parse_toml_section_header(line) {
             seen_any_section = true;
             in_features = section == "features";
             continue;
         }
         if let Some((key, val)) = parse_toml_key_value(line) {
-            if in_features && key == "hooks" {
+            let segs = split_toml_key_segments(key);
+            if in_features && segs.as_slice() == ["hooks"] {
                 return val == "true";
             }
-            if !seen_any_section && key == "features.hooks" {
+            if !seen_any_section && segs.as_slice() == ["features", "hooks"] {
                 return val == "true";
+            }
+            if !seen_any_section && segs.as_slice() == ["features"] {
+                return matches!(
+                    inspect_toml_inline_table_hooks(line),
+                    InlineTableHooksState::Enabled
+                );
             }
         }
     }
@@ -2159,9 +2616,17 @@ fn ensure_codex_config_toml_hooks_enabled(path: &Path) -> Result<bool, String> {
     let mut in_features = false;
     let mut seen_any_section = false;
     let mut hooks_line_idx: Option<usize> = None;
+    let mut root_features_inline_idx: Option<usize> = None;
+    let mut last_root_features_dotted: Option<(usize, bool)> = None;
+    let mut ml_state = TomlMultilineState::None;
 
     for (idx, seg) in segments.iter().enumerate() {
         let line_no_eol = seg.trim_end_matches(&['\r', '\n'][..]);
+        let started_in_multiline = ml_state != TomlMultilineState::None;
+        scan_toml_line_for_multiline(line_no_eol, &mut ml_state);
+        if started_in_multiline {
+            continue;
+        }
         if let Some(section) = parse_toml_section_header(line_no_eol) {
             seen_any_section = true;
             if section == "features" {
@@ -2175,12 +2640,86 @@ fn ensure_codex_config_toml_hooks_enabled(path: &Path) -> Result<bool, String> {
             continue;
         }
         if let Some((key, val)) = parse_toml_key_value(line_no_eol) {
-            if (in_features && key == "hooks") || (!seen_any_section && key == "features.hooks") {
+            let segs = split_toml_key_segments(key);
+            if (in_features && segs.as_slice() == ["hooks"])
+                || (!seen_any_section && segs.as_slice() == ["features", "hooks"])
+            {
                 if val == "true" {
                     return Ok(false);
                 }
                 hooks_line_idx = Some(idx);
                 break;
+            }
+            if !seen_any_section && segs.as_slice() == ["features"] {
+                root_features_inline_idx = Some(idx);
+                break;
+            }
+            if !seen_any_section && segs.len() >= 2 && segs[0] == "features" {
+                let is_multiline_stmt =
+                    ml_state != TomlMultilineState::None || line_opens_unclosed_bracket(val);
+                last_root_features_dotted = Some((idx, is_multiline_stmt));
+            }
+        }
+    }
+
+    if let Some(idx) = root_features_inline_idx {
+        let orig = &segments[idx];
+        let line_eol = if orig.ends_with("\r\n") {
+            "\r\n"
+        } else if orig.ends_with('\n') {
+            "\n"
+        } else {
+            ""
+        };
+        let body = &orig[..orig.len() - line_eol.len()];
+        match inspect_toml_inline_table_hooks(body) {
+            InlineTableHooksState::Enabled => return Ok(false),
+            InlineTableHooksState::NeedsFlip { val_start, val_end } => {
+                segments[idx] = format!(
+                    "{}true{}{line_eol}",
+                    &body[..val_start],
+                    &body[val_end..]
+                );
+                let updated = segments.concat();
+                atomic_write_text(path, &updated, None)?;
+                return Ok(true);
+            }
+            InlineTableHooksState::EmptyTable {
+                open_abs,
+                close_abs,
+            } => {
+                segments[idx] = format!(
+                    "{}{{ hooks = true }}{}{line_eol}",
+                    &body[..open_abs],
+                    &body[close_abs + 1..]
+                );
+                let updated = segments.concat();
+                atomic_write_text(path, &updated, None)?;
+                return Ok(true);
+            }
+            InlineTableHooksState::MissingHooks {
+                insert_at,
+                trailing_comma,
+            } => {
+                let addition = if trailing_comma {
+                    " hooks = true"
+                } else {
+                    ", hooks = true"
+                };
+                segments[idx] = format!(
+                    "{}{addition}{}{line_eol}",
+                    &body[..insert_at],
+                    &body[insert_at..]
+                );
+                let updated = segments.concat();
+                atomic_write_text(path, &updated, None)?;
+                return Ok(true);
+            }
+            InlineTableHooksState::Unsupported => {
+                return Err(
+                    "检测到 ~/.codex/config.toml 中存在多行或复杂格式的 features 行内表，为避免破坏配置请手动开启 features.hooks = true"
+                        .to_string(),
+                );
             }
         }
     }
@@ -2196,7 +2735,7 @@ fn ensure_codex_config_toml_hooks_enabled(path: &Path) -> Result<bool, String> {
             ""
         };
         let body = &orig[..orig.len() - line_eol.len()];
-        let eq_pos = body.find('=').unwrap_or(body.len());
+        let eq_pos = find_toml_kv_equals(strip_toml_comment(body)).unwrap_or(body.len());
         let lhs_and_eq = &body[..=eq_pos];
         let after_eq = &body[eq_pos + 1..];
         let code_after_eq = strip_toml_comment(after_eq);
@@ -2217,11 +2756,35 @@ fn ensure_codex_config_toml_hooks_enabled(path: &Path) -> Result<bool, String> {
     }
 
     if let Some(header_idx) = features_header_idx {
-        // Case (c): `[features]` exists without `hooks` -> insert `hooks = true` right under `[features]`.
+        // Case (c): `[features]` (or quoted `["features"]`) exists without `hooks` -> insert right under header.
         if !segments[header_idx].ends_with('\n') {
             segments[header_idx].push_str(eol);
         }
         segments.insert(header_idx + 1, format!("hooks = true{eol}"));
+        let updated = segments.concat();
+        atomic_write_text(path, &updated, None)?;
+        return Ok(true);
+    }
+
+    if let Some((dotted_idx, is_multiline_stmt)) = last_root_features_dotted {
+        // Case (c2): Root-level `features.<other> = ...` already implicitly defines table `features` ->
+        // insert `features.hooks = true` at root instead of appending an illegal duplicate `[features]` header.
+        let indent: String = segments[dotted_idx]
+            .bytes()
+            .take_while(|b| *b == b' ' || *b == b'\t')
+            .map(char::from)
+            .collect();
+        if is_multiline_stmt {
+            segments.insert(dotted_idx, format!("{indent}features.hooks = true{eol}"));
+        } else {
+            if !segments[dotted_idx].ends_with('\n') {
+                segments[dotted_idx].push_str(eol);
+            }
+            segments.insert(
+                dotted_idx + 1,
+                format!("{indent}features.hooks = true{eol}"),
+            );
+        }
         let updated = segments.concat();
         atomic_write_text(path, &updated, None)?;
         return Ok(true);
@@ -3809,5 +4372,124 @@ mod tests {
         let wrote5 =
             sync_runtime_client_config_at(&t.env.app_data_dir, false, 47891, "tok123").unwrap();
         assert!(!wrote5);
+    }
+
+    #[test]
+    fn codex_config_toml_handles_inline_tables_dotted_keys_quoted_headers_and_multiline_strings() {
+        let t = TempEnvGuard::new("codex-toml-edge");
+        let toml_path = t.root.join("config.toml");
+
+        // 1a. Inline table without `hooks`: inserts `hooks = true` inside `{ ... }` (no duplicate `[features]`)
+        fs::write(
+            &toml_path,
+            "model = \"o3\"\nfeatures = { shell_snapshot = true } # keep\n",
+        )
+        .unwrap();
+        assert!(!codex_config_toml_has_hooks_enabled(&toml_path));
+        assert!(ensure_codex_config_toml_hooks_enabled(&toml_path).unwrap());
+        let text_1a = fs::read_to_string(&toml_path).unwrap();
+        assert_eq!(
+            text_1a,
+            "model = \"o3\"\nfeatures = { shell_snapshot = true, hooks = true } # keep\n"
+        );
+        assert!(!text_1a.contains("[features]"));
+        assert!(codex_config_toml_has_hooks_enabled(&toml_path));
+        assert!(!ensure_codex_config_toml_hooks_enabled(&toml_path).unwrap());
+
+        // 1b. Empty inline table `features = {}`
+        fs::write(&toml_path, "features = {}\n").unwrap();
+        assert!(ensure_codex_config_toml_hooks_enabled(&toml_path).unwrap());
+        assert_eq!(
+            fs::read_to_string(&toml_path).unwrap(),
+            "features = { hooks = true }\n"
+        );
+        assert!(codex_config_toml_has_hooks_enabled(&toml_path));
+
+        // 2a. Inline table with `hooks = false`: flips cleanly in place
+        fs::write(
+            &toml_path,
+            "features = { a = \"x,y\", hooks = false, shell_snapshot = true } # inline\n",
+        )
+        .unwrap();
+        assert!(!codex_config_toml_has_hooks_enabled(&toml_path));
+        assert!(ensure_codex_config_toml_hooks_enabled(&toml_path).unwrap());
+        let text_2a = fs::read_to_string(&toml_path).unwrap();
+        assert_eq!(
+            text_2a,
+            "features = { a = \"x,y\", hooks = true, shell_snapshot = true } # inline\n"
+        );
+        assert!(codex_config_toml_has_hooks_enabled(&toml_path));
+        assert!(!ensure_codex_config_toml_hooks_enabled(&toml_path).unwrap());
+
+        // 2b. Multiline inline table: refuses destructively appending `[features]` and leaves file untouched
+        let multiline_inline = "features = {\n  hooks = false\n}\n";
+        fs::write(&toml_path, multiline_inline).unwrap();
+        assert!(ensure_codex_config_toml_hooks_enabled(&toml_path).is_err());
+        assert_eq!(fs::read_to_string(&toml_path).unwrap(), multiline_inline);
+
+        // 3. Root-level dotted key `features.multi_agent = true` without `[features]` section:
+        //    inserts `features.hooks = true` at root instead of illegal duplicate `[features]`.
+        fs::write(
+            &toml_path,
+            "model = \"o3\"\nfeatures.multi_agent = true\n\n[ui]\ntheme = \"dark\"\n",
+        )
+        .unwrap();
+        assert!(!codex_config_toml_has_hooks_enabled(&toml_path));
+        assert!(ensure_codex_config_toml_hooks_enabled(&toml_path).unwrap());
+        let text_3 = fs::read_to_string(&toml_path).unwrap();
+        assert_eq!(
+            text_3,
+            "model = \"o3\"\nfeatures.multi_agent = true\nfeatures.hooks = true\n\n[ui]\ntheme = \"dark\"\n"
+        );
+        assert!(!text_3.contains("[features]"));
+        assert!(codex_config_toml_has_hooks_enabled(&toml_path));
+        assert!(!ensure_codex_config_toml_hooks_enabled(&toml_path).unwrap());
+
+        // 4. Quoted section headers `["features"]` and `['features']`
+        fs::write(&toml_path, "[\"features\"]\nother = 1\n").unwrap();
+        assert!(!codex_config_toml_has_hooks_enabled(&toml_path));
+        assert!(ensure_codex_config_toml_hooks_enabled(&toml_path).unwrap());
+        assert_eq!(
+            fs::read_to_string(&toml_path).unwrap(),
+            "[\"features\"]\nhooks = true\nother = 1\n"
+        );
+        assert!(codex_config_toml_has_hooks_enabled(&toml_path));
+        assert!(!ensure_codex_config_toml_hooks_enabled(&toml_path).unwrap());
+
+        fs::write(&toml_path, "['features']\nhooks = false # single quoted\n").unwrap();
+        assert!(!codex_config_toml_has_hooks_enabled(&toml_path));
+        assert!(ensure_codex_config_toml_hooks_enabled(&toml_path).unwrap());
+        assert_eq!(
+            fs::read_to_string(&toml_path).unwrap(),
+            "['features']\nhooks = true # single quoted\n"
+        );
+        assert!(codex_config_toml_has_hooks_enabled(&toml_path));
+
+        // 5. Multiline strings (`"""` and `'''`) containing fake `[features]` / `hooks = ...`
+        //    MUST NEVER be parsed as headers/keys or edited!
+        let ml_false = "prompt = \"\"\"\n[features]\nhooks = false\n\"\"\"\n";
+        fs::write(&toml_path, ml_false).unwrap();
+        assert!(!codex_config_toml_has_hooks_enabled(&toml_path));
+        assert!(ensure_codex_config_toml_hooks_enabled(&toml_path).unwrap());
+        let text_5a = fs::read_to_string(&toml_path).unwrap();
+        assert_eq!(
+            text_5a,
+            "prompt = \"\"\"\n[features]\nhooks = false\n\"\"\"\n\n[features]\nhooks = true\n"
+        );
+        assert!(codex_config_toml_has_hooks_enabled(&toml_path));
+        assert!(!ensure_codex_config_toml_hooks_enabled(&toml_path).unwrap());
+
+        let ml_true = "note = '''\n[features]\nhooks = true\n'''\n";
+        fs::write(&toml_path, ml_true).unwrap();
+        assert!(
+            !codex_config_toml_has_hooks_enabled(&toml_path),
+            "fake hooks = true inside multiline literal string must NOT count as enabled"
+        );
+        assert!(ensure_codex_config_toml_hooks_enabled(&toml_path).unwrap());
+        assert_eq!(
+            fs::read_to_string(&toml_path).unwrap(),
+            "note = '''\n[features]\nhooks = true\n'''\n\n[features]\nhooks = true\n"
+        );
+        assert!(codex_config_toml_has_hooks_enabled(&toml_path));
     }
 }

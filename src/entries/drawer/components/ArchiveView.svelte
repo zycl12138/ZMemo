@@ -7,23 +7,25 @@
     formatTimeHHMM,
     groupNotesByCreatedDay,
     isSameLocalDay,
-    startOfLocalDayMs,
-    startOfLocalWeekMs
+    resolveArchiveRangeMinMs,
+    type ArchiveTimeRangeKind
   } from '../../../lib/utils/format';
+  import { copyPlainText } from '../../../lib/utils/clipboard';
   import { richHtmlToPlainText } from '../../../lib/utils/richtext';
 
-  type TimeRangeKind = 'today' | 'week' | '7d' | '30d' | 'all';
+  type TimeRangeKind = ArchiveTimeRangeKind;
   type StatusFilterKind = 'all' | 'done' | 'archived';
 
   interface Props {
     groups: GroupDto[];
     refreshToken: number;
+    nowTick?: number;
     onrestore: (note: NoteDto) => Promise<void>;
     ondelete: (note: NoteDto) => Promise<void>;
     onclose: () => void;
   }
 
-  let { groups, refreshToken, onrestore, ondelete, onclose }: Props = $props();
+  let { groups, refreshToken, nowTick, onrestore, ondelete, onclose }: Props = $props();
 
   const RANGE_OPTIONS: readonly { id: TimeRangeKind; label: string }[] = [
     { id: 'today', label: '今天' },
@@ -100,14 +102,15 @@
     };
   });
 
-  const rangeMinMs = $derived.by<number | null>(() => {
-    const todayStart = startOfLocalDayMs(nowAnchor);
-    if (rangeKind === 'today') return todayStart;
-    if (rangeKind === 'week') return startOfLocalWeekMs(nowAnchor);
-    if (rangeKind === '7d') return todayStart - 6 * 86_400_000;
-    if (rangeKind === '30d') return todayStart - 29 * 86_400_000;
-    return null;
+  $effect(() => {
+    if (typeof nowTick === 'number' && Number.isFinite(nowTick)) {
+      nowAnchor = nowTick;
+    }
   });
+
+  const rangeMinMs = $derived.by<number | null>(() =>
+    resolveArchiveRangeMinMs(rangeKind, nowAnchor)
+  );
 
   const visibleItems = $derived.by(() => {
     const minMs = rangeMinMs;
@@ -163,16 +166,14 @@
       lines.push('');
     }
     const text = lines.join('\n').trim();
-    try {
-      await navigator.clipboard.writeText(text);
+    const copied = await copyPlainText(text);
+    if (copied) {
       copiedFeedback = true;
       if (copyFeedbackTimer) clearTimeout(copyFeedbackTimer);
       copyFeedbackTimer = setTimeout(() => {
         copyFeedbackTimer = null;
         copiedFeedback = false;
       }, 1800);
-    } catch {
-      // Fallback if clipboard unavailable
     }
   }
 </script>
@@ -309,7 +310,7 @@
                       <div class="archive-content">{plainContent}</div>
                     {/if}
                     <div class="archive-meta">
-                      <span class="meta-time" title={`录入时间：${formatShortDateTime(note.createdAt)}`}>
+                      <span class="meta-time" title={`录入时间：${formatShortDateTime(note.createdAt, nowAnchor)}`}>
                         {formatTimeHHMM(note.createdAt)} 录入
                       </span>
                       {#if grp}
@@ -326,7 +327,7 @@
                       </span>
                       {#if crossDayDone && note.doneAt !== null}
                         <span class="meta-done-day">
-                          完成于 {formatShortDateTime(note.doneAt)}
+                          完成于 {formatShortDateTime(note.doneAt, nowAnchor)}
                         </span>
                       {/if}
                     </div>

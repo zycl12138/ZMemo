@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
@@ -28,6 +28,8 @@ use crate::db::schema::{
     META_ONBOARDING_PENDING, META_PET_AFFECTION_SCORE, META_PET_MEMORY_JSON, META_PET_RPG_JSON,
     META_REMINDER_WATERMARK_MS, META_STICKY_COORDS_V2_MIGRATED, META_SYNC_PROVIDER,
 };
+
+const MAX_AUTO_ARCHIVE_DONE_HOURS: u64 = 87_600;
 
 fn meta_write_category(key: &str) -> &'static str {
     match key {
@@ -294,24 +296,7 @@ impl NoteRepository {
 
     pub fn list_groups(&self) -> Result<Vec<GroupDto>, String> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, name, color, sort_order, created_at, updated_at, version
-                 FROM groups
-                 WHERE deleted_at IS NULL
-                 ORDER BY sort_order ASC, created_at ASC",
-            )
-            .map_err(|e| format!("failed to prepare list_groups: {e}"))?;
-
-        let rows = stmt
-            .query_map([], map_group_row)
-            .map_err(|e| format!("failed to query groups: {e}"))?;
-
-        let mut groups = Vec::new();
-        for row in rows {
-            groups.push(row.map_err(|e| format!("failed to decode group row: {e}"))?);
-        }
-        Ok(groups)
+        list_groups_with_conn(&conn)
     }
 
     pub fn create_group(&self, input: CreateGroupInput) -> Result<GroupDto, String> {
@@ -395,46 +380,7 @@ impl NoteRepository {
 
     pub fn list_notes(&self, query: ListNotesQuery) -> Result<Vec<NoteDto>, String> {
         let conn = self.lock_conn()?;
-        let mut sql = String::from(
-            "SELECT id, group_id, title, content, is_done, done_at, is_pinned,
-                    is_menubar_pinned, is_archived, sort_order, remind_at,
-                    created_at, updated_at, version, device_id, sync_status
-             FROM notes
-             WHERE deleted_at IS NULL",
-        );
-        let mut params_vec: Vec<Value> = Vec::new();
-
-        if !query.include_archived.unwrap_or(false) {
-            sql.push_str(" AND is_archived = 0");
-        }
-
-        if let Some(group_id) = query.group_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            sql.push_str(" AND group_id = ?");
-            params_vec.push(Value::Text(group_id.to_string()));
-        }
-
-        if let Some(search) = query.search.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let pattern = format!("%{}%", escape_like(&search.to_lowercase()));
-            sql.push_str(" AND (LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(content) LIKE ? ESCAPE '\\')");
-            params_vec.push(Value::Text(pattern.clone()));
-            params_vec.push(Value::Text(pattern));
-        }
-
-        sql.push_str(" ORDER BY is_pinned DESC, is_done ASC, sort_order DESC, created_at DESC");
-
-        let mut stmt = conn
-            .prepare(&sql)
-            .map_err(|e| format!("failed to prepare list_notes: {e}"))?;
-
-        let rows = stmt
-            .query_map(params_from_iter(params_vec), map_note_row)
-            .map_err(|e| format!("failed to query notes: {e}"))?;
-
-        let mut notes = Vec::new();
-        for row in rows {
-            notes.push(row.map_err(|e| format!("failed to decode note row: {e}"))?);
-        }
-        Ok(notes)
+        list_notes_with_conn(&conn, &query)
     }
 
     pub fn get_note(&self, id: &str) -> Result<Option<NoteDto>, String> {
@@ -514,59 +460,152 @@ impl NoteRepository {
         let conn = self.lock_conn()?;
         let mut note = read_note_by_id(&conn, &input.id, false)?
             .ok_or_else(|| format!("note not found: {}", input.id))?;
+        let current_version = note.version;
 
-        if let Some(title) = input.title {
-            let trimmed = title.trim().to_string();
-            if trimmed.is_empty() {
-                return Err("note title cannot be empty".to_string());
+        let next_title = match input.title {
+            Some(title) => {
+                let trimmed = title.trim().to_string();
+                if trimmed.is_empty() {
+                    return Err("note title cannot be empty".to_string());
+                }
+                Some(trimmed)
             }
-            note.title = trimmed;
+            None => None,
+        };
+
+        let next_group_patch: Option<Option<String>> = if input.clear_group.unwrap_or(false) {
+            Some(None)
+        } else if let Some(gid) = input.group_id {
+            let trimmed = gid.trim().to_string();
+            if trimmed.is_empty() {
+                Some(None)
+            } else {
+                ensure_active_group_exists(&conn, &trimmed)?;
+                Some(Some(trimmed))
+            }
+        } else {
+            None
+        };
+
+        let next_remind_patch: Option<Option<i64>> = if input.clear_remind.unwrap_or(false) {
+            Some(None)
+        } else {
+            input.remind_at.map(Some)
+        };
+
+        if let Some(expected_version) = input.expected_version {
+            if current_version != expected_version {
+                let has_field_bases = input.base_title.is_some()
+                    || input.base_content.is_some()
+                    || input.base_group_id.is_some()
+                    || input.base_remind_at.is_some()
+                    || input.base_is_pinned.is_some();
+
+                if !has_field_bases {
+                    return Err(
+                        "NOTE_CONFLICT: 该备忘已在其他窗口修改，已保留当前草稿".to_string(),
+                    );
+                }
+
+                let mut conflicting_fields: Vec<&'static str> = Vec::new();
+                if let Some(ref incoming) = next_title {
+                    let conflicted = match input.base_title.as_deref() {
+                        Some(base) => note.title != base && note.title != *incoming,
+                        None => note.title != *incoming,
+                    };
+                    if conflicted {
+                        conflicting_fields.push("标题");
+                    }
+                }
+                if let Some(ref incoming) = input.content {
+                    let conflicted = match input.base_content.as_deref() {
+                        Some(base) => note.content != base && note.content != *incoming,
+                        None => note.content != *incoming,
+                    };
+                    if conflicted {
+                        conflicting_fields.push("内容");
+                    }
+                }
+                if let Some(ref incoming) = next_group_patch {
+                    let conflicted = match input.base_group_id.as_ref() {
+                        Some(base) => note.group_id != *base && note.group_id != *incoming,
+                        None => note.group_id != *incoming,
+                    };
+                    if conflicted {
+                        conflicting_fields.push("分组");
+                    }
+                }
+                if let Some(incoming) = next_remind_patch {
+                    let conflicted = match input.base_remind_at {
+                        Some(base) => note.remind_at != base && note.remind_at != incoming,
+                        None => note.remind_at != incoming,
+                    };
+                    if conflicted {
+                        conflicting_fields.push("提醒");
+                    }
+                }
+                if let Some(incoming) = input.is_pinned {
+                    let conflicted = match input.base_is_pinned {
+                        Some(base) => note.is_pinned != base && note.is_pinned != incoming,
+                        None => note.is_pinned != incoming,
+                    };
+                    if conflicted {
+                        conflicting_fields.push("置顶状态");
+                    }
+                }
+
+                if !conflicting_fields.is_empty() {
+                    return Err(format!(
+                        "NOTE_CONFLICT: 该备忘的{}已在其他窗口修改，已保留当前草稿",
+                        conflicting_fields.join("、")
+                    ));
+                }
+            }
+        }
+
+        if let Some(title) = next_title {
+            note.title = title;
         }
         if let Some(content) = input.content {
             note.content = content;
         }
-        if input.clear_group.unwrap_or(false) {
-            note.group_id = None;
-        } else if let Some(gid) = input.group_id {
-            let trimmed = gid.trim().to_string();
-            if trimmed.is_empty() {
-                note.group_id = None;
-            } else {
-                ensure_active_group_exists(&conn, &trimmed)?;
-                note.group_id = Some(trimmed);
-            }
+        if let Some(group_id) = next_group_patch {
+            note.group_id = group_id;
         }
         if let Some(is_pinned) = input.is_pinned {
             note.is_pinned = is_pinned;
         }
-        if input.clear_remind.unwrap_or(false) {
-            note.remind_at = None;
-        } else if let Some(remind_at) = input.remind_at {
-            note.remind_at = Some(remind_at);
+        if let Some(remind_at) = next_remind_patch {
+            note.remind_at = remind_at;
         }
 
         let ts = now_ms();
         note.updated_at = ts;
-        note.version += 1;
+        note.version = current_version + 1;
         note.sync_status = "pending".to_string();
 
-        conn.execute(
-            "UPDATE notes
-             SET title = ?1, content = ?2, group_id = ?3, is_pinned = ?4, remind_at = ?5,
-                 updated_at = ?6, version = ?7, sync_status = 'pending'
-             WHERE id = ?8 AND deleted_at IS NULL",
-            params![
-                note.title,
-                note.content,
-                note.group_id,
-                bool_to_i64(note.is_pinned),
-                note.remind_at,
-                note.updated_at,
-                note.version,
-                note.id
-            ],
-        )
-        .map_err(|e| format!("failed to update note: {e}"))?;
+        let affected = conn
+            .execute(
+                "UPDATE notes
+                 SET title = ?1, content = ?2, group_id = ?3, is_pinned = ?4, remind_at = ?5,
+                     updated_at = ?6, version = ?7, sync_status = 'pending'
+                 WHERE id = ?8 AND version = ?9 AND deleted_at IS NULL",
+                params![
+                    note.title,
+                    note.content,
+                    note.group_id,
+                    bool_to_i64(note.is_pinned),
+                    note.remind_at,
+                    note.updated_at,
+                    note.version,
+                    note.id,
+                    current_version
+                ],
+            )
+            .map_err(|e| format!("failed to update note: {e}"))?;
+        if affected == 0 {
+            return Err("NOTE_CONFLICT: 该备忘已在其他窗口修改，已保留当前草稿".to_string());
+        }
         crate::diagnostics::record_db_write("notes");
 
         Ok(note)
@@ -603,6 +642,54 @@ impl NoteRepository {
         crate::diagnostics::record_db_write("notes");
 
         Ok(note)
+    }
+
+    /// Atomically mark a note as done if it is currently undone.
+    /// Returns:
+    /// - `Ok(None)` if the note does not exist (or is soft-deleted).
+    /// - `Ok(Some((note, false, note.done_at)))` if already done (zero DB writes).
+    /// - `Ok(Some((updated, true, prev_done_at)))` if transitioned from undone to done.
+    pub fn mark_note_done(&self, id: &str) -> Result<Option<(NoteDto, bool, Option<i64>)>, String> {
+        self.mark_note_done_at(id, now_ms())
+    }
+
+    pub fn mark_note_done_at(
+        &self,
+        id: &str,
+        ts: i64,
+    ) -> Result<Option<(NoteDto, bool, Option<i64>)>, String> {
+        let conn = self.lock_conn()?;
+        let Some(note) = read_note_by_id(&conn, id, false)? else {
+            return Ok(None);
+        };
+        if note.is_done {
+            let prev_done_at = note.done_at;
+            return Ok(Some((note, false, prev_done_at)));
+        }
+
+        let prev_done_at = note.done_at;
+        let affected = conn
+            .execute(
+                "UPDATE notes
+                 SET is_done = 1, done_at = ?1, updated_at = ?1,
+                     version = version + 1, sync_status = 'pending'
+                 WHERE id = ?2 AND deleted_at IS NULL AND is_done = 0",
+                params![ts, id],
+            )
+            .map_err(|e| format!("failed to mark note done: {e}"))?;
+
+        if affected == 0 {
+            let Some(current) = read_note_by_id(&conn, id, false)? else {
+                return Ok(None);
+            };
+            let current_done_at = current.done_at;
+            return Ok(Some((current, false, current_done_at)));
+        }
+
+        crate::diagnostics::record_db_write("notes");
+        let updated = read_note_by_id(&conn, id, false)?
+            .ok_or_else(|| format!("failed to reload completed note: {id}"))?;
+        Ok(Some((updated, true, prev_done_at)))
     }
 
     pub fn set_note_archived(&self, id: &str, archived: bool) -> Result<NoteDto, String> {
@@ -760,7 +847,9 @@ impl NoteRepository {
         if hours == 0 {
             return Ok(0);
         }
-        let window_ms = (hours as i64).saturating_mul(3_600_000);
+        let window_ms = i64::try_from(hours)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(3_600_000);
         let cutoff_ms = current_ms.saturating_sub(window_ms);
 
         let conn = self.lock_conn()?;
@@ -786,13 +875,26 @@ impl NoteRepository {
 
     pub fn export_notes(&self, format: &str) -> Result<String, String> {
         let fmt = format.trim().to_lowercase();
-        let groups = self.list_groups()?;
-        let notes = self.list_notes(ListNotesQuery {
-            group_id: None,
-            include_archived: Some(true),
-            search: None,
-        })?;
-        let device_id = self.get_device_id()?;
+        if !matches!(fmt.as_str(), "json" | "markdown" | "md") {
+            return Err(format!(
+                "unsupported export format '{format}': expected 'markdown' or 'json'"
+            ));
+        }
+
+        let (groups, notes, device_id) = {
+            let conn = self.lock_conn()?;
+            let groups = list_groups_with_conn(&conn)?;
+            let notes = list_notes_with_conn(
+                &conn,
+                &ListNotesQuery {
+                    group_id: None,
+                    include_archived: Some(true),
+                    search: None,
+                },
+            )?;
+            let device_id = read_device_id(&conn)?;
+            (groups, notes, device_id)
+        };
 
         match fmt.as_str() {
             "json" => {
@@ -806,9 +908,7 @@ impl NoteRepository {
                     .map_err(|e| format!("failed to serialize JSON export: {e}"))
             }
             "markdown" | "md" => Ok(render_markdown_export(&groups, &notes)),
-            _ => Err(format!(
-                "unsupported export format '{format}': expected 'markdown' or 'json'"
-            )),
+            _ => unreachable!(),
         }
     }
 
@@ -1141,9 +1241,14 @@ impl NoteRepository {
     ) -> Result<StickyWindowDto, String> {
         let conn = self.lock_conn()?;
         let ts = now_ms();
+        // Enforce `click_through => always_on_top` invariant so click-through stickies
+        // can never be unpinned behind normal windows.
         let affected = conn
             .execute(
-                "UPDATE sticky_windows SET always_on_top = ?1, updated_at = ?2 WHERE id = ?3",
+                "UPDATE sticky_windows
+                 SET always_on_top = CASE WHEN click_through = 1 THEN 1 ELSE ?1 END,
+                     updated_at = ?2
+                 WHERE id = ?3",
                 params![bool_to_i64(always_on_top), ts, id],
             )
             .map_err(|e| format!("failed to update sticky always_on_top: {e}"))?;
@@ -1341,6 +1446,21 @@ impl NoteRepository {
                 defaults
             }
         };
+        let normalized_skin = settings.skin_id.trim();
+        if is_valid_skin_id(normalized_skin) {
+            settings.skin_id = normalized_skin.to_string();
+        } else {
+            settings.skin_id = "auto".to_string();
+        }
+        let normalized_dock_side = settings.dock_side.trim().to_lowercase();
+        if normalized_dock_side == "left" || normalized_dock_side == "right" {
+            settings.dock_side = normalized_dock_side;
+        } else {
+            settings.dock_side = "right".to_string();
+        }
+        settings.auto_archive_done_hours = settings
+            .auto_archive_done_hours
+            .min(MAX_AUTO_ARCHIVE_DONE_HOURS);
         let normalized_pet = settings.pet_id.trim();
         if is_valid_pet_id(normalized_pet) {
             settings.pet_id = normalized_pet.to_string();
@@ -1404,6 +1524,14 @@ impl NoteRepository {
             normalize_pet_sedentary_minutes(settings.pet_sedentary_minutes);
         settings.update_check_interval_minutes =
             normalize_update_check_interval_minutes(settings.update_check_interval_minutes);
+        let normalized_mirror_mode = settings.update_mirror_mode.trim().to_ascii_lowercase();
+        if is_valid_update_mirror_mode(&normalized_mirror_mode) {
+            settings.update_mirror_mode = normalized_mirror_mode;
+        } else {
+            settings.update_mirror_mode = "auto".to_string();
+        }
+        settings.update_mirror_url =
+            normalize_update_mirror_url(&settings.update_mirror_url).unwrap_or_default();
         settings.drawer_width = normalize_drawer_width(settings.drawer_width);
         settings.drawer_height = normalize_drawer_height(settings.drawer_height);
         settings.drawer_opacity = normalize_drawer_opacity(settings.drawer_opacity);
@@ -1452,7 +1580,7 @@ impl NoteRepository {
             settings.leave_collapse_delay_ms = v;
         }
         if let Some(v) = input.auto_archive_done_hours {
-            settings.auto_archive_done_hours = v;
+            settings.auto_archive_done_hours = v.min(MAX_AUTO_ARCHIVE_DONE_HOURS);
         }
         if let Some(v) = input.global_shortcut {
             settings.global_shortcut = v.trim().to_string();
@@ -1703,6 +1831,82 @@ impl NoteRepository {
     }
 }
 
+fn list_groups_with_conn(conn: &Connection) -> Result<Vec<GroupDto>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, name, color, sort_order, created_at, updated_at, version
+             FROM groups
+             WHERE deleted_at IS NULL
+             ORDER BY sort_order ASC, created_at ASC",
+        )
+        .map_err(|e| format!("failed to prepare list_groups: {e}"))?;
+
+    let rows = stmt
+        .query_map([], map_group_row)
+        .map_err(|e| format!("failed to query groups: {e}"))?;
+
+    let mut groups = Vec::new();
+    for row in rows {
+        groups.push(row.map_err(|e| format!("failed to decode group row: {e}"))?);
+    }
+    Ok(groups)
+}
+
+fn list_notes_with_conn(conn: &Connection, query: &ListNotesQuery) -> Result<Vec<NoteDto>, String> {
+    let mut sql = String::from(
+        "SELECT id, group_id, title, content, is_done, done_at, is_pinned,
+                is_menubar_pinned, is_archived, sort_order, remind_at,
+                created_at, updated_at, version, device_id, sync_status
+         FROM notes
+         WHERE deleted_at IS NULL",
+    );
+    let mut params_vec: Vec<Value> = Vec::new();
+
+    if !query.include_archived.unwrap_or(false) {
+        sql.push_str(" AND is_archived = 0");
+    }
+
+    if let Some(group_id) = query
+        .group_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        sql.push_str(" AND group_id = ?");
+        params_vec.push(Value::Text(group_id.to_string()));
+    }
+
+    if let Some(search) = query
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let pattern = format!("%{}%", escape_like(&search.to_lowercase()));
+        sql.push_str(
+            " AND (LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(content) LIKE ? ESCAPE '\\')",
+        );
+        params_vec.push(Value::Text(pattern.clone()));
+        params_vec.push(Value::Text(pattern));
+    }
+
+    sql.push_str(" ORDER BY is_pinned DESC, is_done ASC, sort_order DESC, created_at DESC");
+
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("failed to prepare list_notes: {e}"))?;
+
+    let rows = stmt
+        .query_map(params_from_iter(params_vec), map_note_row)
+        .map_err(|e| format!("failed to query notes: {e}"))?;
+
+    let mut notes = Vec::new();
+    for row in rows {
+        notes.push(row.map_err(|e| format!("failed to decode note row: {e}"))?);
+    }
+    Ok(notes)
+}
+
 fn read_device_id(conn: &Connection) -> Result<String, String> {
     conn.query_row(
         "SELECT value FROM sync_meta WHERE key = ?1",
@@ -1821,17 +2025,25 @@ fn escape_like(input: &str) -> String {
     out
 }
 
-fn render_markdown_export(groups: &[GroupDto], notes: &[NoteDto]) -> String {
+pub(crate) fn render_markdown_export(groups: &[GroupDto], notes: &[NoteDto]) -> String {
     let mut out = String::from("# ZMemo 导出\n\n");
 
+    let known_group_ids: HashSet<&str> = groups.iter().map(|g| g.id.as_str()).collect();
     let mut by_group: HashMap<Option<&str>, Vec<&NoteDto>> = HashMap::new();
+    let mut orphaned_notes: Vec<&NoteDto> = Vec::new();
     let mut archived_notes: Vec<&NoteDto> = Vec::new();
 
     for note in notes {
         if note.is_archived {
             archived_notes.push(note);
+        } else if let Some(gid) = note.group_id.as_deref() {
+            if known_group_ids.contains(gid) {
+                by_group.entry(Some(gid)).or_default().push(note);
+            } else {
+                orphaned_notes.push(note);
+            }
         } else {
-            by_group.entry(note.group_id.as_deref()).or_default().push(note);
+            by_group.entry(None).or_default().push(note);
         }
     }
 
@@ -1855,6 +2067,14 @@ fn render_markdown_export(groups: &[GroupDto], notes: &[NoteDto]) -> String {
                 out.push('\n');
             }
         }
+    }
+
+    if !orphaned_notes.is_empty() {
+        out.push_str("## 未分组\n\n");
+        for note in orphaned_notes {
+            append_markdown_note(&mut out, note);
+        }
+        out.push('\n');
     }
 
     if !archived_notes.is_empty() {

@@ -1,4 +1,17 @@
 <script module lang="ts">
+  import type { NoteEditSnapshot } from '../../../lib/utils/notePatch';
+
+  export interface InlineEditSession {
+    noteId: string;
+    draftTitle: string;
+    draftContent: string;
+    draftGroupId: string;
+    draftRemind: string;
+    snapshot: NoteEditSnapshot;
+    conflictMessage: string | null;
+    saveError: string | null;
+  }
+
   const TEAROFF_TIP_STORAGE_KEY = 'zmemo.tip.tearoff.v1';
   let tearoffTipFallbackSeen = false;
 
@@ -26,6 +39,7 @@
 </script>
 
 <script lang="ts">
+  import { untrack } from 'svelte';
   import DateTimePicker, {
     buildRemindPresets,
     formatLocalDateInput
@@ -38,10 +52,21 @@
   import {
     formatRecordedAtLabel,
     formatShortDateTime,
-    fromDatetimeLocalValue,
     isCrossDayNote,
     toDatetimeLocalValue
   } from '../../../lib/utils/format';
+  import {
+    buildNoteUpdatePatch,
+    createNoteEditSnapshot,
+    formatConflictFieldLabels,
+    formatNoteConflictMessage,
+    getDirtyNoteFields,
+    isNoteConflictError,
+    reconcileAfterSaveResponse,
+    resolveDraftRemindAt,
+    syncNoteEditStateWithRemote,
+    type NoteEditDraft
+  } from '../../../lib/utils/notePatch';
   import { richHtmlToPlainText } from '../../../lib/utils/richtext';
 
   interface Props {
@@ -51,9 +76,15 @@
     skinId: ConcreteSkinId;
     expanded: boolean;
     nowTick?: number;
+    draftSession?: InlineEditSession | null;
+    ondraftsessionchange?: (session: InlineEditSession | null) => void;
+    onregisterflusher?: (
+      fn: (opts?: { force?: boolean; closeOnSuccess?: boolean }) => Promise<boolean>
+    ) => () => void;
+    onsavingchange?: (saving: boolean) => void;
     onexpand: (id: string | null) => void;
     ontoggle: (note: NoteDto) => void;
-    onupdate: (input: UpdateNoteInput) => Promise<void>;
+    onupdate: (input: UpdateNoteInput) => Promise<NoteDto>;
     ontearoff: (note: NoteDto) => void;
     onpinmenubar: (note: NoteDto) => void;
     onpintop: (note: NoteDto) => void;
@@ -72,6 +103,10 @@
     skinId,
     expanded,
     nowTick,
+    draftSession = null,
+    ondraftsessionchange,
+    onregisterflusher,
+    onsavingchange,
     onexpand,
     ontoggle,
     onupdate,
@@ -90,6 +125,9 @@
   let draftContent = $state('');
   let draftGroupId = $state('');
   let draftRemind = $state('');
+  let editSnapshot = $state<NoteEditSnapshot | null>(null);
+  let conflictMessage = $state<string | null>(null);
+  let saveError = $state<string | null>(null);
   let remindCheckNow = $state(Date.now());
   let saving = $state(false);
   let rowEl = $state<HTMLDivElement | null>(null);
@@ -97,6 +135,8 @@
   let tearoffTipTimer: ReturnType<typeof setTimeout> | null = null;
   let wasExpanded = false;
   let draftSyncedNoteId = '';
+  let lastSeenRemoteVersion = -1;
+  let hydratingSession = false;
 
   $effect(() => {
     return () => {
@@ -130,37 +170,152 @@
     }
   }
 
-  // Initialize drafts only when opening the inline editor (or switching note), never clobbering
-  // unsaved local edits when an unrelated `zmemo://notes-changed` event refreshes `notes`.
+  function buildCurrentDraft(snapshotOverride?: NoteEditSnapshot | null): NoteEditDraft {
+    const snap = snapshotOverride ?? editSnapshot;
+    return {
+      title: draftTitle,
+      content: draftContent,
+      groupId: draftGroupId || null,
+      remindAt: resolveDraftRemindAt(draftRemind, snap?.remindAt ?? note.remindAt)
+    };
+  }
+
+  function applyDraftAndSnapshot(nextDraft: NoteEditDraft, nextSnap: NoteEditSnapshot): void {
+    draftTitle = nextDraft.title;
+    draftContent = nextDraft.content;
+    draftGroupId = nextDraft.groupId ?? '';
+    draftRemind = toDatetimeLocalValue(nextDraft.remindAt);
+    editSnapshot = nextSnap;
+  }
+
+  function emitDraftSessionSnapshot(): void {
+    if (!expanded || !editSnapshot || draftSyncedNoteId !== note.id) return;
+    ondraftsessionchange?.({
+      noteId: note.id,
+      draftTitle,
+      draftContent,
+      draftGroupId,
+      draftRemind,
+      snapshot: editSnapshot,
+      conflictMessage,
+      saveError
+    });
+  }
+
+  // Initialize / restore drafts when opening (or remounting across lists), and merge unrelated
+  // remote updates without clobbering locally modified fields.
   $effect(() => {
     const isOpen = expanded;
     const currentId = note.id;
+    const currentVersion = note.version;
+    const remoteSnap = createNoteEditSnapshot(note);
+
     if (isOpen && (!wasExpanded || draftSyncedNoteId !== currentId)) {
-      draftTitle = note.title;
-      draftContent = note.content;
-      draftGroupId = note.groupId ?? '';
-      draftRemind = toDatetimeLocalValue(note.remindAt);
+      hydratingSession = true;
+      const existing = untrack(() => draftSession);
+      if (existing && existing.noteId === currentId) {
+        draftTitle = existing.draftTitle;
+        draftContent = existing.draftContent;
+        draftGroupId = existing.draftGroupId;
+        draftRemind = existing.draftRemind;
+        editSnapshot = existing.snapshot;
+        conflictMessage = existing.conflictMessage;
+        saveError = existing.saveError;
+        if (existing.snapshot.version !== currentVersion) {
+          const synced = syncNoteEditStateWithRemote(
+            {
+              title: existing.draftTitle,
+              content: existing.draftContent,
+              groupId: existing.draftGroupId || null,
+              remindAt: resolveDraftRemindAt(existing.draftRemind, existing.snapshot.remindAt)
+            },
+            existing.snapshot,
+            remoteSnap
+          );
+          applyDraftAndSnapshot(synced.draft, synced.snapshot);
+          if (synced.remoteConflictingFields.length > 0 && !conflictMessage) {
+            conflictMessage = `该备忘的${formatConflictFieldLabels(synced.remoteConflictingFields)}已在其他窗口修改，已保留当前草稿`;
+          }
+        }
+      } else {
+        draftTitle = note.title;
+        draftContent = note.content;
+        draftGroupId = note.groupId ?? '';
+        draftRemind = toDatetimeLocalValue(note.remindAt);
+        editSnapshot = remoteSnap;
+        conflictMessage = null;
+        saveError = null;
+      }
       remindCheckNow = Date.now();
       draftSyncedNoteId = currentId;
+      lastSeenRemoteVersion = currentVersion;
+      hydratingSession = false;
+      emitDraftSessionSnapshot();
+    } else if (isOpen && currentVersion !== lastSeenRemoteVersion) {
+      // Defer self-echo reconciliation while `saveEdits()` is in flight; `saveEdits()` reconciles
+      // against the exact submitted draft snapshot as soon as the IPC response resolves.
+      if (untrack(() => saving)) {
+        return;
+      }
+      lastSeenRemoteVersion = currentVersion;
+      const baseSnap = untrack(() => editSnapshot);
+      if (baseSnap) {
+        const currentDraft = untrack(() => buildCurrentDraft(baseSnap));
+        const synced = syncNoteEditStateWithRemote(currentDraft, baseSnap, remoteSnap);
+        applyDraftAndSnapshot(synced.draft, synced.snapshot);
+        if (synced.remoteConflictingFields.length > 0) {
+          conflictMessage = `该备忘的${formatConflictFieldLabels(synced.remoteConflictingFields)}已在其他窗口修改，已保留当前草稿`;
+        }
+      }
     } else if (!isOpen) {
       draftSyncedNoteId = '';
+      lastSeenRemoteVersion = -1;
+      editSnapshot = null;
+      conflictMessage = null;
+      saveError = null;
     }
     wasExpanded = isOpen;
   });
 
-  const initialDraftRemind = $derived(toDatetimeLocalValue(note.remindAt));
-  const remindChanged = $derived(draftRemind !== initialDraftRemind);
+  // Sync active draft upward to DrawerApp so remounts across pinned/unpinned/done lists never lose edits.
+  $effect(() => {
+    if (!expanded || !editSnapshot || draftSyncedNoteId !== note.id || hydratingSession) return;
+    const session: InlineEditSession = {
+      noteId: note.id,
+      draftTitle,
+      draftContent,
+      draftGroupId,
+      draftRemind,
+      snapshot: editSnapshot,
+      conflictMessage,
+      saveError
+    };
+    ondraftsessionchange?.(session);
+  });
+
+  // Register reliable save flusher while expanded so pin/toggle-done can save-first.
+  $effect(() => {
+    if (!expanded || !onregisterflusher) return;
+    const unregister = onregisterflusher(saveEdits);
+    return () => {
+      unregister();
+    };
+  });
+
+  $effect(() => {
+    onsavingchange?.(saving);
+    return () => {
+      onsavingchange?.(false);
+    };
+  });
+
+  const baseSnapshot = $derived(editSnapshot ?? createNoteEditSnapshot(note));
+  const draftRemindMs = $derived(resolveDraftRemindAt(draftRemind, baseSnapshot.remindAt));
+  const remindChanged = $derived(draftRemindMs !== baseSnapshot.remindAt);
 
   const hasUnsavedChanges = $derived.by(() => {
     if (!expanded) return false;
-    const cleanTitle = draftTitle.trim() || note.title;
-    const nextGroupId = draftGroupId || null;
-    return (
-      cleanTitle !== note.title ||
-      draftContent !== note.content ||
-      nextGroupId !== note.groupId ||
-      remindChanged
-    );
+    return getDirtyNoteFields(buildCurrentDraft(baseSnapshot), baseSnapshot).length > 0;
   });
 
   $effect(() => {
@@ -172,16 +327,16 @@
     }
   });
 
+  const effectiveNow = $derived(nowTick ?? Date.now());
   const isOverdue = $derived(
-    note.remindAt !== null && !note.isDone && note.remindAt < (nowTick ?? Date.now())
+    note.remindAt !== null && !note.isDone && note.remindAt < effectiveNow
   );
-  const isCrossDay = $derived(isCrossDayNote(note.createdAt, nowTick ?? Date.now()));
+  const isCrossDay = $derived(isCrossDayNote(note.createdAt, effectiveNow));
   const recordedAtLabel = $derived(
-    isCrossDay ? formatRecordedAtLabel(note.createdAt, nowTick ?? Date.now()) : ''
+    isCrossDay ? formatRecordedAtLabel(note.createdAt, effectiveNow) : ''
   );
   const remindPresets = $derived(buildRemindPresets(remindCheckNow));
   const minRemindDate = $derived(formatLocalDateInput(remindCheckNow));
-  const draftRemindMs = $derived(fromDatetimeLocalValue(draftRemind));
   const isDraftRemindPast = $derived(
     remindChanged &&
       draftRemindMs !== null &&
@@ -195,52 +350,132 @@
     onexpand(expanded ? null : note.id);
   }
 
-  async function saveEdits(): Promise<void> {
-    if (saving) return;
-    const cleanTitle = draftTitle.trim() || note.title;
-    const nextGroupId = draftGroupId || null;
-    const nextRemindAt = fromDatetimeLocalValue(draftRemind);
+  function reloadLatestRemoteNote(): void {
+    const latestSnap = createNoteEditSnapshot(note);
+    draftTitle = note.title;
+    draftContent = note.content;
+    draftGroupId = note.groupId ?? '';
+    draftRemind = toDatetimeLocalValue(note.remindAt);
+    editSnapshot = latestSnap;
+    lastSeenRemoteVersion = note.version;
+    conflictMessage = null;
+    saveError = null;
+    remindCheckNow = Date.now();
+  }
+
+  function formatSaveError(err: unknown): string {
+    if (err instanceof Error && err.message.trim()) return err.message.trim();
+    if (typeof err === 'string' && err.trim()) return err.trim();
+    return '保存失败，已保留当前草稿';
+  }
+
+  async function saveEdits(opts?: {
+    force?: boolean;
+    closeOnSuccess?: boolean;
+  }): Promise<boolean> {
+    if (saving) return false;
+    const closeOnSuccess = opts?.closeOnSuccess !== false;
+    const force = Boolean(opts?.force);
+    const submittedSnapshot = editSnapshot ?? createNoteEditSnapshot(note);
+    const submittedDraft = buildCurrentDraft(submittedSnapshot);
+    const submittedRemindInput = draftRemind;
     const freshNow = Date.now();
     remindCheckNow = freshNow;
 
-    if (remindChanged && nextRemindAt !== null && nextRemindAt <= freshNow) {
-      return;
+    if (
+      submittedDraft.remindAt !== submittedSnapshot.remindAt &&
+      submittedDraft.remindAt !== null &&
+      submittedDraft.remindAt <= freshNow
+    ) {
+      saveError = '提醒时间必须晚于当前时间，已保留草稿';
+      return false;
     }
 
-    const changed =
-      cleanTitle !== note.title ||
-      draftContent !== note.content ||
-      nextGroupId !== note.groupId ||
-      remindChanged;
-
-    if (!changed) {
-      onexpand(null);
-      return;
+    const patchedFields = getDirtyNoteFields(submittedDraft, submittedSnapshot);
+    const patch = buildNoteUpdatePatch(note.id, submittedDraft, submittedSnapshot, { force });
+    if (!patch) {
+      conflictMessage = null;
+      saveError = null;
+      if (closeOnSuccess) {
+        onexpand(null);
+      }
+      return true;
     }
 
     saving = true;
+    saveError = null;
     try {
-      const payload: UpdateNoteInput = {
-        id: note.id,
-        title: cleanTitle,
-        content: draftContent
-      };
-      if (nextGroupId !== note.groupId) {
-        if (nextGroupId === null) {
-          payload.clearGroup = true;
-        } else {
-          payload.groupId = nextGroupId;
+      const updated = await onupdate(patch);
+      const liveDraft = buildCurrentDraft(submittedSnapshot);
+      const reconciled = reconcileAfterSaveResponse(
+        liveDraft,
+        submittedDraft,
+        submittedSnapshot,
+        updated,
+        patchedFields
+      );
+
+      let nextDraft = reconciled.draft;
+      let nextSnapshot = reconciled.snapshot;
+      const conflictingFields = [...reconciled.remoteConflictingFields];
+      let latestVersion = updated.version;
+
+      if (note.version > updated.version) {
+        const syncedNewer = syncNoteEditStateWithRemote(
+          nextDraft,
+          nextSnapshot,
+          createNoteEditSnapshot(note)
+        );
+        nextDraft = syncedNewer.draft;
+        nextSnapshot = syncedNewer.snapshot;
+        latestVersion = note.version;
+        for (const f of syncedNewer.remoteConflictingFields) {
+          if (!conflictingFields.includes(f)) {
+            conflictingFields.push(f);
+          }
         }
       }
-      if (remindChanged) {
-        if (nextRemindAt === null) {
-          payload.clearRemind = true;
-        } else {
-          payload.remindAt = nextRemindAt;
-        }
+
+      draftTitle = nextDraft.title;
+      draftContent = nextDraft.content;
+      draftGroupId = nextDraft.groupId ?? '';
+      if (draftRemind === submittedRemindInput) {
+        draftRemind = toDatetimeLocalValue(nextDraft.remindAt);
       }
-      await onupdate(payload);
-      onexpand(null);
+      editSnapshot = nextSnapshot;
+      lastSeenRemoteVersion = latestVersion;
+
+      if (conflictingFields.length > 0) {
+        conflictMessage = `该备忘的${formatConflictFieldLabels(conflictingFields)}已在其他窗口修改，已保留当前草稿`;
+        saveError = null;
+        emitDraftSessionSnapshot();
+        return false;
+      }
+
+      conflictMessage = null;
+      saveError = null;
+
+      // If the user typed additional edits while this save was in flight, keep the editor open
+      // with their new draft intact and prevent callers (pin / toggle-done) from switching away.
+      if (reconciled.hasPostSubmitEdits) {
+        emitDraftSessionSnapshot();
+        return false;
+      }
+
+      if (closeOnSuccess) {
+        onexpand(null);
+      } else {
+        emitDraftSessionSnapshot();
+      }
+      return true;
+    } catch (err) {
+      if (isNoteConflictError(err)) {
+        conflictMessage = formatNoteConflictMessage(err);
+        saveError = null;
+      } else {
+        saveError = formatSaveError(err);
+      }
+      return false;
     } finally {
       saving = false;
     }
@@ -311,13 +546,13 @@
           </span>
         {/if}
         {#if isCrossDay}
-          <span class="meta-recorded" title={`录入时间：${formatShortDateTime(note.createdAt)}`}>
+          <span class="meta-recorded" title={`录入时间：${formatShortDateTime(note.createdAt, effectiveNow)}`}>
             {recordedAtLabel}
           </span>
         {/if}
         {#if note.remindAt}
           <span class="meta-remind" class:is-overdue={isOverdue}>
-            {formatShortDateTime(note.remindAt)}
+            {formatShortDateTime(note.remindAt, effectiveNow)}
           </span>
         {/if}
         {#if contentPreview}
@@ -476,6 +711,50 @@
         {/if}
       </div>
     </div>
+
+    {#if conflictMessage}
+      <div class="editor-conflict-alert" role="alert">
+        <div class="editor-conflict-text">
+          <strong>检测到多窗口编辑冲突</strong>
+          <span>{conflictMessage}</span>
+        </div>
+        <div class="editor-conflict-actions">
+          <button
+            type="button"
+            class="editor-btn is-primary"
+            disabled={saving || isDraftRemindPast}
+            onclick={() => void saveEdits({ force: true })}
+          >
+            覆盖保存
+          </button>
+          <button
+            type="button"
+            class="editor-btn"
+            disabled={saving}
+            onclick={reloadLatestRemoteNote}
+          >
+            加载最新
+          </button>
+        </div>
+      </div>
+    {:else if saveError}
+      <div class="editor-conflict-alert" role="alert">
+        <div class="editor-conflict-text">
+          <strong>保存失败，草稿已保留</strong>
+          <span>{saveError}</span>
+        </div>
+        <div class="editor-conflict-actions">
+          <button
+            type="button"
+            class="editor-btn is-primary"
+            disabled={saving || isDraftRemindPast}
+            onclick={() => void saveEdits()}
+          >
+            重试保存
+          </button>
+        </div>
+      </div>
+    {/if}
 
     <div class="editor-footer">
       {#if draftRemind}
@@ -833,6 +1112,41 @@
     font-size: 10.5px;
     color: var(--danger, #e5484d);
     line-height: 1.35;
+  }
+
+  .editor-conflict-alert {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 7px 9px;
+    border-radius: 7px;
+    background: rgba(229, 72, 77, 0.1);
+    border: 1px solid rgba(229, 72, 77, 0.28);
+  }
+
+  .editor-conflict-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 11px;
+    line-height: 1.4;
+    color: var(--text-primary);
+  }
+
+  .editor-conflict-text strong {
+    color: var(--danger, #e5484d);
+    font-weight: 600;
+  }
+
+  .editor-conflict-text span {
+    color: var(--text-secondary);
+    word-break: break-word;
+  }
+
+  .editor-conflict-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
   }
 
   .editor-footer {

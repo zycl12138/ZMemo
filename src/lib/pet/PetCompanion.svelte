@@ -168,6 +168,8 @@
   let petGhostOpacity = $state<number>(DEFAULT_PET_GHOST_OPACITY);
   let previewPetOpacity = $state<number | null>(null);
   let previewPetGhostOpacity = $state<number | null>(null);
+  let localOpacityPreviewActive = false;
+  let prevMenuOpen = false;
   let petMischiefEnabled = $state(true);
   let petRoutineEnabled = $state(true);
   let petRpgEnabled = $state(true);
@@ -1369,9 +1371,19 @@
     }
   }
 
+  function clearLocalOpacityPreview(): void {
+    const shouldClear = localOpacityPreviewActive || (prevMenuOpen && previewPetOpacity !== null);
+    localOpacityPreviewActive = false;
+    if (shouldClear) {
+      previewPetOpacity = null;
+      void emitPetOpacityPreview({}).catch(() => {});
+    }
+  }
+
   function handleInWindowOpacityInput(event: Event): void {
     const target = event.currentTarget as HTMLInputElement;
     const nextOpacity = normalizePetOpacity(Number(target.value), DEFAULT_PET_OPACITY);
+    localOpacityPreviewActive = true;
     previewPetOpacity = nextOpacity;
     void emitPetOpacityPreview({ petOpacity: nextOpacity }).catch(() => {});
   }
@@ -1379,12 +1391,14 @@
   async function handleInWindowOpacityCommit(event: Event): Promise<void> {
     const target = event.currentTarget as HTMLInputElement;
     const nextOpacity = normalizePetOpacity(Number(target.value), DEFAULT_PET_OPACITY);
+    const prevOpacity = petOpacity;
     petOpacity = nextOpacity;
     try {
       await updateSettings({ petOpacity: nextOpacity });
     } catch {
-      // Ignore transient errors in preview mode
+      petOpacity = prevOpacity;
     } finally {
+      localOpacityPreviewActive = false;
       previewPetOpacity = null;
       void emitPetOpacityPreview({}).catch(() => {});
     }
@@ -3150,6 +3164,7 @@
       unlistenSettings?.();
       unlistenFocus?.();
       unlistenOpacityPreview?.();
+      clearLocalOpacityPreview();
     };
   });
 
@@ -3247,12 +3262,21 @@
     };
   });
 
-  // Resume deferred rest-pose rotation once right-click menu closes
+  // Resume deferred rest-pose rotation and clear uncommitted opacity preview when right-click menu closes
   $effect(() => {
     const isMenuOpen = menuOpen;
-    if (isMenuOpen || context === 'empty') return;
+    if (context === 'empty') return;
     untrack(() => {
-      resumeDeferredRestRotation();
+      const wasMenuOpen = prevMenuOpen;
+      prevMenuOpen = isMenuOpen;
+      if (!isMenuOpen) {
+        if (wasMenuOpen && (localOpacityPreviewActive || previewPetOpacity !== null)) {
+          localOpacityPreviewActive = false;
+          previewPetOpacity = null;
+          void emitPetOpacityPreview({}).catch(() => {});
+        }
+        resumeDeferredRestRotation();
+      }
     });
   });
 

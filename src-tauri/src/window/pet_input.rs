@@ -175,6 +175,78 @@ fn should_dismiss_menu(
     (fresh_primary || fresh_secondary) && cursor_outside_window
 }
 
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct PassthroughGate {
+    passthrough_enabled: bool,
+    ghost_suspended: bool,
+    drag_suspended: bool,
+    menu_open: bool,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl PassthroughGate {
+    fn is_suspended(&self) -> bool {
+        self.ghost_suspended || self.drag_suspended
+    }
+
+    fn can_probe_hit_test(&self, has_regions: bool) -> bool {
+        !self.is_suspended() && self.passthrough_enabled && !self.menu_open && has_regions
+    }
+
+    /// Returns `(should_probe_if_visible, should_ensure_clickable)`.
+    fn on_set_hit_regions(&mut self, apply_now: bool, has_regions: bool) -> (bool, bool) {
+        if !apply_now || self.is_suspended() {
+            self.passthrough_enabled = false;
+            return (false, false);
+        }
+        if !has_regions {
+            self.passthrough_enabled = false;
+            return (false, true);
+        }
+        self.passthrough_enabled = true;
+        (!self.menu_open, false)
+    }
+
+    fn on_clear_for_drag(&mut self) {
+        self.drag_suspended = true;
+        self.passthrough_enabled = false;
+    }
+
+    fn on_suspend_for_ghost(&mut self) {
+        self.ghost_suspended = true;
+        self.passthrough_enabled = false;
+    }
+
+    /// Scale-factor changes must NEVER clear `ghost_suspended` or `drag_suspended`.
+    fn on_reapply_for_scale_change(&mut self, has_regions: bool) -> bool {
+        if self.is_suspended() {
+            return false;
+        }
+        if !has_regions {
+            self.passthrough_enabled = false;
+            return false;
+        }
+        self.passthrough_enabled = true;
+        !self.menu_open
+    }
+
+    fn on_resume_from_ghost(&mut self, has_regions: bool) -> bool {
+        self.ghost_suspended = false;
+        self.on_reapply_for_scale_change(has_regions)
+    }
+
+    fn on_resume_after_drag(&mut self, has_regions: bool) -> bool {
+        self.drag_suspended = false;
+        self.on_reapply_for_scale_change(has_regions)
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn should_run_hit_test_probe(window_visible: bool, assume_visible: bool) -> bool {
+    window_visible || assume_visible
+}
+
 /// Install the desktop-pet Win32 frameless & input subclass immediately after window creation
 /// (before the window is shown) with 0 active timers until hit regions or the menu activate.
 /// On non-Windows platforms this is a clean no-op.
@@ -248,12 +320,38 @@ pub fn suspend_for_ghost(window: &WebviewWindow) {
     }
 }
 
-/// Re-enable dynamic passthrough using cached logical hit regions and the window's current scale
-/// factor (called on `ScaleFactorChanged`, drag end, and leaving Ghost/Hidden mode).
+/// Re-evaluate dynamic passthrough after a DPI/scale-factor change WITHOUT clearing Ghost or
+/// active-drag suspension flags.
 pub fn reapply_for_scale_change(window: &WebviewWindow) {
     #[cfg(target_os = "windows")]
     {
         windows::reapply_for_scale_change(window);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
+    }
+}
+
+/// Clear Ghost click-through suspension and resume dynamic passthrough when not dragging or
+/// displaying the right-click menu.
+pub fn resume_from_ghost(window: &WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        windows::resume_from_ghost(window);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
+    }
+}
+
+/// Clear drag suspension after drag finishes and resume dynamic passthrough when not in Ghost
+/// mode or displaying the right-click menu.
+pub fn resume_after_drag(window: &WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        windows::resume_after_drag(window);
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -322,9 +420,7 @@ mod windows {
         app: AppHandle,
         window: WebviewWindow,
         cached_regions: Vec<PetHitRegion>,
-        passthrough_enabled: bool,
-        ghost_suspended: bool,
-        menu_open: bool,
+        gate: PassthroughGate,
         current_transparent: Option<bool>,
         last_cursor_pt: Option<(i32, i32)>,
         last_probe_key: Option<(i32, i32, i32, i32)>,
@@ -484,9 +580,7 @@ mod windows {
                     app,
                     window,
                     cached_regions: Vec::new(),
-                    passthrough_enabled: false,
-                    ghost_suspended: false,
-                    menu_open: false,
+                    gate: PassthroughGate::default(),
                     current_transparent: Some(initial_transparent),
                     last_cursor_pt: None,
                     last_probe_key: None,
@@ -505,7 +599,7 @@ mod windows {
         let win_to_clear: Option<WebviewWindow> = PET_INPUTS.with(|map| {
             let mut map = map.borrow_mut();
             let entry = map.get_mut(&key)?;
-            if entry.ghost_suspended {
+            if entry.gate.ghost_suspended {
                 return None;
             }
             let actual_transparent = read_hwnd_transparent(hwnd);
@@ -520,7 +614,7 @@ mod windows {
             if crate::platform::windows::set_desktop_pet_click_through(&win, false).is_ok() {
                 PET_INPUTS.with(|map| {
                     if let Some(entry) = map.borrow_mut().get_mut(&key) {
-                        if !entry.ghost_suspended {
+                        if !entry.gate.ghost_suspended {
                             entry.current_transparent = Some(false);
                         }
                     }
@@ -529,9 +623,9 @@ mod windows {
         }
     }
 
-    unsafe fn evaluate_pet_hit_test(hwnd: HWND, force_probe: bool) {
+    unsafe fn evaluate_pet_hit_test(hwnd: HWND, force_probe: bool, assume_visible: bool) {
         let key = hwnd as isize;
-        if IsWindowVisible(hwnd) == 0 {
+        if !should_run_hit_test_probe(IsWindowVisible(hwnd) != 0, assume_visible) {
             PET_INPUTS.with(|map| {
                 if let Some(entry) = map.borrow_mut().get_mut(&key) {
                     set_hit_test_timer_interval(hwnd, entry, 0);
@@ -560,11 +654,7 @@ mod windows {
         let update_action: Option<(WebviewWindow, bool)> = PET_INPUTS.with(|map| {
             let mut map = map.borrow_mut();
             let entry = map.get_mut(&key)?;
-            if entry.ghost_suspended
-                || !entry.passthrough_enabled
-                || entry.menu_open
-                || entry.cached_regions.is_empty()
-            {
+            if !entry.gate.can_probe_hit_test(!entry.cached_regions.is_empty()) {
                 set_hit_test_timer_interval(hwnd, entry, 0);
                 return None;
             }
@@ -617,7 +707,7 @@ mod windows {
             {
                 PET_INPUTS.with(|map| {
                     if let Some(entry) = map.borrow_mut().get_mut(&key) {
-                        if !entry.ghost_suspended {
+                        if !entry.gate.ghost_suspended {
                             entry.current_transparent = Some(want_transparent);
                         }
                     }
@@ -635,10 +725,8 @@ mod windows {
             let Some(entry) = map.get_mut(&key) else {
                 return (None, false);
             };
-            entry.menu_open = false;
-            let resume = !entry.ghost_suspended
-                && entry.passthrough_enabled
-                && !entry.cached_regions.is_empty();
+            entry.gate.menu_open = false;
+            let resume = entry.gate.can_probe_hit_test(!entry.cached_regions.is_empty());
             if entry.menu_timer_active {
                 entry.menu_timer_active = false;
                 (Some(entry.app.clone()), resume)
@@ -707,7 +795,7 @@ mod windows {
                     entry.last_move_at = Instant::now();
                     if !shown {
                         set_hit_test_timer_interval(hwnd, entry, 0);
-                        entry.menu_open = false;
+                        entry.gate.menu_open = false;
                         let dismiss = if entry.menu_timer_active {
                             entry.menu_timer_active = false;
                             Some(entry.app.clone())
@@ -717,10 +805,7 @@ mod windows {
                         (dismiss, false)
                     } else {
                         entry.current_transparent = Some(read_hwnd_transparent(hwnd));
-                        let probe = !entry.ghost_suspended
-                            && entry.passthrough_enabled
-                            && !entry.menu_open
-                            && !entry.cached_regions.is_empty();
+                        let probe = entry.gate.can_probe_hit_test(!entry.cached_regions.is_empty());
                         (None, probe)
                     }
                 });
@@ -728,11 +813,13 @@ mod windows {
                     let _ = KillTimer(hwnd, PET_MENU_TIMER_ID);
                     let _ = app.emit_to(DESKTOP_PET_LABEL, EVENT_PET_MENU_DISMISS, ());
                 } else if should_probe {
-                    evaluate_pet_hit_test(hwnd, true);
+                    let ret = DefSubclassProc(hwnd, msg, wp, lp);
+                    evaluate_pet_hit_test(hwnd, true, true);
+                    return ret;
                 }
             }
             WM_TIMER if wp == PET_HIT_TEST_TIMER_ID => {
-                evaluate_pet_hit_test(hwnd, false);
+                evaluate_pet_hit_test(hwnd, false, false);
             }
             WM_TIMER if wp == PET_MENU_TIMER_ID => {
                 if IsWindowVisible(hwnd) == 0 {
@@ -768,7 +855,7 @@ mod windows {
                                 let _ = app.emit_to(DESKTOP_PET_LABEL, EVENT_PET_MENU_DISMISS, ());
                             }
                             if resume_hit_test {
-                                evaluate_pet_hit_test(hwnd, true);
+                                evaluate_pet_hit_test(hwnd, true, false);
                             }
                         }
                     }
@@ -821,29 +908,18 @@ mod windows {
                 };
                 entry.cached_regions = regions;
                 entry.last_probe_key = None;
-                if !apply_now {
-                    entry.passthrough_enabled = false;
+                let (can_probe, ensure_clickable) = entry
+                    .gate
+                    .on_set_hit_regions(apply_now, !entry.cached_regions.is_empty());
+                if !entry.gate.passthrough_enabled {
                     set_hit_test_timer_interval(h, entry, 0);
-                    return (false, false);
                 }
-                if entry.ghost_suspended {
-                    entry.passthrough_enabled = false;
-                    set_hit_test_timer_interval(h, entry, 0);
-                    return (false, false);
-                }
-                if entry.cached_regions.is_empty() {
-                    entry.passthrough_enabled = false;
-                    set_hit_test_timer_interval(h, entry, 0);
-                    return (false, true);
-                }
-                entry.passthrough_enabled = true;
-                let probe = !entry.menu_open && IsWindowVisible(h) != 0;
-                (probe, false)
+                (can_probe && IsWindowVisible(h) != 0, ensure_clickable)
             });
             if ensure_clickable {
                 ensure_clickable_if_not_ghost(h);
             } else if should_probe {
-                evaluate_pet_hit_test(h, true);
+                evaluate_pet_hit_test(h, true, false);
             }
         });
         Ok(())
@@ -861,7 +937,7 @@ mod windows {
             let key = h as isize;
             PET_INPUTS.with(|map| {
                 if let Some(entry) = map.borrow_mut().get_mut(&key) {
-                    entry.passthrough_enabled = false;
+                    entry.gate.on_clear_for_drag();
                     entry.last_probe_key = None;
                     set_hit_test_timer_interval(h, entry, 0);
                 }
@@ -882,8 +958,7 @@ mod windows {
             let key = h as isize;
             PET_INPUTS.with(|map| {
                 if let Some(entry) = map.borrow_mut().get_mut(&key) {
-                    entry.ghost_suspended = true;
-                    entry.passthrough_enabled = false;
+                    entry.gate.on_suspend_for_ghost();
                     entry.current_transparent = Some(true);
                     entry.last_cursor_pt = None;
                     entry.last_probe_key = None;
@@ -908,20 +983,92 @@ mod windows {
                 let Some(entry) = map.get_mut(&key) else {
                     return false;
                 };
-                entry.ghost_suspended = false;
+                if entry.gate.is_suspended() {
+                    return false;
+                }
                 entry.current_transparent = Some(read_hwnd_transparent(h));
                 entry.last_cursor_pt = None;
                 entry.last_probe_key = None;
-                if entry.cached_regions.is_empty() {
-                    entry.passthrough_enabled = false;
+                let can_probe = entry
+                    .gate
+                    .on_reapply_for_scale_change(!entry.cached_regions.is_empty());
+                if !entry.gate.passthrough_enabled {
                     set_hit_test_timer_interval(h, entry, 0);
-                    return false;
                 }
-                entry.passthrough_enabled = true;
-                !entry.menu_open && IsWindowVisible(h) != 0
+                can_probe && IsWindowVisible(h) != 0
             });
             if should_probe {
-                evaluate_pet_hit_test(h, true);
+                evaluate_pet_hit_test(h, true, false);
+            }
+        });
+    }
+
+    pub fn resume_from_ghost(window: &WebviewWindow) {
+        let Ok(hwnd) = valid_hwnd(window) else {
+            return;
+        };
+        let win = window.clone();
+        dispatch_to_ui_thread(window, hwnd, false, move |h| unsafe {
+            if !install_subclass_on_ui_thread(h, win) {
+                return;
+            }
+            let key = h as isize;
+            let should_probe = PET_INPUTS.with(|map| {
+                let mut map = map.borrow_mut();
+                let Some(entry) = map.get_mut(&key) else {
+                    return false;
+                };
+                let can_probe = entry
+                    .gate
+                    .on_resume_from_ghost(!entry.cached_regions.is_empty());
+                if entry.gate.is_suspended() {
+                    return false;
+                }
+                entry.current_transparent = Some(read_hwnd_transparent(h));
+                entry.last_cursor_pt = None;
+                entry.last_probe_key = None;
+                if !entry.gate.passthrough_enabled {
+                    set_hit_test_timer_interval(h, entry, 0);
+                }
+                can_probe && IsWindowVisible(h) != 0
+            });
+            if should_probe {
+                evaluate_pet_hit_test(h, true, false);
+            }
+        });
+    }
+
+    pub fn resume_after_drag(window: &WebviewWindow) {
+        let Ok(hwnd) = valid_hwnd(window) else {
+            return;
+        };
+        let win = window.clone();
+        dispatch_to_ui_thread(window, hwnd, false, move |h| unsafe {
+            if !install_subclass_on_ui_thread(h, win) {
+                return;
+            }
+            let key = h as isize;
+            let should_probe = PET_INPUTS.with(|map| {
+                let mut map = map.borrow_mut();
+                let Some(entry) = map.get_mut(&key) else {
+                    return false;
+                };
+                let can_probe = entry
+                    .gate
+                    .on_resume_after_drag(!entry.cached_regions.is_empty());
+                if entry.gate.is_suspended() {
+                    return false;
+                }
+                entry.current_transparent = Some(read_hwnd_transparent(h));
+                entry.last_cursor_pt = None;
+                entry.last_probe_key = None;
+                if !entry.gate.passthrough_enabled {
+                    set_hit_test_timer_interval(h, entry, 0);
+                }
+                can_probe && IsWindowVisible(h) != 0
+            });
+            if should_probe {
+                evaluate_pet_hit_test(h, true, false);
             }
         });
     }
@@ -937,7 +1084,7 @@ mod windows {
             if !open {
                 let (_, resume_hit_test) = stop_menu_watch(h);
                 if resume_hit_test && IsWindowVisible(h) != 0 {
-                    evaluate_pet_hit_test(h, true);
+                    evaluate_pet_hit_test(h, true, false);
                 }
                 return;
             }
@@ -947,15 +1094,15 @@ mod windows {
             }
             let key = h as isize;
             let initial_input = sample_menu_input_state();
-            let ghost_active = PET_INPUTS.with(|map| {
+            let suspended = PET_INPUTS.with(|map| {
                 let mut map = map.borrow_mut();
                 let Some(entry) = map.get_mut(&key) else {
                     return true;
                 };
-                if entry.ghost_suspended {
+                if entry.gate.is_suspended() {
                     return true;
                 }
-                entry.menu_open = true;
+                entry.gate.menu_open = true;
                 set_hit_test_timer_interval(h, entry, 0);
                 entry.prev_input = initial_input;
                 if !entry.menu_timer_active
@@ -965,7 +1112,7 @@ mod windows {
                 }
                 false
             });
-            if !ghost_active {
+            if !suspended {
                 ensure_clickable_if_not_ghost(h);
             }
         });
@@ -1288,5 +1435,63 @@ mod tests {
                 | WS_EX_TRANSPARENT
         );
         assert_eq!(strip_borderless_popup_ex_style(cleaned), cleaned);
+    }
+
+    #[test]
+    fn passthrough_gate_isolates_ghost_drag_scale_and_show_window_probe() {
+        let mut gate = PassthroughGate::default();
+
+        // Normal set_hit_regions activates passthrough & probing.
+        assert_eq!(gate.on_set_hit_regions(true, true), (true, false));
+        assert!(gate.passthrough_enabled);
+        assert!(gate.can_probe_hit_test(true));
+
+        // 1. Active drag sets drag_suspended=true; racy set_hit_regions or ScaleFactorChanged
+        //    MUST NOT re-enable passthrough until resume_after_drag is called.
+        gate.on_clear_for_drag();
+        assert!(gate.drag_suspended);
+        assert!(!gate.passthrough_enabled);
+        assert_eq!(gate.on_set_hit_regions(true, true), (false, false));
+        assert!(!gate.passthrough_enabled);
+        assert!(!gate.on_reapply_for_scale_change(true));
+        assert!(gate.drag_suspended);
+        assert!(!gate.passthrough_enabled);
+
+        // resume_after_drag clears drag_suspended and resumes passthrough.
+        assert!(gate.on_resume_after_drag(true));
+        assert!(!gate.drag_suspended);
+        assert!(gate.passthrough_enabled);
+
+        // 2. Ghost mode sets ghost_suspended=true; racy set_hit_regions, ScaleFactorChanged,
+        //    and resume_after_drag MUST NOT clear ghost_suspended or enable passthrough.
+        gate.on_suspend_for_ghost();
+        assert!(gate.ghost_suspended);
+        assert!(!gate.passthrough_enabled);
+        assert_eq!(gate.on_set_hit_regions(true, true), (false, false));
+        assert!(!gate.on_reapply_for_scale_change(true));
+        assert!(gate.ghost_suspended);
+        assert!(!gate.on_resume_after_drag(true));
+        assert!(gate.ghost_suspended);
+        assert!(!gate.passthrough_enabled);
+
+        // 3. Concurrent drag + ghost: resume_from_ghost stays suspended until resume_after_drag too.
+        gate.on_clear_for_drag();
+        assert!(!gate.on_resume_from_ghost(true));
+        assert!(!gate.ghost_suspended);
+        assert!(gate.drag_suspended);
+        assert!(!gate.passthrough_enabled);
+        assert!(gate.on_resume_after_drag(true));
+        assert!(gate.passthrough_enabled);
+
+        // 4. Open menu blocks probing while keeping passthrough armed for menu close.
+        gate.menu_open = true;
+        assert!(!gate.can_probe_hit_test(true));
+        assert!(!gate.on_reapply_for_scale_change(true));
+        assert!(gate.passthrough_enabled);
+
+        // 5. WM_SHOWWINDOW(TRUE) before WS_VISIBLE flips uses assume_visible=true so timer is not killed.
+        assert!(!should_run_hit_test_probe(false, false));
+        assert!(should_run_hit_test_probe(false, true));
+        assert!(should_run_hit_test_probe(true, false));
     }
 }

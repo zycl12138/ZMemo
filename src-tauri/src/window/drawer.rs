@@ -712,8 +712,10 @@ pub fn drawer_collapse(app: &AppHandle) -> Result<DrawerStateDto, String> {
         #[cfg(not(target_os = "windows"))]
         {
             apply_drawer_always_on_top(&window, true, prefs.always_on_top);
-            let _ = window.unminimize();
-            let _ = window.show();
+            if window.is_minimized().unwrap_or(false) {
+                let _ = window.unminimize();
+            }
+            platform::show_tool_window_no_activate(&window);
         }
     }
 
@@ -1597,6 +1599,128 @@ pub fn sync_drawer_from_settings(app: &AppHandle, settings: &AppSettingsDto) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DrawerDisplayRecoveryTarget {
+    NoOp,
+    Docked(ResolvedDrawerPlacement),
+    Floating(WindowRect),
+}
+
+fn compute_drawer_display_recovery_target(
+    monitors: &[MonitorRect],
+    snapshot: &DrawerStateDto,
+    prefs: DrawerRuntimePrefs,
+    peeking: bool,
+    current_rect: Option<WindowRect>,
+) -> DrawerDisplayRecoveryTarget {
+    if monitors.is_empty() {
+        return DrawerDisplayRecoveryTarget::NoOp;
+    }
+    if snapshot.collapsed && !prefs.edge_dock_enabled {
+        return DrawerDisplayRecoveryTarget::NoOp;
+    }
+    if snapshot.docked && prefs.edge_dock_enabled {
+        let side = DockSide::parse(&snapshot.dock_side).unwrap_or(DockSide::Right);
+        let mode = if snapshot.collapsed {
+            if peeking {
+                DrawerSizeMode::Peek
+            } else {
+                DrawerSizeMode::Collapsed
+            }
+        } else {
+            DrawerSizeMode::Expanded
+        };
+        let Some(placement) =
+            compute_drawer_rect_for_mode_with_dims(monitors, side, mode, current_rect, prefs.dims)
+        else {
+            return DrawerDisplayRecoveryTarget::NoOp;
+        };
+        if let Some(cur) = current_rect {
+            #[cfg(target_os = "macos")]
+            let (target_w, target_h) = (placement.logical_width, placement.logical_height);
+            #[cfg(not(target_os = "macos"))]
+            let (target_w, target_h) = (
+                placement.physical_width as f64,
+                placement.physical_height as f64,
+            );
+            if (cur.x - placement.physical_x as f64).abs() < 0.5
+                && (cur.y - placement.physical_y as f64).abs() < 0.5
+                && (cur.width - target_w).abs() < 0.5
+                && (cur.height - target_h).abs() < 0.5
+            {
+                return DrawerDisplayRecoveryTarget::NoOp;
+            }
+        }
+        return DrawerDisplayRecoveryTarget::Docked(placement);
+    }
+
+    let Some(cur) = current_rect else {
+        return DrawerDisplayRecoveryTarget::NoOp;
+    };
+    let target = compute_floating_drawer_resize_on_current_monitor(monitors, cur, prefs.dims);
+    if (cur.x - target.x).abs() < 0.5
+        && (cur.y - target.y).abs() < 0.5
+        && (cur.width - target.width).abs() < 0.5
+        && (cur.height - target.height).abs() < 0.5
+    {
+        return DrawerDisplayRecoveryTarget::NoOp;
+    }
+    DrawerDisplayRecoveryTarget::Floating(target)
+}
+
+/// Safely re-snap a docked drawer (avoiding inter-monitor seams) or clamp a visible floating
+/// drawer back into monitor work areas after display hotplug / resolution / DPI changes.
+/// Never interrupts active dragging/resizing, never touches hidden-in-place drawers, and never
+/// steals focus.
+pub fn recover_drawer_after_display_change(app: &AppHandle) {
+    if DRAWER_DRAGGING.load(Ordering::Relaxed) || DRAWER_RESIZING.load(Ordering::Relaxed) {
+        return;
+    }
+    let Ok(snapshot) = get_drawer_state(app) else {
+        return;
+    };
+    let prefs = read_drawer_prefs(app);
+    if snapshot.collapsed && !prefs.edge_dock_enabled {
+        return;
+    }
+    let Some(window) = app.get_webview_window(DRAWER_LABEL) else {
+        return;
+    };
+    if window.is_minimized().unwrap_or(false) || !window.is_visible().unwrap_or(false) {
+        return;
+    }
+
+    let monitors = collect_monitors(&window);
+    let current_rect = read_current_window_rect(&window);
+    let peeking = DRAWER_PEEKING.load(Ordering::Relaxed);
+
+    match compute_drawer_display_recovery_target(&monitors, &snapshot, prefs, peeking, current_rect)
+    {
+        DrawerDisplayRecoveryTarget::NoOp => {}
+        DrawerDisplayRecoveryTarget::Docked(placement) => {
+            if let Err(err) = apply_drawer_placement(&window, placement, None) {
+                crate::diagnostics::record_log("WARN", "drawer", err);
+            } else {
+                crate::window::pet::notify_zmemo_window_changed();
+            }
+        }
+        DrawerDisplayRecoveryTarget::Floating(target) => {
+            if let Err(err) = platform::set_window_frame_desktop(
+                &window,
+                target.x,
+                target.y,
+                target.width,
+                target.height,
+                None,
+            ) {
+                crate::diagnostics::record_log("WARN", "drawer", err);
+            } else {
+                crate::window::pet::notify_zmemo_window_changed();
+            }
+        }
+    }
+}
+
 pub fn sync_drawer_dock_side_from_settings(app: &AppHandle, side_str: &str) {
     let Ok(side) = DockSide::parse(side_str) else {
         return;
@@ -1928,5 +2052,134 @@ mod tests {
         assert!(is_drawer_vibrancy_suppressed());
         seed_initial_vibrancy_suppression(false);
         assert!(!is_drawer_vibrancy_suppressed());
+    }
+
+    #[test]
+    fn drawer_display_recovery_resnaps_docked_avoids_seams_and_clamps_floating() {
+        let primary = MonitorRect::simple(0.0, 0.0, 1920.0, 1080.0, true);
+        let right_ext = MonitorRect::simple(1920.0, 0.0, 1920.0, 1080.0, false);
+        let prefs = DrawerRuntimePrefs::default();
+
+        // 1. Docked collapsed strip stranded on unplugged right monitor -> re-snaps to primary right outer edge
+        let docked_collapsed = DrawerStateDto {
+            collapsed: true,
+            pinned: false,
+            docked: true,
+            dock_side: "right".to_string(),
+            sleeping: true,
+        };
+        let stranded_strip = WindowRect {
+            x: 3834.0,
+            y: 472.0,
+            width: DRAWER_COLLAPSED_WIDTH,
+            height: 136.0,
+        };
+        let recovered_dock = compute_drawer_display_recovery_target(
+            &[primary],
+            &docked_collapsed,
+            prefs,
+            false,
+            Some(stranded_strip),
+        );
+        match recovered_dock {
+            DrawerDisplayRecoveryTarget::Docked(p) => {
+                assert_eq!(p.monitor_index, 0);
+                assert_eq!(p.physical_x, (1920.0 - DRAWER_COLLAPSED_WIDTH) as i32);
+            }
+            other => panic!("expected Docked recovery, got {other:?}"),
+        }
+
+        // 2. New monitor plugged in to the right of primary -> drawer previously on primary's right
+        //    seam re-snaps onto the new unobstructed outer right edge of right_ext!
+        let seam_strip = WindowRect {
+            x: 1920.0 - DRAWER_COLLAPSED_WIDTH,
+            y: 472.0,
+            width: DRAWER_COLLAPSED_WIDTH,
+            height: 136.0,
+        };
+        let seam_recovered = compute_drawer_display_recovery_target(
+            &[primary, right_ext],
+            &docked_collapsed,
+            prefs,
+            false,
+            Some(seam_strip),
+        );
+        match seam_recovered {
+            DrawerDisplayRecoveryTarget::Docked(p) => {
+                assert_eq!(p.monitor_index, 1);
+                assert_eq!(p.physical_x, (3840.0 - DRAWER_COLLAPSED_WIDTH) as i32);
+            }
+            other => panic!("expected seam-safe Docked recovery, got {other:?}"),
+        }
+
+        // 3. Visible floating drawer offscreen after unplug -> clamps back into primary work area
+        let floating_state = DrawerStateDto {
+            collapsed: false,
+            pinned: false,
+            docked: false,
+            dock_side: "right".to_string(),
+            sleeping: false,
+        };
+        let offscreen_floating = WindowRect {
+            x: 2400.0,
+            y: 900.0,
+            width: DRAWER_EXPANDED_WIDTH,
+            height: DRAWER_EXPANDED_HEIGHT,
+        };
+        let recovered_floating = compute_drawer_display_recovery_target(
+            &[primary],
+            &floating_state,
+            prefs,
+            false,
+            Some(offscreen_floating),
+        );
+        match recovered_floating {
+            DrawerDisplayRecoveryTarget::Floating(r) => {
+                assert_eq!(r.x, 1920.0 - DRAWER_EXPANDED_WIDTH);
+                assert_eq!(r.y, 1080.0 - DRAWER_EXPANDED_HEIGHT);
+            }
+            other => panic!("expected Floating recovery, got {other:?}"),
+        }
+
+        // 4. Floating drawer already cleanly inside monitor -> NoOp
+        let valid_floating = WindowRect {
+            x: 500.0,
+            y: 200.0,
+            width: DRAWER_EXPANDED_WIDTH,
+            height: DRAWER_EXPANDED_HEIGHT,
+        };
+        assert_eq!(
+            compute_drawer_display_recovery_target(
+                &[primary],
+                &floating_state,
+                prefs,
+                false,
+                Some(valid_floating),
+            ),
+            DrawerDisplayRecoveryTarget::NoOp
+        );
+
+        // 5. Hidden-in-place drawer (collapsed + edge_dock_enabled=false) -> NoOp
+        let hidden_prefs = DrawerRuntimePrefs {
+            edge_dock_enabled: false,
+            ..prefs
+        };
+        let hidden_state = DrawerStateDto {
+            collapsed: true,
+            pinned: false,
+            docked: false,
+            dock_side: "right".to_string(),
+            sleeping: true,
+        };
+        assert_eq!(
+            compute_drawer_display_recovery_target(
+                &[primary],
+                &hidden_state,
+                hidden_prefs,
+                false,
+                Some(offscreen_floating),
+            ),
+            DrawerDisplayRecoveryTarget::NoOp
+        );
     }
 }

@@ -19,6 +19,7 @@ pub const EVENT_REMINDER_STATE: &str = "zmemo://reminder-state";
 pub const MAX_SLEEP_SECS: u64 = 60;
 pub const MAX_SLEEP_DURATION: Duration = Duration::from_secs(MAX_SLEEP_SECS);
 const RETRY_BACKOFF_DURATION: Duration = Duration::from_secs(5);
+const PRE_REMIND_DEFER_DURATION: Duration = Duration::from_secs(10);
 const PRE_REMIND_MIN_REMAINING_MS: i64 = 30_000;
 const PRE_REMIND_MIN_RUNWAY_MS: i64 = 30_000;
 const REMINDER_BUBBLE_TITLE_MAX_CHARS: usize = 14;
@@ -49,11 +50,42 @@ pub struct PollOutcome {
     pub next_wait: Option<Duration>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DuePollError {
+    /// Reading/initializing the watermark or querying due notes failed before delivery.
+    ReadOrInit(String),
+    /// Delivering/presenting the reminder card failed; watermark must NOT advance.
+    Delivery(String),
+    /// Delivery succeeded, but persisting the advanced watermark to SQLite failed.
+    WatermarkPersist {
+        delivered_watermark_ms: i64,
+        err: String,
+    },
+}
+
+impl DuePollError {
+    fn into_message(self) -> String {
+        match self {
+            Self::ReadOrInit(err) | Self::Delivery(err) => err,
+            Self::WatermarkPersist { err, .. } => err,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct DuePollStepOutcome {
+    poll: PollOutcome,
+    watermark_persist_pending: bool,
+    persist_err: Option<String>,
+}
+
 struct ReminderRuntime {
     wake_seq: u64,
     revision: u64,
     active_entries: Vec<ActiveReminderEntry>,
     mem_watermark_floor: Option<i64>,
+    next_window_gen: u64,
+    active_window_gen: Option<u64>,
 }
 
 struct ReminderEngine {
@@ -70,10 +102,103 @@ fn engine() -> &'static ReminderEngine {
             revision: 0,
             active_entries: Vec::new(),
             mem_watermark_floor: None,
+            next_window_gen: 0,
+            active_window_gen: None,
         }),
         wake: Condvar::new(),
         started: AtomicBool::new(false),
     })
+}
+
+/// Dedicated lock serializing reminder window presentation and teardown.
+/// Lock ordering: STRICTLY OUTER to `engine().inner` — never acquire `REMINDER_WINDOW_LOCK`
+/// while holding `engine().inner`.
+fn reminder_window_lock() -> &'static Mutex<()> {
+    static REMINDER_WINDOW_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    REMINDER_WINDOW_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExistingWindowDecision {
+    AbortEmpty,
+    ReuseLive,
+    DestroyStaleAndRecreate,
+}
+
+fn decide_existing_window_action(
+    runtime: &Mutex<ReminderRuntime>,
+) -> Result<ExistingWindowDecision, String> {
+    let rt = runtime
+        .lock()
+        .map_err(|e| format!("reminder state lock poisoned: {e}"))?;
+    if rt.active_entries.is_empty() {
+        Ok(ExistingWindowDecision::AbortEmpty)
+    } else if rt.active_window_gen.is_some() {
+        Ok(ExistingWindowDecision::ReuseLive)
+    } else {
+        Ok(ExistingWindowDecision::DestroyStaleAndRecreate)
+    }
+}
+
+fn allocate_candidate_window_gen(runtime: &Mutex<ReminderRuntime>) -> Result<Option<u64>, String> {
+    let mut rt = runtime
+        .lock()
+        .map_err(|e| format!("reminder state lock poisoned: {e}"))?;
+    if rt.active_entries.is_empty() {
+        return Ok(None);
+    }
+    rt.next_window_gen = rt.next_window_gen.wrapping_add(1).max(1);
+    Ok(Some(rt.next_window_gen))
+}
+
+fn try_arm_window_gen(runtime: &Mutex<ReminderRuntime>, window_gen: u64) -> Result<bool, String> {
+    let mut rt = runtime
+        .lock()
+        .map_err(|e| format!("reminder state lock poisoned: {e}"))?;
+    if rt.active_entries.is_empty() {
+        if rt.active_window_gen == Some(window_gen) {
+            rt.active_window_gen = None;
+        }
+        Ok(false)
+    } else {
+        rt.active_window_gen = Some(window_gen);
+        Ok(true)
+    }
+}
+
+fn disarm_window_gen(runtime: &Mutex<ReminderRuntime>, window_gen: u64) {
+    if let Ok(mut rt) = runtime.lock() {
+        if rt.active_window_gen == Some(window_gen) {
+            rt.active_window_gen = None;
+        }
+    }
+}
+
+fn should_defer_pre_reminders(has_due_notes: bool, has_active_card: bool) -> bool {
+    has_due_notes || has_active_card
+}
+
+fn resolve_scheduler_prefs(settings: Result<crate::db::AppSettingsDto, String>) -> (i32, bool) {
+    match settings {
+        Ok(s) => (s.reminder_pet_advance_minutes, s.content_protected),
+        Err(_) => (
+            crate::db::AppSettingsDto::default().reminder_pet_advance_minutes,
+            true,
+        ),
+    }
+}
+
+fn resolve_content_protected(settings: Result<crate::db::AppSettingsDto, String>) -> bool {
+    settings.map(|s| s.content_protected).unwrap_or(true)
+}
+
+fn resolve_window_prefs(
+    settings: Option<Result<crate::db::AppSettingsDto, String>>,
+) -> (String, bool) {
+    match settings {
+        Some(Ok(s)) => (s.skin_id, s.content_protected),
+        _ => (crate::db::AppSettingsDto::default().skin_id, true),
+    }
 }
 
 /// Format the gentle, non-blaming reminder speech bubble text for desktop and in-window pets.
@@ -223,6 +348,28 @@ pub fn has_active_reminders() -> bool {
         .unwrap_or(false)
 }
 
+fn ensure_watermark_initialized_with<FGetWm, FSetWm>(
+    now_ms: i64,
+    mut get_watermark: FGetWm,
+    mut set_watermark: FSetWm,
+) -> Result<i64, String>
+where
+    FGetWm: FnMut() -> Result<Option<i64>, String>,
+    FSetWm: FnMut(i64) -> Result<(), String>,
+{
+    match get_watermark()? {
+        None => {
+            set_watermark(now_ms)?;
+            Ok(now_ms)
+        }
+        Some(wm) if wm > now_ms => {
+            set_watermark(now_ms)?;
+            Ok(now_ms)
+        }
+        Some(wm) => Ok(wm),
+    }
+}
+
 /// Ensure the persisted reminder watermark exists and is never ahead of `now_ms`.
 ///
 /// - On first upgrade (no key in `sync_meta`), initializes watermark to `now_ms` so historically
@@ -231,17 +378,11 @@ pub fn has_active_reminders() -> bool {
 ///   scheduled reminders can still fire.
 /// - Otherwise performs zero writes (zero SSD wear).
 pub fn ensure_watermark_initialized(repo: &NoteRepository, now_ms: i64) -> Result<i64, String> {
-    match repo.get_reminder_watermark()? {
-        None => {
-            repo.set_reminder_watermark(now_ms)?;
-            Ok(now_ms)
-        }
-        Some(wm) if wm > now_ms => {
-            repo.set_reminder_watermark(now_ms)?;
-            Ok(now_ms)
-        }
-        Some(wm) => Ok(wm),
-    }
+    ensure_watermark_initialized_with(
+        now_ms,
+        || repo.get_reminder_watermark(),
+        |wm| repo.set_reminder_watermark(wm),
+    )
 }
 
 /// Compute the bounded sleep duration until `next_remind_at`, capped at `MAX_SLEEP_DURATION` (60s)
@@ -259,11 +400,8 @@ pub fn compute_next_sleep_duration(next_remind_at: Option<i64>, now_ms: i64) -> 
 /// Poll for due reminders (`watermark < remind_at <= now_ms`), invoke `on_fire` BEFORE advancing
 /// the persisted watermark, and return the next sleep duration.
 ///
-/// Ordering guarantee:
-/// - If the app exits or `on_fire` fails before presenting the card, the watermark stays untouched
-///   so the reminder is never lost.
-/// - Once `on_fire` succeeds, the watermark is immediately persisted to `now_ms` so restarts never
-///   re-fire already delivered reminders.
+/// Thin wrapper reusing the production `poll_due_reminders_step` / `run_due_poll_step_with`
+/// state machine without an in-memory watermark floor.
 pub fn poll_due_reminders<F>(
     repo: &NoteRepository,
     now_ms: i64,
@@ -272,22 +410,120 @@ pub fn poll_due_reminders<F>(
 where
     F: FnOnce(&[NoteDto]) -> Result<(), String>,
 {
-    let mut watermark = ensure_watermark_initialized(repo, now_ms)?;
-    let due_notes = repo.list_due_reminders(watermark, now_ms)?;
+    let mut mem_floor = None;
+    poll_due_reminders_step(repo, &mut mem_floor, now_ms, on_fire)
+        .map(|step| step.poll)
+        .map_err(DuePollError::into_message)
+}
 
-    if !due_notes.is_empty() {
-        on_fire(&due_notes)?;
-        repo.set_reminder_watermark(now_ms)?;
-        watermark = now_ms;
+fn poll_due_reminders_step<F>(
+    repo: &NoteRepository,
+    mem_watermark_floor: &mut Option<i64>,
+    now_ms: i64,
+    on_fire: F,
+) -> Result<DuePollStepOutcome, DuePollError>
+where
+    F: FnOnce(&[NoteDto]) -> Result<(), String>,
+{
+    run_due_poll_step_with(
+        mem_watermark_floor,
+        now_ms,
+        || repo.get_reminder_watermark(),
+        |wm| repo.set_reminder_watermark(wm),
+        |wm, now| repo.list_due_reminders(wm, now),
+        |wm| repo.get_next_reminder_at(wm),
+        on_fire,
+    )
+}
+
+/// Execute one scheduler poll cycle with explicit phase separation so read/init/display failures
+/// can NEVER advance the in-memory or persisted watermark, while post-delivery watermark persist
+/// failures record an in-memory floor to prevent duplicates and keep retrying until persisted.
+fn run_due_poll_step_with<FGetWm, FSetWm, FListDue, FNextAt, FOnFire>(
+    mem_watermark_floor: &mut Option<i64>,
+    now_ms: i64,
+    mut get_watermark: FGetWm,
+    mut set_watermark: FSetWm,
+    mut list_due: FListDue,
+    mut get_next_at: FNextAt,
+    on_fire: FOnFire,
+) -> Result<DuePollStepOutcome, DuePollError>
+where
+    FGetWm: FnMut() -> Result<Option<i64>, String>,
+    FSetWm: FnMut(i64) -> Result<(), String>,
+    FListDue: FnMut(i64, i64) -> Result<Vec<NoteDto>, String>,
+    FNextAt: FnMut(i64) -> Result<Option<i64>, String>,
+    FOnFire: FnOnce(&[NoteDto]) -> Result<(), String>,
+{
+    let mut pending_persist_err: Option<String> = None;
+
+    // 1. Retry persisting any pending watermark from a previous successful delivery.
+    if let Some(floor) = *mem_watermark_floor {
+        let target_floor = floor.min(now_ms);
+        match set_watermark(target_floor) {
+            Ok(()) => {
+                *mem_watermark_floor = None;
+            }
+            Err(err) => {
+                *mem_watermark_floor = Some(target_floor);
+                pending_persist_err = Some(err);
+            }
+        }
     }
 
-    let next_at = repo.get_next_reminder_at(watermark)?;
-    let next_wait = compute_next_sleep_duration(next_at, now_ms);
+    // 2. Resolve the effective watermark without advancing past undelivered notes.
+    let mut watermark = if let Some(floor) = *mem_watermark_floor {
+        match get_watermark() {
+            Ok(Some(db_wm)) if db_wm <= now_ms => db_wm.max(floor),
+            Ok(_) => floor,
+            Err(err) => return Err(DuePollError::ReadOrInit(err)),
+        }
+    } else {
+        ensure_watermark_initialized_with(now_ms, &mut get_watermark, &mut set_watermark)
+            .map_err(DuePollError::ReadOrInit)?
+    };
 
-    Ok(PollOutcome {
-        watermark_ms: watermark,
-        due_notes,
-        next_wait,
+    // 3. Query due reminders strictly after the effective watermark.
+    let due_notes = list_due(watermark, now_ms).map_err(DuePollError::ReadOrInit)?;
+
+    // 4. Present due reminders BEFORE persisting the advanced watermark.
+    if !due_notes.is_empty() {
+        on_fire(&due_notes).map_err(DuePollError::Delivery)?;
+        match set_watermark(now_ms) {
+            Ok(()) => {
+                *mem_watermark_floor = None;
+                pending_persist_err = None;
+                watermark = now_ms;
+            }
+            Err(err) => {
+                *mem_watermark_floor = Some(now_ms);
+                return Err(DuePollError::WatermarkPersist {
+                    delivered_watermark_ms: now_ms,
+                    err,
+                });
+            }
+        }
+    }
+
+    // 5. Compute next sleep wait; cap at RETRY_BACKOFF_DURATION while persistence is still pending.
+    let next_at = get_next_at(watermark).map_err(DuePollError::ReadOrInit)?;
+    let mut next_wait = compute_next_sleep_duration(next_at, now_ms);
+    let watermark_persist_pending = mem_watermark_floor.is_some();
+    if watermark_persist_pending {
+        next_wait = Some(match next_wait {
+            Some(w) => w.min(RETRY_BACKOFF_DURATION),
+            None => RETRY_BACKOFF_DURATION,
+        });
+    }
+
+    Ok(DuePollStepOutcome {
+        poll: PollOutcome {
+            watermark_ms: watermark,
+            due_notes,
+            next_wait,
+        },
+        watermark_persist_pending,
+        persist_err: pending_persist_err,
     })
 }
 
@@ -718,24 +954,24 @@ pub fn get_reminder_state(app: &AppHandle) -> Result<ReminderCardStateDto, Strin
     get_reminder_state_on_runtime(&engine().inner, &state.repo, |_, _| {})
 }
 
-/// Idempotently mark a reminder note as done (never toggles an already-done note back to undone).
+/// Idempotently mark a reminder note as done (never toggles an already-done note back to undone
+/// and never triggers duplicate completion notifications/RPG rewards when already completed).
 pub fn complete_reminder_note(app: &AppHandle, id: &str) -> Result<Option<NoteDto>, String> {
     let state = app
         .try_state::<AppState>()
         .ok_or_else(|| "application state unavailable".to_string())?;
 
-    let updated = match state.repo.get_note(id)? {
-        Some(existing) if !existing.is_done => {
-            let toggled = state.repo.toggle_note_done(id)?;
-            crate::window::pet_memory::record_note_done_toggle(app, true, None);
-            Some(toggled)
+    let completed = match state.repo.mark_note_done(id)? {
+        Some((note, true, prev_done_at)) => {
+            crate::window::pet_memory::record_note_done_toggle(app, true, prev_done_at);
+            crate::window::pet_rpg::record_note_completed(app);
+            Some(note)
         }
-        Some(existing) => Some(existing),
-        None => None,
+        Some((_, false, _)) | None => None,
     };
 
     remove_active_note(app, id);
-    Ok(updated)
+    Ok(completed)
 }
 
 /// Dismiss the reminder card without modifying any notes ("知道了").
@@ -746,8 +982,11 @@ pub fn dismiss_reminder(app: &AppHandle) -> Result<(), String> {
             .lock()
             .map_err(|e| format!("reminder state lock poisoned: {e}"))?;
         rt.active_entries.clear();
+        rt.active_window_gen = None;
         rt.revision = rt.revision.wrapping_add(1);
+        rt.wake_seq = rt.wake_seq.wrapping_add(1);
     }
+    engine().wake.notify_all();
     pet::clear_pending_reminder();
     close_reminder_window(app);
     Ok(())
@@ -802,9 +1041,18 @@ fn remove_active_note(app: &AppHandle, note_id: &str) {
         let still_empty = engine()
             .inner
             .lock()
-            .map(|rt| rt.active_entries.is_empty() && rt.revision == revision)
+            .map(|mut rt| {
+                if rt.active_entries.is_empty() && rt.revision == revision {
+                    rt.active_window_gen = None;
+                    rt.wake_seq = rt.wake_seq.wrapping_add(1);
+                    true
+                } else {
+                    false
+                }
+            })
             .unwrap_or(false);
         if still_empty {
+            engine().wake.notify_all();
             pet::clear_pending_reminder();
             close_reminder_window(app);
         }
@@ -829,9 +1077,18 @@ fn reconcile_open_card(app: &AppHandle) {
             let still_empty = engine()
                 .inner
                 .lock()
-                .map(|rt| rt.active_entries.is_empty() && rt.revision == revision)
+                .map(|mut rt| {
+                    if rt.active_entries.is_empty() && rt.revision == revision {
+                        rt.active_window_gen = None;
+                        rt.wake_seq = rt.wake_seq.wrapping_add(1);
+                        true
+                    } else {
+                        false
+                    }
+                })
                 .unwrap_or(false);
             if still_empty {
+                engine().wake.notify_all();
                 pet::clear_pending_reminder();
                 close_reminder_window(app);
             }
@@ -868,56 +1125,72 @@ fn scheduler_loop(app: AppHandle) {
             return;
         };
 
-        let now = now_ms();
-        let mem_floor = engine()
+        let effective_now = now_ms();
+        let mut mem_floor = engine()
             .inner
             .lock()
             .ok()
             .and_then(|rt| rt.mem_watermark_floor);
 
-        // If an earlier watermark DB write failed, retry persisting it before polling.
-        if let Some(floor) = mem_floor {
-            if floor <= now && state.repo.set_reminder_watermark(floor).is_ok() {
-                if let Ok(mut rt) = engine().inner.lock() {
-                    rt.mem_watermark_floor = None;
-                }
-            }
+        let result = poll_due_reminders_step(
+            &state.repo,
+            &mut mem_floor,
+            effective_now,
+            |due| handle_due_batch(&app, due),
+        );
+
+        if let Ok(mut rt) = engine().inner.lock() {
+            rt.mem_watermark_floor = mem_floor;
         }
 
-        let effective_now = now;
-        let result = poll_due_reminders(&state.repo, effective_now, |due| {
-            handle_due_batch(&app, due)
-        });
-
         let wait_opt = match result {
-            Ok(outcome) => {
-                let settings = state.repo.get_settings().unwrap_or_default();
-                let advance_minutes = settings.reminder_pet_advance_minutes;
-                let content_protected = settings.content_protected;
-                let pre_wait = match poll_pre_reminders(
-                    &state.repo,
-                    &mut pre_reminded,
-                    outcome.watermark_ms,
-                    effective_now,
-                    advance_minutes,
-                    |upcoming| {
-                        handle_pre_remind_batch(
-                            &app,
-                            upcoming,
-                            effective_now,
-                            advance_minutes,
-                            content_protected,
-                        )
-                    },
+            Ok(step) => {
+                if let Some(err) = step.persist_err {
+                    crate::diagnostics::record_log(
+                        "WARN",
+                        "reminder",
+                        format!("pending reminder watermark persist still failing, will retry: {err}"),
+                    );
+                }
+                let outcome = step.poll;
+                let (advance_minutes, content_protected) =
+                    resolve_scheduler_prefs(state.repo.get_settings());
+                let pre_wait = if advance_minutes <= 0 {
+                    None
+                } else if should_defer_pre_reminders(
+                    !outcome.due_notes.is_empty(),
+                    has_active_reminders(),
                 ) {
-                    Ok(w) => w,
-                    Err(err) => {
-                        crate::diagnostics::record_log(
-                            "WARN",
-                            "reminder",
-                            format!("pet pre-reminder poll skipped: {err}"),
-                        );
-                        None
+                    // Defer advance pre-reminders while due reminders just fired or are actively
+                    // open so they never clobber the due reminder bubble/state, and do NOT mark
+                    // notes as `pre_reminded` yet.
+                    Some(PRE_REMIND_DEFER_DURATION)
+                } else {
+                    match poll_pre_reminders(
+                        &state.repo,
+                        &mut pre_reminded,
+                        outcome.watermark_ms,
+                        effective_now,
+                        advance_minutes,
+                        |upcoming| {
+                            handle_pre_remind_batch(
+                                &app,
+                                upcoming,
+                                effective_now,
+                                advance_minutes,
+                                content_protected,
+                            )
+                        },
+                    ) {
+                        Ok(w) => w,
+                        Err(err) => {
+                            crate::diagnostics::record_log(
+                                "WARN",
+                                "reminder",
+                                format!("pet pre-reminder poll skipped: {err}"),
+                            );
+                            None
+                        }
                     }
                 };
                 match (outcome.next_wait, pre_wait) {
@@ -925,20 +1198,34 @@ fn scheduler_loop(app: AppHandle) {
                     (a, b) => a.or(b),
                 }
             }
-            Err(err) => {
+            Err(DuePollError::ReadOrInit(err)) => {
                 // Never log note titles — only high-level scheduler error context.
                 crate::diagnostics::record_log(
                     "WARN",
                     "reminder",
-                    format!("reminder poll failed, backing off: {err}"),
+                    format!("reminder watermark/query failed before delivery, backing off: {err}"),
                 );
-                // If the card already opened but only DB watermark write failed, guard in-memory
-                // to avoid an immediate busy retry loop.
-                if err.contains("sync_meta") {
-                    if let Ok(mut rt) = engine().inner.lock() {
-                        rt.mem_watermark_floor = Some(effective_now);
-                    }
-                }
+                Some(RETRY_BACKOFF_DURATION)
+            }
+            Err(DuePollError::Delivery(err)) => {
+                crate::diagnostics::record_log(
+                    "WARN",
+                    "reminder",
+                    format!("reminder presentation failed, keeping watermark for retry: {err}"),
+                );
+                Some(RETRY_BACKOFF_DURATION)
+            }
+            Err(DuePollError::WatermarkPersist {
+                delivered_watermark_ms,
+                err,
+            }) => {
+                crate::diagnostics::record_log(
+                    "WARN",
+                    "reminder",
+                    format!(
+                        "reminder delivered but watermark persist failed (floor={delivered_watermark_ms}), will retry: {err}"
+                    ),
+                );
                 Some(RETRY_BACKOFF_DURATION)
             }
         };
@@ -989,10 +1276,51 @@ fn handle_pre_remind_batch(
     Ok(())
 }
 
+fn rollback_unpresented_due_entries(
+    runtime: &Mutex<ReminderRuntime>,
+    previous_entries: &[ActiveReminderEntry],
+    due_notes: &[NoteDto],
+) {
+    let Ok(mut rt) = runtime.lock() else {
+        return;
+    };
+    let mut changed = false;
+    for note in due_notes {
+        let Some(remind_at) = note.remind_at else {
+            continue;
+        };
+        if let Some(prev) = previous_entries.iter().find(|e| e.note_id == note.id) {
+            if let Some(cur) = rt.active_entries.iter_mut().find(|e| e.note_id == note.id) {
+                if cur.triggered_remind_at == remind_at && prev.triggered_remind_at != remind_at {
+                    cur.triggered_remind_at = prev.triggered_remind_at;
+                    changed = true;
+                }
+            }
+        } else {
+            let before = rt.active_entries.len();
+            rt.active_entries
+                .retain(|e| !(e.note_id == note.id && e.triggered_remind_at == remind_at));
+            if rt.active_entries.len() != before {
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        rt.active_entries.sort_by_key(|e| e.triggered_remind_at);
+        rt.revision = rt.revision.wrapping_add(1);
+    }
+}
+
 fn handle_due_batch(app: &AppHandle, due_notes: &[NoteDto]) -> Result<(), String> {
     let state = app
         .try_state::<AppState>()
         .ok_or_else(|| "application state unavailable".to_string())?;
+
+    let previous_entries = engine()
+        .inner
+        .lock()
+        .map(|rt| rt.active_entries.clone())
+        .unwrap_or_default();
 
     let Some(dto) =
         merge_due_batch_on_runtime(&engine().inner, &state.repo, due_notes, |_, _| {})?
@@ -1000,48 +1328,107 @@ fn handle_due_batch(app: &AppHandle, due_notes: &[NoteDto]) -> Result<(), String
         return Ok(());
     };
     let count = dto.items.len() as i64;
-    let content_protected = state
-        .repo
-        .get_settings()
-        .map(|s| s.content_protected)
-        .unwrap_or(false);
+    let content_protected = resolve_content_protected(state.repo.get_settings());
     let bubble = format_due_reminder_bubble(&dto.items, content_protected);
 
-    present_reminder_window(app, &dto)?;
+    if let Err(err) = present_reminder_window(app, &dto) {
+        rollback_unpresented_due_entries(&engine().inner, &previous_entries, due_notes);
+        return Err(err);
+    }
 
-    crate::diagnostics::record_log(
-        "INFO",
-        "reminder",
-        format!("presented reminder card for {count} due note(s)"),
-    );
+    if has_active_reminders() {
+        crate::diagnostics::record_log(
+            "INFO",
+            "reminder",
+            format!("presented reminder card for {count} due note(s)"),
+        );
 
-    // Notify desktop and in-window pets gently (does not fail card delivery if pet is disabled).
-    let _ = pet::emit_pet_reminder(app, count, bubble, false);
+        // Notify desktop and in-window pets gently (does not fail card delivery if pet is disabled).
+        let _ = pet::emit_pet_reminder(app, count, bubble, false);
+    }
     Ok(())
+}
+
+/// Clear active reminder entries only when the currently active reminder window generation
+/// closes. Destroying an unarmed/failed-to-present window or receiving a delayed `Destroyed`
+/// event from a replaced window must never wipe out other valid reminders.
+fn handle_reminder_window_closed(
+    runtime: &Mutex<ReminderRuntime>,
+    closing_window_gen: u64,
+) -> bool {
+    let Ok(mut rt) = runtime.lock() else {
+        return false;
+    };
+    if rt.active_window_gen != Some(closing_window_gen) {
+        return false;
+    }
+    rt.active_window_gen = None;
+    if !rt.active_entries.is_empty() {
+        rt.active_entries.clear();
+        rt.revision = rt.revision.wrapping_add(1);
+    }
+    rt.wake_seq = rt.wake_seq.wrapping_add(1);
+    true
+}
+
+fn destroy_window_quietly(win: &tauri::WebviewWindow) {
+    if win.destroy().is_err() {
+        let _ = win.close();
+    }
 }
 
 fn present_reminder_window(
     app: &AppHandle,
     dto: &ReminderCardStateDto,
 ) -> Result<(), String> {
+    let _win_guard = reminder_window_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    if decide_existing_window_action(&engine().inner)? == ExistingWindowDecision::AbortEmpty {
+        return Ok(());
+    }
+
     let est_h = estimate_reminder_card_height(dto.items.len());
     let monitors = collect_app_monitors(app);
 
     if let Some(win) = app.get_webview_window(REMINDER_LABEL) {
-        if let Some(current) = read_current_window_rect(&win) {
-            let (nx, ny, nw, nh) = compute_reminder_resize_frame(
-                &monitors,
-                current,
-                REMINDER_CARD_WIDTH,
-                est_h,
-                reminder_anchor_bottom(),
-            );
-            let _ = platform::set_window_frame_desktop(&win, nx, ny, nw, nh, None);
+        match decide_existing_window_action(&engine().inner)? {
+            ExistingWindowDecision::AbortEmpty => return Ok(()),
+            ExistingWindowDecision::ReuseLive => {
+                if let Some(current) = read_current_window_rect(&win) {
+                    let (nx, ny, nw, nh) = compute_reminder_resize_frame(
+                        &monitors,
+                        current,
+                        REMINDER_CARD_WIDTH,
+                        est_h,
+                        reminder_anchor_bottom(),
+                    );
+                    let _ = platform::set_window_frame_desktop(&win, nx, ny, nw, nh, None);
+                }
+                match decide_existing_window_action(&engine().inner)? {
+                    ExistingWindowDecision::AbortEmpty => return Ok(()),
+                    ExistingWindowDecision::ReuseLive => {
+                        platform::show_window_no_activate(&win)?;
+                        app.emit(EVENT_REMINDER_STATE, dto).map_err(|e| {
+                            format!("failed to emit reminder state to existing window: {e}")
+                        })?;
+                        return Ok(());
+                    }
+                    ExistingWindowDecision::DestroyStaleAndRecreate => {
+                        destroy_window_quietly(&win);
+                    }
+                }
+            }
+            ExistingWindowDecision::DestroyStaleAndRecreate => {
+                destroy_window_quietly(&win);
+            }
         }
-        let _ = app.emit(EVENT_REMINDER_STATE, dto);
-        platform::show_window_no_activate(&win);
-        return Ok(());
     }
+
+    let Some(window_gen) = allocate_candidate_window_gen(&engine().inner)? else {
+        return Ok(());
+    };
 
     let cursor = platform::get_cursor_logical_position();
     let (x, y, phys_w, phys_h) = compute_reminder_card_frame(
@@ -1052,10 +1439,8 @@ fn present_reminder_window(
         reminder_anchor_bottom(),
     );
 
-    let settings = app
-        .try_state::<AppState>()
-        .and_then(|s| s.repo.get_settings().ok())
-        .unwrap_or_default();
+    let (skin_id, content_protected) =
+        resolve_window_prefs(app.try_state::<AppState>().map(|s| s.repo.get_settings()));
 
     let url = WebviewUrl::App("reminder.html".into());
     #[allow(unused_mut)]
@@ -1080,34 +1465,61 @@ fn present_reminder_window(
         .map_err(|e| format!("failed to build reminder window: {e}"))?;
 
     let _ = platform::set_window_frame_desktop(&win, x, y, phys_w, phys_h, None);
-    platform::configure_reminder_window(&win, &settings.skin_id);
-    let _ = win.set_content_protected(settings.content_protected);
+    platform::configure_reminder_window(&win, &skin_id);
+    let _ = win.set_content_protected(content_protected);
 
-    let app_handle = app.clone();
     win.on_window_event(move |event| match event {
         WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed => {
-            if let Ok(mut rt) = engine().inner.lock() {
-                if !rt.active_entries.is_empty() {
-                    rt.active_entries.clear();
-                    rt.revision = rt.revision.wrapping_add(1);
-                }
+            if handle_reminder_window_closed(&engine().inner, window_gen) {
+                engine().wake.notify_all();
+                pet::clear_pending_reminder();
             }
-            pet::clear_pending_reminder();
-            let _ = &app_handle;
         }
         _ => {}
     });
 
-    platform::show_window_no_activate(&win);
-    let _ = app.emit(EVENT_REMINDER_STATE, dto);
+    // Arm `active_window_gen` BEFORE showing, atomically verifying `active_entries` is still
+    // non-empty so a concurrent dismiss/complete never leaves a ghost window visible.
+    if !try_arm_window_gen(&engine().inner, window_gen)? {
+        destroy_window_quietly(&win);
+        return Ok(());
+    }
+
+    if let Err(err) = platform::show_window_no_activate(&win) {
+        disarm_window_gen(&engine().inner, window_gen);
+        destroy_window_quietly(&win);
+        return Err(err);
+    }
+    // New window initialization has two layers:
+    // 1. `active_entries` is already populated before `present_reminder_window`, so `ReminderApp`
+    //    reliably pulls the initial items via `get_reminder_state()` on mount even if its JS
+    //    listener attaches after this emit.
+    // 2. Emit errors are still propagated consistently with the existing-window path, disarming
+    //    `active_window_gen` before destroying so other valid reminders stay safe.
+    if let Err(err) = app.emit(EVENT_REMINDER_STATE, dto) {
+        disarm_window_gen(&engine().inner, window_gen);
+        destroy_window_quietly(&win);
+        return Err(format!(
+            "failed to emit reminder state to new window: {err}"
+        ));
+    }
     Ok(())
 }
 
 fn close_reminder_window(app: &AppHandle) {
+    let _win_guard = reminder_window_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let should_close = engine()
+        .inner
+        .lock()
+        .map(|rt| rt.active_entries.is_empty() && rt.active_window_gen.is_none())
+        .unwrap_or(true);
+    if !should_close {
+        return;
+    }
     if let Some(win) = app.get_webview_window(REMINDER_LABEL) {
-        if win.destroy().is_err() {
-            let _ = win.close();
-        }
+        destroy_window_quietly(&win);
     }
 }
 
@@ -1603,6 +2015,8 @@ mod tests {
             revision,
             active_entries: entries,
             mem_watermark_floor: None,
+            next_window_gen: 0,
+            active_window_gen: None,
         })
     }
 
@@ -1886,5 +2300,346 @@ mod tests {
         )
         .unwrap();
         assert_eq!(wait_off, None);
+    }
+
+    #[test]
+    fn watermark_read_or_display_failure_containing_sync_meta_never_advances_floor() {
+        let repo = NoteRepository::open_in_memory().expect("open in-memory db");
+        let t0 = 1_700_000_000_000_i64;
+        ensure_watermark_initialized(&repo, t0).unwrap();
+        let due_at = t0 + 30_000;
+        let note = make_note(&repo, "关键提醒", Some(due_at));
+
+        let mut mem_floor: Option<i64> = None;
+
+        // 1. Reading watermark fails with an error message containing "sync_meta":
+        //    MUST classify as ReadOrInit and MUST NOT set mem_watermark_floor!
+        let read_err = run_due_poll_step_with(
+            &mut mem_floor,
+            due_at,
+            || Err("failed to read sync_meta 'reminder_watermark_ms': database is locked".into()),
+            |wm| repo.set_reminder_watermark(wm),
+            |wm, now| repo.list_due_reminders(wm, now),
+            |wm| repo.get_next_reminder_at(wm),
+            |_| panic!("must not fire when watermark read failed"),
+        )
+        .unwrap_err();
+        assert!(matches!(read_err, DuePollError::ReadOrInit(_)));
+        assert_eq!(mem_floor, None);
+        assert_eq!(repo.get_reminder_watermark().unwrap(), Some(t0));
+
+        // 2. Display fails (even if its error string mentions "sync_meta"):
+        //    MUST classify as Delivery and MUST NOT advance DB or in-memory watermark!
+        let display_err = run_due_poll_step_with(
+            &mut mem_floor,
+            due_at,
+            || repo.get_reminder_watermark(),
+            |wm| repo.set_reminder_watermark(wm),
+            |wm, now| repo.list_due_reminders(wm, now),
+            |wm| repo.get_next_reminder_at(wm),
+            |_| Err("show_window_no_activate failed (unrelated sync_meta context)".into()),
+        )
+        .unwrap_err();
+        assert!(matches!(display_err, DuePollError::Delivery(_)));
+        assert_eq!(mem_floor, None);
+        assert_eq!(repo.get_reminder_watermark().unwrap(), Some(t0));
+
+        // 3. Retry after transient failures -> delivers the note exactly once and advances watermark.
+        let mut delivered = Vec::new();
+        let ok = run_due_poll_step_with(
+            &mut mem_floor,
+            due_at + 5_000,
+            || repo.get_reminder_watermark(),
+            |wm| repo.set_reminder_watermark(wm),
+            |wm, now| repo.list_due_reminders(wm, now),
+            |wm| repo.get_next_reminder_at(wm),
+            |due| {
+                delivered.extend(due.iter().map(|n| n.id.clone()));
+                Ok(())
+            },
+        )
+        .expect("retry succeeds");
+        assert_eq!(delivered, vec![note.id]);
+        assert_eq!(mem_floor, None);
+        assert!(!ok.watermark_persist_pending);
+        assert_eq!(repo.get_reminder_watermark().unwrap(), Some(due_at + 5_000));
+    }
+
+    #[test]
+    fn post_delivery_watermark_persist_failure_prevents_duplicates_and_retries_cleanly() {
+        let repo = NoteRepository::open_in_memory().expect("open in-memory db");
+        let t0 = 1_700_000_000_000_i64;
+        ensure_watermark_initialized(&repo, t0).unwrap();
+        let due_a = t0 + 30_000;
+        let due_b = t0 + 40_000;
+        let note_a = make_note(&repo, "提醒 A", Some(due_a));
+        let note_b = make_note(&repo, "提醒 B", Some(due_b));
+
+        let mut mem_floor: Option<i64> = None;
+
+        // 1. Note A displays successfully, then persisting watermark to SQLite fails.
+        let mut fired = Vec::new();
+        let persist_err = run_due_poll_step_with(
+            &mut mem_floor,
+            due_a,
+            || repo.get_reminder_watermark(),
+            |_| Err("disk full while writing watermark".into()),
+            |wm, now| repo.list_due_reminders(wm, now),
+            |wm| repo.get_next_reminder_at(wm),
+            |due| {
+                fired.extend(due.iter().map(|n| n.id.clone()));
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(fired, vec![note_a.id.clone()]);
+        assert!(matches!(
+            persist_err,
+            DuePollError::WatermarkPersist {
+                delivered_watermark_ms,
+                ..
+            } if delivered_watermark_ms == due_a
+        ));
+        assert_eq!(mem_floor, Some(due_a));
+        assert_eq!(repo.get_reminder_watermark().unwrap(), Some(t0));
+
+        // 2. Next tick (before note B is due): DB persist STILL fails.
+        //    Note A MUST NOT re-fire, and next_wait stays bounded to RETRY_BACKOFF_DURATION.
+        let step_still_failing = run_due_poll_step_with(
+            &mut mem_floor,
+            due_a + 5_000,
+            || repo.get_reminder_watermark(),
+            |_| Err("still busy".into()),
+            |wm, now| repo.list_due_reminders(wm, now),
+            |wm| repo.get_next_reminder_at(wm),
+            |_| panic!("already delivered note A must not re-fire"),
+        )
+        .expect("poll completes with pending persist retry");
+        assert!(step_still_failing.watermark_persist_pending);
+        assert!(step_still_failing.persist_err.is_some());
+        assert_eq!(mem_floor, Some(due_a));
+        assert_eq!(step_still_failing.poll.next_wait, Some(RETRY_BACKOFF_DURATION));
+
+        // 3. Note B becomes due while DB persist is STILL failing, AND note B display fails:
+        //    mem_floor MUST stay at due_a (not advance to due_b) so note B will retry while A stays suppressed.
+        let err_b = run_due_poll_step_with(
+            &mut mem_floor,
+            due_b,
+            || repo.get_reminder_watermark(),
+            |_| Err("still busy".into()),
+            |wm, now| repo.list_due_reminders(wm, now),
+            |wm| repo.get_next_reminder_at(wm),
+            |due| {
+                let ids: Vec<&str> = due.iter().map(|n| n.id.as_str()).collect();
+                assert_eq!(ids, vec![note_b.id.as_str()]);
+                Err("transient show failure for B".into())
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err_b, DuePollError::Delivery(_)));
+        assert_eq!(mem_floor, Some(due_a));
+
+        // 4. DB recovers: pending floor flushes first, note A does not duplicate, note B delivers once!
+        let mut fired_recovery = Vec::new();
+        let recovered = run_due_poll_step_with(
+            &mut mem_floor,
+            due_b + 5_000,
+            || repo.get_reminder_watermark(),
+            |wm| repo.set_reminder_watermark(wm),
+            |wm, now| repo.list_due_reminders(wm, now),
+            |wm| repo.get_next_reminder_at(wm),
+            |due| {
+                fired_recovery.extend(due.iter().map(|n| n.id.clone()));
+                Ok(())
+            },
+        )
+        .expect("recovery succeeds");
+        assert_eq!(fired_recovery, vec![note_b.id]);
+        assert_eq!(mem_floor, None);
+        assert!(!recovered.watermark_persist_pending);
+        assert_eq!(repo.get_reminder_watermark().unwrap(), Some(due_b + 5_000));
+    }
+
+    #[test]
+    fn rollback_unpresented_due_entries_keeps_existing_items_and_drops_failed_new_batch() {
+        let repo = NoteRepository::open_in_memory().expect("open in-memory db");
+        let t0 = 1_700_000_000_000_i64;
+        let old_a = make_note(&repo, "已在卡片中的 A", Some(t0));
+        let new_b = make_note(&repo, "展示失败的 B", Some(t0 + 1_000));
+
+        let existing = vec![ActiveReminderEntry {
+            note_id: old_a.id.clone(),
+            triggered_remind_at: t0,
+        }];
+        let rt = make_runtime(existing.clone(), 1);
+        merge_due_batch_on_runtime(&rt, &repo, std::slice::from_ref(&new_b), |_, _| {})
+            .expect("merge succeeds")
+            .expect("items non-empty");
+        assert_eq!(rt.lock().unwrap().active_entries.len(), 2);
+
+        rollback_unpresented_due_entries(&rt, &existing, std::slice::from_ref(&new_b));
+        let entries = &rt.lock().unwrap().active_entries;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].note_id, old_a.id);
+    }
+
+    #[test]
+    fn failed_or_stale_window_destroy_never_clears_valid_active_reminders() {
+        let t0 = 1_700_000_000_000_i64;
+        let entry_a = ActiveReminderEntry {
+            note_id: "note-a".to_string(),
+            triggered_remind_at: t0,
+        };
+        let entry_b = ActiveReminderEntry {
+            note_id: "note-b".to_string(),
+            triggered_remind_at: t0 + 1_000,
+        };
+
+        // 1. Candidate window fails show/emit and gets destroyed before `active_window_gen` is armed:
+        //    must NOT clear valid active entries (whether another window is active or none yet).
+        let rt = make_runtime(vec![entry_a.clone()], 1);
+        {
+            let mut g = rt.lock().unwrap();
+            g.next_window_gen = 2;
+            g.active_window_gen = Some(1);
+        }
+        assert!(
+            !handle_reminder_window_closed(&rt, 2),
+            "unarmed failed candidate window destroy must not clear active reminders"
+        );
+        {
+            let g = rt.lock().unwrap();
+            assert_eq!(g.active_entries, vec![entry_a.clone()]);
+            assert_eq!(g.active_window_gen, Some(1));
+            assert_eq!(g.revision, 1);
+        }
+
+        // 2. A newer window (gen=3) replaces an older window (gen=1) with entry_b; delayed Destroyed
+        //    from gen=1 must NOT wipe entry_b!
+        {
+            let mut g = rt.lock().unwrap();
+            g.active_entries = vec![entry_b.clone()];
+            g.next_window_gen = 3;
+            g.active_window_gen = Some(3);
+            g.revision = 2;
+        }
+        assert!(
+            !handle_reminder_window_closed(&rt, 1),
+            "stale window destroy must not clear newer active window reminders"
+        );
+        assert_eq!(rt.lock().unwrap().active_entries, vec![entry_b.clone()]);
+        assert_eq!(rt.lock().unwrap().active_window_gen, Some(3));
+
+        // 3. Closing the actual active window (gen=3) clears entries and disarms active_window_gen.
+        assert!(handle_reminder_window_closed(&rt, 3));
+        {
+            let g = rt.lock().unwrap();
+            assert!(g.active_entries.is_empty());
+            assert_eq!(g.active_window_gen, None);
+            assert_eq!(g.revision, 3);
+        }
+    }
+
+    #[test]
+    fn window_lifecycle_helpers_guard_against_empty_and_stale_window_races() {
+        let t0 = 1_700_000_000_000_i64;
+        let entry = ActiveReminderEntry {
+            note_id: "note-race".to_string(),
+            triggered_remind_at: t0,
+        };
+
+        // 1. Empty active_entries -> abort immediately without allocating or arming
+        let rt = make_runtime(Vec::new(), 1);
+        assert_eq!(
+            decide_existing_window_action(&rt).unwrap(),
+            ExistingWindowDecision::AbortEmpty
+        );
+        assert_eq!(allocate_candidate_window_gen(&rt).unwrap(), None);
+        assert!(!try_arm_window_gen(&rt, 1).unwrap());
+        assert_eq!(rt.lock().unwrap().active_window_gen, None);
+
+        // 2. Active entries exist, but active_window_gen is None (existing window is closing/dying)
+        //    -> must destroy stale window and recreate fresh window
+        rt.lock().unwrap().active_entries.push(entry);
+        assert_eq!(
+            decide_existing_window_action(&rt).unwrap(),
+            ExistingWindowDecision::DestroyStaleAndRecreate
+        );
+
+        // 3. Allocate & arm new generation -> existing window is now considered live
+        let win_gen = allocate_candidate_window_gen(&rt)
+            .unwrap()
+            .expect("allocated gen");
+        assert!(try_arm_window_gen(&rt, win_gen).unwrap());
+        assert_eq!(rt.lock().unwrap().active_window_gen, Some(win_gen));
+        assert_eq!(
+            decide_existing_window_action(&rt).unwrap(),
+            ExistingWindowDecision::ReuseLive
+        );
+
+        // 4. Disarming wrong generation does not affect current generation; disarming current clears it
+        disarm_window_gen(&rt, win_gen + 99);
+        assert_eq!(rt.lock().unwrap().active_window_gen, Some(win_gen));
+        disarm_window_gen(&rt, win_gen);
+        assert_eq!(rt.lock().unwrap().active_window_gen, None);
+
+        // 5. Concurrent dismiss between build and show -> try_arm_window_gen returns false cleanly
+        let win_gen2 = allocate_candidate_window_gen(&rt)
+            .unwrap()
+            .expect("win_gen2");
+        rt.lock().unwrap().active_entries.clear();
+        assert!(!try_arm_window_gen(&rt, win_gen2).unwrap());
+        assert_eq!(rt.lock().unwrap().active_window_gen, None);
+    }
+
+    #[test]
+    fn pre_reminders_defer_when_due_or_active_and_content_protected_fails_closed() {
+        // Pre-reminder deferral guard
+        assert!(should_defer_pre_reminders(true, false));
+        assert!(should_defer_pre_reminders(false, true));
+        assert!(should_defer_pre_reminders(true, true));
+        assert!(!should_defer_pre_reminders(false, false));
+
+        // Deferred pre-reminder must not pollute pre_reminded and fires once active reminder clears
+        let repo = NoteRepository::open_in_memory().expect("open in-memory db");
+        let now = now_ms();
+        let watermark = now - 1_000;
+        ensure_watermark_initialized(&repo, watermark).unwrap();
+        let due_at = now + 10 * 60_000;
+        let upcoming = make_note(&repo, "即将到期的会议", Some(due_at));
+        let mut pre_reminded = HashMap::new();
+
+        // While active reminder is present, scheduler skips poll_pre_reminders entirely
+        let deferred = should_defer_pre_reminders(false, true);
+        assert!(deferred);
+        assert!(pre_reminded.is_empty());
+
+        // Once active reminder clears, poll_pre_reminders delivers the upcoming note cleanly
+        let mut fired = Vec::new();
+        poll_pre_reminders(
+            &repo,
+            &mut pre_reminded,
+            watermark,
+            due_at - 5 * 60_000,
+            5,
+            |notes| {
+                fired.extend(notes.iter().map(|n| n.id.clone()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(fired, vec![upcoming.id]);
+
+        // content_protected fails closed (true) whenever settings cannot be read
+        assert_eq!(resolve_scheduler_prefs(Err("db locked".into())).1, true);
+        assert_eq!(resolve_content_protected(Err("db locked".into())), true);
+        assert_eq!(resolve_window_prefs(None).1, true);
+        assert_eq!(resolve_window_prefs(Some(Err("db locked".into()))).1, true);
+
+        let mut open_settings = crate::db::AppSettingsDto::default();
+        open_settings.content_protected = false;
+        assert_eq!(resolve_scheduler_prefs(Ok(open_settings.clone())).1, false);
+        assert_eq!(resolve_content_protected(Ok(open_settings.clone())), false);
+        assert_eq!(resolve_window_prefs(Some(Ok(open_settings))).1, false);
     }
 }

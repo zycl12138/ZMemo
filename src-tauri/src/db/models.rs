@@ -730,6 +730,18 @@ pub struct UpdateNoteInput {
     pub remind_at: Option<i64>,
     #[serde(default)]
     pub clear_remind: Option<bool>,
+    #[serde(default)]
+    pub expected_version: Option<i64>,
+    #[serde(default)]
+    pub base_title: Option<String>,
+    #[serde(default)]
+    pub base_content: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub base_group_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub base_remind_at: Option<Option<i64>>,
+    #[serde(default)]
+    pub base_is_pinned: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

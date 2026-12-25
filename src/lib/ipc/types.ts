@@ -166,6 +166,33 @@ export interface UpdateNoteInput {
   isPinned?: boolean;
   remindAt?: number | null;
   clearRemind?: boolean;
+  expectedVersion?: number;
+  baseTitle?: string;
+  baseContent?: string;
+  baseGroupId?: string | null;
+  baseRemindAt?: number | null;
+  baseIsPinned?: boolean;
+}
+
+export interface InstallUpdateOptions {
+  confirmBeforeInstall?: boolean;
+}
+
+export interface UpdateDraftProbePayload {
+  requestId: string;
+  version: string;
+  phase: 'pre-download' | 'pre-install';
+}
+
+export interface UpdateDraftReplyPayload {
+  requestId: string;
+  windowLabel: string;
+  safe: boolean;
+  reason?: string;
+}
+
+export interface UpdateDraftReadyPayload {
+  windowLabel: string;
 }
 
 export interface OpenStickyInput {
@@ -660,6 +687,9 @@ export const EVENT_DESKTOP_PET_STATE = 'zmemo://desktop-pet-state' as const;
 export const EVENT_PET_SIGNAL = 'zmemo://pet-signal' as const;
 export const EVENT_INWINDOW_PET_HOST = 'zmemo://inwindow-pet-host' as const;
 export const EVENT_UPDATE_PROGRESS = 'zmemo://update-progress' as const;
+export const EVENT_UPDATE_DRAFT_PROBE = 'zmemo://update-draft-probe' as const;
+export const EVENT_UPDATE_DRAFT_REPLY = 'zmemo://update-draft-reply' as const;
+export const EVENT_UPDATE_DRAFT_READY = 'zmemo://update-draft-ready' as const;
 export const EVENT_REMINDER_STATE = 'zmemo://reminder-state' as const;
 export const EVENT_PET_MEMORY_CHANGED = 'zmemo://pet-memory-changed' as const;
 export const EVENT_PET_RPG_CHANGED = 'zmemo://pet-rpg-changed' as const;

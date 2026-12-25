@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -23,6 +23,7 @@ const MAX_MESSAGE_CHARS: usize = 600;
 const MAX_SOURCE_CHARS: usize = 48;
 const CRASH_TAIL_ENTRIES: usize = 80;
 const CRASH_FILE_NAME: &str = "crash-latest.log";
+const MAX_CRASH_LOG_BYTES: usize = 16 * 1024;
 const DIAGNOSTICS_TZ_OFFSET_MS: u128 = 8 * 3_600 * 1_000;
 
 #[derive(Debug, Clone)]
@@ -47,11 +48,12 @@ impl LogRingBuffer {
         if self.entries.len() >= MAX_LOG_ENTRIES {
             self.entries.pop_front();
         }
+        let redacted_message = redact_sensitive_text(message, &[]);
         self.entries.push_back(LogEntry {
             timestamp: format_utc8_millis_from_unix_ms(now_ms),
             level: normalize_level(level).to_string(),
             source: sanitize_inline(source, MAX_SOURCE_CHARS),
-            message: sanitize_inline(message, MAX_MESSAGE_CHARS),
+            message: sanitize_inline(&redacted_message, MAX_MESSAGE_CHARS),
         });
     }
 
@@ -109,6 +111,308 @@ fn sanitize_inline(raw: &str, max_chars: usize) -> String {
         count += 1;
     }
     out
+}
+
+fn starts_with_ascii_ci(haystack: &str, needle: &str) -> bool {
+    haystack
+        .as_bytes()
+        .get(..needle.len())
+        .map(|prefix| prefix.eq_ignore_ascii_case(needle.as_bytes()))
+        .unwrap_or(false)
+}
+
+fn is_safe_official_diagnostics_url(raw: &str) -> bool {
+    let Ok(parsed) = tauri::Url::parse(raw) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    if parsed.port().is_some() || parsed.query().is_some() || parsed.fragment().is_some() {
+        return false;
+    }
+    match parsed.host_str() {
+        Some(host) if host.eq_ignore_ascii_case("github.com") => {
+            parsed.path().starts_with("/zycl12138/ZMemo")
+        }
+        _ => false,
+    }
+}
+
+fn redact_urls(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < input.len() {
+        let rest = &input[i..];
+        let scheme_len = if starts_with_ascii_ci(rest, "https://") {
+            Some(8)
+        } else if starts_with_ascii_ci(rest, "http://") {
+            Some(7)
+        } else {
+            None
+        };
+
+        if let Some(s_len) = scheme_len {
+            let scheme_prefix = if s_len == 8 { "https://" } else { "http://" };
+            let after_scheme = &rest[s_len..];
+            if after_scheme.starts_with("[redacted-url]") {
+                out.push_str(scheme_prefix);
+                out.push_str("[redacted-url]");
+                i += s_len + "[redacted-url]".len();
+                continue;
+            }
+
+            let mut bracket_depth: usize = 0;
+            let mut end = i + s_len;
+            for (rel, ch) in after_scheme.char_indices() {
+                if ch == '[' {
+                    bracket_depth += 1;
+                    end = i + s_len + rel + ch.len_utf8();
+                    continue;
+                }
+                if ch == ']' {
+                    if bracket_depth > 0 {
+                        bracket_depth -= 1;
+                        end = i + s_len + rel + ch.len_utf8();
+                        continue;
+                    }
+                    break;
+                }
+                if ch.is_whitespace() || matches!(ch, '"' | '\'' | ')' | '>' | ',' | ';' | '`') {
+                    break;
+                }
+                end = i + s_len + rel + ch.len_utf8();
+            }
+
+            // Trim trailing sentence punctuation (e.g. `url: https://host/a: failed`) outside URL
+            while end > i + s_len {
+                let tail = &input[i + s_len..end];
+                if let Some(last) = tail.chars().next_back() {
+                    if matches!(last, ':' | '.') {
+                        end -= last.len_utf8();
+                        continue;
+                    }
+                }
+                break;
+            }
+
+            let token = &input[i..end];
+            if is_safe_official_diagnostics_url(token) {
+                out.push_str(token);
+            } else {
+                out.push_str(scheme_prefix);
+                out.push_str("[redacted-url]");
+            }
+            i = end;
+            continue;
+        }
+
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn scan_token_end(s: &str) -> usize {
+    if s.starts_with("[redacted]") {
+        return "[redacted]".len();
+    }
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        if ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | ';' | ')' | ']' | '}') {
+            break;
+        }
+        end = idx + ch.len_utf8();
+    }
+    end
+}
+
+fn redact_auth_tokens(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut prev_is_word = false;
+
+    while i < input.len() {
+        let rest = &input[i..];
+
+        if !prev_is_word && starts_with_ascii_ci(rest, "bearer") {
+            let after_kw = &rest[6..];
+            let ws_len: usize = after_kw
+                .chars()
+                .take_while(|c| matches!(c, ' ' | '\t'))
+                .map(char::len_utf8)
+                .sum();
+            if ws_len > 0 {
+                let tok_slice = &after_kw[ws_len..];
+                let tok_len = scan_token_end(tok_slice);
+                if tok_len > 0 {
+                    out.push_str(&rest[..6 + ws_len]);
+                    out.push_str("[redacted]");
+                    i += 6 + ws_len + tok_len;
+                    prev_is_word = false;
+                    continue;
+                }
+            }
+        }
+
+        if !prev_is_word && starts_with_ascii_ci(rest, "x-zmemo-token") {
+            let after_kw = &rest[13..];
+            if let Some(sep) = after_kw.chars().next().filter(|c| matches!(c, ':' | '=')) {
+                let sep_len = sep.len_utf8();
+                let after_sep = &after_kw[sep_len..];
+                let ws_len: usize = after_sep
+                    .chars()
+                    .take_while(|c| matches!(c, ' ' | '\t'))
+                    .map(char::len_utf8)
+                    .sum();
+                let tok_slice = &after_sep[ws_len..];
+                let tok_len = scan_token_end(tok_slice);
+                if tok_len > 0 {
+                    out.push_str(&rest[..13 + sep_len + ws_len]);
+                    out.push_str("[redacted]");
+                    i += 13 + sep_len + ws_len + tok_len;
+                    prev_is_word = false;
+                    continue;
+                }
+            }
+        }
+
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        prev_is_word = ch.is_ascii_alphanumeric() || ch == '_' || ch == '-';
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn scan_path_segment_end(s: &str) -> usize {
+    if s.starts_with("[redacted]") {
+        return "[redacted]".len();
+    }
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        if ch.is_whitespace() || matches!(ch, '/' | '\\' | '"' | '\'' | ')' | ']' | '>' | ',' | ';' | ':') {
+            break;
+        }
+        end = idx + ch.len_utf8();
+    }
+    end
+}
+
+fn redact_user_home_paths(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut prev_is_ascii_alpha = false;
+
+    while i < input.len() {
+        let rest = &input[i..];
+
+        // Unix home paths: `/Users/<user>` or `/home/<user>`
+        let unix_prefix_len = if rest.starts_with("/Users/") {
+            Some(7)
+        } else if rest.starts_with("/home/") {
+            Some(6)
+        } else {
+            None
+        };
+        if let Some(p_len) = unix_prefix_len {
+            let after = &rest[p_len..];
+            let seg_len = scan_path_segment_end(after);
+            if seg_len > 0 {
+                out.push_str(&rest[..p_len]);
+                out.push_str("[redacted]");
+                i += p_len + seg_len;
+                prev_is_ascii_alpha = false;
+                continue;
+            }
+        }
+
+        // Windows home paths: `<Drive>:\Users\<user>` or `<Drive>:/Users/<user>` (case-insensitive)
+        let bytes = rest.as_bytes();
+        if !prev_is_ascii_alpha
+            && bytes.len() >= 9
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (starts_with_ascii_ci(&rest[2..], r"\users\")
+                || starts_with_ascii_ci(&rest[2..], "/users/"))
+        {
+            let after = &rest[9..];
+            let seg_len = scan_path_segment_end(after);
+            if seg_len > 0 {
+                out.push_str(&rest[..9]);
+                out.push_str("[redacted]");
+                i += 9 + seg_len;
+                prev_is_ascii_alpha = false;
+                continue;
+            }
+        }
+
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        prev_is_ascii_alpha = ch.is_ascii_alphabetic();
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> (&str, bool) {
+    if s.len() <= max_bytes {
+        return (s, false);
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    (&s[..cut], true)
+}
+
+fn read_bounded_crash_log(path: &Path) -> Option<String> {
+    let file = fs::File::open(path).ok()?;
+    let max_read = (MAX_CRASH_LOG_BYTES * 4) as u64;
+    let mut bytes = Vec::new();
+    file.take(max_read).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Centralized, idempotent privacy redaction applied to in-memory diagnostic logs,
+/// panic crash reports, and exported diagnostics reports.
+pub(crate) fn redact_sensitive_text(text: &str, extra_secrets: &[&str]) -> String {
+    let mut current = text.to_string();
+
+    if !extra_secrets.is_empty() {
+        let mut secrets: Vec<&str> = Vec::new();
+        for raw in extra_secrets {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !secrets.contains(&trimmed) {
+                secrets.push(trimmed);
+            }
+            let without_slash = trimmed.trim_end_matches('/');
+            if without_slash.len() >= 4
+                && without_slash != trimmed
+                && !secrets.contains(&without_slash)
+            {
+                secrets.push(without_slash);
+            }
+        }
+        secrets.sort_by(|a, b| b.len().cmp(&a.len()));
+        for secret in secrets {
+            if current.contains(secret) {
+                current = current.replace(secret, "[redacted]");
+            }
+        }
+    }
+
+    current = redact_urls(&current);
+    current = redact_auth_tokens(&current);
+    current = redact_user_home_paths(&current);
+    current
 }
 
 /// Push a single diagnostic log entry strictly into the in-memory ring buffer (zero disk I/O).
@@ -428,6 +732,9 @@ fn format_panic_crash_report(
     payload: &str,
     tail_entries: &[LogEntry],
 ) -> String {
+    let safe_thread = redact_sensitive_text(thread_name, &[]);
+    let safe_location = redact_sensitive_text(location, &[]);
+    let safe_payload = redact_sensitive_text(payload, &[]);
     let mut crash_report = String::new();
     crash_report.push_str(&format!(
         "ZMemo Panic Crash Report\nTimestamp (UTC+08:00): {}\nVersion: {}\nPlatform: {} ({})\nThread: {}\nLocation: {}\nMessage: {}\n\n--- Last {} In-Memory Events (UTC+08:00) ---\n",
@@ -435,15 +742,17 @@ fn format_panic_crash_report(
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         std::env::consts::ARCH,
-        thread_name,
-        location,
-        payload,
+        safe_thread,
+        safe_location,
+        safe_payload,
         tail_entries.len(),
     ));
     for entry in tail_entries {
+        let safe_source = redact_sensitive_text(&entry.source, &[]);
+        let safe_message = redact_sensitive_text(&entry.message, &[]);
         crash_report.push_str(&format!(
             "[{}] [{}] [{}] {}\n",
-            entry.timestamp, entry.level, entry.source, entry.message
+            entry.timestamp, entry.level, safe_source, safe_message
         ));
     }
     crash_report
@@ -523,6 +832,8 @@ pub struct PetWindowDiagnostics {
     pub pet_ghost_opacity_pct: Option<u8>,
     /// Effective opacity percentage for the current focus mode (if determinable).
     pub effective_opacity_pct: Option<u8>,
+    /// Whether the desktop pet runtime is currently parked off-work (`off_work_away`).
+    pub off_work_away: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -698,6 +1009,7 @@ fn resolve_pet_window_diagnostics(
         pet_opacity_pct,
         pet_ghost_opacity_pct,
         effective_opacity_pct,
+        off_work_away: None,
     }
 }
 
@@ -711,13 +1023,17 @@ fn collect_pet_window_diagnostics(
     } else {
         (false, None, None)
     };
-    resolve_pet_window_diagnostics(
+    let mut diag = resolve_pet_window_diagnostics(
         settings,
         pet_state,
         window_exists,
         actual_visible,
         native_click_through,
-    )
+    );
+    if window_exists {
+        diag.off_work_away = Some(pet::is_desktop_pet_off_work_away());
+    }
+    diag
 }
 
 /// Build a strictly sanitized human-readable diagnostics report.
@@ -852,9 +1168,13 @@ pub fn format_diagnostics_report(snap: &DiagnosticsSnapshot) -> String {
         .map(|p| p.focus_mode.as_str())
         .unwrap_or("inactive");
     out.push_str(&format!(
-        "  petMode={} settingsFocusMode={} runtimeFocusMode={}\n",
+        "  petMode={} settingsFocusMode={} runtimeFocusMode={}",
         pet_mode_str, settings_focus_str, runtime_focus_str
     ));
+    if let Some(away) = pw.off_work_away {
+        out.push_str(&format!(" offWorkAway={away}"));
+    }
+    out.push('\n');
 
     let visible_str = if !pw.window_exists {
         "absent"
@@ -933,10 +1253,37 @@ pub fn format_diagnostics_report(snap: &DiagnosticsSnapshot) -> String {
         window_enums_per_min, snap.perf.window_enum_peak_per_min
     ));
 
+    let mut extra_secrets: Vec<&str> = Vec::new();
+    if let Some(ref cfg) = snap.settings {
+        if !cfg.update_mirror_url.trim().is_empty() {
+            extra_secrets.push(cfg.update_mirror_url.as_str());
+        }
+        if !cfg.pet_hook_token.trim().is_empty() {
+            extra_secrets.push(cfg.pet_hook_token.as_str());
+        }
+        if let Some(ref data_url) = cfg.custom_sticker_data_url {
+            if !data_url.trim().is_empty() {
+                extra_secrets.push(data_url.as_str());
+            }
+        }
+        if let Some(ref label) = cfg.custom_sticker_label {
+            if !label.trim().is_empty() {
+                extra_secrets.push(label.as_str());
+            }
+        }
+    }
+
     if let Some(ref crash) = snap.crash_log {
+        let redacted_crash = redact_sensitive_text(crash, &extra_secrets);
+        let (bounded_crash, truncated) = truncate_utf8_bytes(&redacted_crash, MAX_CRASH_LOG_BYTES);
         out.push_str("--- Previous Crash Report (crash-latest.log) ---\n");
-        out.push_str(crash);
-        if !crash.ends_with('\n') {
+        out.push_str(bounded_crash);
+        if truncated {
+            if !bounded_crash.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str("... [crash log truncated at 16 KiB]\n");
+        } else if !bounded_crash.ends_with('\n') {
             out.push('\n');
         }
         out.push('\n');
@@ -950,9 +1297,11 @@ pub fn format_diagnostics_report(snap: &DiagnosticsSnapshot) -> String {
         out.push_str("  (no runtime logs recorded yet)\n");
     } else {
         for entry in &snap.logs {
+            let safe_source = redact_sensitive_text(&entry.source, &extra_secrets);
+            let safe_message = redact_sensitive_text(&entry.message, &extra_secrets);
             out.push_str(&format!(
                 "[{}] [{}] [{}] {}\n",
-                entry.timestamp, entry.level, entry.source, entry.message
+                entry.timestamp, entry.level, safe_source, safe_message
             ));
         }
     }
@@ -1019,7 +1368,7 @@ pub fn export_diagnostics_report(app: &AppHandle) -> Result<DiagnosticsExportDto
         collect_pet_window_diagnostics(pet_win.as_ref(), settings.as_ref(), pet_state.as_ref());
     let crash_log = CRASH_LOG_PATH
         .get()
-        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|p| read_bounded_crash_log(p))
         .filter(|s| !s.trim().is_empty());
     let has_crash_log = crash_log.is_some();
 
@@ -1936,5 +2285,113 @@ mod tests {
                 "diagnostics report leaked sensitive custom mirror token '{forbidden}':\n{report}"
             );
         }
+    }
+
+    #[test]
+    fn redact_sensitive_text_masks_paths_credentials_tokens_urls_and_handles_multibyte_utf8() {
+        let custom_mirror = "https://private-mirror.corp.local:8443/secret-gw/";
+        let hook_token = "zm_tok_super_secret_987654";
+
+        let raw = format!(
+            "failed reading /Users/alice/secret/zmemo.db and /home/devuser/.config and C:\\Users\\bob\\AppData\\Roaming\\zmemo; \
+             url=https://user:pass@corp.internal/hook?k=1; \
+             auth=Bearer tok_123; hdr=X-ZMemo-Token: header_secret_456; \
+             mirror={custom_mirror} token={hook_token} 中文用户=/Users/张三/文档 🚀"
+        );
+
+        let redacted = redact_sensitive_text(&raw, &[custom_mirror, hook_token]);
+        assert!(redacted.contains("/Users/[redacted]/secret/zmemo.db"));
+        assert!(redacted.contains("/home/[redacted]/.config"));
+        assert!(redacted.contains(r"C:\Users\[redacted]\AppData\Roaming\zmemo"));
+        assert!(redacted.contains("https://[redacted-url]"));
+        assert!(redacted.contains("Bearer [redacted]"));
+        assert!(redacted.contains("X-ZMemo-Token: [redacted]"));
+        assert!(redacted.contains("/Users/[redacted]/文档 🚀"));
+
+        for forbidden in [
+            "alice",
+            "devuser",
+            "bob",
+            "user:pass",
+            "corp.internal",
+            "tok_123",
+            "header_secret_456",
+            "private-mirror",
+            "secret-gw",
+            "zm_tok_super_secret_987654",
+            "张三",
+        ] {
+            assert!(
+                !redacted.contains(forbidden),
+                "redacted text leaked '{forbidden}': {redacted}"
+            );
+        }
+
+        // Idempotency: running redaction a second time preserves the exact string
+        assert_eq!(
+            redact_sensitive_text(&redacted, &[custom_mirror, hook_token]),
+            redacted
+        );
+
+        // Ring buffer and panic crash report both apply redaction automatically
+        let mut ring = LogRingBuffer::default();
+        ring.push_at(
+            "ERROR",
+            "hook",
+            r"Bearer tok_123 failed at /Users/alice/secret and C:\Users\bob\AppData via https://user:pass@corp.internal/hook",
+            1_798_732_800_000,
+        );
+        let entry = ring.entries.back().unwrap();
+        assert!(!entry.message.contains("alice"));
+        assert!(!entry.message.contains("bob"));
+        assert!(!entry.message.contains("tok_123"));
+        assert!(!entry.message.contains("corp.internal"));
+
+        let crash = format_panic_crash_report(
+            1_798_732_800_000,
+            "worker",
+            r"C:\Users\bob\src\main.rs:42:5",
+            "panic at /Users/alice/secret with Bearer tok_123",
+            &ring.snapshot(),
+        );
+        assert!(!crash.contains("alice"));
+        assert!(!crash.contains("bob"));
+        assert!(!crash.contains("tok_123"));
+        assert!(!crash.contains("corp.internal"));
+
+        // Exported diagnostics report redacts extra_secrets and truncates huge multibyte crash logs safely
+        let mut settings = AppSettingsDto::default();
+        settings.update_mirror_url = custom_mirror.to_string();
+        settings.pet_hook_token = hook_token.to_string();
+        let huge_multibyte_crash = format!(
+            "secret={hook_token} mirror={custom_mirror} path=/Users/alice/secret {}",
+            "崩溃日志🚀中文".repeat(2000)
+        );
+        let snap = DiagnosticsSnapshot {
+            app_version: "0.3.1".to_string(),
+            os: "macos".to_string(),
+            arch: "aarch64".to_string(),
+            exported_at: "2026-12-25 10:00:00.000+08:00".to_string(),
+            monitors: Vec::new(),
+            drawer_state: None,
+            drawer_rect: None,
+            open_stickies: Vec::new(),
+            settings: Some(settings),
+            pet_state: None,
+            pet_window: PetWindowDiagnostics::default(),
+            perf: PerfTelemetry::new_at(0).snapshot_at(0),
+            crash_log: Some(huge_multibyte_crash),
+            logs: vec![LogEntry {
+                timestamp: "2026-12-25 09:59:59.000+08:00".to_string(),
+                level: "WARN".to_string(),
+                source: "updater".to_string(),
+                message: format!("failed {custom_mirror} token={hook_token}"),
+            }],
+        };
+        let report = format_diagnostics_report(&snap);
+        assert!(report.contains("... [crash log truncated at 16 KiB]"));
+        assert!(!report.contains("alice"));
+        assert!(!report.contains(hook_token));
+        assert!(!report.contains("private-mirror"));
     }
 }

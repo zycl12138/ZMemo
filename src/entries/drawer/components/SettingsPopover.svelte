@@ -84,7 +84,7 @@
     initialTab?: SettingsTab | 'data';
     onpreviewappearance?: (preview: AppearancePreviewPatch) => void;
     onupdatechecked: (result: UpdateCheckResultDto) => void;
-    onupdatesettings: (patch: Partial<AppSettingsDto>) => Promise<void>;
+    onupdatesettings: (patch: Partial<AppSettingsDto>) => Promise<boolean | void> | boolean | void;
     onarchived: () => Promise<void>;
     onnotify: (message: string) => void;
     onclose: () => void;
@@ -389,6 +389,15 @@
     return tab === 'data' ? 'about' : tab;
   }
 
+  async function saveSettingsPatch(patch: Partial<AppSettingsDto>): Promise<boolean> {
+    try {
+      const result = await onupdatesettings(patch);
+      return result !== false;
+    } catch {
+      return false;
+    }
+  }
+
   async function handleSelectPet(petId: PetId): Promise<void> {
     if (petId === currentPetId) return;
     await onupdatesettings({ petId });
@@ -511,7 +520,7 @@
     }
     void enqueuePetOpacityPreview(seq, { petOpacity: val });
     try {
-      await onupdatesettings({ petOpacity: val });
+      await saveSettingsPatch({ petOpacity: val });
     } finally {
       if (fieldSeq === petOpacityFieldSeq) {
         const persisted = currentPetOpacity;
@@ -546,7 +555,7 @@
     }
     void enqueuePetOpacityPreview(seq, { petGhostOpacity: val });
     try {
-      await onupdatesettings({ petGhostOpacity: val });
+      await saveSettingsPatch({ petGhostOpacity: val });
     } finally {
       if (fieldSeq === petGhostOpacityFieldSeq) {
         const persisted = currentPetGhostOpacity;
@@ -594,7 +603,13 @@
   async function handleCommitStripWidth(val: number): Promise<void> {
     const clamped = Math.min(100, Math.max(30, Math.round(val)));
     stripWidthInput = clamped;
-    await onupdatesettings({ petStripWidthPct: clamped });
+    const ok = await saveSettingsPatch({ petStripWidthPct: clamped });
+    if (!ok) {
+      stripWidthInput =
+        typeof settings.petStripWidthPct === 'number' && Number.isFinite(settings.petStripWidthPct)
+          ? Math.min(100, Math.max(30, Math.round(settings.petStripWidthPct)))
+          : 60;
+    }
   }
 
   async function handleSelectStripAlign(align: PetStripAlign): Promise<void> {
@@ -613,8 +628,10 @@
   }
 
   async function handleReplayOnboarding(): Promise<void> {
-    await onupdatesettings({ onboardingDone: false });
-    onclose();
+    const ok = await saveSettingsPatch({ onboardingDone: false });
+    if (ok) {
+      onclose();
+    }
   }
 
   async function handleSelectDockSide(side: DockSide): Promise<void> {
@@ -636,13 +653,21 @@
     drawerWidthInput = width;
     drawerHeightInput = height;
     if (width === currentDrawerWidth && height === currentDrawerHeight) return;
-    await onupdatesettings({ drawerWidth: width, drawerHeight: height });
+    const ok = await saveSettingsPatch({ drawerWidth: width, drawerHeight: height });
+    if (!ok) {
+      drawerWidthInput = currentDrawerWidth;
+      drawerHeightInput = currentDrawerHeight;
+    }
   }
 
   async function handleResetDrawerSize(): Promise<void> {
     drawerWidthInput = 348;
     drawerHeightInput = 580;
-    await onupdatesettings({ drawerWidth: 348, drawerHeight: 580 });
+    const ok = await saveSettingsPatch({ drawerWidth: 348, drawerHeight: 580 });
+    if (!ok) {
+      drawerWidthInput = currentDrawerWidth;
+      drawerHeightInput = currentDrawerHeight;
+    }
   }
 
   async function commitDrawerDimension(field: 'drawerWidth' | 'drawerHeight'): Promise<void> {
@@ -650,14 +675,20 @@
       const clamped = clampInt(Number(drawerWidthInput), 300, 640, currentDrawerWidth);
       drawerWidthInput = clamped;
       if (clamped !== currentDrawerWidth) {
-        await onupdatesettings({ drawerWidth: clamped });
+        const ok = await saveSettingsPatch({ drawerWidth: clamped });
+        if (!ok) {
+          drawerWidthInput = currentDrawerWidth;
+        }
       }
       return;
     }
     const clamped = clampInt(Number(drawerHeightInput), 400, 920, currentDrawerHeight);
     drawerHeightInput = clamped;
     if (clamped !== currentDrawerHeight) {
-      await onupdatesettings({ drawerHeight: clamped });
+      const ok = await saveSettingsPatch({ drawerHeight: clamped });
+      if (!ok) {
+        drawerHeightInput = currentDrawerHeight;
+      }
     }
   }
 
@@ -671,7 +702,10 @@
     const val = clampInt(raw, 35, 100, 100);
     drawerOpacityInput = val;
     onpreviewappearance?.({ drawerOpacity: val });
-    await onupdatesettings({ drawerOpacity: val });
+    const ok = await saveSettingsPatch({ drawerOpacity: val });
+    if (!ok) {
+      drawerOpacityInput = clampInt(settings.drawerOpacity ?? 100, 35, 100, 100);
+    }
   }
 
   function handleStickyOpacityInput(raw: number): void {
@@ -681,7 +715,10 @@
   async function handleStickyOpacityCommit(raw: number): Promise<void> {
     const val = clampInt(raw, 40, 100, 100);
     stickyOpacityInput = val;
-    await onupdatesettings({ defaultStickyOpacity: val });
+    const ok = await saveSettingsPatch({ defaultStickyOpacity: val });
+    if (!ok) {
+      stickyOpacityInput = clampInt(settings.defaultStickyOpacity ?? 100, 40, 100, 100);
+    }
   }
 
   function handleFontSizeInput(raw: number): void {
@@ -694,7 +731,10 @@
     const val = clampInt(raw, 11, 20, 13);
     fontSizeInput = val;
     onpreviewappearance?.({ fontSizePx: val });
-    await onupdatesettings({ fontSizePx: val });
+    const ok = await saveSettingsPatch({ fontSizePx: val });
+    if (!ok) {
+      fontSizeInput = clampInt(settings.fontSizePx ?? 13, 11, 20, 13);
+    }
   }
 
   async function handleSelectListDensity(density: ListDensity): Promise<void> {
@@ -882,10 +922,16 @@
     }
     savingMirrorUrl = true;
     try {
-      await onupdatesettings({ updateMirrorUrl: normalized });
+      const res = await onupdatesettings({ updateMirrorUrl: normalized });
+      if (res === false) {
+        mirrorUrlInput = settings.updateMirrorUrl ?? '';
+        mirrorUrlError = '保存镜像地址失败，已恢复原配置';
+        return;
+      }
       mirrorUrlInput = normalized;
       onnotify(normalized ? '已保存自定义更新镜像' : '已清空自定义镜像，将使用内置加速源');
     } catch (err) {
+      mirrorUrlInput = settings.updateMirrorUrl ?? '';
       mirrorUrlError = err instanceof Error ? err.message : '保存镜像地址失败';
     } finally {
       savingMirrorUrl = false;
@@ -945,7 +991,10 @@
     const clamped = Math.max(1, Math.min(720, Math.round(Number(value) || 1)));
     archiveHours = clamped;
     if (clamped !== settings.autoArchiveDoneHours) {
-      await onupdatesettings({ autoArchiveDoneHours: clamped });
+      const ok = await saveSettingsPatch({ autoArchiveDoneHours: clamped });
+      if (!ok) {
+        archiveHours = settings.autoArchiveDoneHours;
+      }
     }
   }
 
@@ -953,7 +1002,11 @@
     const trimmed = shortcutText.trim();
     shortcutText = trimmed;
     if (trimmed !== settings.globalShortcut) {
-      await onupdatesettings({ globalShortcut: trimmed });
+      const ok = await saveSettingsPatch({ globalShortcut: trimmed });
+      if (!ok) {
+        shortcutText = settings.globalShortcut ?? '';
+        return;
+      }
       onnotify(trimmed ? `已更新快捷键：${trimmed}` : '已禁用全局呼出快捷键');
     }
   }
@@ -963,7 +1016,11 @@
     clickThroughShortcutText = trimmed;
     const current = settings.clickThroughShortcut ?? 'Alt+Shift+P';
     if (trimmed !== current) {
-      await onupdatesettings({ clickThroughShortcut: trimmed });
+      const ok = await saveSettingsPatch({ clickThroughShortcut: trimmed });
+      if (!ok) {
+        clickThroughShortcutText = settings.clickThroughShortcut ?? 'Alt+Shift+P';
+        return;
+      }
       onnotify(trimmed ? `已更新一键穿透快捷键：${trimmed}` : '已关闭一键穿透快捷键');
     }
   }

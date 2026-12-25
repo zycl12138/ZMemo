@@ -82,6 +82,19 @@ fn settings_update_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
+fn should_broadcast_focus_mode(previous_focus: &str, final_focus: &str) -> bool {
+    final_focus != previous_focus
+}
+
+fn should_refresh_tray_click_through(
+    previous: &AppSettingsDto,
+    final_settings: &AppSettingsDto,
+) -> bool {
+    final_settings.pet_mode != previous.pet_mode
+        || final_settings.pet_id != previous.pet_id
+        || final_settings.pet_focus_mode != previous.pet_focus_mode
+}
+
 fn update_settings_inner(
     app: &AppHandle,
     input: UpdateSettingsInput,
@@ -90,7 +103,8 @@ fn update_settings_inner(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let state = app.state::<AppState>();
-    let previous = state.repo.get_settings()?;
+    let mut previous = state.repo.get_settings()?;
+    sync_autostart_from_os(app, &mut previous);
     let autostart_changed = input
         .launch_at_login
         .filter(|next| *next != previous.launch_at_login);
@@ -201,28 +215,34 @@ fn update_settings_inner(
         pet::sync_pet_settings(app, &updated);
     }
 
-    if updated.pet_focus_mode != previous.pet_focus_mode {
-        platform::tray::refresh_tray_focus_mode(&updated.pet_focus_mode);
+    let mut final_settings = state.repo.get_settings().unwrap_or(updated);
+
+    if should_broadcast_focus_mode(&previous.pet_focus_mode, &final_settings.pet_focus_mode) {
+        platform::tray::refresh_tray_focus_mode(&final_settings.pet_focus_mode);
         let _ = app.emit(
             pet::EVENT_PET_FOCUS_CHANGED,
             pet::PetFocusChangedPayload {
-                focus_mode: updated.pet_focus_mode.clone(),
+                focus_mode: final_settings.pet_focus_mode.clone(),
             },
         );
     }
 
-    if updated.pet_hook_enabled != previous.pet_hook_enabled
-        || updated.pet_hook_port != previous.pet_hook_port
-        || updated.pet_hook_token != previous.pet_hook_token
-    {
-        pet_hook::sync_from_settings(app, &updated);
+    if should_refresh_tray_click_through(&previous, &final_settings) {
+        platform::tray::refresh_tray_click_through_state(app);
     }
 
-    if updated.reminder_pet_advance_minutes != previous.reminder_pet_advance_minutes {
+    if final_settings.pet_hook_enabled != previous.pet_hook_enabled
+        || final_settings.pet_hook_port != previous.pet_hook_port
+        || final_settings.pet_hook_token != previous.pet_hook_token
+    {
+        pet_hook::sync_from_settings(app, &final_settings);
+    }
+
+    if final_settings.reminder_pet_advance_minutes != previous.reminder_pet_advance_minutes {
         crate::reminder::on_settings_changed(app);
     }
 
-    let final_settings = state.repo.get_settings().unwrap_or(updated);
+    sync_autostart_from_os(app, &mut final_settings);
     let _ = app.emit(EVENT_SETTINGS_CHANGED, &final_settings);
     Ok(final_settings)
 }
@@ -230,4 +250,45 @@ fn update_settings_inner(
 #[tauri::command]
 pub fn get_sync_status(state: State<'_, AppState>) -> Result<SyncStatusDto, String> {
     state.sync_provider.status(&state.repo)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::NoteRepository;
+
+    #[test]
+    fn focus_mode_broadcast_and_tray_click_through_refresh_respect_final_persisted_state() {
+        let repo = NoteRepository::open_in_memory().expect("open in-memory repo");
+        let previous = repo.get_settings().expect("initial settings");
+
+        // Rolled-back focus mode matches `previous`: must NOT broadcast stale failed transition.
+        assert!(!should_broadcast_focus_mode(
+            &previous.pet_focus_mode,
+            &previous.pet_focus_mode
+        ));
+        assert!(!should_refresh_tray_click_through(&previous, &previous));
+
+        // Transitioning into ghost focus mode refreshes both focus mode and tray click-through item.
+        let mut ghost = previous.clone();
+        ghost.pet_focus_mode = "ghost".to_string();
+        assert!(should_broadcast_focus_mode(
+            &previous.pet_focus_mode,
+            &ghost.pet_focus_mode
+        ));
+        assert!(should_refresh_tray_click_through(&previous, &ghost));
+
+        // Switching pet_mode or pet_id while already ghost also refreshes tray click-through count.
+        let mut mode_changed = ghost.clone();
+        mode_changed.pet_mode = if ghost.pet_mode == "desktop" {
+            "in-window".to_string()
+        } else {
+            "desktop".to_string()
+        };
+        assert!(should_refresh_tray_click_through(&ghost, &mode_changed));
+
+        let mut pet_disabled = ghost.clone();
+        pet_disabled.pet_id = "none".to_string();
+        assert!(should_refresh_tray_click_through(&ghost, &pet_disabled));
+    }
 }

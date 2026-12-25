@@ -394,13 +394,47 @@
       ? petState.dragTiltDeg
       : dangleTilt
   );
-  const isSleeping = $derived((petState.sleeping && !effectiveDragging && !menuOpen) || docHidden);
   const isClimbingSurface = $derived(
     petState.surface === 'climb-left' || petState.surface === 'climb-right'
   );
   // Wall side inside the pet canvas is determined by which way the pet faces toward the gripped wall!
   const wallOnLeft = $derived(isClimbingSurface && petState.facing === 'left');
   const wallOnRight = $derived(isClimbingSurface && petState.facing === 'right');
+
+  const effectivePose = $derived.by((): PetPose => {
+    if (effectiveDragging) return 'dangle';
+    if (normalizePetAnim(petState.anim) === 'mantle') return 'climb';
+    if (isClimbingSurface) return 'climb';
+    // Cursor pursuit uses the air surface above the floor but still walks/runs.
+    // A physical jump or drop has its own fall pose.
+    if (petState.surface === 'air' && !petState.chasingCursor && petState.pose !== 'walk') return 'fall';
+    if (localTypingActive && (petState.pose === 'sit' || petState.pose === 'stand' || petState.pose === 'lie')) {
+      return 'sit';
+    }
+    return petState.pose;
+  });
+
+  const effectiveAnim = $derived.by((): PetAnim => {
+    const backendAnim = normalizePetAnim(petState.anim);
+    if (effectiveDragging) {
+      return backendAnim === 'pickup' ? 'pickup' : 'dangle';
+    }
+    if (backendAnim === 'mantle') return 'mantle';
+    if (isClimbingSurface) return 'climb';
+    if (backendAnim !== 'none') return backendAnim;
+    if (localTypingActive) return 'type';
+    if (localPerkActive) return 'perk';
+    return 'none';
+  });
+
+  const isSleeping = $derived(
+    (petState.sleeping &&
+      effectivePose === 'sleep' &&
+      effectiveAnim === 'none' &&
+      !effectiveDragging &&
+      !menuOpen) ||
+      docHidden
+  );
 
   const safeMood = $derived<PetMoodKind>(petState.mood ?? 'cozy');
   const moodMeta = $derived(getMoodMeta(safeMood));
@@ -481,9 +515,18 @@
   const isTaxiRiding = $derived(
     petState.skitProp === 'taxi-ride-a' || petState.skitProp === 'taxi-ride-b'
   );
-  const isTaxiActive = $derived(
-    isTaxiRiding || petState.skitProp === 'taxi-hail' || petState.skitProp === 'taxi-board'
-  );
+  const isTaxiInCar = $derived(isTaxiRiding || petState.skitProp === 'taxi-board');
+  const isTaxiBounce = $derived(petState.skitProp === 'taxi-ride-b');
+  const isTaxiActive = $derived(isTaxiInCar || petState.skitProp === 'taxi-hail');
+  const taxiRiderStyle = $derived.by((): string | undefined => {
+    if (!isTaxiInCar) return undefined;
+    const taxiW = Math.round(Math.max(108, Math.min(spriteWidth * 1.48, stageSize - 8)));
+    const taxiH = Math.round(taxiW * 0.54);
+    const liftPx =
+      species === 'xiaoman' ? Math.round(taxiH * 0.37) : Math.round(taxiH * 0.30);
+    const scale = species === 'xiaoman' ? 0.44 : 0.52;
+    return `--taxi-lift:${liftPx}px;--taxi-scale:${scale};`;
+  });
   const showPropOverlay = $derived(
     rpgEnabled &&
       effectiveActiveProps.length > 0 &&
@@ -525,7 +568,9 @@
   const hitRegionSceneBadge = $derived(petState.sceneBadge ?? null);
   const xiaomanPeekMode = $derived(
     species === 'xiaoman' &&
-      (petState.skitProp === 'box-hide' || petState.skitProp === 'peek-edge')
+      (petState.skitProp === 'box-hide' ||
+        petState.skitProp === 'peek-edge' ||
+        isTaxiInCar)
   );
   const svgBoxHideTuck = $derived(
     species !== 'xiaoman' &&
@@ -616,32 +661,6 @@
   );
   const perchLabel = $derived(getZmemoPerchLabel(petState.anchoredZmemoType));
   const isPerchedOnZmemo = $derived(petState.anchoredZmemoType !== null);
-
-  const effectivePose = $derived.by((): PetPose => {
-    if (effectiveDragging) return 'dangle';
-    if (normalizePetAnim(petState.anim) === 'mantle') return 'climb';
-    if (isClimbingSurface) return 'climb';
-    // Cursor pursuit uses the air surface above the floor but still walks/runs.
-    // A physical jump or drop has its own fall pose.
-    if (petState.surface === 'air' && !petState.chasingCursor && petState.pose !== 'walk') return 'fall';
-    if (localTypingActive && (petState.pose === 'sit' || petState.pose === 'stand' || petState.pose === 'lie')) {
-      return 'sit';
-    }
-    return petState.pose;
-  });
-
-  const effectiveAnim = $derived.by((): PetAnim => {
-    const backendAnim = normalizePetAnim(petState.anim);
-    if (effectiveDragging) {
-      return backendAnim === 'pickup' ? 'pickup' : 'dangle';
-    }
-    if (backendAnim === 'mantle') return 'mantle';
-    if (isClimbingSurface) return 'climb';
-    if (backendAnim !== 'none') return backendAnim;
-    if (localTypingActive) return 'type';
-    if (localPerkActive) return 'perk';
-    return 'none';
-  });
 
   const isOnekoAlert = $derived(effectiveAnim === 'alert');
   const showEmoteBadge = $derived(
@@ -2520,10 +2539,11 @@
       class:is-skit-box-hide={svgBoxHideTuck}
       class:is-skit-peek-left={svgPeekEdge && facingLeft}
       class:is-skit-peek-right={svgPeekEdge && !facingLeft}
-      class:is-taxi-rider={isTaxiRiding}
+      class:is-taxi-rider={isTaxiInCar}
+      class:is-taxi-bounce={isTaxiBounce}
       style={species === 'xiaoman' && isClimbingSurface
         ? `--xiaoman-climb-pad:${Math.max(5, Math.ceil(spriteWidth * 0.04))}px;`
-        : undefined}
+        : taxiRiderStyle}
     >
       {#if zzzVisible}
         <div class="desktop-zzz" class:is-leaving={zzzLeaving} aria-hidden="true">
@@ -3637,15 +3657,34 @@
     transform: translate3d(10px, 0, 0) rotate(6deg);
   }
 
-  /* Off-work yellow taxi rider framing: tuck pet neatly inside open taxi cabin window */
+  /* Off-work yellow taxi rider framing: lift pet strictly above the undercarriage gap and clip
+     lower legs inside the opaque yellow door so zero paws/tail leak beneath the moving taxi */
   .desktop-pet-anchor.is-taxi-rider .desktop-actor {
-    transform: translate3d(0, -14px, 0) scale(0.62);
+    transform: translate3d(0, calc(-1 * var(--taxi-lift, 26px)), 0)
+      scale(var(--taxi-scale, 0.54));
     transform-origin: center bottom;
+    -webkit-clip-path: inset(-8px 8% 24% 8%);
+    clip-path: inset(-8px 8% 24% 8%);
+    transition: none;
+  }
+
+  .desktop-pet-anchor.is-taxi-rider.is-taxi-bounce .desktop-actor {
+    transform: translate3d(0, calc(-1 * var(--taxi-lift, 26px) - 1.5px), 0)
+      scale(var(--taxi-scale, 0.54));
   }
 
   .desktop-pet-anchor.is-xiaoman.is-taxi-rider .desktop-actor {
-    transform: translate3d(0, -11px, 0) scale(0.56);
+    transform: translate3d(0, calc(-1 * var(--taxi-lift, 40px)), 0)
+      scale(var(--taxi-scale, 0.44));
     transform-origin: center bottom;
+    -webkit-clip-path: inset(-16px 8% 12% 8%);
+    clip-path: inset(-16px 8% 12% 8%);
+    transition: none;
+  }
+
+  .desktop-pet-anchor.is-xiaoman.is-taxi-rider.is-taxi-bounce .desktop-actor {
+    transform: translate3d(0, calc(-1 * var(--taxi-lift, 40px) - 1.5px), 0)
+      scale(var(--taxi-scale, 0.44));
   }
 
   .desktop-actor {

@@ -25,6 +25,9 @@ import {
   mockDrawerSetPinned,
   mockEmitPetOpacityPreview,
   mockEmitPetSignal,
+  mockEmitUpdateDraftProbe,
+  mockEmitUpdateDraftReady,
+  mockEmitUpdateDraftReply,
   mockExportDiagnostics,
   mockExportNotes,
   mockExportNotesToFile,
@@ -87,6 +90,9 @@ import {
   EVENT_SETTINGS_CHANGED,
   EVENT_STICKY_HOVER,
   EVENT_STICKY_SLEEP,
+  EVENT_UPDATE_DRAFT_PROBE,
+  EVENT_UPDATE_DRAFT_READY,
+  EVENT_UPDATE_DRAFT_REPLY,
   EVENT_UPDATE_PROGRESS,
   type AppSettingsDto,
   type CreateGroupInput,
@@ -106,6 +112,7 @@ import {
   type FileExportDto,
   type GroupDto,
   type InWindowPetHostDto,
+  type InstallUpdateOptions,
   type ListNotesQuery,
   type MysteryBoxRewardDto,
   type NativeHoverEvent,
@@ -136,6 +143,9 @@ import {
   type ToggleLocalAgentHookResultDto,
   type UnlistenFn,
   type UpdateCheckResultDto,
+  type UpdateDraftProbePayload,
+  type UpdateDraftReadyPayload,
+  type UpdateDraftReplyPayload,
   type UpdateNoteInput,
   type UpdatePetDatesInput,
   type UpdateProgressEvent,
@@ -861,6 +871,63 @@ export async function onUpdateProgress(
   return listen<UpdateProgressEvent>(EVENT_UPDATE_PROGRESS, (event) => handler(event.payload));
 }
 
+export async function emitUpdateDraftProbe(payload: UpdateDraftProbePayload): Promise<void> {
+  if (!isTauriRuntime()) {
+    mockEmitUpdateDraftProbe(payload);
+    return;
+  }
+  await emit(EVENT_UPDATE_DRAFT_PROBE, payload);
+}
+
+export async function emitUpdateDraftReply(payload: UpdateDraftReplyPayload): Promise<void> {
+  if (!isTauriRuntime()) {
+    mockEmitUpdateDraftReply(payload);
+    return;
+  }
+  await emit(EVENT_UPDATE_DRAFT_REPLY, payload);
+}
+
+export async function emitUpdateDraftReady(payload: UpdateDraftReadyPayload): Promise<void> {
+  if (!isTauriRuntime()) {
+    mockEmitUpdateDraftReady(payload);
+    return;
+  }
+  await emit(EVENT_UPDATE_DRAFT_READY, payload);
+}
+
+export async function onUpdateDraftProbe(
+  handler: (payload: UpdateDraftProbePayload) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return mockListen<UpdateDraftProbePayload>(EVENT_UPDATE_DRAFT_PROBE, handler);
+  }
+  return listen<UpdateDraftProbePayload>(EVENT_UPDATE_DRAFT_PROBE, (event) =>
+    handler(event.payload)
+  );
+}
+
+export async function onUpdateDraftReply(
+  handler: (payload: UpdateDraftReplyPayload) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return mockListen<UpdateDraftReplyPayload>(EVENT_UPDATE_DRAFT_REPLY, handler);
+  }
+  return listen<UpdateDraftReplyPayload>(EVENT_UPDATE_DRAFT_REPLY, (event) =>
+    handler(event.payload)
+  );
+}
+
+export async function onUpdateDraftReady(
+  handler: (payload: UpdateDraftReadyPayload) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return mockListen<UpdateDraftReadyPayload>(EVENT_UPDATE_DRAFT_READY, handler);
+  }
+  return listen<UpdateDraftReadyPayload>(EVENT_UPDATE_DRAFT_READY, (event) =>
+    handler(event.payload)
+  );
+}
+
 export async function onReminderState(
   handler: (payload: ReminderCardStateDto) => void
 ): Promise<UnlistenFn> {
@@ -991,7 +1058,14 @@ export async function checkForUpdate(): Promise<UpdateCheckResultDto> {
   return invoke<UpdateCheckResultDto>('check_for_update');
 }
 
-export async function installUpdate(): Promise<void> {
-  if (!isTauriRuntime()) return mockInstallUpdate();
-  return invoke<void>('install_update');
+export async function installUpdate(options?: InstallUpdateOptions): Promise<void> {
+  if (!isTauriRuntime()) return mockInstallUpdate(options);
+  if (!options) {
+    return invoke<void>('install_update');
+  }
+  const args: Record<string, unknown> = {};
+  if (options.confirmBeforeInstall !== undefined) {
+    args.confirmBeforeInstall = options.confirmBeforeInstall;
+  }
+  return invoke<void>('install_update', args);
 }

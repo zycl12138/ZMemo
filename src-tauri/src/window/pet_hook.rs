@@ -3,7 +3,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -597,6 +597,17 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff = a.len() ^ b.len();
+    for i in 0..max_len {
+        let ba = a.get(i).copied().unwrap_or(0);
+        let bb = b.get(i).copied().unwrap_or(0);
+        diff |= (ba ^ bb) as usize;
+    }
+    diff == 0
+}
+
 fn write_json_response(stream: &mut TcpStream, status_code: u16, reason: &str, body_json: &str) {
     let bytes = body_json.as_bytes();
     let header = format!(
@@ -607,12 +618,18 @@ fn write_json_response(stream: &mut TcpStream, status_code: u16, reason: &str, b
     let _ = stream.write_all(bytes);
     let _ = stream.flush();
     let _ = stream.shutdown(std::net::Shutdown::Write);
-    // Drain a small bounded window of buffered request bytes so macOS/Windows deliver FIN
-    // instead of TCP RST on early rejections (e.g., 401/403/413).
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(25)));
+    // Drain a small bounded wall-clock window of buffered request bytes so macOS/Windows deliver
+    // FIN instead of TCP RST on early rejections (e.g., 401/403/413) without ever stalling on
+    // trickle clients.
+    let drain_deadline = Instant::now() + Duration::from_millis(25);
     let mut sink = [0u8; 1024];
     let mut drained = 0usize;
     while drained < 8192 {
+        let remaining = drain_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
         match stream.read(&mut sink) {
             Ok(0) | Err(_) => break,
             Ok(n) => drained += n,
@@ -674,7 +691,10 @@ fn handle_http_connection(
         .unwrap_or("");
     let token_valid = core
         .lock()
-        .map(|guard| !guard.token.is_empty() && guard.token == provided_token)
+        .map(|guard| {
+            !guard.token.is_empty()
+                && constant_time_eq(guard.token.as_bytes(), provided_token.as_bytes())
+        })
         .unwrap_or(false);
     if !token_valid {
         write_json_response(
@@ -822,6 +842,7 @@ struct HookServerHandle {
     desired_port: u16,
     bound_port: u16,
     stop_flag: Arc<AtomicBool>,
+    stopped_signal: Arc<(Mutex<bool>, Condvar)>,
     join_handle: Option<JoinHandle<()>>,
 }
 
@@ -834,6 +855,8 @@ impl HookServerHandle {
         let (listener, bound_port) = bind_loopback_with_fallback(desired_port)?;
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
+        let stopped_signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let stopped_clone = Arc::clone(&stopped_signal);
         let core_clone = Arc::clone(&core);
 
         if let Ok(mut guard) = core.lock() {
@@ -865,6 +888,11 @@ impl HookServerHandle {
                 if let Ok(mut guard) = core_clone.lock() {
                     guard.running = false;
                 }
+                let (lock, cvar) = &*stopped_clone;
+                if let Ok(mut done) = lock.lock() {
+                    *done = true;
+                    cvar.notify_all();
+                }
             })
             .map_err(|e| format!("failed to spawn pet-hook thread: {e}"))?;
 
@@ -872,6 +900,7 @@ impl HookServerHandle {
             desired_port,
             bound_port,
             stop_flag,
+            stopped_signal,
             join_handle: Some(join_handle),
         })
     }
@@ -879,9 +908,37 @@ impl HookServerHandle {
     fn stop(mut self, core: &Arc<Mutex<PetHookCore>>) {
         self.stop_flag.store(true, Ordering::SeqCst);
         let addr = SocketAddr::from(([127, 0, 0, 1], self.bound_port));
-        let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(150));
-        if let Some(handle) = self.join_handle.take() {
-            let _ = handle.join();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let (lock, cvar) = &*self.stopped_signal;
+
+        for attempt in 0..2 {
+            let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(120));
+            let wait_step = if attempt == 0 {
+                Duration::from_millis(250)
+            } else {
+                deadline.saturating_duration_since(Instant::now())
+            };
+            if wait_step.is_zero() {
+                break;
+            }
+            if let Ok(guard) = lock.lock() {
+                let (done_guard, _) = cvar
+                    .wait_timeout_while(guard, wait_step, |done| !*done)
+                    .unwrap_or_else(|e| e.into_inner());
+                if *done_guard {
+                    break;
+                }
+            }
+        }
+
+        let exited = lock.lock().map(|g| *g).unwrap_or(false);
+        if exited {
+            if let Some(handle) = self.join_handle.take() {
+                let _ = handle.join();
+            }
+        } else {
+            // Detach if an in-flight connection did not finish within 500ms so app quit never hangs.
+            let _ = self.join_handle.take();
         }
         if let Ok(mut guard) = core.lock() {
             guard.running = false;
@@ -1094,8 +1151,26 @@ pub fn current_pet_hook_display() -> (Option<String>, Option<String>) {
     (status.primary_state, status.summary)
 }
 
+fn peek_pet_hook_change_in_core(
+    core: &PetHookCore,
+    current_state: &Option<String>,
+    current_summary: &Option<String>,
+    now_ts_ms: i64,
+) -> (bool, Option<i64>) {
+    if core.slots.is_empty() {
+        let changed = current_state.is_some() || current_summary.is_some();
+        return (changed, None);
+    }
+    let (next_state, next_summary, _) = core.arbitrate(now_ts_ms);
+    let display_changed = &next_state != current_state || &next_summary != current_summary;
+    let has_expired = core.slots.values().any(|s| s.expires_at_ms <= now_ts_ms);
+    let next_deadline = core.next_state_change_at_ms(now_ts_ms);
+    (display_changed || has_expired, next_deadline)
+}
+
 /// Inspect whether the arbitrated Hook display differs from the pet's cached `(state, summary)`
-/// and return `(changed, next_deadline_ms)` with zero allocations when idle.
+/// (or any slot has hit TTL expiry and needs lazy pruning) and return `(changed, next_deadline_ms)`
+/// with zero allocations when idle.
 pub fn peek_pet_hook_change(
     current_state: &Option<String>,
     current_summary: &Option<String>,
@@ -1105,14 +1180,7 @@ pub fn peek_pet_hook_change(
     let Ok(guard) = rt.core.lock() else {
         return (false, None);
     };
-    if guard.slots.is_empty() {
-        let changed = current_state.is_some() || current_summary.is_some();
-        return (changed, None);
-    }
-    let (next_state, next_summary, _) = guard.arbitrate(now_ts_ms);
-    let changed = &next_state != current_state || &next_summary != current_summary;
-    let next_deadline = guard.next_state_change_at_ms(now_ts_ms);
-    (changed, next_deadline)
+    peek_pet_hook_change_in_core(&guard, current_state, current_summary, now_ts_ms)
 }
 
 /// Lazily prune expired agents / finished celebrations on pet wake, emitting `zmemo://pet-hook-changed`
@@ -1547,5 +1615,129 @@ mod tests {
         // 7. Clean server stop exits thread promptly and releases port
         handle.stop(&core);
         assert!(!core.lock().unwrap().running);
+    }
+
+    #[test]
+    fn constant_time_eq_checks_bytes_and_lengths() {
+        assert!(constant_time_eq(b"", b""));
+        assert!(constant_time_eq(b"abc123", b"abc123"));
+        assert!(!constant_time_eq(b"abc123", b"abc124"));
+        assert!(!constant_time_eq(b"abc123", b"abc12"));
+        assert!(!constant_time_eq(b"abc", b"abcdef"));
+    }
+
+    #[test]
+    fn peek_pet_hook_change_triggers_prune_when_success_slot_ttl_expires() {
+        let mut core = PetHookCore::default();
+        let t0 = 1_700_000_000_000_i64;
+        core.ingest_event(
+            IncomingHookEvent {
+                agent_id: "ci-bot".to_string(),
+                label: Some("CI".to_string()),
+                state: "success".to_string(),
+                note: Some("done".to_string()),
+                event_id: None,
+                ttl_sec: Some(60),
+            },
+            false,
+            t0,
+        )
+        .unwrap();
+
+        // After 6s celebration finishes, display falls back to (None, None) while slot stays alive until TTL.
+        let t_post_celebrate = t0 + SUCCESS_CELEBRATE_MS + 100;
+        let (changed_celebrate, next_dl) = peek_pet_hook_change_in_core(
+            &core,
+            &Some("success".to_string()),
+            &Some("[CI] done".to_string()),
+            t_post_celebrate,
+        );
+        assert!(changed_celebrate);
+        assert_eq!(next_dl, Some(t0 + 60_000));
+
+        // Once pet syncs (None, None) before TTL expiry, no change yet.
+        let (changed_mid, next_dl_mid) =
+            peek_pet_hook_change_in_core(&core, &None, &None, t0 + 30_000);
+        assert!(!changed_mid);
+        assert_eq!(next_dl_mid, Some(t0 + 60_000));
+
+        // At TTL expiry: even though display is already (None, None), `has_expired` MUST flag changed=true
+        // so `refresh_lazy_on_pet_wake` prunes the expired "success" slot and updates Hub!
+        let (changed_expiry, next_dl_expiry) =
+            peek_pet_hook_change_in_core(&core, &None, &None, t0 + 60_000);
+        assert!(
+            changed_expiry,
+            "expired success slot must trigger lazy prune even when display is already None"
+        );
+        assert_eq!(next_dl_expiry, None);
+
+        // After pruning via status_dto, slots are empty and peek returns (false, None).
+        let pruned = core.status_dto(t0 + 60_000, false);
+        assert!(pruned.active_agents.is_empty());
+        assert_eq!(
+            peek_pet_hook_change_in_core(&core, &None, &None, t0 + 60_001),
+            (false, None)
+        );
+    }
+
+    #[test]
+    fn http_drain_is_bounded_and_stop_never_hangs_on_stalled_client() {
+        let core = Arc::new(Mutex::new(PetHookCore {
+            enabled: true,
+            token: "tokBoundedDrainTest12345".to_string(),
+            ..Default::default()
+        }));
+        let handle = HookServerHandle::start(0, Arc::clone(&core), None).expect("start server");
+        let port = handle.bound_port;
+
+        // 1. Trickle client on a 413 early rejection must NOT stall write_json_response past ~25ms.
+        let trickle_thread = thread::spawn(move || {
+            if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
+                let req = format!(
+                    "POST /pet-hook HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 9999\r\n\r\n"
+                );
+                let _ = s.write_all(req.as_bytes());
+                let _ = s.flush();
+                for _ in 0..30 {
+                    thread::sleep(Duration::from_millis(10));
+                    if s.write_all(b"x").is_err() {
+                        break;
+                    }
+                    let _ = s.flush();
+                }
+            }
+        });
+
+        thread::sleep(Duration::from_millis(30));
+        let t_probe = Instant::now();
+        let status_req = format!(
+            "GET /pet-hook/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-ZMemo-Token: tokBoundedDrainTest12345\r\n\r\n"
+        );
+        let (code, _) = send_raw_http(port, &status_req);
+        let probe_elapsed = t_probe.elapsed();
+        assert_eq!(code, 200);
+        assert!(
+            probe_elapsed < Duration::from_millis(250),
+            "bounded 25ms drain must not stall subsequent requests (took {:?})",
+            probe_elapsed
+        );
+        let _ = trickle_thread.join();
+
+        // 2. A stalled slowloris client holding an open socket must NOT hang HookServerHandle::stop().
+        let mut stalled = TcpStream::connect(("127.0.0.1", port)).expect("connect stalled client");
+        stalled.write_all(b"GET /pet-hook").unwrap();
+        stalled.flush().unwrap();
+        thread::sleep(Duration::from_millis(20));
+
+        let t_stop = Instant::now();
+        handle.stop(&core);
+        let stop_elapsed = t_stop.elapsed();
+        assert!(
+            stop_elapsed < Duration::from_millis(1200),
+            "stop() must stay bounded instead of hanging on stalled client (took {:?})",
+            stop_elapsed
+        );
+        assert!(!core.lock().unwrap().running);
+        drop(stalled);
     }
 }

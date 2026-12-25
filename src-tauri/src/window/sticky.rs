@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -60,10 +60,61 @@ fn ensure_legacy_sticky_coords_migrated(app: &AppHandle, monitors: &[MonitorRect
 pub const EVENT_STICKY_SLEEP: &str = "zmemo://sticky-sleep";
 const EVENT_NOTES_CHANGED: &str = "zmemo://notes-changed";
 const STICKY_BOUNDS_DEBOUNCE: Duration = Duration::from_millis(500);
+const STICKY_CLOSE_WAIT_TIMEOUT: Duration = Duration::from_millis(400);
+const STICKY_CLOSE_POLL_INTERVAL: Duration = Duration::from_millis(15);
 
 /// Serializes concurrent `open_sticky_window` check-and-create calls across blocking threads
 /// so rapid double-clicks cannot spawn duplicate DB rows or duplicate-label WebView errors.
 static OPEN_STICKY_LOCK: Mutex<()> = Mutex::new(());
+
+fn closing_sticky_labels() -> &'static Mutex<HashSet<String>> {
+    static CLOSING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    CLOSING.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn mark_sticky_closing(label: &str) {
+    if let Ok(mut set) = closing_sticky_labels().lock() {
+        set.insert(label.to_string());
+    }
+}
+
+fn clear_sticky_closing(label: &str) {
+    if let Ok(mut set) = closing_sticky_labels().lock() {
+        set.remove(label);
+    }
+}
+
+fn is_sticky_closing(label: &str) -> bool {
+    closing_sticky_labels()
+        .lock()
+        .map(|set| set.contains(label))
+        .unwrap_or(false)
+}
+
+fn wait_for_closing_sticky_with<FClosing, FExists>(
+    timeout: Duration,
+    poll_interval: Duration,
+    mut is_closing: FClosing,
+    mut window_exists: FExists,
+) -> Result<(), ()>
+where
+    FClosing: FnMut() -> bool,
+    FExists: FnMut() -> bool,
+{
+    if !is_closing() {
+        return Ok(());
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        if !is_closing() && !window_exists() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return if window_exists() { Err(()) } else { Ok(()) };
+        }
+        std::thread::sleep(poll_interval);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct PendingStickyBounds {
@@ -380,6 +431,7 @@ pub fn schedule_display_recovery(app: &AppHandle) {
         PENDING.store(false, Ordering::Relaxed);
         let handle = app.clone();
         let _ = app.run_on_main_thread(move || {
+            crate::window::drawer::recover_drawer_after_display_change(&handle);
             if let Err(err) = recover_open_stickies(&handle) {
                 crate::diagnostics::record_log("WARN", "sticky", err);
             }
@@ -432,36 +484,78 @@ pub fn open_sticky_window(
     // Reuse existing record for the same (targetType, targetId)
     if let Some(mut existing) = state.repo.find_sticky_by_target(&target_type, &target_id)? {
         let label = sticky_label(&existing.id);
+        let previous = existing.clone();
 
         if let Some(ref sid) = requested_skin {
             existing.skin_id = Some(sid.clone());
         }
         let was_click_through = existing.click_through;
         existing.click_through = false;
+        if is_sticky_closing(&label) {
+            if wait_for_closing_sticky_with(
+                STICKY_CLOSE_WAIT_TIMEOUT,
+                STICKY_CLOSE_POLL_INTERVAL,
+                || is_sticky_closing(&label),
+                || app.get_webview_window(&label).is_some(),
+            )
+            .is_err()
+            {
+                return Err(format!(
+                    "sticky window '{label}' is still closing, please retry shortly"
+                ));
+            }
+            clear_sticky_closing(&label);
+        }
         let window = app.get_webview_window(&label);
         if let Some(win) = &window {
             if was_click_through {
-                let _ = super::sticky_input::set_click_through(win, false, existing.always_on_top);
+                super::sticky_input::set_click_through(win, false, existing.always_on_top)?;
+                platform::set_tool_window_always_on_top(win, existing.always_on_top);
             }
-            win.unminimize().map_err(|e| e.to_string())?;
-            reposition_sticky(win, &mut existing, &monitors)?;
-            #[cfg(target_os = "windows")]
-            {
-                platform::show_tool_window_no_activate(win);
+            let show_res: Result<(), String> = (|| {
+                win.unminimize().map_err(|e| e.to_string())?;
+                reposition_sticky(win, &mut existing, &monitors)?;
+                #[cfg(target_os = "windows")]
+                {
+                    platform::show_tool_window_no_activate(win);
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    win.show().map_err(|e| e.to_string())?;
+                }
+                win.set_focus().map_err(|e| e.to_string())?;
+                Ok(())
+            })();
+            if let Err(err) = show_res {
+                if was_click_through {
+                    let _ = super::sticky_input::set_click_through(win, true, true);
+                    platform::set_tool_window_always_on_top(win, true);
+                }
+                return Err(err);
             }
-            #[cfg(not(target_os = "windows"))]
-            {
-                win.show().map_err(|e| e.to_string())?;
-            }
-            win.set_focus().map_err(|e| e.to_string())?;
         } else {
             clamp_sticky(&mut existing, &monitors);
         }
         existing.is_open = true;
-        let persisted = state.repo.upsert_sticky_window(&existing)?;
+        let persisted = match state.repo.upsert_sticky_window(&existing) {
+            Ok(persisted) => persisted,
+            Err(err) => {
+                if let Some(win) = &window {
+                    if was_click_through {
+                        let _ = super::sticky_input::set_click_through(win, true, true);
+                        platform::set_tool_window_always_on_top(win, true);
+                    }
+                }
+                return Err(err);
+            }
+        };
 
         if window.is_none() {
-            spawn_sticky_webview(app, &persisted)?;
+            if let Err(err) = spawn_sticky_webview(app, &persisted) {
+                let _ = state.repo.upsert_sticky_window(&previous);
+                platform::tray::refresh_tray_click_through_state(app);
+                return Err(err);
+            }
         }
         crate::window::pet::sync_inwindow_pet_host(app, "sync");
         platform::tray::refresh_tray_click_through_state(app);
@@ -506,7 +600,11 @@ pub fn open_sticky_window(
     };
 
     let persisted = state.repo.upsert_sticky_window(&dto)?;
-    spawn_sticky_webview(app, &persisted)?;
+    if let Err(err) = spawn_sticky_webview(app, &persisted) {
+        let _ = state.repo.set_sticky_open(&persisted.id, false);
+        platform::tray::refresh_tray_click_through_state(app);
+        return Err(err);
+    }
     crate::window::pet::sync_inwindow_pet_host(app, "sync");
     platform::tray::refresh_tray_click_through_state(app);
     let _ = app.emit(
@@ -569,9 +667,13 @@ pub fn close_sticky_window(app: &AppHandle, id: &str) -> Result<(), String> {
 
     let label = sticky_label(id);
     if let Some(win) = app.get_webview_window(&label) {
-        if win.destroy().is_err() {
-            let _ = win.close();
+        platform::clear_sticky_click_through_state_for_window(&win);
+        mark_sticky_closing(&label);
+        if win.destroy().is_err() && win.close().is_err() {
+            clear_sticky_closing(&label);
         }
+    } else {
+        clear_sticky_closing(&label);
     }
     crate::window::pet::notify_zmemo_window_changed();
     crate::window::pet::sync_inwindow_pet_host(app, "evacuate");
@@ -630,6 +732,125 @@ pub fn set_sticky_always_on_top(
     Ok(updated)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StickyClickThroughNativeOutcome {
+    Applied,
+    WindowMissing,
+    Failed(String),
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct BatchClickThroughSummary {
+    sticky_succeeded: usize,
+    pet_succeeded: bool,
+    failures: Vec<String>,
+}
+
+impl BatchClickThroughSummary {
+    fn total_succeeded(&self) -> usize {
+        self.sticky_succeeded + usize::from(self.pet_succeeded)
+    }
+}
+
+fn format_batch_click_through_error(
+    action: &str,
+    succeeded: usize,
+    failures: &[String],
+) -> String {
+    let details = failures.join("; ");
+    if succeeded > 0 {
+        format!(
+            "{action}部分失败（已更新 {succeeded} 项，失败 {} 项）：{details}",
+            failures.len()
+        )
+    } else {
+        format!("{action}失败（{} 项）：{details}", failures.len())
+    }
+}
+
+fn apply_sticky_click_through_native(
+    app: &AppHandle,
+    sticky: &StickyWindowDto,
+    enabled: bool,
+    target_always_on_top: bool,
+) -> StickyClickThroughNativeOutcome {
+    let label = sticky_label(&sticky.id);
+    let Some(win) = app.get_webview_window(&label) else {
+        return StickyClickThroughNativeOutcome::WindowMissing;
+    };
+    match super::sticky_input::set_click_through(&win, enabled, target_always_on_top) {
+        Ok(()) => {
+            platform::set_tool_window_always_on_top(&win, target_always_on_top);
+            StickyClickThroughNativeOutcome::Applied
+        }
+        Err(err) => StickyClickThroughNativeOutcome::Failed(err),
+    }
+}
+
+fn apply_batch_click_through_with<FSticky, FPet>(
+    repo: &crate::db::NoteRepository,
+    stickies: &[StickyWindowDto],
+    target_click_through: bool,
+    include_pet: bool,
+    mut apply_sticky_native: FSticky,
+    mut apply_pet: FPet,
+) -> BatchClickThroughSummary
+where
+    FSticky: FnMut(&StickyWindowDto, bool, bool) -> StickyClickThroughNativeOutcome,
+    FPet: FnMut() -> Result<(), String>,
+{
+    let mut summary = BatchClickThroughSummary::default();
+
+    for sticky in stickies {
+        let target_always_on_top = if target_click_through {
+            true
+        } else {
+            sticky.always_on_top
+        };
+        match apply_sticky_native(sticky, target_click_through, target_always_on_top) {
+            StickyClickThroughNativeOutcome::Applied => {
+                match repo.set_sticky_click_through(&sticky.id, target_click_through) {
+                    Ok(_) => {
+                        summary.sticky_succeeded += 1;
+                    }
+                    Err(db_err) => {
+                        let _ = apply_sticky_native(
+                            sticky,
+                            sticky.click_through,
+                            sticky.always_on_top,
+                        );
+                        summary.failures.push(format!(
+                            "sticky '{}' persist failed: {db_err}",
+                            sticky.id
+                        ));
+                    }
+                }
+            }
+            StickyClickThroughNativeOutcome::WindowMissing => {
+                summary
+                    .failures
+                    .push(format!("sticky '{}' window is not open", sticky.id));
+            }
+            StickyClickThroughNativeOutcome::Failed(err) => {
+                summary.failures.push(format!("sticky '{}': {err}", sticky.id));
+            }
+        }
+    }
+
+    if include_pet {
+        match apply_pet() {
+            Ok(()) => {
+                summary.pet_succeeded = true;
+            }
+            Err(err) => {
+                summary.failures.push(format!("desktop-pet: {err}"));
+            }
+        }
+    }
+
+    summary
+}
+
 pub fn set_sticky_click_through(
     app: &AppHandle,
     id: &str,
@@ -640,20 +861,34 @@ pub fn set_sticky_click_through(
         .repo
         .get_sticky_window(id)?
         .ok_or_else(|| format!("sticky window not found: {id}"))?;
-    let updated = state.repo.set_sticky_click_through(id, click_through)?;
+    let target_always_on_top = if click_through {
+        true
+    } else {
+        previous.always_on_top
+    };
 
-    let label = sticky_label(id);
-    if let Some(win) = app.get_webview_window(&label) {
-        if updated.always_on_top {
-            platform::set_tool_window_always_on_top(&win, true);
+    match apply_sticky_click_through_native(app, &previous, click_through, target_always_on_top) {
+        StickyClickThroughNativeOutcome::Applied => {}
+        StickyClickThroughNativeOutcome::WindowMissing => {
+            return Err(format!("sticky window '{id}' is not open"));
         }
-        if let Err(err) =
-            super::sticky_input::set_click_through(&win, click_through, updated.always_on_top)
-        {
-            let _ = state.repo.upsert_sticky_window(&previous);
+        StickyClickThroughNativeOutcome::Failed(err) => {
             return Err(err);
         }
     }
+
+    let updated = match state.repo.set_sticky_click_through(id, click_through) {
+        Ok(updated) => updated,
+        Err(db_err) => {
+            let _ = apply_sticky_click_through_native(
+                app,
+                &previous,
+                previous.click_through,
+                previous.always_on_top,
+            );
+            return Err(db_err);
+        }
+    };
 
     if click_through {
         crate::window::pet::sync_inwindow_pet_host(app, "evacuate");
@@ -671,7 +906,8 @@ pub fn set_sticky_click_through(
 }
 
 /// Restore all currently click-through desktop stickies and (if in ghost mode) the desktop pet
-/// back to interactive mode. Returns the total count of windows restored.
+/// back to interactive mode. Updates SQLite only for windows whose native restore succeeded so
+/// failed items remain retryable from the tray/shortcut, and returns `Err` on any failure.
 pub fn restore_all_click_through_windows(app: &AppHandle) -> Result<usize, String> {
     let state = app.state::<AppState>();
     let open_before = state.repo.list_open_sticky_windows()?;
@@ -679,20 +915,6 @@ pub fn restore_all_click_through_windows(app: &AppHandle) -> Result<usize, Strin
         .into_iter()
         .filter(|s| s.click_through)
         .collect();
-
-    let mut restored_count = 0usize;
-    if !ct_stickies.is_empty() {
-        let updated_open = state.repo.set_all_open_stickies_click_through(false)?;
-        for s in &updated_open {
-            if ct_stickies.iter().any(|prev| prev.id == s.id) {
-                let label = sticky_label(&s.id);
-                if let Some(win) = app.get_webview_window(&label) {
-                    let _ = super::sticky_input::set_click_through(&win, false, s.always_on_top);
-                }
-                restored_count += 1;
-            }
-        }
-    }
 
     let pet_is_ghost = state
         .repo
@@ -703,12 +925,23 @@ pub fn restore_all_click_through_windows(app: &AppHandle) -> Result<usize, Strin
                 && cfg.pet_focus_mode.eq_ignore_ascii_case("ghost")
         })
         .unwrap_or(false);
-    if pet_is_ghost && crate::window::pet::pet_set_focus_mode(app, "normal").is_ok() {
-        restored_count += 1;
-    }
 
-    crate::window::pet::sync_inwindow_pet_host(app, "sync");
+    let summary = apply_batch_click_through_with(
+        &state.repo,
+        &ct_stickies,
+        false,
+        pet_is_ghost,
+        |sticky, enabled, topmost| {
+            apply_sticky_click_through_native(app, sticky, enabled, topmost)
+        },
+        || crate::window::pet::pet_set_focus_mode(app, "normal").map(|_| ()),
+    );
+
+    if summary.sticky_succeeded > 0 {
+        crate::window::pet::sync_inwindow_pet_host(app, "sync");
+    }
     platform::tray::refresh_tray_click_through_state(app);
+    let restored_count = summary.total_succeeded();
     if restored_count > 0 {
         let _ = app.emit(
             EVENT_NOTES_CHANGED,
@@ -717,13 +950,22 @@ pub fn restore_all_click_through_windows(app: &AppHandle) -> Result<usize, Strin
             },
         );
     }
+
+    if !summary.failures.is_empty() {
+        let err_msg =
+            format_batch_click_through_error("恢复穿透", restored_count, &summary.failures);
+        crate::diagnostics::record_log("WARN", "sticky", &err_msg);
+        return Err(err_msg);
+    }
+
     Ok(restored_count)
 }
 
 /// Unified global shortcut handler:
 /// - If any open sticky is click-through OR desktop pet is in `ghost` mode -> restore ALL.
 /// - Otherwise -> enable always-on-top click-through on ALL open stickies and switch active desktop pet to `ghost`.
-/// Returns `Ok(true)` when switched into click-through mode, `Ok(false)` when restored or nothing to toggle.
+/// Returns `Ok(true)` when switched into click-through mode, `Ok(false)` when restored or nothing to toggle,
+/// and `Err` when any native/DB/pet operation fails (while keeping DB consistent with actual successes).
 pub fn toggle_all_click_through_windows(app: &AppHandle) -> Result<bool, String> {
     let state = app.state::<AppState>();
     let open_stickies = state.repo.list_open_sticky_windows()?;
@@ -743,29 +985,38 @@ pub fn toggle_all_click_through_windows(app: &AppHandle) -> Result<bool, String>
         return Ok(false);
     }
 
-    if !open_stickies.is_empty() {
-        let updated_open = state.repo.set_all_open_stickies_click_through(true)?;
-        for s in &updated_open {
-            let label = sticky_label(&s.id);
-            if let Some(win) = app.get_webview_window(&label) {
-                platform::set_tool_window_always_on_top(&win, true);
-                let _ = super::sticky_input::set_click_through(&win, true, true);
-            }
-        }
+    let summary = apply_batch_click_through_with(
+        &state.repo,
+        &open_stickies,
+        true,
+        pet_can_ghost,
+        |sticky, enabled, topmost| {
+            apply_sticky_click_through_native(app, sticky, enabled, topmost)
+        },
+        || crate::window::pet::pet_set_focus_mode(app, "ghost").map(|_| ()),
+    );
+
+    if summary.sticky_succeeded > 0 {
         crate::window::pet::sync_inwindow_pet_host(app, "evacuate");
     }
-
-    if pet_can_ghost {
-        let _ = crate::window::pet::pet_set_focus_mode(app, "ghost");
+    platform::tray::refresh_tray_click_through_state(app);
+    let enabled_count = summary.total_succeeded();
+    if enabled_count > 0 {
+        let _ = app.emit(
+            EVENT_NOTES_CHANGED,
+            NotesChangedPayload {
+                reason: "sticky-click-through-updated".to_string(),
+            },
+        );
     }
 
-    platform::tray::refresh_tray_click_through_state(app);
-    let _ = app.emit(
-        EVENT_NOTES_CHANGED,
-        NotesChangedPayload {
-            reason: "sticky-click-through-updated".to_string(),
-        },
-    );
+    if !summary.failures.is_empty() {
+        let err_msg =
+            format_batch_click_through_error("开启穿透", enabled_count, &summary.failures);
+        crate::diagnostics::record_log("WARN", "sticky", &err_msg);
+        return Err(err_msg);
+    }
+
     Ok(true)
 }
 
@@ -861,8 +1112,24 @@ fn spawn_sticky_webview(app: &AppHandle, dto: &StickyWindowDto) -> Result<Webvie
     }
 
     if dto.click_through {
-        platform::set_tool_window_always_on_top(&win, true);
-        let _ = super::sticky_input::set_click_through(&win, true, true);
+        match super::sticky_input::set_click_through(&win, true, true) {
+            Ok(()) => {
+                platform::set_tool_window_always_on_top(&win, true);
+            }
+            Err(err) => {
+                crate::diagnostics::record_log(
+                    "WARN",
+                    "sticky",
+                    format!(
+                        "failed to restore click-through on sticky '{}', keeping interactive: {err}",
+                        dto.id
+                    ),
+                );
+                if let Some(state) = app.try_state::<AppState>() {
+                    let _ = state.repo.set_sticky_click_through(&dto.id, false);
+                }
+            }
+        }
     }
 
     let app_handle = app.clone();
@@ -875,9 +1142,22 @@ fn spawn_sticky_webview(app: &AppHandle, dto: &StickyWindowDto) -> Result<Webvie
             persist_window_bounds(&app_handle, &win_for_events, &sticky_id, min_w, min_h);
             crate::window::pet::notify_zmemo_window_moved();
         }
-        WindowEvent::ScaleFactorChanged { .. } => {
-            super::sticky_input::reapply_for_scale_change(&win_for_events);
-            persist_window_bounds(&app_handle, &win_for_events, &sticky_id, min_w, min_h);
+        WindowEvent::ScaleFactorChanged {
+            scale_factor,
+            new_inner_size,
+            ..
+        } => {
+            super::sticky_input::reapply_for_scale_change(&win_for_events, *scale_factor);
+            persist_window_bounds_for_scale_change(
+                &app_handle,
+                &win_for_events,
+                &sticky_id,
+                min_w,
+                min_h,
+                *scale_factor,
+                new_inner_size.width,
+                new_inner_size.height,
+            );
             crate::window::pet::notify_zmemo_window_moved();
         }
         WindowEvent::Focused(focused) => {
@@ -895,12 +1175,14 @@ fn spawn_sticky_webview(app: &AppHandle, dto: &StickyWindowDto) -> Result<Webvie
         }
         WindowEvent::Destroyed => {
             flush_pending_sticky_bounds(&app_handle, &sticky_id);
+            platform::clear_sticky_click_through_state_for_window(&win_for_events);
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             super::sticky_input::remove(&label_clone);
             super::sticky_input::forget_perch(&label_clone);
             if let Some(state) = app_handle.try_state::<AppState>() {
                 let _ = state.repo.set_sticky_open(&sticky_id, false);
             }
+            clear_sticky_closing(&label_clone);
             crate::window::pet::notify_zmemo_window_changed();
             crate::window::pet::sync_inwindow_pet_host(&app_handle, "evacuate");
             platform::tray::refresh_tray_click_through_state(&app_handle);
@@ -915,6 +1197,73 @@ fn spawn_sticky_webview(app: &AppHandle, dto: &StickyWindowDto) -> Result<Webvie
     });
 
     Ok(win)
+}
+
+fn compute_scale_change_logical_size(
+    new_inner_width: u32,
+    new_inner_height: u32,
+    scale_factor: f64,
+    min_w: f64,
+    min_h: f64,
+) -> Option<(f64, f64)> {
+    if new_inner_width == 0
+        || new_inner_height == 0
+        || !scale_factor.is_finite()
+        || scale_factor <= 0.0
+    {
+        return None;
+    }
+    let scale = scale_factor.max(0.5);
+    Some((
+        (new_inner_width as f64 / scale).max(min_w),
+        (new_inner_height as f64 / scale).max(min_h),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_window_bounds_for_scale_change(
+    app: &AppHandle,
+    win: &WebviewWindow,
+    sticky_id: &str,
+    min_w: f64,
+    min_h: f64,
+    scale_factor: f64,
+    new_inner_width: u32,
+    new_inner_height: u32,
+) {
+    if win.is_minimized().unwrap_or(false) {
+        return;
+    }
+    let Some((logical_w, logical_h)) = compute_scale_change_logical_size(
+        new_inner_width,
+        new_inner_height,
+        scale_factor,
+        min_w,
+        min_h,
+    ) else {
+        return;
+    };
+
+    #[cfg(target_os = "macos")]
+    let (saved_x, saved_y) = if let Some((x, y, _, _)) = platform::read_window_frame_logical(win) {
+        (x, y)
+    } else {
+        let scale = scale_factor.max(0.5);
+        let Ok(pos) = win.outer_position() else {
+            return;
+        };
+        (pos.x as f64 / scale, pos.y as f64 / scale)
+    };
+
+    #[cfg(not(target_os = "macos"))]
+    let (saved_x, saved_y) = {
+        let Ok(pos) = win.outer_position() else {
+            return;
+        };
+        (pos.x as f64, pos.y as f64)
+    };
+
+    schedule_sticky_bounds_persist(app, sticky_id, saved_x, saved_y, logical_w, logical_h);
 }
 
 fn persist_window_bounds(
@@ -1136,5 +1485,281 @@ mod tests {
         assert_eq!(drained.len(), 2);
         assert!(!debouncer.flusher_running);
         assert!(debouncer.take_all().is_empty());
+    }
+
+    fn seed_sticky(
+        repo: &crate::db::NoteRepository,
+        id: &str,
+        always_on_top: bool,
+        click_through: bool,
+    ) -> StickyWindowDto {
+        repo.upsert_sticky_window(&StickyWindowDto {
+            id: id.into(),
+            target_type: "note".into(),
+            target_id: format!("target-{id}"),
+            skin_id: None,
+            x: 100.0,
+            y: 100.0,
+            width: 280.0,
+            height: 300.0,
+            always_on_top,
+            click_through,
+            is_open: true,
+        })
+        .expect("upsert sticky")
+    }
+
+    #[test]
+    fn batch_enable_and_restore_click_through_preserve_always_on_top_semantics() {
+        let repo = crate::db::NoteRepository::open_in_memory().expect("open in-memory db");
+        let s1 = seed_sticky(&repo, "s1", false, false);
+        let s2 = seed_sticky(&repo, "s2", true, false);
+
+        // Enable click-through: auto-sets always_on_top=true on native + DB
+        let mut native_calls = Vec::new();
+        let enable_summary = apply_batch_click_through_with(
+            &repo,
+            &[s1.clone(), s2.clone()],
+            true,
+            true,
+            |s, enabled, topmost| {
+                native_calls.push((s.id.clone(), enabled, topmost));
+                StickyClickThroughNativeOutcome::Applied
+            },
+            || Ok(()),
+        );
+        assert_eq!(enable_summary.sticky_succeeded, 2);
+        assert!(enable_summary.pet_succeeded);
+        assert!(enable_summary.failures.is_empty());
+        assert_eq!(
+            native_calls,
+            vec![
+                ("s1".to_string(), true, true),
+                ("s2".to_string(), true, true),
+            ]
+        );
+        let s1_after_enable = repo.get_sticky_window("s1").unwrap().unwrap();
+        let s2_after_enable = repo.get_sticky_window("s2").unwrap().unwrap();
+        assert!(s1_after_enable.click_through && s1_after_enable.always_on_top);
+        assert!(s2_after_enable.click_through && s2_after_enable.always_on_top);
+
+        // Restore click-through: disables click_through while PRESERVING always_on_top
+        let mut restore_calls = Vec::new();
+        let restore_summary = apply_batch_click_through_with(
+            &repo,
+            &[s1_after_enable.clone(), s2_after_enable.clone()],
+            false,
+            true,
+            |s, enabled, topmost| {
+                restore_calls.push((s.id.clone(), enabled, topmost));
+                StickyClickThroughNativeOutcome::Applied
+            },
+            || Ok(()),
+        );
+        assert_eq!(restore_summary.sticky_succeeded, 2);
+        assert!(restore_summary.pet_succeeded);
+        assert!(restore_summary.failures.is_empty());
+        assert_eq!(
+            restore_calls,
+            vec![
+                ("s1".to_string(), false, true),
+                ("s2".to_string(), false, true),
+            ]
+        );
+        let s1_after_restore = repo.get_sticky_window("s1").unwrap().unwrap();
+        let s2_after_restore = repo.get_sticky_window("s2").unwrap().unwrap();
+        assert!(!s1_after_restore.click_through && s1_after_restore.always_on_top);
+        assert!(!s2_after_restore.click_through && s2_after_restore.always_on_top);
+    }
+
+    #[test]
+    fn batch_restore_keeps_failed_and_missing_windows_retryable_and_reports_pet_failure() {
+        let repo = crate::db::NoteRepository::open_in_memory().expect("open in-memory db");
+        let s_ok = seed_sticky(&repo, "s-ok", true, true);
+        let s_fail = seed_sticky(&repo, "s-fail", true, true);
+        let s_missing = seed_sticky(&repo, "s-missing", true, true);
+
+        let summary = apply_batch_click_through_with(
+            &repo,
+            &[s_ok.clone(), s_fail.clone(), s_missing.clone()],
+            false,
+            true,
+            |s, _enabled, _topmost| match s.id.as_str() {
+                "s-ok" => StickyClickThroughNativeOutcome::Applied,
+                "s-fail" => StickyClickThroughNativeOutcome::Failed("win32 SetWindowPos err".into()),
+                _ => StickyClickThroughNativeOutcome::WindowMissing,
+            },
+            || Err("pet focus restore failed".into()),
+        );
+
+        assert_eq!(summary.sticky_succeeded, 1);
+        assert!(!summary.pet_succeeded);
+        assert_eq!(summary.failures.len(), 3);
+        let err_msg = format_batch_click_through_error(
+            "恢复穿透",
+            summary.total_succeeded(),
+            &summary.failures,
+        );
+        assert!(err_msg.contains("部分失败"));
+        assert!(err_msg.contains("s-fail"));
+        assert!(err_msg.contains("s-missing"));
+        assert!(err_msg.contains("desktop-pet"));
+
+        // DB matches actual outcome: s-ok updated, s-fail and s-missing remain click_through=true
+        // so tray restore stays enabled and retryable!
+        assert!(!repo.get_sticky_window("s-ok").unwrap().unwrap().click_through);
+        assert!(repo.get_sticky_window("s-fail").unwrap().unwrap().click_through);
+        assert!(repo.get_sticky_window("s-missing").unwrap().unwrap().click_through);
+
+        // Retry only the remaining click-through stickies -> succeeds cleanly!
+        let remaining: Vec<StickyWindowDto> = repo
+            .list_open_sticky_windows()
+            .unwrap()
+            .into_iter()
+            .filter(|s| s.click_through)
+            .collect();
+        assert_eq!(remaining.len(), 2);
+
+        let retry = apply_batch_click_through_with(
+            &repo,
+            &remaining,
+            false,
+            true,
+            |_, _, _| StickyClickThroughNativeOutcome::Applied,
+            || Ok(()),
+        );
+        assert_eq!(retry.sticky_succeeded, 2);
+        assert!(retry.pet_succeeded);
+        assert!(retry.failures.is_empty());
+        assert!(repo
+            .list_open_sticky_windows()
+            .unwrap()
+            .into_iter()
+            .all(|s| !s.click_through));
+    }
+
+    #[test]
+    fn batch_enable_rolls_back_native_when_db_persist_fails_and_skips_missing_window() {
+        let repo = crate::db::NoteRepository::open_in_memory().expect("open in-memory db");
+        let s_missing = seed_sticky(&repo, "s-missing", false, false);
+        // Orphan DTO not in DB simulates DB persist failure after native enable succeeded
+        let s_orphan = StickyWindowDto {
+            id: "s-orphan".into(),
+            target_type: "note".into(),
+            target_id: "t-orphan".into(),
+            skin_id: None,
+            x: 0.0,
+            y: 0.0,
+            width: 280.0,
+            height: 300.0,
+            always_on_top: false,
+            click_through: false,
+            is_open: true,
+        };
+
+        let mut calls = Vec::new();
+        let summary = apply_batch_click_through_with(
+            &repo,
+            &[s_missing.clone(), s_orphan.clone()],
+            true,
+            false,
+            |s, enabled, topmost| {
+                calls.push((s.id.clone(), enabled, topmost));
+                if s.id == "s-missing" {
+                    StickyClickThroughNativeOutcome::WindowMissing
+                } else {
+                    StickyClickThroughNativeOutcome::Applied
+                }
+            },
+            || Ok(()),
+        );
+
+        assert_eq!(summary.sticky_succeeded, 0);
+        assert_eq!(summary.failures.len(), 2);
+        // Missing sticky must remain click_through=false, always_on_top=false in DB
+        let missing_db = repo.get_sticky_window("s-missing").unwrap().unwrap();
+        assert!(!missing_db.click_through && !missing_db.always_on_top);
+        // Orphan sticky had native enabled (true, true) and then rolled back to (false, false)
+        assert_eq!(
+            calls,
+            vec![
+                ("s-missing".to_string(), true, true),
+                ("s-orphan".to_string(), true, true),
+                ("s-orphan".to_string(), false, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn scale_change_logical_size_uses_event_new_inner_size_and_clamps_minimums() {
+        // Moving from 100% -> 150% supplies physical 420x450 at scale 1.5 -> exact 280x300 logical
+        assert_eq!(
+            compute_scale_change_logical_size(420, 450, 1.5, 220.0, 200.0),
+            Some((280.0, 300.0))
+        );
+        // Moving from 200% -> 100% supplies physical 280x300 at scale 1.0 -> exact 280x300 logical
+        assert_eq!(
+            compute_scale_change_logical_size(280, 300, 1.0, 220.0, 200.0),
+            Some((280.0, 300.0))
+        );
+        // Enforces minimum logical dimensions
+        assert_eq!(
+            compute_scale_change_logical_size(200, 180, 1.0, 220.0, 200.0),
+            Some((220.0, 200.0))
+        );
+        // Rejects zero or non-finite inputs
+        assert_eq!(
+            compute_scale_change_logical_size(0, 300, 1.5, 220.0, 200.0),
+            None
+        );
+        assert_eq!(
+            compute_scale_change_logical_size(300, 300, f64::NAN, 220.0, 200.0),
+            None
+        );
+    }
+
+    #[test]
+    fn wait_for_closing_sticky_waits_for_destroy_or_bails_if_window_still_exists() {
+        // Not closing -> returns immediately without polling
+        assert!(wait_for_closing_sticky_with(
+            Duration::from_millis(50),
+            Duration::from_millis(5),
+            || false,
+            || true
+        )
+        .is_ok());
+
+        // Finishes destroying on 3rd check -> returns Ok
+        let ticks = std::cell::Cell::new(0usize);
+        assert!(wait_for_closing_sticky_with(
+            Duration::from_millis(200),
+            Duration::from_millis(5),
+            || {
+                let next = ticks.get() + 1;
+                ticks.set(next);
+                next < 3
+            },
+            || ticks.get() < 3
+        )
+        .is_ok());
+        assert!(ticks.get() >= 3);
+
+        // Timed out while dying window STILL exists -> returns Err so caller never reuses it
+        assert!(wait_for_closing_sticky_with(
+            Duration::from_millis(20),
+            Duration::from_millis(5),
+            || true,
+            || true
+        )
+        .is_err());
+
+        // Timed out after window already disappeared (stale marker) -> returns Ok
+        assert!(wait_for_closing_sticky_with(
+            Duration::from_millis(20),
+            Duration::from_millis(5),
+            || true,
+            || false
+        )
+        .is_ok());
     }
 }

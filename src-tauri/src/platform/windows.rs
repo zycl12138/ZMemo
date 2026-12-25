@@ -21,7 +21,7 @@ use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATU
 use windows_sys::Win32::System::StationsAndDesktops::{
     CloseDesktop, OpenInputDesktop, DESKTOP_READOBJECTS,
 };
-use windows_sys::Win32::System::Threading::GetSystemTimes;
+use windows_sys::Win32::System::Threading::{GetCurrentThreadId, GetSystemTimes};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON,
 };
@@ -32,7 +32,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST, LWA_ALPHA,
     SM_SWAPBUTTON, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SW_HIDE, WM_APP, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
 use crate::db::NativeHoverPayload;
@@ -41,6 +41,7 @@ use crate::platform::{
     compute_windows_pet_click_through_ex_style, compute_windows_sticky_click_through_ex_style,
     is_ignored_windows_overlay_class, is_windows_translucent_skin,
     rect_covers_any_monitor_fullscreen, ExternalWindowRect, SystemMetricsSnapshot,
+    WindowsHoverPollState, WINDOWS_HOVER_FAST_POLL_MS,
 };
 use crate::state::AppState;
 use crate::window::geometry::MonitorRect;
@@ -49,9 +50,6 @@ use crate::window::pet_input::{strip_borderless_popup_ex_style, strip_borderless
 const EVENT_NATIVE_HOVER: &str = "zmemo://native-hover";
 const DRAWER_HOVER_SUBCLASS_ID: usize = 3;
 const DRAWER_HOVER_TIMER_ID: usize = 0x5A4E;
-const DRAWER_HOVER_FAST_POLL_MS: u32 = 80;
-const DRAWER_HOVER_IDLE_POLL_MS: u32 = 250;
-const DRAWER_HOVER_STATIONARY_BACKOFF: Duration = Duration::from_secs(3);
 const WM_ZMEMO_SYNC_DRAWER_HOVER: u32 = WM_APP + 0x51;
 const HOVER_MOVE_THROTTLE: Duration = Duration::from_millis(16);
 const HOVER_MOVE_MIN_DELTA: f64 = 1.5;
@@ -227,6 +225,27 @@ unsafe fn rollback_pet_ex_style(hwnd: HWND, prev_ex_style: isize) {
     );
 }
 
+unsafe fn rollback_sticky_ex_style(hwnd: HWND, prev_ex_style: isize) {
+    let _ = set_window_ex_style_checked(hwnd, prev_ex_style);
+    if (prev_ex_style as u32 & WS_EX_LAYERED) != 0 {
+        let _ = ensure_layered_full_alpha(hwnd);
+    }
+    let z_order = if (prev_ex_style as u32 & WS_EX_TOPMOST) != 0 {
+        HWND_TOPMOST
+    } else {
+        HWND_NOTOPMOST
+    };
+    let _ = SetWindowPos(
+        hwnd,
+        z_order,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+    );
+}
+
 /// Subscribe once on the permanent drawer HWND. Defer actual window moves until
 /// Windows has finished the display change and any associated DPI transitions.
 pub fn install_display_tracking(app: &tauri::AppHandle, window: &WebviewWindow) {
@@ -292,8 +311,9 @@ pub fn sync_drawer_hover_tracking_active(window: &WebviewWindow, needed: bool) {
 /// `WM_TIMER` cursor-position probe (no global `WH_MOUSE_LL` hook; WebView2's cross-process
 /// `Chrome_RenderWidgetHostHWND` consumes `WM_SETCURSOR`, so timer polling is required for
 /// collapsed edge strips and unfocused hover).
-/// - Polls at `80ms` while moving or hovering; backs off to `250ms` after >3s stationary.
-/// - O(1) early return when `(pt.x, pt.y) == last_pt` (no `WindowFromPoint`, no IPC).
+/// - Polls at `80ms` while moving; backs off to `400ms` after >2s stationary (even while hovered).
+/// - Rechecks occlusion at `800ms` when stationary over the drawer rect and immediately on window
+///   rect/visibility changes; performs zero `WindowFromPoint` calls when stationary outside.
 /// - Calls `KillTimer` immediately when hidden or expanded+floating+opaque (0 wakeups).
 pub fn install_drawer_hover_tracking(app: &tauri::AppHandle, window: &WebviewWindow) {
     use std::cell::RefCell;
@@ -312,8 +332,7 @@ pub fn install_drawer_hover_tracking(app: &tauri::AppHandle, window: &WebviewWin
         last_emit: Option<Instant>,
         tracking_needed: bool,
         timer_interval_ms: u32,
-        last_cursor_pt: Option<(i32, i32)>,
-        last_move_at: Instant,
+        poll_state: WindowsHoverPollState,
     }
 
     thread_local! {
@@ -332,33 +351,17 @@ pub fn install_drawer_hover_tracking(app: &tauri::AppHandle, window: &WebviewWin
         }
     }
 
-    unsafe fn probe_cursor_over_drawer(
+    unsafe fn probe_cursor_over_drawer_at(
         hwnd: HWND,
-        app: &tauri::AppHandle,
         window: &WebviewWindow,
         pt: POINT,
+        cur_rect: Option<(i32, i32, i32, i32)>,
+        probe_pt: Option<(i32, i32)>,
     ) -> Option<(f64, f64)> {
-        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
-            return None;
-        }
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
+        let (rect, (probe_x, probe_y)) = match (cur_rect, probe_pt) {
+            (Some(r), Some(p)) => (r, p),
+            _ => return None,
         };
-        if GetWindowRect(hwnd, &mut rect) == 0 {
-            return None;
-        }
-        let collapsed_docked = app
-            .try_state::<AppState>()
-            .and_then(|s| s.drawer_state.lock().ok().map(|g| g.collapsed && g.docked))
-            .unwrap_or(false);
-        let (probe_x, probe_y) = compute_drawer_hover_probe_point(
-            (pt.x, pt.y),
-            (rect.left, rect.top, rect.right, rect.bottom),
-            collapsed_docked,
-        )?;
         let hit = WindowFromPoint(POINT {
             x: probe_x,
             y: probe_y,
@@ -372,8 +375,8 @@ pub fn install_drawer_hover_tracking(app: &tauri::AppHandle, window: &WebviewWin
             return None;
         }
         let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
-        let window_height = ((rect.bottom - rect.top).max(1) as f64) / scale;
-        let local_y = (((pt.y - rect.top) as f64) / scale).clamp(0.0, window_height);
+        let window_height = ((rect.3 - rect.1).max(1) as f64) / scale;
+        let local_y = (((pt.y - rect.1) as f64) / scale).clamp(0.0, window_height);
         Some((local_y, window_height))
     }
 
@@ -389,6 +392,21 @@ pub fn install_drawer_hover_tracking(app: &tauri::AppHandle, window: &WebviewWin
         }
         let cur_pt = (pt.x, pt.y);
         let now = Instant::now();
+        let cur_rect = if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetWindowRect(hwnd, &mut rect) != 0 {
+                Some((rect.left, rect.top, rect.right, rect.bottom))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         enum EmitAction {
             EnterOrMove {
@@ -409,22 +427,28 @@ pub fn install_drawer_hover_tracking(app: &tauri::AppHandle, window: &WebviewWin
                 return None;
             }
 
-            if !force_probe && entry.last_cursor_pt == Some(cur_pt) {
-                // O(1) stationary early return: no WindowFromPoint, no IPC.
-                if !entry.inside
-                    && now.duration_since(entry.last_move_at) >= DRAWER_HOVER_STATIONARY_BACKOFF
-                {
-                    set_drawer_timer_interval(hwnd, entry, DRAWER_HOVER_IDLE_POLL_MS);
-                }
+            let collapsed_docked = entry
+                .app
+                .try_state::<AppState>()
+                .and_then(|s| s.drawer_state.lock().ok().map(|g| g.collapsed && g.docked))
+                .unwrap_or(false);
+            let probe_pt =
+                cur_rect.and_then(|r| compute_drawer_hover_probe_point(cur_pt, r, collapsed_docked));
+            let decision = entry.poll_state.evaluate(
+                now,
+                cur_pt,
+                cur_rect,
+                probe_pt.is_some(),
+                entry.inside,
+                force_probe,
+            );
+            set_drawer_timer_interval(hwnd, entry, decision.target_interval_ms);
+            if !decision.should_probe {
                 return None;
             }
 
-            entry.last_cursor_pt = Some(cur_pt);
-            entry.last_move_at = now;
-            set_drawer_timer_interval(hwnd, entry, DRAWER_HOVER_FAST_POLL_MS);
-
             if let Some((local_y, window_height)) =
-                probe_cursor_over_drawer(hwnd, &entry.app, &entry.window, pt)
+                probe_cursor_over_drawer_at(hwnd, &entry.window, pt, cur_rect, probe_pt)
             {
                 let was_inside = entry.inside;
                 let moved_enough = (local_y - entry.last_local_y).abs() >= HOVER_MOVE_MIN_DELTA;
@@ -499,10 +523,9 @@ pub fn install_drawer_hover_tracking(app: &tauri::AppHandle, window: &WebviewWin
                     let mut guard = slot.borrow_mut();
                     let entry = guard.as_mut()?;
                     entry.tracking_needed = needed;
-                    entry.last_cursor_pt = None;
-                    entry.last_move_at = Instant::now();
+                    entry.poll_state.reset(Instant::now());
                     if needed {
-                        set_drawer_timer_interval(hwnd, entry, DRAWER_HOVER_FAST_POLL_MS);
+                        set_drawer_timer_interval(hwnd, entry, WINDOWS_HOVER_FAST_POLL_MS);
                         None
                     } else {
                         set_drawer_timer_interval(hwnd, entry, 0);
@@ -573,10 +596,10 @@ pub fn install_drawer_hover_tracking(app: &tauri::AppHandle, window: &WebviewWin
     {
         let initial_needed = DRAWER_HOVER_TRACKING_NEEDED.load(Ordering::Acquire);
         let initial_interval = if initial_needed
-            && unsafe { SetTimer(hwnd, DRAWER_HOVER_TIMER_ID, DRAWER_HOVER_FAST_POLL_MS, None) }
+            && unsafe { SetTimer(hwnd, DRAWER_HOVER_TIMER_ID, WINDOWS_HOVER_FAST_POLL_MS, None) }
                 != 0
         {
-            DRAWER_HOVER_FAST_POLL_MS
+            WINDOWS_HOVER_FAST_POLL_MS
         } else {
             0
         };
@@ -589,8 +612,7 @@ pub fn install_drawer_hover_tracking(app: &tauri::AppHandle, window: &WebviewWin
                 last_emit: None,
                 tracking_needed: initial_needed,
                 timer_interval_ms: initial_interval,
-                last_cursor_pt: None,
-                last_move_at: Instant::now(),
+                poll_state: WindowsHoverPollState::new(Instant::now()),
             }));
         });
     } else {
@@ -705,6 +727,15 @@ pub fn clear_sticky_click_through_state(hwnd: HWND) {
     }
 }
 
+pub fn clear_sticky_click_through_state_for_window(window: &WebviewWindow) {
+    if let Ok(raw_hwnd) = window.hwnd() {
+        let hwnd = raw_hwnd.0 as HWND;
+        if !hwnd.is_null() {
+            clear_sticky_click_through_state(hwnd);
+        }
+    }
+}
+
 /// Toggle sticky-window (`note`/`group`/`list`/`compose`) click-through safely via Win32
 /// extended styles while initializing `LWA_ALPHA=255` so WebView2 never disappears and keeping
 /// the window's CSS opacity untouched.
@@ -759,7 +790,7 @@ pub fn set_sticky_window_click_through(
 
         if enabled || restore_layered_on_disable {
             if let Err(err_code) = ensure_layered_full_alpha(hwnd) {
-                rollback_pet_ex_style(hwnd, prev_ex_style);
+                rollback_sticky_ex_style(hwnd, prev_ex_style);
                 if inserted_origin {
                     clear_sticky_click_through_state(hwnd);
                 }
@@ -785,7 +816,7 @@ pub fn set_sticky_window_click_through(
         ) == 0
         {
             let err_code = GetLastError();
-            rollback_pet_ex_style(hwnd, prev_ex_style);
+            rollback_sticky_ex_style(hwnd, prev_ex_style);
             if inserted_origin {
                 clear_sticky_click_through_state(hwnd);
             }
@@ -811,178 +842,99 @@ pub fn set_sticky_window_click_through(
     Ok(())
 }
 
-/// Toggle desktop-pet click-through directly via Win32 extended styles instead of tao 0.38.0's
-/// `set_ignore_cursor_events` (which overwrites `GWL_EXSTYLE` and adds `WS_EX_LAYERED` without
-/// initializing layered alpha, causing transparent WebView2 windows to disappear).
-pub fn set_desktop_pet_click_through(window: &WebviewWindow, enabled: bool) -> Result<(), String> {
-    let hwnd = desktop_pet_hwnd(window)?;
+unsafe fn set_desktop_pet_click_through_hwnd(hwnd: HWND, enabled: bool) -> Result<(), String> {
+    if hwnd.is_null() || IsWindow(hwnd) == 0 {
+        return Err("desktop-pet HWND is null or invalid".to_string());
+    }
     let hwnd_key = hwnd as usize;
 
-    unsafe {
-        let prev_ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let prev_had_layered = (prev_ex_style & (WS_EX_LAYERED as isize)) != 0;
+    let prev_ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    let prev_had_layered = (prev_ex_style & (WS_EX_LAYERED as isize)) != 0;
 
-        let (restore_layered_on_disable, inserted_origin) =
-            if let Ok(mut guard) = pet_click_through_layered_origin().lock() {
-                if enabled {
-                    match *guard {
-                        Some((saved_hwnd, had_layered)) if saved_hwnd == hwnd_key => {
-                            (had_layered, false)
-                        }
-                        _ => {
-                            *guard = Some((hwnd_key, prev_had_layered));
-                            (prev_had_layered, true)
-                        }
+    let (restore_layered_on_disable, inserted_origin) =
+        if let Ok(mut guard) = pet_click_through_layered_origin().lock() {
+            if enabled {
+                match *guard {
+                    Some((saved_hwnd, had_layered)) if saved_hwnd == hwnd_key => {
+                        (had_layered, false)
                     }
-                } else {
-                    let restore = match *guard {
-                        Some((saved_hwnd, had_layered)) if saved_hwnd == hwnd_key => had_layered,
-                        _ => false,
-                    };
-                    (restore, false)
+                    _ => {
+                        *guard = Some((hwnd_key, prev_had_layered));
+                        (prev_had_layered, true)
+                    }
                 }
             } else {
-                (false, false)
-            };
-
-        let next_ex_style = compute_windows_pet_click_through_ex_style(
-            prev_ex_style,
-            enabled,
-            restore_layered_on_disable,
-        );
-
-        if next_ex_style != prev_ex_style {
-            if let Err(err_code) = set_window_ex_style_checked(hwnd, next_ex_style) {
-                if inserted_origin {
-                    reset_desktop_pet_window_state();
-                }
-                return Err(format!(
-                    "SetWindowLongPtrW(GWL_EXSTYLE) failed (enabled={enabled}, win32={err_code})"
-                ));
+                let restore = match *guard {
+                    Some((saved_hwnd, had_layered)) if saved_hwnd == hwnd_key => had_layered,
+                    _ => false,
+                };
+                (restore, false)
             }
-        }
+        } else {
+            (false, false)
+        };
 
-        if enabled || restore_layered_on_disable {
-            if let Err(err_code) = ensure_layered_full_alpha(hwnd) {
-                rollback_pet_ex_style(hwnd, prev_ex_style);
-                if inserted_origin {
-                    reset_desktop_pet_window_state();
-                }
-                return Err(format!(
-                    "SetLayeredWindowAttributes(LWA_ALPHA=255) failed (enabled={enabled}, win32={err_code})"
-                ));
+    let next_ex_style = compute_windows_pet_click_through_ex_style(
+        prev_ex_style,
+        enabled,
+        restore_layered_on_disable,
+    );
+
+    if next_ex_style != prev_ex_style {
+        if let Err(err_code) = set_window_ex_style_checked(hwnd, next_ex_style) {
+            if inserted_origin {
+                reset_desktop_pet_window_state();
             }
+            return Err(format!(
+                "SetWindowLongPtrW(GWL_EXSTYLE) failed (enabled={enabled}, win32={err_code})"
+            ));
         }
+    }
 
-        ensure_transparent_dwm_background(hwnd);
-        disable_win11_dwm_border_and_rounding(hwnd);
-
-        if SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        ) == 0
-        {
-            let err_code = GetLastError();
+    if enabled || restore_layered_on_disable {
+        if let Err(err_code) = ensure_layered_full_alpha(hwnd) {
             rollback_pet_ex_style(hwnd, prev_ex_style);
             if inserted_origin {
                 reset_desktop_pet_window_state();
             }
             return Err(format!(
-                "SetWindowPos(HWND_TOPMOST) failed after click-through update (enabled={enabled}, win32={err_code})"
+                "SetLayeredWindowAttributes(LWA_ALPHA=255) failed (enabled={enabled}, win32={err_code})"
             ));
-        }
-
-        if !enabled {
-            if let Ok(mut guard) = pet_click_through_layered_origin().lock() {
-                if matches!(*guard, Some((saved_hwnd, _)) if saved_hwnd == hwnd_key) {
-                    *guard = None;
-                }
-            }
-        }
-
-        if IsWindowVisible(hwnd) != 0 {
-            let _ = RedrawWindow(
-                hwnd,
-                std::ptr::null(),
-                std::ptr::null_mut(),
-                RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN,
-            );
         }
     }
 
-    Ok(())
-}
+    ensure_transparent_dwm_background(hwnd);
+    disable_win11_dwm_border_and_rounding(hwnd);
 
-/// Hide the desktop-pet window directly via `ShowWindow(SW_HIDE)` so tao does not rewrite
-/// `GWL_EXSTYLE` and wipe `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`.
-pub fn hide_desktop_pet_window(window: &WebviewWindow) -> Result<(), String> {
-    let hwnd = desktop_pet_hwnd(window)?;
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_HIDE);
+    if SetWindowPos(
+        hwnd,
+        HWND_TOPMOST,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+    ) == 0
+    {
+        let err_code = GetLastError();
+        rollback_pet_ex_style(hwnd, prev_ex_style);
+        if inserted_origin {
+            reset_desktop_pet_window_state();
+        }
+        return Err(format!(
+            "SetWindowPos(HWND_TOPMOST) failed after click-through update (enabled={enabled}, win32={err_code})"
+        ));
     }
-    Ok(())
-}
 
-/// Show/restore the desktop-pet window topmost without activating it, preserving existing
-/// click-through/tool-window styles and ensuring layered alpha + DWM transparency stay valid.
-pub fn show_desktop_pet_window(window: &WebviewWindow) -> Result<(), String> {
-    let hwnd = desktop_pet_hwnd(window)?;
-    unsafe {
-        let current_style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-        let cleaned_style = strip_borderless_popup_style(current_style);
-        if cleaned_style != current_style {
-            let _ = set_window_style_checked(hwnd, cleaned_style as i32 as isize);
-        }
-
-        let current_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        let updated_ex = (strip_borderless_popup_ex_style(current_ex)
-            | WS_EX_TOOLWINDOW
-            | WS_EX_NOACTIVATE)
-            & !WS_EX_APPWINDOW;
-        if updated_ex != current_ex {
-            if let Err(err_code) = set_window_ex_style_checked(hwnd, updated_ex as i32 as isize) {
-                return Err(format!(
-                    "SetWindowLongPtrW(GWL_EXSTYLE) failed before show (win32={err_code})"
-                ));
+    if !enabled {
+        if let Ok(mut guard) = pet_click_through_layered_origin().lock() {
+            if matches!(*guard, Some((saved_hwnd, _)) if saved_hwnd == hwnd_key) {
+                *guard = None;
             }
         }
-        if (updated_ex & WS_EX_LAYERED) != 0 {
-            let mut alpha: u8 = 0;
-            let mut flags: u32 = 0;
-            let valid_alpha =
-                GetLayeredWindowAttributes(hwnd, std::ptr::null_mut(), &mut alpha, &mut flags) != 0
-                    && (flags & LWA_ALPHA) != 0
-                    && alpha == 255;
-            if !valid_alpha {
-                if let Err(err_code) = ensure_layered_full_alpha(hwnd) {
-                    return Err(format!(
-                        "SetLayeredWindowAttributes failed before show (win32={err_code})"
-                    ));
-                }
-            }
-        }
-        ensure_transparent_dwm_background(hwnd);
-        disable_win11_dwm_border_and_rounding(hwnd);
-        if SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
-        ) == 0
-        {
-            let err_code = GetLastError();
-            return Err(format!(
-                "SetWindowPos(SWP_SHOWWINDOW) failed for desktop-pet (win32={err_code})"
-            ));
-        }
+    }
+
+    if IsWindowVisible(hwnd) != 0 {
         let _ = RedrawWindow(
             hwnd,
             std::ptr::null(),
@@ -990,7 +942,145 @@ pub fn show_desktop_pet_window(window: &WebviewWindow) -> Result<(), String> {
             RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN,
         );
     }
+
     Ok(())
+}
+
+/// Toggle desktop-pet click-through directly via Win32 extended styles on its owning UI thread
+/// instead of tao 0.38.0's `set_ignore_cursor_events` (which overwrites `GWL_EXSTYLE` and adds
+/// `WS_EX_LAYERED` without initializing layered alpha, causing transparent WebView2 windows to disappear).
+pub fn set_desktop_pet_click_through(window: &WebviewWindow, enabled: bool) -> Result<(), String> {
+    let hwnd = desktop_pet_hwnd(window)?;
+    let owner_tid = unsafe { GetWindowThreadProcessId(hwnd, std::ptr::null_mut()) };
+    let current_tid = unsafe { GetCurrentThreadId() };
+    if owner_tid != 0 && owner_tid == current_tid {
+        return unsafe { set_desktop_pet_click_through_hwnd(hwnd, enabled) };
+    }
+    let hwnd_raw = hwnd as isize;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    window
+        .run_on_main_thread(move || {
+            let res = unsafe { set_desktop_pet_click_through_hwnd(hwnd_raw as HWND, enabled) };
+            let _ = tx.send(res);
+        })
+        .map_err(|e| {
+            format!("failed to dispatch set_desktop_pet_click_through to UI thread: {e}")
+        })?;
+    rx.recv_timeout(Duration::from_secs(2))
+        .map_err(|_| "set_desktop_pet_click_through UI-thread dispatch timed out".to_string())?
+}
+
+unsafe fn hide_desktop_pet_hwnd(hwnd: HWND) -> Result<(), String> {
+    if hwnd.is_null() || IsWindow(hwnd) == 0 {
+        return Err("desktop-pet HWND is null or invalid".to_string());
+    }
+    let _ = ShowWindow(hwnd, SW_HIDE);
+    Ok(())
+}
+
+/// Hide the desktop-pet window directly via `ShowWindow(SW_HIDE)` on its owning UI thread so tao
+/// does not rewrite `GWL_EXSTYLE` and background-thread calls never race with WebView2 / hit tests.
+pub fn hide_desktop_pet_window(window: &WebviewWindow) -> Result<(), String> {
+    let hwnd = desktop_pet_hwnd(window)?;
+    let owner_tid = unsafe { GetWindowThreadProcessId(hwnd, std::ptr::null_mut()) };
+    let current_tid = unsafe { GetCurrentThreadId() };
+    if owner_tid != 0 && owner_tid == current_tid {
+        return unsafe { hide_desktop_pet_hwnd(hwnd) };
+    }
+    let hwnd_raw = hwnd as isize;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    window
+        .run_on_main_thread(move || {
+            let res = unsafe { hide_desktop_pet_hwnd(hwnd_raw as HWND) };
+            let _ = tx.send(res);
+        })
+        .map_err(|e| format!("failed to dispatch hide_desktop_pet_window to UI thread: {e}"))?;
+    rx.recv_timeout(Duration::from_secs(2))
+        .map_err(|_| "hide_desktop_pet_window UI-thread dispatch timed out".to_string())?
+}
+
+unsafe fn show_desktop_pet_hwnd(hwnd: HWND) -> Result<(), String> {
+    if hwnd.is_null() || IsWindow(hwnd) == 0 {
+        return Err("desktop-pet HWND is null or invalid".to_string());
+    }
+    let current_style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+    let cleaned_style = strip_borderless_popup_style(current_style);
+    if cleaned_style != current_style {
+        let _ = set_window_style_checked(hwnd, cleaned_style as i32 as isize);
+    }
+
+    let current_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+    let updated_ex = (strip_borderless_popup_ex_style(current_ex)
+        | WS_EX_TOOLWINDOW
+        | WS_EX_NOACTIVATE)
+        & !WS_EX_APPWINDOW;
+    if updated_ex != current_ex {
+        if let Err(err_code) = set_window_ex_style_checked(hwnd, updated_ex as i32 as isize) {
+            return Err(format!(
+                "SetWindowLongPtrW(GWL_EXSTYLE) failed before show (win32={err_code})"
+            ));
+        }
+    }
+    if (updated_ex & WS_EX_LAYERED) != 0 {
+        let mut alpha: u8 = 0;
+        let mut flags: u32 = 0;
+        let valid_alpha =
+            GetLayeredWindowAttributes(hwnd, std::ptr::null_mut(), &mut alpha, &mut flags) != 0
+                && (flags & LWA_ALPHA) != 0
+                && alpha == 255;
+        if !valid_alpha {
+            if let Err(err_code) = ensure_layered_full_alpha(hwnd) {
+                return Err(format!(
+                    "SetLayeredWindowAttributes failed before show (win32={err_code})"
+                ));
+            }
+        }
+    }
+    ensure_transparent_dwm_background(hwnd);
+    disable_win11_dwm_border_and_rounding(hwnd);
+    if SetWindowPos(
+        hwnd,
+        HWND_TOPMOST,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+    ) == 0
+    {
+        let err_code = GetLastError();
+        return Err(format!(
+            "SetWindowPos(SWP_SHOWWINDOW) failed for desktop-pet (win32={err_code})"
+        ));
+    }
+    let _ = RedrawWindow(
+        hwnd,
+        std::ptr::null(),
+        std::ptr::null_mut(),
+        RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN,
+    );
+    Ok(())
+}
+
+/// Show/restore the desktop-pet window topmost without activating it on its owning UI thread,
+/// preserving click-through/tool-window styles and ensuring layered alpha + DWM transparency stay valid.
+pub fn show_desktop_pet_window(window: &WebviewWindow) -> Result<(), String> {
+    let hwnd = desktop_pet_hwnd(window)?;
+    let owner_tid = unsafe { GetWindowThreadProcessId(hwnd, std::ptr::null_mut()) };
+    let current_tid = unsafe { GetCurrentThreadId() };
+    if owner_tid != 0 && owner_tid == current_tid {
+        return unsafe { show_desktop_pet_hwnd(hwnd) };
+    }
+    let hwnd_raw = hwnd as isize;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    window
+        .run_on_main_thread(move || {
+            let res = unsafe { show_desktop_pet_hwnd(hwnd_raw as HWND) };
+            let _ = tx.send(res);
+        })
+        .map_err(|e| format!("failed to dispatch show_desktop_pet_window to UI thread: {e}"))?;
+    rx.recv_timeout(Duration::from_secs(2))
+        .map_err(|_| "show_desktop_pet_window UI-thread dispatch timed out".to_string())?
 }
 
 /// Configure the standalone reminder card window: skin-matched Mica/Acrylic or clean rounded frame,
@@ -1018,26 +1108,56 @@ pub fn configure_reminder_window(window: &WebviewWindow, skin_id: &str) {
     }
 }
 
+unsafe fn show_window_no_activate_hwnd(hwnd: HWND) -> Result<(), String> {
+    if hwnd.is_null() || IsWindow(hwnd) == 0 {
+        return Err("Windows HWND is null or invalid".to_string());
+    }
+    if SetWindowPos(
+        hwnd,
+        HWND_TOPMOST,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+    ) == 0
+    {
+        let err_code = GetLastError();
+        return Err(format!(
+            "SetWindowPos(SWP_SHOWWINDOW) failed (win32={err_code})"
+        ));
+    }
+    Ok(())
+}
+
 /// Show a topmost window without activating it or stealing keyboard focus from the foreground app.
-pub fn show_window_no_activate(window: &WebviewWindow) {
-    let Ok(raw_hwnd) = window.hwnd() else {
-        return;
-    };
+/// Executes inline when called on the window's owner UI thread to prevent deadlocks, and dispatches
+/// synchronously to the UI thread with bounded timeout when called from background threads.
+pub fn show_window_no_activate(window: &WebviewWindow) -> Result<(), String> {
+    let raw_hwnd = window
+        .hwnd()
+        .map_err(|e| format!("failed to read Windows HWND: {e}"))?;
     let hwnd = raw_hwnd.0 as HWND;
-    if hwnd.is_null() {
-        return;
+    if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
+        return Err("Windows HWND is null or invalid".to_string());
     }
-    unsafe {
-        SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
+    let owner_tid = unsafe { GetWindowThreadProcessId(hwnd, std::ptr::null_mut()) };
+    let current_tid = unsafe { GetCurrentThreadId() };
+    if owner_tid != 0 && owner_tid == current_tid {
+        return unsafe { show_window_no_activate_hwnd(hwnd) };
     }
+    let hwnd_raw = hwnd as isize;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    window
+        .run_on_main_thread(move || {
+            let res = unsafe { show_window_no_activate_hwnd(hwnd_raw as HWND) };
+            let _ = tx.send(res);
+        })
+        .map_err(|e| {
+            format!("failed to dispatch Windows show_window_no_activate to UI thread: {e}")
+        })?;
+    rx.recv_timeout(Duration::from_secs(2))
+        .map_err(|_| "Windows show_window_no_activate UI-thread dispatch timed out".to_string())?
 }
 
 /// Show a tool window (sticky or collapsed edge strip) without stealing focus and while

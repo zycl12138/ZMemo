@@ -8,6 +8,8 @@ export interface NoteDayGroup<T extends { createdAt: number }> {
   items: T[];
 }
 
+export type ArchiveTimeRangeKind = 'today' | 'week' | '7d' | '30d' | 'all';
+
 export function toLocalDayKey(ms: number): string {
   const d = new Date(ms);
   const yyyy = d.getFullYear();
@@ -16,9 +18,13 @@ export function toLocalDayKey(ms: number): string {
   return `${yyyy}-${mm}-${dd}`;
 }
 
-export function startOfLocalDayMs(nowMs = Date.now()): number {
+export function startOfLocalDayOffsetMs(nowMs = Date.now(), dayOffset = 0): number {
   const d = new Date(nowMs);
-  return new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0, 0).getTime();
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate() + dayOffset, 0, 0, 0, 0).getTime();
+}
+
+export function startOfLocalDayMs(nowMs = Date.now()): number {
+  return startOfLocalDayOffsetMs(nowMs, 0);
 }
 
 export function startOfLocalWeekMs(nowMs = Date.now()): number {
@@ -26,6 +32,17 @@ export function startOfLocalWeekMs(nowMs = Date.now()): number {
   // Monday as start of week (0 = Sunday -> offset 6)
   const dayOffset = (d.getDay() + 6) % 7;
   return new Date(d.getFullYear(), d.getMonth(), d.getDate() - dayOffset, 0, 0, 0, 0).getTime();
+}
+
+export function resolveArchiveRangeMinMs(
+  rangeKind: ArchiveTimeRangeKind,
+  nowMs = Date.now()
+): number | null {
+  if (rangeKind === 'today') return startOfLocalDayOffsetMs(nowMs, 0);
+  if (rangeKind === 'week') return startOfLocalWeekMs(nowMs);
+  if (rangeKind === '7d') return startOfLocalDayOffsetMs(nowMs, -6);
+  if (rangeKind === '30d') return startOfLocalDayOffsetMs(nowMs, -29);
+  return null;
 }
 
 export function isSameLocalDay(aMs: number, bMs: number): boolean {
@@ -56,8 +73,8 @@ export function formatRecordedAtLabel(createdAtMs: number, nowMs = Date.now()): 
   const date = new Date(createdAtMs);
   const now = new Date(nowMs);
   const hhmm = formatTimeHHMM(createdAtMs);
-  const todayStart = startOfLocalDayMs(nowMs);
-  const yesterdayStart = todayStart - 86_400_000;
+  const todayStart = startOfLocalDayOffsetMs(nowMs, 0);
+  const yesterdayStart = startOfLocalDayOffsetMs(nowMs, -1);
   if (createdAtMs >= yesterdayStart && createdAtMs < todayStart) {
     return `记于 昨天 ${hhmm}`;
   }
@@ -81,7 +98,7 @@ export function formatDayGroupTitle(
   const weekday = WEEKDAY_CN[date.getDay()] ?? '';
   const now = new Date(nowMs);
   const todayKey = toLocalDayKey(nowMs);
-  const yesterdayKey = toLocalDayKey(startOfLocalDayMs(nowMs) - 86_400_000);
+  const yesterdayKey = toLocalDayKey(startOfLocalDayOffsetMs(nowMs, -1));
 
   if (dayKey === todayKey) {
     return { primary: '今天', secondary: `${month}月${day}日 ${weekday}`, isToday: true };
@@ -122,10 +139,10 @@ export function groupNotesByCreatedDay<T extends { createdAt: number }>(
   });
 }
 
-export function formatShortDateTime(ms: number | null): string {
+export function formatShortDateTime(ms: number | null, nowMs = Date.now()): string {
   if (ms === null || !Number.isFinite(ms)) return '';
   const date = new Date(ms);
-  const now = new Date();
+  const now = new Date(nowMs);
   const hh = String(date.getHours()).padStart(2, '0');
   const mm = String(date.getMinutes()).padStart(2, '0');
   const isToday =

@@ -1148,9 +1148,24 @@ pub fn install_drawer_hover_tracking(app: &AppHandle, window: &WebviewWindow) {
 // Vibrancy & Window Level Configuration
 // ============================================================================
 
+/// Monotonic generation counter invalidating stale delayed vibrancy reveal callbacks whenever
+/// vibrancy is faded out, re-applied, cleared, or superseded by a newer expand.
+static VIBRANCY_REVEAL_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn bump_vibrancy_reveal_gen() -> u64 {
+    VIBRANCY_REVEAL_GEN
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1)
+}
+
+fn should_apply_vibrancy_reveal(expected_gen: u64) -> bool {
+    VIBRANCY_REVEAL_GEN.load(Ordering::Acquire) == expected_gen
+}
+
 /// Apply or clear macOS frosted vibrancy matched to the active skin (or `None` to clear).
 /// Dispatched onto the macOS main thread to keep AppKit calls safe from any command thread.
 pub fn apply_vibrancy_for_skin(window: &WebviewWindow, skin_id: Option<&str>) {
+    bump_vibrancy_reveal_gen();
     let radius = skin_id.and_then(vibrancy_corner_radius_for_skin);
     let win = window.clone();
     let _ = window.run_on_main_thread(move || {
@@ -1182,24 +1197,38 @@ pub fn reveal_vibrancy_for_skin(window: &WebviewWindow, skin_id: &str) {
     if vibrancy_corner_radius_for_skin(skin_id).is_none() {
         return;
     }
-    set_vibrancy_alpha(window, 0.0, None);
+    let my_gen = bump_vibrancy_reveal_gen();
+    set_vibrancy_alpha(window, 0.0, None, Some(my_gen));
 
     let win = window.clone();
     std::thread::spawn(move || {
         std::thread::sleep(VIBRANCY_REVEAL_DELAY);
-        // No-op if the drawer collapsed meanwhile: the blur view is already removed.
-        set_vibrancy_alpha(&win, 1.0, Some(VIBRANCY_FADE_IN_SECS));
+        if !should_apply_vibrancy_reveal(my_gen) {
+            return;
+        }
+        set_vibrancy_alpha(&win, 1.0, Some(VIBRANCY_FADE_IN_SECS), Some(my_gen));
     });
 }
 
 /// Fade the blur view out ahead of the webview's shrinking collapse animation.
 pub fn fade_out_vibrancy(window: &WebviewWindow) {
-    set_vibrancy_alpha(window, 0.0, Some(VIBRANCY_FADE_OUT_SECS));
+    bump_vibrancy_reveal_gen();
+    set_vibrancy_alpha(window, 0.0, Some(VIBRANCY_FADE_OUT_SECS), None);
 }
 
-fn set_vibrancy_alpha(window: &WebviewWindow, alpha: f64, fade_secs: Option<f64>) {
+fn set_vibrancy_alpha(
+    window: &WebviewWindow,
+    alpha: f64,
+    fade_secs: Option<f64>,
+    expected_gen: Option<u64>,
+) {
     let win = window.clone();
     let _ = window.run_on_main_thread(move || {
+        if let Some(expected) = expected_gen {
+            if !should_apply_vibrancy_reveal(expected) {
+                return;
+            }
+        }
         let Ok(raw_ptr) = win.ns_window() else {
             return;
         };
@@ -1370,23 +1399,44 @@ pub fn configure_reminder_window(window: &WebviewWindow, skin_id: &str) {
     });
 }
 
+fn show_window_no_activate_on_main(window: &WebviewWindow) -> Result<(), String> {
+    let raw_ptr = window
+        .ns_window()
+        .map_err(|e| format!("failed to read macOS NSWindow: {e}"))?;
+    if raw_ptr.is_null() {
+        return Err("macOS NSWindow pointer is null".to_string());
+    }
+    // SAFETY: `raw_ptr` is a live `NSWindow *` and caller verified execution on the macOS main thread.
+    unsafe {
+        let ns_window = &*(raw_ptr as *const NSWindow);
+        ns_window.orderFrontRegardless();
+    }
+    Ok(())
+}
+
 /// Reveal a floating window without activating ZMemo or stealing keyboard focus from the user's
-/// active application (`orderFrontRegardless`).
-pub fn show_window_no_activate(window: &WebviewWindow) {
+/// active application (`orderFrontRegardless`). Runs inline when already on the AppKit main
+/// thread to avoid deadlocking, and synchronously propagates errors from background threads.
+pub fn show_window_no_activate(window: &WebviewWindow) -> Result<(), String> {
+    if MainThreadMarker::new().is_some() {
+        return show_window_no_activate_on_main(window);
+    }
     let win = window.clone();
-    let _ = window.run_on_main_thread(move || {
-        let Ok(raw_ptr) = win.ns_window() else {
-            return;
-        };
-        if raw_ptr.is_null() {
-            return;
-        }
-        // SAFETY: `raw_ptr` is a live `NSWindow *` on the macOS main thread.
-        unsafe {
-            let ns_window = &*(raw_ptr as *const NSWindow);
-            ns_window.orderFrontRegardless();
-        }
-    });
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    window
+        .run_on_main_thread(move || {
+            let res = if MainThreadMarker::new().is_some() {
+                show_window_no_activate_on_main(&win)
+            } else {
+                Err("macOS show_window_no_activate did not run on main thread".to_string())
+            };
+            let _ = tx.send(res);
+        })
+        .map_err(|e| {
+            format!("failed to dispatch macOS show_window_no_activate to main thread: {e}")
+        })?;
+    rx.recv_timeout(Duration::from_secs(2))
+        .map_err(|_| "macOS show_window_no_activate main-thread dispatch timed out".to_string())?
 }
 
 fn configure_ns_window(window: &WebviewWindow, always_on_top: bool) {
@@ -1430,6 +1480,19 @@ mod tests {
         assert_eq!(vibrancy_corner_radius_for_skin("pixel-pet"), None);
         assert_eq!(vibrancy_corner_radius_for_skin("cloud-cat"), None);
         assert_eq!(vibrancy_corner_radius_for_skin("craft-paper"), None);
+    }
+
+    #[test]
+    fn vibrancy_reveal_generation_invalidates_stale_delayed_reveals() {
+        let g1 = bump_vibrancy_reveal_gen();
+        assert!(should_apply_vibrancy_reveal(g1));
+
+        // Simulating fade_out_vibrancy / apply_vibrancy_for_skin mid-collapse bumps the generation
+        // so the delayed 90ms thread for `g1` must skip un-fading the blur view.
+        let g2 = bump_vibrancy_reveal_gen();
+        assert_ne!(g1, g2);
+        assert!(!should_apply_vibrancy_reveal(g1));
+        assert!(should_apply_vibrancy_reveal(g2));
     }
 
     #[test]

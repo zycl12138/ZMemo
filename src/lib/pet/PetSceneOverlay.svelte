@@ -226,6 +226,7 @@
       <div
         class="desktop-taxi-back"
         class:is-flipped={facingLeft}
+        class:is-boarding={showTaxiBoard}
         class:is-bounce={showTaxiRide && taxiPhaseB}
         style={`width:${taxiDims.width}px;height:${taxiDims.height}px;`}
       >
@@ -462,6 +463,7 @@
       <div
         class="desktop-taxi"
         class:is-flipped={facingLeft}
+        class:is-boarding={showTaxiBoard}
         class:is-bounce={showTaxiRide && taxiPhaseB}
         style={`width:${taxiDims.width}px;height:${taxiDims.height}px;`}
         aria-hidden="true"
@@ -1331,7 +1333,9 @@
     right: 34px;
   }
 
-  /* Yellow TAXI off-work commute vehicle (zero infinite animations, Safari 15 safe) */
+  /* Yellow TAXI off-work commute vehicle (zero infinite animations, Safari 15 safe).
+     IMPORTANT: never apply transform-animating keyframes directly on .desktop-taxi-back/.desktop-taxi
+     because they own translateX(-50%) / scaleX(-1); animate the inner .taxi-svg only on boarding. */
   .desktop-taxi-back,
   .desktop-taxi {
     position: absolute;
@@ -1339,7 +1343,11 @@
     bottom: 0;
     transform: translateX(-50%);
     pointer-events: none;
-    animation: zm-scene-pop-in 220ms cubic-bezier(0.22, 1, 0.36, 1) 1 backwards;
+  }
+
+  .desktop-taxi-back.is-boarding .taxi-svg,
+  .desktop-taxi.is-boarding .taxi-svg {
+    animation: zm-scene-pop-in 200ms cubic-bezier(0.22, 1, 0.36, 1) 1 backwards;
   }
 
   .desktop-taxi-back.is-flipped,
