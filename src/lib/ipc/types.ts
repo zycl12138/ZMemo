@@ -254,6 +254,7 @@ export type DesktopPetPose =
 
 export type PetMoodKind = 'happy' | 'cozy' | 'needy' | 'mischief' | 'sleepy' | 'excited';
 export type PetBubbleKind = 'chat' | 'note' | 'care' | 'mischief';
+export type PetBubblePlacement = 'top' | 'left' | 'right' | 'bottom';
 export type PetBowlState = 'none' | 'waiting' | 'eating';
 export type ZMemoPerchKind = 'compose' | 'list' | 'note' | 'group' | 'drawer';
 
@@ -347,6 +348,11 @@ export interface DesktopPetStateDto {
   activeToy?: PetToyStateDto | null;
   sceneBadge?: PetSceneBadgeKind | null;
   skitProp?: PetSkitPropKind | null;
+  bubblePlacement?: PetBubblePlacement;
+  visibleTopInStage?: number;
+  bubbleWingLeft?: number;
+  bubbleWingRight?: number;
+  bubbleWingBottom?: number;
 }
 
 export type PetSignalKind =
@@ -399,6 +405,13 @@ export interface InWindowPetHostDto {
 export type DesktopPetAction =
   | 'petted'
   | 'click'
+  | 'click-head'
+  | 'click-belly'
+  | 'click-tail'
+  | 'tease-paw'
+  | 'look-left'
+  | 'look-right'
+  | 'hover-greet'
   | 'ball'
   | 'wander'
   | 'sit'
@@ -666,6 +679,13 @@ export interface PetHitRegion {
   radius: number;
 }
 
+export interface PetCursorProximityEvent {
+  near: boolean;
+  dx: number;
+  dy: number;
+  dist: number;
+}
+
 export interface PetFocusChangedPayload {
   focusMode: PetFocusMode;
 }
@@ -697,5 +717,6 @@ export const EVENT_PET_FOCUS_CHANGED = 'zmemo://pet-focus-changed' as const;
 export const EVENT_PET_OPACITY_PREVIEW = 'zmemo://pet-opacity-preview' as const;
 export const EVENT_PET_HOOK_CHANGED = 'zmemo://pet-hook-changed' as const;
 export const EVENT_PET_MENU_DISMISS = 'zmemo://pet-menu-dismiss' as const;
+export const EVENT_PET_CURSOR_PROXIMITY = 'zmemo://pet-cursor-proximity' as const;
 
 export type UnlistenFn = () => void;

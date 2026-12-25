@@ -722,6 +722,11 @@ fn v2_event_payloads_serialize_in_exact_contract_camel_case() {
         active_toy: None,
         scene_badge: None,
         skit_prop: None,
+        bubble_placement: "top".to_string(),
+        visible_top_in_stage: 0.0,
+        bubble_wing_left: 0.0,
+        bubble_wing_right: 0.0,
+        bubble_wing_bottom: 0.0,
     })
     .unwrap();
     assert_eq!(pet["focusMode"], "normal");

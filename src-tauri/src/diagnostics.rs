@@ -1994,6 +1994,11 @@ mod tests {
             active_toy: None,
             scene_badge: None,
             skit_prop: None,
+            bubble_placement: "top".to_string(),
+            visible_top_in_stage: 0.0,
+            bubble_wing_left: 0.0,
+            bubble_wing_right: 0.0,
+            bubble_wing_bottom: 0.0,
         };
         let snap_in_window = DiagnosticsSnapshot {
             app_version: "0.2.2".to_string(),

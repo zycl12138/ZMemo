@@ -255,7 +255,9 @@
   let mirrorUrlError = $state<string | null>(null);
   let savingMirrorUrl = $state(false);
   let busy = $state(false);
-  let appVersion = $state('0.1.0');
+  let appVersion = $state(
+    typeof __APP_VERSION__ !== 'undefined' && __APP_VERSION__ ? __APP_VERSION__ : '0.1.0'
+  );
   let checkingUpdate = $state(false);
   let installingUpdate = $state(false);
   let updateProgress = $state<UpdateProgressEvent | null>(null);

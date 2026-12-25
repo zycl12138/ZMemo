@@ -2052,6 +2052,57 @@ export async function mockPetTriggerAction(
       scheduleMockPetReset(dur, mockLastRestPose);
       break;
     }
+    case 'click-head':
+    case 'click-belly':
+    case 'click-tail':
+    case 'tease-paw': {
+      if (isRestPose(mockDesktopPet.pose)) {
+        mockLastRestPose = mockDesktopPet.pose;
+      }
+      const anim =
+        action === 'click-head'
+          ? 'pat'
+          : action === 'click-belly'
+            ? 'roll'
+            : 'bat-edge';
+      const bubble =
+        action === 'click-head'
+          ? '摸头杀！小满最吃这一套啦～'
+          : action === 'click-belly'
+            ? '好吧，只准摸一下软肚皮哦 💖'
+            : action === 'click-tail'
+              ? '尾巴不能随便戳啦！'
+              : '别晃啦，我抓到你鼠标了！';
+      mockDesktopPet = {
+        ...mockDesktopPet,
+        sleeping: false,
+        pose: action === 'click-belly' ? 'happy' : mockLastRestPose,
+        anim,
+        mood: 'happy',
+        bubbleKind: 'chat',
+        bubbleText: bubble
+      };
+      emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+      scheduleMockPetReset(1800, mockLastRestPose);
+      break;
+    }
+    case 'look-left':
+    case 'look-right': {
+      const nextFacing = action === 'look-left' ? 'left' : 'right';
+      if (!mockDesktopPet.sleeping && mockDesktopPet.facing !== nextFacing) {
+        mockDesktopPet = { ...mockDesktopPet, facing: nextFacing };
+        emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+      }
+      break;
+    }
+    case 'hover-greet': {
+      if (!mockDesktopPet.sleeping) {
+        mockDesktopPet = { ...mockDesktopPet, anim: 'perk' };
+        emitEvent(EVENT_DESKTOP_PET_STATE, { ...mockDesktopPet });
+        scheduleMockPetReset(750, mockLastRestPose);
+      }
+      break;
+    }
     case 'click': {
       const store = readStore();
       const effectivePetId = urlPetPreview.petId ?? store.settings.petId;
@@ -2764,8 +2815,11 @@ export async function mockExportDiagnostics(): Promise<DiagnosticsExportDto> {
   };
 }
 
+const BUILD_APP_VERSION =
+  typeof __APP_VERSION__ !== 'undefined' && __APP_VERSION__ ? __APP_VERSION__ : '0.1.0';
+
 export async function mockGetAppVersion(): Promise<string> {
-  return '0.1.0';
+  return BUILD_APP_VERSION;
 }
 
 export async function mockCheckForUpdate(): Promise<UpdateCheckResultDto> {
@@ -2777,7 +2831,7 @@ export async function mockCheckForUpdate(): Promise<UpdateCheckResultDto> {
         ? `自定义镜像 (${new URL(store.settings.updateMirrorUrl).host})`
         : 'gh-proxy.com';
   return {
-    currentVersion: '0.1.0',
+    currentVersion: BUILD_APP_VERSION,
     available: false,
     version: null,
     date: null,

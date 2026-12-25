@@ -83,6 +83,7 @@ import {
   EVENT_PET_HOOK_CHANGED,
   EVENT_PET_MEMORY_CHANGED,
   EVENT_PET_MENU_DISMISS,
+  EVENT_PET_CURSOR_PROXIMITY,
   EVENT_PET_OPACITY_PREVIEW,
   EVENT_PET_RPG_CHANGED,
   EVENT_PET_SIGNAL,
@@ -122,6 +123,7 @@ import {
   type PetBackupExportDto,
   type PetBackupFileExportDto,
   type PetCatalogDto,
+  type PetCursorProximityEvent,
   type PetFocusChangedPayload,
   type PetFocusMode,
   type PetHitRegion,
@@ -1005,6 +1007,17 @@ export async function onPetMenuDismiss(cb: () => void): Promise<UnlistenFn> {
     return () => {};
   }
   return listen<unknown>(EVENT_PET_MENU_DISMISS, () => cb());
+}
+
+export async function onPetCursorProximity(
+  handler: (payload: PetCursorProximityEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<PetCursorProximityEvent>(EVENT_PET_CURSOR_PROXIMITY, (event) =>
+    handler(event.payload)
+  );
 }
 
 // ============================================================

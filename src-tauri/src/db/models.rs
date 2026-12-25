@@ -1008,6 +1008,37 @@ pub struct DesktopPetStateDto {
     pub scene_badge: Option<String>,
     #[serde(default)]
     pub skit_prop: Option<String>,
+    /// Smart anti-overflow bubble placement relative to the pet (`"top" | "left" | "right" | "bottom"`).
+    #[serde(default = "default_bubble_placement")]
+    pub bubble_placement: String,
+    /// Logical px clipped off the top of the square pet stage above the monitor's top work area (`>= 0`).
+    #[serde(default)]
+    pub visible_top_in_stage: f64,
+    /// Temporary transparent logical wing width added to the left of the stage for side bubbles.
+    #[serde(default)]
+    pub bubble_wing_left: f64,
+    /// Temporary transparent logical wing width added to the right of the stage for side bubbles.
+    #[serde(default)]
+    pub bubble_wing_right: f64,
+    /// Temporary transparent logical wing height added below the stage for bottom fallback bubbles.
+    #[serde(default)]
+    pub bubble_wing_bottom: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PetCursorProximityPayload {
+    pub near: bool,
+    /// Normalized horizontal offset from pet body center in `[-1.0, 1.0]` (`< 0` left, `> 0` right).
+    pub dx: f64,
+    /// Normalized vertical offset from pet head/body center in `[-1.0, 1.0]` (`< 0` above, `> 0` below).
+    pub dy: f64,
+    /// Logical Euclidean distance in px from cursor to pet body silhouette (`0` when over body).
+    pub dist: f64,
+}
+
+fn default_bubble_placement() -> String {
+    "top".to_string()
 }
 
 fn default_pet_sprite_width() -> f64 {

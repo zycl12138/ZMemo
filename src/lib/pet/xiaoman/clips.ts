@@ -138,6 +138,8 @@ export type ClipId =
   | 'belly_roll'
   | 'climb'
   | 'pounce'
+  | 'hop'
+  | 'airborne'
   | 'dangle'
   | 'peek'
   | 'alert'
@@ -164,14 +166,16 @@ export interface ClipDef {
 export const GROUND_Y = 0.955;
 
 const SEQ_8 = [0, 1, 2, 3, 4, 5, 6, 7] as const;
+const SEQ_7 = [0, 1, 2, 3, 4, 5, 6] as const;
 const SEQ_4 = [0, 1, 2, 3] as const;
 
 export const CLIPS: Readonly<Record<ClipId, ClipDef>> = {
   walk: {
     id: 'walk',
     atlas: 'walk',
-    frames: SEQ_8,
-    durations: [105, 105, 110, 105, 105, 105, 110, 105],
+    // Frame 7 duplicates Frame 0 (MAD 12.9 vs 55.1 for 6->0); 7-frame cycle removes stride hitch.
+    frames: SEQ_7,
+    durations: [100, 95, 100, 95, 100, 95, 100],
     settleFrame: 0,
     loop: true,
     compactFrames: [0, 7]
@@ -179,8 +183,9 @@ export const CLIPS: Readonly<Record<ClipId, ClipDef>> = {
   trot: {
     id: 'trot',
     atlas: 'trot',
-    frames: SEQ_8,
-    durations: [85, 80, 90, 90, 85, 80, 85, 85],
+    // Frame 7 duplicates Frame 0 (MAD 9.2 vs 58.4 for 6->0); 7-frame cycle removes gallop limp.
+    frames: SEQ_7,
+    durations: [82, 76, 86, 82, 80, 78, 82],
     settleFrame: 7,
     loop: true,
     compactFrames: [7]
@@ -260,8 +265,9 @@ export const CLIPS: Readonly<Record<ClipId, ClipDef>> = {
   eat: {
     id: 'eat',
     atlas: 'eat',
-    frames: SEQ_8,
-    durations: [280, 260, 250, 260, 310, 210, 210, 340],
+    // Keep head lowered across consecutive bites [1,3,1,3] instead of bouncing upright between bites.
+    frames: [0, 1, 3, 1, 3, 4, 5, 6, 7],
+    durations: [220, 260, 240, 240, 220, 250, 180, 200, 250],
     settleFrame: 7,
     loop: false
   },
@@ -296,6 +302,24 @@ export const CLIPS: Readonly<Record<ClipId, ClipDef>> = {
     durations: [220, 160, 170, 95, 90, 100, 150, 340],
     settleFrame: 7,
     loop: false
+  },
+  hop: {
+    id: 'hop',
+    atlas: 'pounce',
+    // Crisp spring-hop & 4-paw land without the long hunting crouch (finishes cleanly inside 1050ms).
+    frames: [3, 4, 5, 6, 7],
+    durations: [85, 95, 95, 120, 220],
+    settleFrame: 7,
+    loop: false
+  },
+  airborne: {
+    id: 'airborne',
+    atlas: 'pounce',
+    // Real-cat righting reflex: feet-down airborne glide when jumping or falling (never scruff dangle).
+    frames: [4, 5],
+    durations: [130, 130],
+    settleFrame: 5,
+    loop: true
   },
   dangle: {
     id: 'dangle',
@@ -346,7 +370,10 @@ export function isRestClip(id: ClipId): id is RestClipId {
   return id === 'stand' || id === 'sit' || id === 'loaf';
 }
 
-export function isContinuousClip(clip: ClipId, _scene?: SceneInput): boolean {
+export function isContinuousClip(clip: ClipId, scene?: SceneInput): boolean {
+  if (clip === 'climb' && scene) {
+    return scene.anim === 'climb' || scene.anim === 'mantle';
+  }
   return CLIPS[clip].loop;
 }
 
@@ -366,8 +393,11 @@ export function resolveClip(
   { pose, anim, peek }: SceneInput,
   fallbackRestClip: RestClipId = 'stand'
 ): ClipId {
-  if (pose === 'dangle' || pose === 'fall' || anim === 'dangle' || anim === 'pickup') {
+  if (pose === 'dangle' || anim === 'dangle' || anim === 'pickup') {
     return 'dangle';
+  }
+  if (pose === 'fall') {
+    return 'airborne';
   }
   if (pose === 'climb' || anim === 'climb' || anim === 'mantle') {
     return 'climb';
@@ -411,9 +441,10 @@ export function resolveClip(
     case 'greet':
       return 'bat_paw';
     case 'pounce':
+      return 'pounce';
     case 'hop':
     case 'celebrate':
-      return 'pounce';
+      return 'hop';
     case 'loaf':
     case 'wait-lie':
       return 'loaf';
@@ -480,7 +511,7 @@ export interface MicroMotionPose {
   frameOverride?: number;
 }
 
-export const MICRO_STEP_MS = 70; // ~14fps finite discrete setTimeout steps
+export const MICRO_STEP_MS = 25; // ~40fps smooth finite discrete setTimeout steps (0% idle CPU)
 
 export function microAnimDurationMs(anim: PetAnim): number {
   switch (anim) {
@@ -515,6 +546,10 @@ function blinkOverrideForClip(clip: ClipId, u: number): number | undefined {
   if (clip === 'stand') {
     if (u >= 0.2 && u <= 0.44) return 3;
     if (u > 0.44 && u <= 0.68) return 4;
+  } else if (clip === 'loaf') {
+    if (u >= 0.16 && u <= 0.32) return 3;
+    if (u > 0.32 && u <= 0.62) return 4;
+    if (u > 0.62 && u <= 0.78) return 3;
   } else if (clip === 'peek') {
     if (u >= 0.22 && u <= 0.66) return 2;
   }
@@ -588,14 +623,14 @@ export function microMotionAt(anim: PetAnim, clip: ClipId, elapsedMs: number): M
       };
     }
     case 'land': {
-      const squash = Math.sin(Math.PI * clamp01(u / 0.45));
-      const rebound = u > 0.45 ? Math.sin(Math.PI * clamp01((u - 0.45) / 0.55)) : 0;
+      const squash = Math.sin(Math.PI * clamp01(u / 0.44));
+      const rebound = u > 0.44 ? Math.sin(Math.PI * clamp01((u - 0.44) / 0.56)) : 0;
       return {
-        scaleX: 1 + 0.062 * squash - 0.022 * rebound,
-        scaleY: 1 - 0.068 * squash + 0.026 * rebound,
+        scaleX: 1 + 0.052 * squash - 0.014 * rebound,
+        scaleY: 1 - 0.058 * squash + 0.016 * rebound,
         rotateDeg: 0,
         dxFrac: 0,
-        dyFrac: 0.012 * squash - 0.005 * rebound
+        dyFrac: 0.01 * squash - 0.003 * rebound
       };
     }
     case 'type': {
@@ -615,6 +650,8 @@ export function microMotionAt(anim: PetAnim, clip: ClipId, elapsedMs: number): M
 }
 
 export const IDLE_BREATHE_DURATION_MS = 980;
+export const LOAF_SLOW_BLINK_FRAMES = [2, 3, 4, 4, 3, 2] as const;
+export const LOAF_SLOW_BLINK_DURATIONS = [130, 155, 220, 220, 165, 140] as const;
 
 /**
  * Calm one-shot foot-anchored breathe/settle sign for `sit` / `loaf` (shared `sleep` atlas).
@@ -628,5 +665,66 @@ export function idleBreatheMotionAt(elapsedMs: number): MicroMotionPose {
     rotateDeg: 0.9 * Math.sin(Math.PI * 2 * u) * s,
     dxFrac: 0,
     dyFrac: 0.003 * s
+  };
+}
+
+export const SIT_CURIOUS_DURATION_MS = 1080;
+
+/**
+ * Subtle real-cat curious head-tilt & posture shift while awake and sitting (0 extra atlases).
+ */
+export function sitCuriousMotionAt(elapsedMs: number): MicroMotionPose {
+  const u = clamp01(elapsedMs / SIT_CURIOUS_DURATION_MS);
+  const e = envBell(u, 0.24, 0.72);
+  return {
+    scaleX: 1 - 0.01 * e,
+    scaleY: 1 + 0.016 * e,
+    rotateDeg: -2.1 * e,
+    dxFrac: -0.004 * e,
+    dyFrac: -0.004 * e
+  };
+}
+
+/** Normalized tight alpha silhouette bounds inside Xiaoman's square 256x256 tile (facing right). */
+export interface ClipHitbox {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+export const CLIP_HITBOXES: Readonly<Record<ClipId, ClipHitbox>> = {
+  stand: { x0: 0.035, y0: 0.133, x1: 0.895, y1: 0.953 },
+  walk: { x0: 0.07, y0: 0.109, x1: 0.93, y1: 0.953 },
+  trot: { x0: 0.027, y0: 0.18, x1: 0.973, y1: 0.953 },
+  sit: { x0: 0.055, y0: 0.301, x1: 0.852, y1: 0.953 },
+  loaf: { x0: 0.07, y0: 0.523, x1: 0.887, y1: 0.953 },
+  sleep: { x0: 0.078, y0: 0.594, x1: 0.926, y1: 0.953 },
+  stretch: { x0: 0.07, y0: 0.098, x1: 0.93, y1: 0.953 },
+  groom: { x0: 0.145, y0: 0.266, x1: 0.789, y1: 0.953 },
+  yawn: { x0: 0.07, y0: 0.27, x1: 0.844, y1: 0.953 },
+  knead: { x0: 0.035, y0: 0.293, x1: 0.895, y1: 0.953 },
+  scratch: { x0: 0.023, y0: 0.199, x1: 0.887, y1: 0.953 },
+  eat: { x0: 0.012, y0: 0.258, x1: 0.871, y1: 0.953 },
+  bat_paw: { x0: 0.086, y0: 0.234, x1: 0.891, y1: 0.953 },
+  belly_roll: { x0: 0.07, y0: 0.539, x1: 0.93, y1: 0.953 },
+  climb: { x0: 0.344, y0: 0.07, x1: 0.988, y1: 0.93 },
+  pounce: { x0: 0.07, y0: 0.23, x1: 0.93, y1: 0.953 },
+  hop: { x0: 0.07, y0: 0.23, x1: 0.93, y1: 0.953 },
+  airborne: { x0: 0.07, y0: 0.266, x1: 0.93, y1: 0.883 },
+  dangle: { x0: 0.055, y0: 0.055, x1: 0.84, y1: 0.934 },
+  peek: { x0: 0.07, y0: 0.141, x1: 0.93, y1: 1.0 },
+  alert: { x0: 0.012, y0: 0.238, x1: 0.863, y1: 0.953 },
+  pout: { x0: 0.039, y0: 0.508, x1: 0.891, y1: 0.953 }
+};
+
+export function getClipHitbox(clip: ClipId, facingLeft: boolean): ClipHitbox {
+  const box = CLIP_HITBOXES[clip] ?? CLIP_HITBOXES.stand;
+  if (!facingLeft) return box;
+  return {
+    x0: 1 - box.x1,
+    y0: box.y0,
+    x1: 1 - box.x0,
+    y1: box.y1
   };
 }

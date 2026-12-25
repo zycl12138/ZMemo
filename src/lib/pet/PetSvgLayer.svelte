@@ -139,7 +139,8 @@
   );
 
   const isWalkPaused = $derived(
-    motionMode === 'walk' && moveSpeed !== undefined && moveSpeed <= 1
+    (motionMode === 'walk' && moveSpeed !== undefined && moveSpeed <= 1) ||
+      (motionMode === 'climb' && anim !== 'climb' && anim !== 'mantle')
   );
 
   let blinkShut = $state(false);
@@ -938,6 +939,10 @@
       <g class="pet-body-group" style="transform-origin: 54px 26px;">
         <g class="pet-tail" style="transform-origin: 36px 39px;">
           <path d="M36 39 C27 40.5 24 34.5 27.5 30.5 C30 28 33 31 31.5 33.8" fill="#FFFDF7" stroke="#46372A" stroke-width="2" stroke-linecap="round" />
+        </g>
+        <g class="pet-climb-paw-a" style="transform-origin: 51px 37px;">
+          <path d="M47 35.5 C51.5 35.2 56 36 58 38 C58.6 39.6 56.2 41.2 52.5 40.8 L46.5 40" fill="#F3DFC1" stroke="#46372A" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+          <circle cx="56" cy="38.5" r="0.95" fill="#F7B3C0" />
         </g>
         <g class="pet-climb-paw-b" style="transform-origin: 51px 42px;">
           <path d="M46 40 C51 40 56 41 58 43.2 C58.6 45 56 46.8 52 46.2 L45.5 45" fill="#FFFDF7" stroke="#46372A" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
@@ -1810,6 +1815,11 @@
         <!-- Tail curved gracefully out to left for balance -->
         <g class="pet-tail" style="transform-origin: 36px 39px;">
           <path d="M36 39 C26.5 41 23 34 27 29.5 C29.5 27 32.8 30 31 33.2" fill="#FFFFFF" stroke="#5A7DA6" stroke-width="2" stroke-linecap="round" />
+        </g>
+        <!-- Far hind paw alternating flush against right wall edge x=57.5 -->
+        <g class="pet-climb-paw-a" style="transform-origin: 51px 37px;">
+          <path d="M47 35.5 C51.5 35.2 56 36 58 38 C58.6 39.6 56.2 41.2 52.5 40.8 L46.5 40" fill="#E8F2FC" stroke="#5A7DA6" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+          <circle cx="56" cy="38.5" r="0.95" fill="#FFB8C9" />
         </g>
         <!-- Lower hind paw firmly gripping right wall edge x=57.5 -->
         <g class="pet-climb-paw-b" style="transform-origin: 51px 42px;">

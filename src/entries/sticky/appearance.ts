@@ -123,7 +123,7 @@ export function trackSurfaces(card: HTMLElement, compact: boolean): () => void {
     }
     skippedWhileSleeping = false;
     const surfaces = [main, ...Array.from(root.querySelectorAll<HTMLElement>(
-      '.pet-compose-stage, .pet-compose-menu, .is-compose-bubble, .is-compose-box, .compose-skin-strip, .group-picker-menu'
+      '.pet-compose-stage, .pet-compose-menu, .is-compose-box, .compose-skin-strip, .group-picker-menu'
     ))];
     const regions: RegionRect[] = surfaces
       .map((el) => {

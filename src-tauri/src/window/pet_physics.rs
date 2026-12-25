@@ -375,6 +375,11 @@ impl PetBody {
             active_toy: self.active_toy.clone(),
             scene_badge: self.scene_badge.clone(),
             skit_prop: self.skit_prop.clone(),
+            bubble_placement: "top".to_string(),
+            visible_top_in_stage: 0.0,
+            bubble_wing_left: 0.0,
+            bubble_wing_right: 0.0,
+            bubble_wing_bottom: 0.0,
         }
     }
 
@@ -3210,7 +3215,7 @@ pub mod habits {
             ],
             weight: 26,
             cooldown_secs: 45,
-            duration_ms: 2000,
+            duration_ms: 2600,
             condition: HabitTriggerCondition {
                 min_idle_secs: 15,
                 min_affection: 0,
@@ -3239,7 +3244,7 @@ pub mod habits {
             lines: &["伸个大大大懒腰～骨头都松快啦", "抻一下背，舒服～"],
             weight: 22,
             cooldown_secs: 60,
-            duration_ms: 2150,
+            duration_ms: 3050,
             condition: HabitTriggerCondition {
                 min_idle_secs: 20,
                 min_affection: 0,
@@ -3275,7 +3280,7 @@ pub mod habits {
             ],
             weight: 20,
             cooldown_secs: 75,
-            duration_ms: 2100,
+            duration_ms: 2800,
             condition: HabitTriggerCondition {
                 min_idle_secs: 18,
                 min_affection: 35,
@@ -3333,7 +3338,7 @@ pub mod habits {
             lines: &["困了…咪一会儿，别吵本喵 💤", "先打个盹，有事叫我"],
             weight: 18,
             cooldown_secs: 120,
-            duration_ms: 2400,
+            duration_ms: 3000,
             condition: HabitTriggerCondition {
                 min_idle_secs: 45,
                 min_affection: 0,
@@ -3362,7 +3367,7 @@ pub mod habits {
             lines: &["盯——锁定那个会动的小箭头！", "咻！差点扑到你的鼠标啦"],
             weight: 16,
             cooldown_secs: 80,
-            duration_ms: 1400,
+            duration_ms: 2250,
             condition: HabitTriggerCondition {
                 min_idle_secs: 18,
                 min_affection: 0,
@@ -3394,7 +3399,7 @@ pub mod habits {
             ],
             weight: 18,
             cooldown_secs: 90,
-            duration_ms: 1700,
+            duration_ms: 2250,
             condition: HabitTriggerCondition {
                 min_idle_secs: 22,
                 min_affection: 0,
@@ -3476,7 +3481,7 @@ pub mod habits {
             ],
             weight: 20,
             cooldown_secs: 70,
-            duration_ms: 2350,
+            duration_ms: 3000,
             condition: HabitTriggerCondition {
                 min_idle_secs: 20,
                 min_affection: 0,
@@ -3508,7 +3513,7 @@ pub mod habits {
             ],
             weight: 22,
             cooldown_secs: 60,
-            duration_ms: 1750,
+            duration_ms: 2250,
             condition: HabitTriggerCondition {
                 min_idle_secs: 16,
                 min_affection: 0,
@@ -3540,7 +3545,7 @@ pub mod habits {
             ],
             weight: 18,
             cooldown_secs: 85,
-            duration_ms: 2150,
+            duration_ms: 3100,
             condition: HabitTriggerCondition {
                 min_idle_secs: 24,
                 min_affection: 25,
@@ -3572,7 +3577,7 @@ pub mod habits {
             ],
             weight: 18,
             cooldown_secs: 75,
-            duration_ms: 1550,
+            duration_ms: 2250,
             condition: HabitTriggerCondition {
                 min_idle_secs: 15,
                 min_affection: 0,
@@ -3604,7 +3609,7 @@ pub mod habits {
             ],
             weight: 14,
             cooldown_secs: 135,
-            duration_ms: 2120,
+            duration_ms: 2700,
             condition: HabitTriggerCondition {
                 min_idle_secs: 30,
                 min_affection: 0,

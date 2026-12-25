@@ -12,6 +12,7 @@
     type VisualSnap
   } from './spriteMorph';
   import XiaomanSprite from './xiaoman/XiaomanSprite.svelte';
+  import type { ClipId } from './xiaoman/clips';
 
   interface Props {
     species: PetSpecies;
@@ -31,8 +32,12 @@
     peek?: boolean;
     /** Actual speed in logical px/s for desktop and photo-pet cadence. */
     moveSpeed?: number;
+    /** Drag swing tilt angle (deg) forwarded to Xiaoman dangle cadence. */
+    dragTiltDeg?: number;
     /** Optional callback reporting the currently displayed pose so bubbles/hearts track visual height smoothly. */
     onvisualpose?: (visualPose: PetPose) => void;
+    /** Optional callback reporting Xiaoman's active clip so desktop silhouette hit-testing stays tight. */
+    onxiaomanclip?: (clip: ClipId) => void;
   }
 
   let {
@@ -50,7 +55,9 @@
     typingPace = 'normal',
     peek = false,
     moveSpeed,
-    onvisualpose
+    dragTiltDeg = 0,
+    onvisualpose,
+    onxiaomanclip
   }: Props = $props();
 
   const renderWidth = $derived(size ?? (compact ? 42 : 52));
@@ -103,6 +110,7 @@
     overSy: 1.05
   };
   let morphQueue: VisualSnap[] = [];
+  let pendingBounceSnap: VisualSnap | null = null;
   let prevTarget: {
     species: PetSpecies;
     pose: PetPose;
@@ -157,6 +165,7 @@
     }
     driverMode = 'idle';
     morphQueue = [];
+    pendingBounceSnap = null;
   }
 
   function resetTransformImmediate(): void {
@@ -312,6 +321,12 @@
       if (t >= 1) {
         resetTransformImmediate();
         driverMode = 'idle';
+        if (pendingBounceSnap) {
+          const next = pendingBounceSnap;
+          pendingBounceSnap = null;
+          morphQueue = buildMorphQueue(shown, next);
+          beginSquashTowardNext(ts);
+        }
         return;
       }
       ensureRafRunning();
@@ -411,6 +426,12 @@
       if (t >= 1) {
         resetTransformImmediate();
         driverMode = 'idle';
+        if (pendingBounceSnap) {
+          const next = pendingBounceSnap;
+          pendingBounceSnap = null;
+          morphQueue = buildMorphQueue(shown, next);
+          beginSquashTowardNext(ts);
+        }
         return;
       }
       if (cycle < 0.2) {
@@ -445,6 +466,12 @@
       if (t >= 1) {
         resetTransformImmediate();
         driverMode = 'idle';
+        if (pendingBounceSnap) {
+          const next = pendingBounceSnap;
+          pendingBounceSnap = null;
+          morphQueue = buildMorphQueue(shown, next);
+          beginSquashTowardNext(ts);
+        }
         return;
       }
       if (t < 0.18) {
@@ -557,9 +584,11 @@
           animChanged &&
           (driverMode === 'hop' || driverMode === 'celebrate') &&
           curAnim !== 'hop' &&
-          curAnim !== 'celebrate'
+          curAnim !== 'celebrate' &&
+          curAnim !== 'none'
         ) {
-          // Stopped hopping within same branch -> land smoothly to y=0
+          // Only cut ground bounce early if switching to an active non-none anim;
+          // settling to `none` lets the current hop/celebrate arc land naturally!
           beginSettleToRest(performance.now());
         }
         return;
@@ -580,6 +609,16 @@
         ensureRafRunning();
         return;
       }
+
+      // If an active hop/celebrate ground bounce is finishing and the next state is non-urgent,
+      // wait for the bounce to land cleanly before starting the squash-and-morph transition.
+      const isUrgentPose =
+        curPose === 'dangle' || curPose === 'fall' || curPose === 'climb' || curPose === 'walk';
+      if ((driverMode === 'hop' || driverMode === 'celebrate') && !isUrgentPose && !curSleeping) {
+        pendingBounceSnap = targetSnap;
+        return;
+      }
+      pendingBounceSnap = null;
 
       // Build single or two-step queue (stand/happy/stretch <-> sit <-> lie/sleep)
       morphQueue = buildMorphQueue(shown, targetSnap);
@@ -636,6 +675,8 @@
       paused={dormant}
       {peek}
       {moveSpeed}
+      {dragTiltDeg}
+      onclipchange={onxiaomanclip}
     />
   </span>
 {:else if mode === 'empty'}

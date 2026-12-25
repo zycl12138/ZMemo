@@ -30,6 +30,7 @@
     emitPetSignal,
     emitUpdateDraftProbe,
     emitUpdateDraftReply,
+    getAppVersion,
     getDrawerState,
     getInWindowPetHost,
     getSettings,
@@ -453,6 +454,9 @@
   let autoInstallingUpdate = false;
   let autoInstallAttemptedVersion: string | null = null;
   let autoInstallCancelledVersion: string | null = null;
+  let appVersion = $state(
+    typeof __APP_VERSION__ !== 'undefined' && __APP_VERSION__ ? __APP_VERSION__ : '0.1.0'
+  );
   let deferredAutoUpdateVersion = $state<string | null>(null);
   let updateProbeSeq = 0;
   let wasDrawerUnsafeForDeferred = false;
@@ -618,7 +622,10 @@
   const hasFooterQuote = $derived(
     resolvedSkin === 'creamy-puppy' || resolvedSkin === 'cyber-neon'
   );
-  const hasFooterContent = $derived(hasFooterQuote || runtimeKind === 'browser');
+  const displayedAppVersion = $derived(updateCheck?.currentVersion || appVersion);
+  const hasFooterContent = $derived(
+    hasFooterQuote || runtimeKind === 'browser' || Boolean(displayedAppVersion)
+  );
 
   const onboardingSessionNote = $derived.by(() => {
     if (!onboardingSessionNoteId) return null;
@@ -1382,12 +1389,16 @@
         }
         unlisteners.push(u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11);
 
-        const [initialDrawer, initialSettings, initialPetHost] = await Promise.all([
+        const [initialDrawer, initialSettings, initialPetHost, initialVersion] = await Promise.all([
           getDrawerState(),
           getSettings(),
-          getInWindowPetHost().catch(() => null)
+          getInWindowPetHost().catch(() => null),
+          getAppVersion().catch(() => null)
         ]);
         if (!active) return;
+        if (initialVersion) {
+          appVersion = initialVersion;
+        }
         if (!gotDrawerEvent) {
           drawerState = initialDrawer;
           wasCollapsed = initialDrawer.collapsed;
@@ -3856,17 +3867,49 @@
           {:else if resolvedSkin === 'cyber-neon'}
             <span class="footer-quote">LOCAL://WAL · READY [{totalActiveCount}]</span>
           {/if}
-          {#if runtimeKind === 'browser'}
-            <button
-              type="button"
-              class="preview-collapse-btn"
-              onclick={() => {
-                void drawerSetPinned(false).then(() => collapseWithAnimation());
-              }}
-            >
-              模拟收起
-            </button>
-          {/if}
+          <div class="footer-meta-right">
+            {#if runtimeKind === 'browser'}
+              <button
+                type="button"
+                class="preview-collapse-btn"
+                onclick={() => {
+                  void drawerSetPinned(false).then(() => collapseWithAnimation());
+                }}
+              >
+                模拟收起
+              </button>
+            {/if}
+            {#if displayedAppVersion}
+              <button
+                type="button"
+                class="footer-version-btn"
+                class:has-update={Boolean(updateCheck?.available && updateCheck.version)}
+                title={updateCheck?.available && updateCheck.version
+                  ? `当前版本 v${displayedAppVersion} · 发现新版本 v${updateCheck.version}，点击查看更新`
+                  : `ZMemo v${displayedAppVersion} · 点击查看版本与更新`}
+                aria-label={updateCheck?.available && updateCheck.version
+                  ? `当前版本 v${displayedAppVersion}，发现新版本 v${updateCheck.version}，点击查看更新`
+                  : `当前版本 v${displayedAppVersion}，点击查看版本与更新`}
+                onclick={() => {
+                  finishOnboardingForMenuAction(() => {
+                    if (updateCheck?.available && updateCheck.version) {
+                      updateModalOpen = true;
+                    } else {
+                      openSettingsPopover('about');
+                    }
+                  });
+                }}
+              >
+                {#if updateCheck?.available && updateCheck.version}
+                  <span class="footer-version-dot" aria-hidden="true"></span>
+                {/if}
+                <span>v{displayedAppVersion}</span>
+                {#if updateCheck?.available && updateCheck.version}
+                  <span class="footer-version-upgrade">· 可更新</span>
+                {/if}
+              </button>
+            {/if}
+          </div>
         </footer>
       {/if}
 
@@ -4106,7 +4149,9 @@
             </svg>
             <span>{checkingMenuUpdate ? '检查更新中…' : '检查更新'}</span>
             {#if updateCheck?.available && updateCheck.version}
-              <span class="menu-update-badge">v{updateCheck.version}</span>
+              <span class="menu-update-badge">v{displayedAppVersion} → v{updateCheck.version}</span>
+            {:else if displayedAppVersion}
+              <span class="menu-version-tag">v{displayedAppVersion}</span>
             {/if}
           </button>
         </div>
@@ -4927,6 +4972,18 @@
     border-radius: 999px;
     padding: 1px 6px;
     line-height: 1.4;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .menu-version-tag {
+    margin-left: auto;
+    font-size: 10px;
+    font-weight: 500;
+    color: var(--text-muted);
+    line-height: 1.4;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
   }
 
   /* More Menu Popover */
@@ -4934,7 +4991,7 @@
     position: absolute;
     top: 42px;
     right: 10px;
-    min-width: 168px;
+    min-width: 186px;
     z-index: 36;
     background: var(--bg-popover);
     -webkit-backdrop-filter: blur(24px);
@@ -5724,10 +5781,6 @@
     padding: 2px 12px 6px;
   }
 
-  .drawer-footer.is-quiet .preview-collapse-btn {
-    margin-left: 0;
-  }
-
   .drawer-footer.is-empty {
     border-top-color: transparent;
     padding: 0;
@@ -5740,10 +5793,18 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    min-width: 0;
+  }
+
+  .footer-meta-right {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
   }
 
   .preview-collapse-btn {
-    margin-left: auto;
     border: 0;
     border-radius: 6px;
     background: transparent;
@@ -5762,6 +5823,57 @@
     opacity: 1;
     background: var(--bg-chip);
     color: var(--text-secondary);
+  }
+
+  .footer-version-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-muted);
+    opacity: 0.72;
+    font-size: 10px;
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-variant-numeric: tabular-nums;
+    line-height: 1.3;
+    padding: 2px 5px;
+    cursor: pointer;
+    flex-shrink: 0;
+    white-space: nowrap;
+    transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1),
+      background-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+      color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .footer-version-btn:hover {
+    opacity: 1;
+    background: var(--bg-chip);
+    color: var(--text-secondary);
+  }
+
+  .footer-version-btn.has-update {
+    opacity: 0.95;
+    color: var(--accent);
+  }
+
+  .footer-version-btn.has-update:hover {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .footer-version-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--accent);
+    flex-shrink: 0;
+  }
+
+  .footer-version-upgrade {
+    font-family: var(--font-sans);
+    font-weight: 600;
   }
 
   /* Automatic Update Discovery Modal */

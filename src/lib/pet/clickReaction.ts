@@ -27,9 +27,9 @@ export function resolveAnimDurationMs(anim: PetAnim, species: PetSpecies): numbe
     case 'pat':
       return 1500;
     case 'hop':
-      return 1050;
+      return isXiaoman ? 1450 : 1050;
     case 'celebrate':
-      return 1150;
+      return isXiaoman ? 1500 : 1150;
     case 'land':
       return 400;
     case 'pickup':
@@ -37,23 +37,23 @@ export function resolveAnimDurationMs(anim: PetAnim, species: PetSpecies): numbe
     case 'mantle':
       return 360;
     case 'alert':
-      return 580;
+      return isXiaoman ? 1350 : 580;
     case 'stretch':
-      return 2150;
+      return isXiaoman ? 3000 : 2150;
     case 'lick-paw':
-      return 1950;
+      return isXiaoman ? 2550 : 1950;
     case 'knead':
-      return 1920;
+      return isXiaoman ? 2750 : 1920;
     case 'loaf':
       return 2550;
     case 'pounce':
-      return 1400;
+      return isXiaoman ? 2200 : 1400;
     case 'push-ball':
-      return 1550;
+      return isXiaoman ? 2200 : 1550;
     case 'bat-edge':
-      return 1550;
+      return isXiaoman ? 2200 : 1550;
     case 'snub':
-      return 1750;
+      return isXiaoman ? 2000 : 1750;
     case 'chase-tail':
       return 1950;
     case 'dig':
@@ -73,19 +73,19 @@ export function resolveAnimDurationMs(anim: PetAnim, species: PetSpecies): numbe
     case 'pixel-charge':
       return 1850;
     case 'roll':
-      return isXiaoman ? 2150 : 1100;
+      return isXiaoman ? 3050 : 1100;
     case 'eat':
-      return isXiaoman ? 2120 : 1350;
+      return isXiaoman ? 2650 : 1350;
     case 'wave':
-      return 1550;
+      return isXiaoman ? 2200 : 1550;
     case 'yawn':
-      return 2350;
+      return isXiaoman ? 2950 : 2350;
     case 'pout':
-      return 1800;
+      return isXiaoman ? 2000 : 1800;
     case 'worried-shake':
-      return 1250;
+      return isXiaoman ? 2200 : 1250;
     case 'scratch':
-      return 1750;
+      return isXiaoman ? 2200 : 1750;
     default:
       return 1000;
   }

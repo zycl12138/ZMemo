@@ -28,15 +28,17 @@ export interface TransitionPlan {
   targetStartIdx: number;
 }
 
-const URGENT_CLIPS = new Set<ClipId>(['dangle', 'climb', 'peek']);
+const URGENT_CLIPS = new Set<ClipId>(['dangle', 'climb', 'peek', 'airborne']);
 const SIT_ANCHOR_CLIPS = new Set<ClipId>(['groom', 'yawn', 'bat_paw', 'scratch', 'eat', 'alert']);
-const STAND_ANCHOR_CLIPS = new Set<ClipId>(['stretch', 'pounce', 'knead', 'walk', 'trot']);
+const STAND_ANCHOR_CLIPS = new Set<ClipId>(['stretch', 'pounce', 'hop', 'knead', 'walk', 'trot']);
 const LOAF_ANCHOR_CLIPS = new Set<ClipId>(['belly_roll', 'pout']);
 
 function entryFrameOf(clip: ClipId): number {
   if (clip === 'sit') return 0;
   if (clip === 'loaf') return 2;
   if (clip === 'sleep') return 0;
+  if (clip === 'airborne') return 4;
+  if (clip === 'hop') return 3;
   return CLIPS[clip].frames[0] ?? 0;
 }
 
@@ -66,15 +68,14 @@ function locomotionPlantFrames(clip: 'walk' | 'trot', curFrame: number): number[
   const safeF = ((curFrame % 8) + 8) % 8;
   if (clip === 'walk') {
     if (safeF === 0 || safeF === 7) return [];
-    if (safeF === 6) return [7];
-    if (safeF === 5) return [6, 7];
-    if (safeF === 4) return [6, 7];
-    return [Math.min(7, safeF + 1), 7];
+    if (safeF === 6) return [0];
+    if (safeF === 5) return [6, 0];
+    return [Math.min(6, safeF + 1), 0];
   }
-  if (safeF === 7) return [];
+  if (safeF === 7 || safeF === 0) return [];
   if (safeF === 6) return [7];
   if (safeF === 5) return [6, 7];
-  return [Math.min(7, safeF + 1), 7];
+  return [Math.min(6, safeF + 1), 7];
 }
 
 function isSitTier(clip: ClipId): boolean {
@@ -110,11 +111,24 @@ export function planTransition(
   const targetDef = CLIPS[toClip];
   const targetEntry = entryFrameOf(toClip);
 
-  // 1. Urgent physical states (drag, wall climb, edge peek): snappy 90ms direct bridge
+  // 1a. Landing from mid-air righting glide (`airborne -> ground`): catch 4 paws via `pounce[6]` then settle!
+  if (fromClip === 'airborne' && !URGENT_CLIPS.has(toClip)) {
+    const destFrame = toClip === 'sleep' ? targetDef.settleFrame : targetEntry;
+    return {
+      segments: [
+        framesSegment('pounce', [6], 70),
+        bridgeSegment(targetDef.atlas, destFrame, 110, 6, 'snappy')
+      ],
+      skipsTargetPlay: toClip === 'sleep',
+      targetStartIdx: 0
+    };
+  }
+
+  // 1b. Urgent physical states (drag, wall climb, edge peek, entering airborne): silky 100ms 5-step bridge
   if (URGENT_CLIPS.has(fromClip) || URGENT_CLIPS.has(toClip)) {
     const destFrame = toClip === 'sleep' ? targetDef.settleFrame : targetEntry;
     return {
-      segments: [bridgeSegment(targetDef.atlas, destFrame, 90, 3, 'snappy')],
+      segments: [bridgeSegment(targetDef.atlas, destFrame, 100, 5, 'snappy')],
       skipsTargetPlay: toClip === 'sleep',
       targetStartIdx: 0
     };
@@ -125,7 +139,7 @@ export function planTransition(
     const nextIdx = (fromFrame + 1) % targetDef.frames.length;
     const nextFrame = targetDef.frames[nextIdx] ?? 0;
     return {
-      segments: [bridgeSegment(targetDef.atlas, nextFrame, 90, 3, 'snappy')],
+      segments: [bridgeSegment(targetDef.atlas, nextFrame, 105, 5, 'snappy')],
       skipsTargetPlay: false,
       targetStartIdx: nextIdx
     };
@@ -139,36 +153,38 @@ export function planTransition(
       segments.push(framesSegment(CLIPS[fromClip].atlas, plant, 60));
     }
     if (toClip === 'stand') {
-      segments.push(bridgeSegment('stand_idle', 0, 125, 4, 'gentle'));
-      return { segments, skipsTargetPlay: false, targetStartIdx: 0 };
+      // Walk/trot carry the tail high; enter `stand_idle[2]` (tail high) so it lowers gently with a slow blink!
+      segments.push(bridgeSegment('stand_idle', 2, 130, 6, 'gentle'));
+      return { segments, skipsTargetPlay: false, targetStartIdx: 2 };
     }
     if (isSitTier(toClip)) {
-      segments.push(bridgeSegment('stand_to_lie', 0, 95, 3, 'gentle'));
-      segments.push(framesSegment('stand_to_lie', [1, 2, 3], 115));
-      segments.push(bridgeSegment(targetDef.atlas, targetEntry, 95, 3, 'settle'));
+      segments.push(bridgeSegment('stand_to_lie', 0, 115, 6, 'gentle'));
+      segments.push(framesSegment('stand_to_lie', [1, 2, 3], 110));
+      segments.push(bridgeSegment(targetDef.atlas, targetEntry, 115, 6, 'settle'));
       return { segments, skipsTargetPlay: false, targetStartIdx: 0 };
     }
     if (isLoafTier(toClip)) {
-      segments.push(bridgeSegment('stand_to_lie', 0, 95, 3, 'gentle'));
-      segments.push(framesSegment('stand_to_lie', [1, 2, 3, 4, 5, 6, 7], 110));
-      segments.push(bridgeSegment(targetDef.atlas, targetEntry, 95, 3, 'settle'));
+      segments.push(bridgeSegment('stand_to_lie', 0, 115, 6, 'gentle'));
+      segments.push(framesSegment('stand_to_lie', [1, 2, 3, 4, 5, 7], 108));
+      segments.push(bridgeSegment(targetDef.atlas, targetEntry, 115, 6, 'settle'));
       return { segments, skipsTargetPlay: false, targetStartIdx: 0 };
     }
     if (toClip === 'sleep') {
-      segments.push(bridgeSegment('stand_to_lie', 0, 95, 3, 'gentle'));
-      segments.push(framesSegment('stand_to_lie', [1, 2, 3, 4, 5, 6, 7], 110));
-      segments.push(framesSegment('sleep', [3, 4, 5, 6, 7], 140));
+      segments.push(bridgeSegment('stand_to_lie', 0, 115, 6, 'gentle'));
+      segments.push(framesSegment('stand_to_lie', [1, 2, 3, 4, 5, 7], 108));
+      segments.push(bridgeSegment('sleep', 3, 125, 6, 'settle'));
+      segments.push(framesSegment('sleep', [4, 5, 6, 7], 140));
       return { segments, skipsTargetPlay: true, targetStartIdx: 0 };
     }
-    segments.push(bridgeSegment(targetDef.atlas, targetEntry, 120, 4, 'gentle'));
+    segments.push(bridgeSegment(targetDef.atlas, targetEntry, 135, 7, 'gentle'));
     return { segments, skipsTargetPlay: false, targetStartIdx: 0 };
   }
 
-  // 4. Waking up from curled `sleep`: gently lift head & open eyes first, then rise to target tier!
+  // 4. Waking up from curled `sleep`: gently lift head & open eyes through every frame, then rise!
   if (fromClip === 'sleep') {
     if (toClip === 'loaf') {
       return {
-        segments: [framesSegment('sleep', [6, 5, 4, 3, 2], 115)],
+        segments: [framesSegment('sleep', [6, 5, 4, 3, 2], 110)],
         skipsTargetPlay: false,
         targetStartIdx: 0
       };
@@ -176,8 +192,8 @@ export function planTransition(
     if (isLoafTier(toClip)) {
       return {
         segments: [
-          framesSegment('sleep', [6, 5, 4, 3, 2], 110),
-          bridgeSegment(targetDef.atlas, targetEntry, 100, 3, 'settle')
+          framesSegment('sleep', [6, 5, 4, 3, 2], 105),
+          bridgeSegment(targetDef.atlas, targetEntry, 120, 6, 'settle')
         ],
         skipsTargetPlay: false,
         targetStartIdx: 0
@@ -186,10 +202,10 @@ export function planTransition(
     if (toClip === 'sit') {
       return {
         segments: [
-          framesSegment('sleep', [6, 5, 4, 3], 105),
-          bridgeSegment('stand_to_lie', 7, 80, 3, 'settle'),
-          framesSegment('stand_to_lie', [6, 5, 4, 3], 105),
-          bridgeSegment('sleep', 0, 85, 3, 'settle')
+          framesSegment('sleep', [6, 5, 4, 3, 2], 95),
+          bridgeSegment('stand_to_lie', 5, 115, 6, 'settle'),
+          framesSegment('stand_to_lie', [4, 3], 105),
+          bridgeSegment('sleep', 0, 115, 6, 'settle')
         ],
         skipsTargetPlay: false,
         targetStartIdx: 0
@@ -198,10 +214,10 @@ export function planTransition(
     if (isSitTier(toClip)) {
       return {
         segments: [
-          framesSegment('sleep', [6, 4, 2], 95),
-          bridgeSegment('stand_to_lie', 7, 75, 3, 'settle'),
-          framesSegment('stand_to_lie', [5, 4, 3], 95),
-          bridgeSegment(targetDef.atlas, targetEntry, 100, 3, 'gentle')
+          framesSegment('sleep', [6, 5, 4, 3, 2], 90),
+          bridgeSegment('stand_to_lie', 5, 110, 6, 'settle'),
+          framesSegment('stand_to_lie', [4, 3], 95),
+          bridgeSegment(targetDef.atlas, targetEntry, 120, 6, 'gentle')
         ],
         skipsTargetPlay: false,
         targetStartIdx: 0
@@ -210,17 +226,17 @@ export function planTransition(
     // Waking into `stand` or any standing/locomotion clip: lift head -> sit -> push up to stand -> target
     return {
       segments: [
-        framesSegment('sleep', [6, 4, 2], 95),
-        bridgeSegment('stand_to_lie', 7, 75, 3, 'settle'),
-        framesSegment('stand_to_lie', [6, 4, 3, 2, 1, 0], 95),
-        bridgeSegment(targetDef.atlas, targetEntry, 105, 4, 'gentle')
+        framesSegment('sleep', [6, 5, 4, 3, 2], 88),
+        bridgeSegment('stand_to_lie', 5, 110, 6, 'settle'),
+        framesSegment('stand_to_lie', [4, 3, 2, 1, 0], 92),
+        bridgeSegment(targetDef.atlas, targetEntry, 125, 6, 'gentle')
       ],
       skipsTargetPlay: false,
       targetStartIdx: 0
     };
   }
 
-  // 5. Falling asleep (`* -> sleep`): real crouch -> lie down (`stand_to_lie`) -> close eyes & curl (`sleep[3..7]`)
+  // 5. Falling asleep (`* -> sleep`): real crouch -> lie down (`stand_to_lie`) -> bridge -> close eyes & curl (`sleep[3..7]`)
   if (toClip === 'sleep') {
     if (fromClip === 'loaf') {
       return {
@@ -232,7 +248,7 @@ export function planTransition(
     if (isLoafTier(fromClip)) {
       return {
         segments: [
-          bridgeSegment('sleep', 2, 100, 3, 'settle'),
+          bridgeSegment('sleep', 2, 120, 6, 'settle'),
           framesSegment('sleep', [3, 4, 5, 6, 7], 150)
         ],
         skipsTargetPlay: true,
@@ -242,32 +258,35 @@ export function planTransition(
     if (fromClip === 'sit') {
       return {
         segments: [
-          bridgeSegment('stand_to_lie', 3, 85, 3, 'settle'),
-          framesSegment('stand_to_lie', [4, 5, 6, 7], 135),
-          framesSegment('sleep', [3, 4, 5, 6, 7], 150)
+          bridgeSegment('stand_to_lie', 3, 110, 6, 'settle'),
+          framesSegment('stand_to_lie', [4, 5, 7], 130),
+          bridgeSegment('sleep', 3, 125, 6, 'settle'),
+          framesSegment('sleep', [4, 5, 6, 7], 150)
         ],
         skipsTargetPlay: true,
         targetStartIdx: 0
       };
     }
     if (isSitTier(fromClip)) {
-      // E.g. `yawn -> sleep`: finish yawn -> lean forward & lie down -> close eyes & sleep!
+      // E.g. `yawn -> sleep`: finish yawn -> lean forward & lie down -> bridge -> close eyes & sleep!
       return {
         segments: [
-          bridgeSegment('stand_to_lie', 3, 105, 4, 'gentle'),
-          framesSegment('stand_to_lie', [4, 5, 6, 7], 140),
-          framesSegment('sleep', [3, 4, 5, 6, 7], 150)
+          bridgeSegment('stand_to_lie', 3, 125, 6, 'gentle'),
+          framesSegment('stand_to_lie', [4, 5, 7], 130),
+          bridgeSegment('sleep', 3, 125, 6, 'settle'),
+          framesSegment('sleep', [4, 5, 6, 7], 150)
         ],
         skipsTargetPlay: true,
         targetStartIdx: 0
       };
     }
-    // From `stand` or any standing action: sit down -> crouch & lie down -> slowly fall asleep (13 real frames!)
+    // From `stand` or any standing action: sit down -> crouch & lie down -> bridge -> slowly fall asleep!
     return {
       segments: [
-        bridgeSegment('stand_to_lie', 0, 100, 3, 'gentle'),
-        framesSegment('stand_to_lie', [1, 2, 3, 4, 5, 6, 7], 120),
-        framesSegment('sleep', [3, 4, 5, 6, 7], 145)
+        bridgeSegment('stand_to_lie', 0, 120, 6, 'gentle'),
+        framesSegment('stand_to_lie', [1, 2, 3, 4, 5, 7], 118),
+        bridgeSegment('sleep', 3, 125, 6, 'settle'),
+        framesSegment('sleep', [4, 5, 6, 7], 145)
       ],
       skipsTargetPlay: true,
       targetStartIdx: 0
@@ -278,9 +297,9 @@ export function planTransition(
   if (isStandTier(fromClip) && isSitTier(toClip)) {
     return {
       segments: [
-        bridgeSegment('stand_to_lie', 0, 95, 3, 'gentle'),
-        framesSegment('stand_to_lie', [1, 2, 3], 120),
-        bridgeSegment(targetDef.atlas, targetEntry, 95, 3, 'settle')
+        bridgeSegment('stand_to_lie', 0, 115, 6, 'gentle'),
+        framesSegment('stand_to_lie', [1, 2, 3], 115),
+        bridgeSegment(targetDef.atlas, targetEntry, 120, 6, 'settle')
       ],
       skipsTargetPlay: false,
       targetStartIdx: 0
@@ -291,9 +310,9 @@ export function planTransition(
   if (isSitTier(fromClip) && isStandTier(toClip)) {
     return {
       segments: [
-        bridgeSegment('stand_to_lie', 3, 95, 3, 'gentle'),
-        framesSegment('stand_to_lie', [2, 1, 0], 115),
-        bridgeSegment(targetDef.atlas, targetEntry, 95, 3, 'gentle')
+        bridgeSegment('stand_to_lie', 3, 115, 6, 'gentle'),
+        framesSegment('stand_to_lie', [2, 1, 0], 110),
+        bridgeSegment(targetDef.atlas, targetEntry, 120, 6, 'gentle')
       ],
       skipsTargetPlay: false,
       targetStartIdx: 0
@@ -304,9 +323,9 @@ export function planTransition(
   if (isSitTier(fromClip) && isLoafTier(toClip)) {
     return {
       segments: [
-        bridgeSegment('stand_to_lie', 3, 90, 3, 'settle'),
-        framesSegment('stand_to_lie', [4, 5, 6, 7], 135),
-        bridgeSegment(targetDef.atlas, targetEntry, 95, 3, 'settle')
+        bridgeSegment('stand_to_lie', 3, 115, 6, 'settle'),
+        framesSegment('stand_to_lie', [4, 5, 7], 125),
+        bridgeSegment(targetDef.atlas, targetEntry, 120, 6, 'settle')
       ],
       skipsTargetPlay: false,
       targetStartIdx: 0
@@ -317,22 +336,22 @@ export function planTransition(
   if (isLoafTier(fromClip) && isSitTier(toClip)) {
     return {
       segments: [
-        bridgeSegment('stand_to_lie', 7, 90, 3, 'settle'),
-        framesSegment('stand_to_lie', [6, 5, 4, 3], 125),
-        bridgeSegment(targetDef.atlas, targetEntry, 95, 3, 'settle')
+        bridgeSegment('stand_to_lie', 7, 115, 6, 'settle'),
+        framesSegment('stand_to_lie', [5, 4, 3], 120),
+        bridgeSegment(targetDef.atlas, targetEntry, 120, 6, 'settle')
       ],
       skipsTargetPlay: false,
       targetStartIdx: 0
     };
   }
 
-  // 10. Stand tier -> Loaf tier (`stand/stretch/... -> loaf/pout/belly_roll`): full 8-frame stand -> sit -> lie!
+  // 10. Stand tier -> Loaf tier (`stand/stretch/... -> loaf/pout/belly_roll`): full stand -> sit -> lie!
   if (isStandTier(fromClip) && isLoafTier(toClip)) {
     return {
       segments: [
-        bridgeSegment('stand_to_lie', 0, 95, 3, 'gentle'),
-        framesSegment('stand_to_lie', [1, 2, 3, 4, 5, 6, 7], 120),
-        bridgeSegment(targetDef.atlas, targetEntry, 95, 3, 'settle')
+        bridgeSegment('stand_to_lie', 0, 115, 6, 'gentle'),
+        framesSegment('stand_to_lie', [1, 2, 3, 4, 5, 7], 115),
+        bridgeSegment(targetDef.atlas, targetEntry, 120, 6, 'settle')
       ],
       skipsTargetPlay: false,
       targetStartIdx: 0
@@ -343,9 +362,9 @@ export function planTransition(
   if (isLoafTier(fromClip) && isStandTier(toClip)) {
     return {
       segments: [
-        bridgeSegment('stand_to_lie', 7, 90, 3, 'settle'),
-        framesSegment('stand_to_lie', [6, 5, 4, 3, 2, 1, 0], 105),
-        bridgeSegment(targetDef.atlas, targetEntry, 100, 3, 'gentle')
+        bridgeSegment('stand_to_lie', 7, 115, 6, 'settle'),
+        framesSegment('stand_to_lie', [5, 4, 3, 2, 1, 0], 102),
+        bridgeSegment(targetDef.atlas, targetEntry, 120, 6, 'gentle')
       ],
       skipsTargetPlay: false,
       targetStartIdx: 0
@@ -354,7 +373,7 @@ export function planTransition(
 
   // 12. Same-tier transitions (`loaf <-> pout <-> belly_roll`, `sit <-> alert/yawn/groom`, `stand <-> stretch/knead/walk`)
   return {
-    segments: [bridgeSegment(targetDef.atlas, targetEntry, 125, 4, 'gentle')],
+    segments: [bridgeSegment(targetDef.atlas, targetEntry, 145, 7, 'gentle')],
     skipsTargetPlay: false,
     targetStartIdx: 0
   };
@@ -372,7 +391,7 @@ export function planInterruptTransition(toClip: ClipId, reduced: boolean): Trans
   if (toClip === 'sleep') {
     return {
       segments: [
-        bridgeSegment('sleep', 2, 115, 4, 'settle'),
+        bridgeSegment('sleep', 2, 130, 6, 'settle'),
         framesSegment('sleep', [3, 4, 5, 6, 7], 145)
       ],
       skipsTargetPlay: true,
@@ -384,8 +403,8 @@ export function planInterruptTransition(toClip: ClipId, reduced: boolean): Trans
       bridgeSegment(
         targetDef.atlas,
         entryFrameOf(toClip),
-        isUrgent ? 90 : 125,
-        isUrgent ? 3 : 4,
+        isUrgent ? 100 : 140,
+        isUrgent ? 5 : 7,
         isUrgent ? 'snappy' : 'gentle'
       )
     ],

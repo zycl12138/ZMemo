@@ -10,6 +10,7 @@
     getSettings,
     isTauriRuntime,
     onDesktopPetState,
+    onPetCursorProximity,
     onPetFocusChanged,
     onPetMemoryChanged,
     onPetMenuDismiss,
@@ -39,7 +40,9 @@
     DesktopPetAction,
     DesktopPetStateDto,
     PetBubbleKind,
+    PetBubblePlacement,
     PetCatalogItemDto,
+    PetCursorProximityEvent,
     PetDoubleClickAction,
     PetFocusMode,
     PetHitRegion,
@@ -80,9 +83,14 @@
     type PetSpecies
   } from '../../lib/pet/species';
   import { isBigActionAnim } from '../../lib/pet/clickReaction';
+  import { getClipHitbox, type ClipId } from '../../lib/pet/xiaoman/clips';
   import { applySkinAttributes, resolveSkinId } from '../../lib/skins/registry';
 
-  const STROKE_TRIGGER_PX = 24;
+  const STROKE_SOFT_PX = 16;
+  const STROKE_TRIGGER_PX = 42;
+  const TEASE_COOLDOWN_MS = 6000;
+  const CURSOR_TURN_COOLDOWN_MS = 2400;
+  const CURSOR_GREET_COOLDOWN_MS = 10000;
   const PET_ACTOR_VERTICAL_PADDING_PX = 5;
   const PET_CLIMB_BOTTOM_OFFSET_PX = 24;
   const TOP_PILLS_TOP_PX = 4;
@@ -254,6 +262,11 @@
   let localTypingActive = $state(false);
   let localPerkActive = $state(false);
   let visualPose = $state<PetPose>('sit');
+  let xiaomanClip = $state<ClipId>('sit');
+  let cursorNear = $state(false);
+  let cursorRelDx = $state(0);
+  let cursorRelDy = $state(0);
+  let dragStretchY = $state(1);
 
   // Smooth exit / transition states (finite, zero idle CPU)
   let turnAnimClass = $state('');
@@ -272,15 +285,8 @@
   let zzzVisible = $state(false);
   let zzzLeaving = $state(false);
 
-  const PET_HIT_REGION_SELECTOR = [
-    '.desktop-actor',
-    '.pet-xiaoman-wrap canvas',
-    '.desktop-bubble',
-    '.desktop-perch-tip',
-    '.desktop-zzz',
-    '.desktop-emote',
-    '.desktop-hearts',
-    '.pet-snack-burst',
+  const PET_INTERACTIVE_OVERLAY_SELECTOR = [
+    '.desktop-bubble.is-interactive',
     '.pet-mini-menu',
     '.desktop-mystery-box',
     '.desktop-pomo-pill',
@@ -296,7 +302,7 @@
     '.pet-prop-slot',
     '.pet-bowl-wrap'
   ].join(', ');
-  const PET_HIT_PAD_PX = 8;
+  const PET_HIT_PAD_PX = 2;
   const PET_HIT_EPSILON = 0.5;
 
   let stageEl = $state<HTMLDivElement | null>(null);
@@ -345,14 +351,20 @@
   let lastDragClientX = 0;
   let didDragThisPointer = false;
 
-  // Head-stroke petting state
+  // Head-stroke petting & face-front cursor tease state
   let strokeLastX: number | null = null;
   let strokeDir: -1 | 0 | 1 = 0;
   let strokeSegDist = 0;
   let strokeTotalDist = 0;
   let strokeReversals = 0;
   let strokeWindowStart = 0;
+  let lastSoftStrokeAt = 0;
   let lastPettedSentAt = 0;
+  let lastTeaseSentAt = 0;
+  let lastCursorTurnAt = 0;
+  let lastCursorGreetAt = 0;
+  let prevCursorNear = false;
+  let prevDragStateY: number | null = null;
 
   let reportedMenuOpen = false;
   let lastMenuStageSize = 0;
@@ -363,8 +375,9 @@
   let cancelPendingHitRegionsImpl: (() => void) | null = null;
 
   const isDesktopPetMode = $derived(settings.petMode === 'desktop');
-  const isWindowsPetRegionsActive = $derived(
-    runtimeKind === 'tauri' && settings.resolvedPlatform === 'windows'
+  const isPetHitRegionsActive = $derived(
+    runtimeKind === 'tauri' &&
+      (settings.resolvedPlatform === 'windows' || settings.resolvedPlatform === 'macos')
   );
   const resolvedSkin = $derived(resolveSkinId(settings.skinId, settings.resolvedPlatform));
   const species = $derived.by((): PetSpecies | null => {
@@ -383,9 +396,28 @@
   const stageSize = $derived(
     Math.round(petState.windowSize ?? resolvePetWindowSize(spriteWidth))
   );
-  const rootWidth = $derived(menuLayout ? menuLayout.windowWidth : stageSize);
-  const rootHeight = $derived(menuLayout ? menuLayout.windowHeight : stageSize);
-  const stageOffsetX = $derived(menuLayout ? menuLayout.stageOffsetX : 0);
+  const bubblePlacement = $derived<PetBubblePlacement>(
+    petState.bubblePlacement ?? 'top'
+  );
+  const visibleTopInStage = $derived(
+    Math.max(0, Math.min(stageSize, Number(petState.visibleTopInStage ?? 0)))
+  );
+  const bubbleWingLeft = $derived(
+    menuLayout ? 0 : Math.max(0, Math.round(Number(petState.bubbleWingLeft ?? 0)))
+  );
+  const bubbleWingRight = $derived(
+    menuLayout ? 0 : Math.max(0, Math.round(Number(petState.bubbleWingRight ?? 0)))
+  );
+  const bubbleWingBottom = $derived(
+    menuLayout ? 0 : Math.max(0, Math.round(Number(petState.bubbleWingBottom ?? 0)))
+  );
+  const rootWidth = $derived(
+    menuLayout ? menuLayout.windowWidth : stageSize + bubbleWingLeft + bubbleWingRight
+  );
+  const rootHeight = $derived(
+    menuLayout ? menuLayout.windowHeight : stageSize + bubbleWingBottom
+  );
+  const stageOffsetX = $derived(menuLayout ? menuLayout.stageOffsetX : bubbleWingLeft);
   const stageOffsetY = $derived(menuLayout ? menuLayout.stageOffsetY : 0);
 
   const effectiveDragging = $derived(isDragging || petState.surface === 'drag');
@@ -420,7 +452,10 @@
       return backendAnim === 'pickup' ? 'pickup' : 'dangle';
     }
     if (backendAnim === 'mantle') return 'mantle';
-    if (isClimbingSurface) return 'climb';
+    if (isClimbingSurface) {
+      // During `ScreenEdgePause` the pet clings calmly to the edge (`pose !== 'climb'`); stop pedaling paws!
+      return petState.pose === 'climb' || backendAnim === 'climb' ? 'climb' : 'none';
+    }
     if (backendAnim !== 'none') return backendAnim;
     if (localTypingActive) return 'type';
     if (localPerkActive) return 'perk';
@@ -571,6 +606,12 @@
       (petState.skitProp === 'box-hide' ||
         petState.skitProp === 'peek-edge' ||
         isTaxiInCar)
+  );
+  const xiaomanBoxHideTuck = $derived(
+    species === 'xiaoman' &&
+      petState.skitProp === 'box-hide' &&
+      !isClimbingSurface &&
+      !effectiveDragging
   );
   const svgBoxHideTuck = $derived(
     species !== 'xiaoman' &&
@@ -738,15 +779,34 @@
       (isClimbingSurface ? PET_CLIMB_BOTTOM_OFFSET_PX : 0) -
       (petSpriteHeight + PET_ACTOR_VERTICAL_PADDING_PX)
   );
+  const topPillsTop = $derived(Math.max(TOP_PILLS_TOP_PX, Math.ceil(visibleTopInStage) + 4));
   const topPillsBottom = $derived(
     hasTopStatusPill
-      ? TOP_PILLS_TOP_PX + (topPillsHeight > 0 ? topPillsHeight : DEFAULT_TOP_PILLS_HEIGHT_PX)
-      : 0
+      ? topPillsTop + (topPillsHeight > 0 ? topPillsHeight : DEFAULT_TOP_PILLS_HEIGHT_PX)
+      : Math.ceil(visibleTopInStage)
+  );
+  const petHalfSpanPx = $derived(
+    Math.round(spriteWidth * (species === 'xiaoman' ? 0.5 : 0.46))
+  );
+  const petLeftEdgePx = $derived(
+    wallOnLeft
+      ? 0
+      : wallOnRight
+        ? Math.max(0, stageSize - spriteWidth)
+        : Math.max(0, Math.round(stageSize * 0.5 - petHalfSpanPx))
+  );
+  const petRightEdgePx = $derived(
+    wallOnRight
+      ? stageSize
+      : wallOnLeft
+        ? Math.min(stageSize, spriteWidth)
+        : Math.min(stageSize, Math.round(stageSize * 0.5 + petHalfSpanPx))
   );
   const bubbleTop = $derived.by(() => {
     const isNote = renderedBubbleKind === 'note';
     const hasTail = renderedBubbleKind === 'chat' || renderedBubbleKind === 'mischief';
-    const minTop = hasTopStatusPill ? topPillsBottom + (isNote ? 7 : 4) : isNote ? 8 : 6;
+    const baseMin = hasTopStatusPill ? topPillsBottom + (isNote ? 7 : 4) : isNote ? 8 : 6;
+    const minTop = Math.max(Math.ceil(visibleTopInStage) + 6, baseMin);
     return resolveAdaptiveOverlayTop({
       minTop,
       desiredShift: hasTopStatusPill ? BUBBLE_SHIFT_WITH_TOP_PILL_PX : BUBBLE_SHIFT_DEFAULT_PX,
@@ -758,7 +818,7 @@
   });
   const hookBadgeTop = $derived(
     resolveAdaptiveOverlayTop({
-      minTop: hasTopStatusPill ? topPillsBottom + 4 : 6,
+      minTop: Math.max(Math.ceil(visibleTopInStage) + 6, hasTopStatusPill ? topPillsBottom + 4 : 6),
       desiredShift: hasTopStatusPill ? BUBBLE_SHIFT_WITH_TOP_PILL_PX : BUBBLE_SHIFT_DEFAULT_PX,
       overlayHeight: hookBadgeHeight,
       fallbackHeight: 36,
@@ -768,7 +828,7 @@
   );
   const pomoDoneTop = $derived(
     resolveAdaptiveOverlayTop({
-      minTop: 6,
+      minTop: Math.max(Math.ceil(visibleTopInStage) + 6, 6),
       desiredShift: BUBBLE_SHIFT_DEFAULT_PX,
       overlayHeight: pomoDoneHeight,
       fallbackHeight: 40,
@@ -778,7 +838,10 @@
   );
   const perchTipTop = $derived(
     resolveAdaptiveOverlayTop({
-      minTop: hasTopStatusPill ? topPillsBottom + 6 : 22,
+      minTop: Math.max(
+        Math.ceil(visibleTopInStage) + 6,
+        hasTopStatusPill ? topPillsBottom + 6 : 22
+      ),
       desiredShift: hasTopStatusPill ? 6 : 0,
       overlayHeight: perchTipHeight,
       fallbackHeight: 22,
@@ -786,6 +849,108 @@
       petTop: petHeadTop
     })
   );
+
+  function buildOverlayPlacementStyle(
+    placement: PetBubblePlacement,
+    overlayHeight: number,
+    fallbackHeight: number,
+    topPos: number
+  ): string {
+    if (placement === 'left') {
+      const availLeft = stageOffsetX + petLeftEdgePx - 14;
+      const maxW = Math.max(100, Math.min(166, availLeft));
+      const rightPx =
+        stageOffsetX > 0 || availLeft >= 100
+          ? stageSize - petLeftEdgePx + 8
+          : Math.max(6, stageSize - maxW - 6);
+      const effH = overlayHeight > 0 ? overlayHeight : fallbackHeight;
+      const sideTop = Math.round(
+        Math.max(visibleTopInStage + 6, Math.min(stageSize - effH - 6, petHeadTop + 8))
+      );
+      return `max-width:${maxW}px;right:${rightPx}px;top:${sideTop}px;`;
+    }
+    if (placement === 'right') {
+      const availRight = stageSize - petRightEdgePx + bubbleWingRight - 14;
+      const maxW = Math.max(100, Math.min(166, availRight));
+      const leftPx =
+        bubbleWingRight > 0 || availRight >= 100
+          ? petRightEdgePx + 8
+          : Math.max(6, stageSize - maxW - 6);
+      const effH = overlayHeight > 0 ? overlayHeight : fallbackHeight;
+      const sideTop = Math.round(
+        Math.max(visibleTopInStage + 6, Math.min(stageSize - effH - 6, petHeadTop + 8))
+      );
+      return `max-width:${maxW}px;left:${leftPx}px;top:${sideTop}px;`;
+    }
+    if (placement === 'bottom') {
+      const effH = overlayHeight > 0 ? overlayHeight : fallbackHeight;
+      const bottomTop =
+        bubbleWingBottom >= 32
+          ? stageSize + 8
+          : Math.max(Math.ceil(visibleTopInStage) + 6, stageSize - effH - 4);
+      return `max-width:${bubbleMaxWidth}px;top:${Math.round(bottomTop)}px;`;
+    }
+    return `max-width:${bubbleMaxWidth}px;top:${topPos}px;`;
+  }
+
+  const bubblePlacementStyle = $derived(
+    buildOverlayPlacementStyle(
+      bubblePlacement,
+      bubbleHeight,
+      renderedBubbleKind === 'note' ? 48 : 40,
+      bubbleTop
+    )
+  );
+  const hookBadgePlacementStyle = $derived(
+    buildOverlayPlacementStyle(bubblePlacement, hookBadgeHeight, 36, hookBadgeTop)
+  );
+  const pomoDonePlacementStyle = $derived(
+    buildOverlayPlacementStyle(bubblePlacement, pomoDoneHeight, 40, pomoDoneTop)
+  );
+  const perchTipPlacementStyle = $derived(
+    buildOverlayPlacementStyle(bubblePlacement, perchTipHeight, 22, perchTipTop)
+  );
+
+  // 80px near-cursor awareness: real-time SVG eye tracking & subtle look-up lean (0 timers, 0% idle CPU)
+  const cursorAwareActive = $derived(
+    cursorNear &&
+      petInteractive &&
+      !isSleeping &&
+      !docHidden &&
+      !menuOpen &&
+      !effectiveDragging &&
+      !isGhostFocus &&
+      !isHiddenFocus &&
+      !isClimbingSurface &&
+      !isTaxiActive
+  );
+  // `cursorRelDx` / `cursorRelDy` are normalized to [-1, 1] by Rust `pet_input::compute_cursor_proximity`.
+  const petEyeX = $derived(
+    cursorAwareActive
+      ? Number(
+          Math.max(-2.6, Math.min(2.6, (facingLeft ? -cursorRelDx : cursorRelDx) * 2.6)).toFixed(2)
+        )
+      : 0
+  );
+  const petEyeY = $derived(
+    cursorAwareActive ? Number(Math.max(-2.0, Math.min(2.0, cursorRelDy * 2.0)).toFixed(2)) : 0
+  );
+  const cursorLookStyle = $derived.by((): string | undefined => {
+    if (!cursorAwareActive) return undefined;
+    const leanDeg = Math.max(-3.0, Math.min(3.0, cursorRelDx * 3.0));
+    const liftY = cursorRelDy < -0.15 ? -2.2 : -0.8;
+    return `transform:translate3d(0, ${liftY.toFixed(1)}px, 0) rotate(${leanDeg.toFixed(2)}deg);`;
+  });
+  const dragWrapStyle = $derived.by((): string | undefined => {
+    const swinging = effectiveDragging || Math.abs(effectiveTilt) > 0.25;
+    const stretched = effectiveDragging && Math.abs(dragStretchY - 1) > 0.004;
+    if (!swinging && !stretched) return undefined;
+    const rot = effectiveTilt.toFixed(1);
+    if (!stretched) return `transform:rotate(${rot}deg);`;
+    const sy = dragStretchY;
+    const sx = 1 / Math.sqrt(sy);
+    return `transform:rotate(${rot}deg) scale(${sx.toFixed(3)}, ${sy.toFixed(3)});`;
+  });
 
   function clearTransientTimers(): void {
     if (dragRaf !== null) {
@@ -875,6 +1040,10 @@
     pointerIdActive = -1;
     didDragThisPointer = false;
     dangleTilt = 0;
+    dragStretchY = 1;
+    prevDragStateY = null;
+    cursorNear = false;
+    prevCursorNear = false;
     strokeLastX = null;
     strokeDir = 0;
     strokeSegDist = 0;
@@ -1022,7 +1191,19 @@
       expeditionActiveFlag = nextState.expeditionActive;
     }
 
-    // Sync local drag flag if Rust auto-released drag when mouse button went up outside WebView
+    // Sync local drag flag & subtle vertical velocity inertia cushion during scruff drag
+    if (nextState.surface === 'drag') {
+      if (prevDragStateY !== null) {
+        const dy = nextState.y - prevDragStateY;
+        const targetStretch = Math.max(0.96, Math.min(1.05, 1 + dy * 0.0022));
+        dragStretchY = Number((dragStretchY * 0.65 + targetStretch * 0.35).toFixed(3));
+      }
+      prevDragStateY = nextState.y;
+    } else {
+      prevDragStateY = null;
+      if (dragStretchY !== 1) dragStretchY = 1;
+    }
+
     if (nextState.surface !== 'drag' && isDragging) {
       isDragging = false;
       pointerDownActive = false;
@@ -1271,6 +1452,8 @@
       showHearts = false;
       showSnackBurst = false;
       actorHovered = false;
+      cursorNear = false;
+      prevCursorNear = false;
       isDropTarget = false;
       turnAnimClass = '';
       localBubbleText = null;
@@ -1359,10 +1542,60 @@
     });
   });
 
-  // Windows desktop pet hit-region observers (rAF-coalesced, deduped, zero idle CPU)
+  function computeTightPetBodyRegion(
+    root: HTMLDivElement,
+    stageRect: DOMRect,
+    maxW: number,
+    maxH: number
+  ): PetHitRegion | null {
+    if (species === 'xiaoman') {
+      const canvasEl = root.querySelector<HTMLCanvasElement>('.pet-xiaoman-wrap canvas');
+      const rect = canvasEl?.getBoundingClientRect();
+      if (rect && rect.width > 4 && rect.height > 4) {
+        const box = getClipHitbox(xiaomanClip, facingLeft);
+        const rx = rect.x - stageRect.x + box.x0 * rect.width - PET_HIT_PAD_PX;
+        const ry = rect.y - stageRect.y + box.y0 * rect.height - PET_HIT_PAD_PX;
+        const rr = rect.x - stageRect.x + box.x1 * rect.width + PET_HIT_PAD_PX;
+        const rb = rect.y - stageRect.y + box.y1 * rect.height + PET_HIT_PAD_PX;
+        const x = Math.max(0, rx);
+        const y = Math.max(0, ry);
+        const width = Math.min(maxW, rr) - x;
+        const height = Math.min(maxH, rb) - y;
+        if (width > 2 && height > 2) {
+          const radius = Math.min(
+            Math.round(Math.min(width, height) * 0.28),
+            width * 0.5,
+            height * 0.5
+          );
+          return { x, y, width, height, radius };
+        }
+      }
+    }
+    const actorNode = actorEl ?? root.querySelector<HTMLElement>('.desktop-actor');
+    const rect = actorNode?.getBoundingClientRect();
+    if (!rect || rect.width <= 2 || rect.height <= 2) return null;
+    const topTrim =
+      visualPose === 'lie' || effectivePose === 'sleep' ? rect.height * 0.34 : rect.height * 0.08;
+    const sideTrim = rect.width * 0.08;
+    const x = Math.max(0, rect.x - stageRect.x + sideTrim - PET_HIT_PAD_PX);
+    const y = Math.max(0, rect.y - stageRect.y + topTrim - PET_HIT_PAD_PX);
+    const right = Math.min(maxW, rect.x - stageRect.x + rect.width - sideTrim + PET_HIT_PAD_PX);
+    const bottom = Math.min(maxH, rect.y - stageRect.y + rect.height + PET_HIT_PAD_PX);
+    const width = right - x;
+    const height = bottom - y;
+    if (width <= 2 || height <= 2) return null;
+    const radius = Math.min(
+      Math.round(Math.min(width, height) * 0.3),
+      width * 0.5,
+      height * 0.5
+    );
+    return { x, y, width, height, radius };
+  }
+
+  // Cross-platform desktop pet tight silhouette hit-region observers (macOS + Windows, 0 idle CPU)
   $effect(() => {
     const root = stageEl;
-    if (!isWindowsPetRegionsActive || !root) {
+    if (!isPetHitRegionsActive || !root) {
       scheduleHitRegionsImpl = null;
       cancelPendingHitRegionsImpl = null;
       lastReportedHitRegions = null;
@@ -1393,8 +1626,16 @@
       const stageRect = root.getBoundingClientRect();
       const maxW = stageRect.width > 0 ? stageRect.width : rootWidth;
       const maxH = stageRect.height > 0 ? stageRect.height : rootHeight;
-      const nodes = Array.from(root.querySelectorAll<HTMLElement>(PET_HIT_REGION_SELECTOR));
       const regions: PetHitRegion[] = [];
+      // Always place the tight pet body silhouette FIRST (`regions[0]`) so native 80px cursor
+      // proximity measures distance from the real cat body rather than an unrelated UI overlay!
+      const bodyRegion = computeTightPetBodyRegion(root, stageRect, maxW, maxH);
+      if (bodyRegion) {
+        regions.push(bodyRegion);
+      }
+      const nodes = Array.from(
+        root.querySelectorAll<HTMLElement>(PET_INTERACTIVE_OVERLAY_SELECTOR)
+      );
       for (const el of nodes) {
         const rect = el.getBoundingClientRect();
         if (rect.width <= 0 || rect.height <= 0) continue;
@@ -1451,9 +1692,9 @@
     };
   });
 
-  // Re-sync Windows desktop pet hit regions on reactive state changes; unclip immediately during drag/ball/ghost
+  // Re-sync desktop pet tight hit regions on reactive state changes; unclip immediately during drag/ball/ghost
   $effect(() => {
-    if (!isWindowsPetRegionsActive || !stageEl) return;
+    if (!isPetHitRegionsActive || !stageEl) return;
     const unclipNow =
       effectiveDragging ||
       ballVisible ||
@@ -1463,9 +1704,16 @@
       !species;
     void [
       stageSize,
+      rootWidth,
+      rootHeight,
       spriteWidth,
       menuOpen,
       menuLayout,
+      bubblePlacement,
+      bubbleWingLeft,
+      bubbleWingRight,
+      bubbleWingBottom,
+      visibleTopInStage,
       isSleeping,
       focusMode,
       renderedBubbleText,
@@ -1475,12 +1723,6 @@
       topPillsHeight,
       hookBadgeHeight,
       pomoDoneHeight,
-      showPerchTooltip,
-      perchTipHeight,
-      zzzVisible,
-      emoteVisible,
-      showHearts,
-      showSnackBurst,
       ballVisible,
       showMysteryBox,
       showPomodoroPill,
@@ -1500,7 +1742,8 @@
       wallOnLeft,
       wallOnRight,
       facingLeft,
-      visualPose
+      visualPose,
+      xiaomanClip
     ];
     if (unclipNow) {
       cancelPendingHitRegionsImpl?.();
@@ -1537,7 +1780,7 @@
         let gotPetStateEvent = false;
 
         // Subscribe BEFORE initial fetches so startup settings / pet-state / dismiss events are never missed.
-        const [u1, u2, u3, u4, u5, u6, u7, u8] = await Promise.all([
+        const [u1, u2, u3, u4, u5, u6, u7, u8, u9] = await Promise.all([
           onDesktopPetState((nextState) => {
             if (!active) return;
             gotPetStateEvent = true;
@@ -1609,6 +1852,10 @@
           onPetMenuDismiss(() => {
             if (!active) return;
             menuOpen = false;
+          }),
+          onPetCursorProximity((payload: PetCursorProximityEvent) => {
+            if (!active) return;
+            handleCursorProximity(payload);
           })
         ]);
 
@@ -1621,9 +1868,10 @@
           u6();
           u7();
           u8();
+          u9();
           return;
         }
-        unlisteners.push(u1, u2, u3, u4, u5, u6, u7, u8);
+        unlisteners.push(u1, u2, u3, u4, u5, u6, u7, u8, u9);
 
         const [initialSettings, initialPetState, initialMem] = await Promise.all([
           getSettings(),
@@ -1669,6 +1917,72 @@
       }
     };
   });
+
+  function handleCursorProximity(payload: PetCursorProximityEvent): void {
+    if (
+      !isDesktopPetMode ||
+      !petInteractive ||
+      docHidden ||
+      isSleeping ||
+      menuOpen ||
+      effectiveDragging ||
+      isGhostFocus ||
+      isHiddenFocus
+    ) {
+      cursorNear = false;
+      prevCursorNear = false;
+      return;
+    }
+    const nowNear = Boolean(payload.near);
+    cursorNear = nowNear;
+    if (nowNear) {
+      cursorRelDx = Number.isFinite(payload.dx) ? payload.dx : 0;
+      cursorRelDy = Number.isFinite(payload.dy) ? payload.dy : 0;
+      const nowWall = Date.now();
+      const grounded = petState.surface === 'floor' || petState.surface === 'window-top';
+      if (grounded && !isClimbingSurface && !isTaxiActive) {
+        // Gentle debounced head-turn toward nearby cursor when clearly on the behind side (normalized [-1, 1])
+        const wantedLeft = cursorRelDx < -0.32;
+        const wantedRight = cursorRelDx > 0.32;
+        if (
+          ((wantedLeft && !facingLeft) || (wantedRight && facingLeft)) &&
+          nowWall - lastCursorTurnAt >= CURSOR_TURN_COOLDOWN_MS
+        ) {
+          lastCursorTurnAt = nowWall;
+          void petTriggerAction(wantedLeft ? 'look-left' : 'look-right')
+            .then((nextState) => applyIncomingPetState(nextState))
+            .catch(() => {});
+        }
+        // Subtle silent micro-greeting on first entry into the 80px zone
+        if (!prevCursorNear && nowWall - lastCursorGreetAt >= CURSOR_GREET_COOLDOWN_MS) {
+          lastCursorGreetAt = nowWall;
+          void petTriggerAction('hover-greet')
+            .then((nextState) => applyIncomingPetState(nextState))
+            .catch(() => {});
+        }
+      }
+    }
+    prevCursorNear = nowNear;
+  }
+
+  function resolvePointerBodyFraction(clientX: number, clientY: number): {
+    frontFrac: number;
+    ny: number;
+  } | null {
+    const root = stageEl;
+    if (!root) return null;
+    const stageRect = root.getBoundingClientRect();
+    const maxW = stageRect.width > 0 ? stageRect.width : rootWidth;
+    const maxH = stageRect.height > 0 ? stageRect.height : rootHeight;
+    const body = computeTightPetBodyRegion(root, stageRect, maxW, maxH);
+    if (!body || body.width <= 4 || body.height <= 4) return null;
+    const lx = clientX - stageRect.x;
+    const ly = clientY - stageRect.y;
+    const nx = Math.max(0, Math.min(1, (lx - body.x) / body.width));
+    const ny = Math.max(0, Math.min(1, (ly - body.y) / body.height));
+    const frontFrac = facingLeft ? 1 - nx : nx;
+    return { frontFrac, ny };
+  }
 
   function clampAnchor(v: number): number {
     return Math.max(0, Math.min(stageSize, Math.round(v)));
@@ -1742,7 +2056,7 @@
       return;
     }
 
-    // 2. Head-stroke petting without button pressed
+    // 2. Progressive head-stroke petting & face-front cursor tease without button pressed
     if (event.buttons === 0 && !isDragging && !menuOpen && petInteractive) {
       const now = performance.now();
       if (now - strokeWindowStart > 950 || strokeLastX === null) {
@@ -1760,7 +2074,7 @@
       if (Math.abs(delta) < 1.2) return;
 
       const curDir: -1 | 1 = delta > 0 ? 1 : -1;
-      if (strokeDir !== 0 && curDir !== strokeDir && strokeSegDist >= 7) {
+      if (strokeDir !== 0 && curDir !== strokeDir && strokeSegDist >= 6) {
         strokeReversals += 1;
         strokeSegDist = 0;
       }
@@ -1768,8 +2082,45 @@
       strokeSegDist += Math.abs(delta);
       strokeTotalDist += Math.abs(delta);
 
+      const nowWall = Date.now();
+      const frac = resolvePointerBodyFraction(event.clientX, event.clientY);
+
+      // Face-front teasing wave -> playful paw swat (`bat-edge` / `bat_paw`)
+      if (
+        frac &&
+        frac.frontFrac >= 0.64 &&
+        frac.ny >= 0.16 &&
+        frac.ny <= 0.74 &&
+        strokeReversals >= 2 &&
+        strokeTotalDist >= 30 &&
+        nowWall - lastTeaseSentAt >= TEASE_COOLDOWN_MS &&
+        !isSleeping &&
+        !isBigActionAnim(effectiveAnim)
+      ) {
+        lastTeaseSentAt = nowWall;
+        strokeTotalDist = 0;
+        strokeReversals = 0;
+        void petTriggerAction('tease-paw')
+          .then((nextState) => {
+            applyIncomingPetState(nextState);
+          })
+          .catch(() => {});
+        return;
+      }
+
+      // Stage 1 gentle brush feedback: instant soft perk/hearts without spamming Rust
+      if (
+        strokeTotalDist >= STROKE_SOFT_PX &&
+        strokeReversals === 0 &&
+        nowWall - lastSoftStrokeAt >= 900 &&
+        nowWall - lastPettedSentAt >= 1100
+      ) {
+        lastSoftStrokeAt = nowWall;
+        triggerHearts();
+      }
+
+      // Stage 2 full back-and-forth petting stroke -> full purr reaction
       if (strokeReversals >= 1 && strokeTotalDist >= STROKE_TRIGGER_PX) {
-        const nowWall = Date.now();
         if (nowWall - lastPettedSentAt >= 1100) {
           lastPettedSentAt = nowWall;
           triggerHearts();
@@ -1837,9 +2188,24 @@
     strokeReversals = 0;
   }
 
-  function dispatchImmediateClick(): void {
-    triggerHearts();
-    void petTriggerAction('click')
+  function resolveClickZoneAction(event?: MouseEvent): DesktopPetAction {
+    if (!event || isClimbingSurface || effectiveDragging) return 'click';
+    const frac = resolvePointerBodyFraction(event.clientX, event.clientY);
+    if (!frac) return 'click';
+    if (frac.ny < 0.44 && frac.frontFrac >= 0.36) return 'click-head';
+    if (frac.frontFrac < 0.28 && frac.ny >= 0.22) return 'click-tail';
+    if (frac.ny >= 0.46 && frac.frontFrac >= 0.28 && frac.frontFrac <= 0.8) {
+      return 'click-belly';
+    }
+    return 'click';
+  }
+
+  function dispatchImmediateClick(event?: MouseEvent): void {
+    const action = resolveClickZoneAction(event);
+    if (action !== 'click-tail') {
+      triggerHearts();
+    }
+    void petTriggerAction(action)
       .then((nextState) => {
         applyIncomingPetState(nextState);
       })
@@ -1895,7 +2261,7 @@
     }
   }
 
-  function handleActorClick(): void {
+  function handleActorClick(event: MouseEvent): void {
     if (!isDesktopPetMode || !petInteractive || isGhostFocus || isHiddenFocus) return;
     if (menuOpen) {
       menuOpen = false;
@@ -1920,7 +2286,7 @@
     if (dblClickBallTimer !== null) {
       clearTimeout(dblClickBallTimer);
       dblClickBallTimer = null;
-      dispatchImmediateClick();
+      dispatchImmediateClick(event);
       return;
     }
 
@@ -1939,8 +2305,8 @@
       return;
     }
 
-    // Immediate <16ms click reaction (no 195ms input lag!)
-    dispatchImmediateClick();
+    // Immediate <16ms zone-aware click reaction (no 195ms input lag!)
+    dispatchImmediateClick(event);
   }
 
   function handleActorDragOver(event: DragEvent): void {
@@ -2305,6 +2671,8 @@
   data-anchored={petState.anchoredZmemoType ?? 'none'}
   data-focus-mode={focusMode}
   data-sleeping={isSleeping ? 'true' : 'false'}
+  data-bubble-placement={bubblePlacement}
+  data-cursor-near={cursorAwareActive ? 'true' : 'false'}
   onmousedown={handleStageMouseDown}
   oncontextmenu={handleContextMenu}
 >
@@ -2359,7 +2727,11 @@
 
     <!-- Calm Static Top Status Pills (Pomodoro & Expedition, zero ticking timers, 0% idle CPU/GPU) -->
     {#if hasTopStatusPill}
-      <div class="desktop-top-pills" bind:offsetHeight={topPillsHeight}>
+      <div
+        class="desktop-top-pills"
+        bind:offsetHeight={topPillsHeight}
+        style={`top:${topPillsTop}px;`}
+      >
         {#if showPomodoroPill}
           <button
             type="button"
@@ -2394,12 +2766,15 @@
         class="desktop-hook-badge"
         class:has-top-pill={hasTopStatusPill}
         class:is-clamped={compactTopOverlay}
+        class:is-place-left={bubblePlacement === 'left'}
+        class:is-place-right={bubblePlacement === 'right'}
+        class:is-place-bottom={bubblePlacement === 'bottom'}
         class:is-hook-attention={hookBadgeTone === 'attention'}
         class:is-hook-error={hookBadgeTone === 'error'}
         class:is-hook-success={hookBadgeTone === 'success'}
         class:is-hook-working={hookBadgeTone === 'working'}
         bind:offsetHeight={hookBadgeHeight}
-        style={`max-width:${bubbleMaxWidth}px;top:${hookBadgeTop}px;`}
+        style={hookBadgePlacementStyle}
         title={`${trimmedHookSummary} · 点击打开多 Agent 联动面板`}
         aria-label={`外部 Agent 状态：${trimmedHookSummary}，点击打开联动面板`}
         onclick={handleHookBadgeClick}
@@ -2413,8 +2788,11 @@
     {#if showPomodoroCompletePrompt && completedPomodoroNote}
       <div
         class="desktop-pomo-done-wrap"
+        class:is-place-left={bubblePlacement === 'left'}
+        class:is-place-right={bubblePlacement === 'right'}
+        class:is-place-bottom={bubblePlacement === 'bottom'}
         bind:offsetHeight={pomoDoneHeight}
-        style={`max-width:${bubbleMaxWidth}px;top:${pomoDoneTop}px;`}
+        style={pomoDonePlacementStyle}
         role="status"
         aria-live="polite"
       >
@@ -2438,7 +2816,7 @@
       </div>
     {/if}
 
-    <!-- Multi-Kind Speech Bubbles (smooth fade-out & in-place text swap, zero flicker) -->
+    <!-- Multi-Kind Speech Bubbles (4-way anti-overflow, smooth fade-out & in-place text swap) -->
     {#if renderedBubbleText && !menuOpen}
       {@const bubbleIsInteractive = renderedBubbleKind === 'note' || renderedBubbleKind === 'mischief'}
       {#key renderedBubbleKind}
@@ -2448,11 +2826,14 @@
             class="desktop-bubble is-interactive"
             class:has-pomo-pill={hasTopStatusPill}
             class:is-clamped={compactTopOverlay}
+            class:is-place-left={bubblePlacement === 'left'}
+            class:is-place-right={bubblePlacement === 'right'}
+            class:is-place-bottom={bubblePlacement === 'bottom'}
             class:is-note={renderedBubbleKind === 'note'}
             class:is-mischief={renderedBubbleKind === 'mischief'}
             class:is-leaving={bubbleLeaving}
             bind:offsetHeight={bubbleHeight}
-            style={`max-width:${bubbleMaxWidth}px;top:${bubbleTop}px;`}
+            style={bubblePlacementStyle}
             title={renderedBubbleKind === 'note' ? '点一下收起小纸条并摸摸头' : '点一下安抚并摸摸头'}
             aria-label={renderedBubbleKind === 'note'
               ? `小纸条：${renderedBubbleText}，点击收起并摸摸头`
@@ -2471,11 +2852,14 @@
             class="desktop-bubble"
             class:has-pomo-pill={hasTopStatusPill}
             class:is-clamped={compactTopOverlay}
+            class:is-place-left={bubblePlacement === 'left'}
+            class:is-place-right={bubblePlacement === 'right'}
+            class:is-place-bottom={bubblePlacement === 'bottom'}
             class:is-chat={renderedBubbleKind === 'chat'}
             class:is-care={renderedBubbleKind === 'care'}
             class:is-leaving={bubbleLeaving}
             bind:offsetHeight={bubbleHeight}
-            style={`max-width:${bubbleMaxWidth}px;top:${bubbleTop}px;`}
+            style={bubblePlacementStyle}
             role="status"
             aria-live="polite"
           >
@@ -2492,8 +2876,11 @@
       <div
         class="desktop-perch-tip"
         class:has-pomo-pill={hasTopStatusPill}
+        class:is-place-left={bubblePlacement === 'left'}
+        class:is-place-right={bubblePlacement === 'right'}
+        class:is-place-bottom={bubblePlacement === 'bottom'}
         bind:offsetHeight={perchTipHeight}
-        style={`max-width:${bubbleMaxWidth}px;top:${perchTipTop}px;`}
+        style={perchTipPlacementStyle}
         role="status"
       >
         <span class="perch-tip-dot" aria-hidden="true"></span>
@@ -2536,13 +2923,13 @@
       class:is-climb-right={wallOnRight}
       class:is-perched={isPerchedOnZmemo}
       class:is-pose-lie={visualPose === 'lie'}
-      class:is-skit-box-hide={svgBoxHideTuck}
+      class:is-skit-box-hide={svgBoxHideTuck || xiaomanBoxHideTuck}
       class:is-skit-peek-left={svgPeekEdge && facingLeft}
       class:is-skit-peek-right={svgPeekEdge && !facingLeft}
       class:is-taxi-rider={isTaxiInCar}
       class:is-taxi-bounce={isTaxiBounce}
       style={species === 'xiaoman' && isClimbingSurface
-        ? `--xiaoman-climb-pad:${Math.max(5, Math.ceil(spriteWidth * 0.04))}px;`
+        ? `--xiaoman-climb-pad:${Math.max(8, Math.ceil(spriteWidth * 0.06))}px;`
         : taxiRiderStyle}
     >
       {#if zzzVisible}
@@ -2667,7 +3054,7 @@
         class:is-dragging={effectiveDragging}
         class:is-perched={isPerchedOnZmemo}
         class:is-drop-target={isDropTarget}
-        class:is-anim-land={effectiveAnim === 'land'}
+        class:is-anim-land={effectiveAnim === 'land' && species !== 'xiaoman'}
         style={landImpactVars}
         title={actorTitle}
         aria-label="ZMemo 全桌面宠物，拖拽抛投、单击互动、双击快捷动作、拖入文本快记、右键打开菜单"
@@ -2685,27 +3072,41 @@
         <span
           class="desktop-tilt-wrap"
           class:is-swinging={effectiveDragging || Math.abs(effectiveTilt) > 0.25}
-          style={effectiveDragging || Math.abs(effectiveTilt) > 0.25
-            ? `transform:rotate(${effectiveTilt.toFixed(1)}deg);`
-            : undefined}
+          class:is-pickup-lift={effectiveDragging && effectiveAnim === 'pickup'}
+          style={dragWrapStyle}
         >
-          <span class={`desktop-turn-wrap ${turnAnimClass}`}>
-            <span class="desktop-flip" class:is-facing-left={facingLeft}>
-              <PetSprite
-                {species}
-                pose={effectivePose}
-                anim={effectiveAnim}
-                size={spriteWidth}
-                walkCycles="infinite"
-                moveSpeed={petState.moveSpeed}
-                typingPace={petState.typingPace ?? 'normal'}
-                sleeping={isSleeping}
-                dormant={docHidden}
-                peek={xiaomanPeekMode}
-                onvisualpose={(p) => {
-                  visualPose = p;
-                }}
-              />
+          <span
+            class="desktop-look-wrap"
+            class:is-cursor-near={cursorAwareActive}
+            style={cursorLookStyle}
+          >
+            <span
+              class={`desktop-turn-wrap ${turnAnimClass}`}
+              class:is-xiaoman-turn={species === 'xiaoman'}
+            >
+              <span class="desktop-flip" class:is-facing-left={facingLeft}>
+                <PetSprite
+                  {species}
+                  pose={effectivePose}
+                  anim={effectiveAnim}
+                  eyeX={petEyeX}
+                  eyeY={petEyeY}
+                  size={spriteWidth}
+                  walkCycles="infinite"
+                  moveSpeed={petState.moveSpeed}
+                  dragTiltDeg={effectiveTilt}
+                  typingPace={petState.typingPace ?? 'normal'}
+                  sleeping={isSleeping}
+                  dormant={docHidden}
+                  peek={xiaomanPeekMode}
+                  onvisualpose={(p) => {
+                    visualPose = p;
+                  }}
+                  onxiaomanclip={(c) => {
+                    xiaomanClip = c;
+                  }}
+                />
+              </span>
             </span>
           </span>
         </span>
@@ -3576,6 +3977,113 @@
     top: 36px;
   }
 
+  /* ============================================================
+   * 4-Way Anti-Overflow Placement (left / right / bottom wings)
+   * ============================================================ */
+  .desktop-bubble.is-place-left,
+  .desktop-hook-badge.is-place-left,
+  .desktop-pomo-done-wrap.is-place-left,
+  .desktop-perch-tip.is-place-left {
+    left: auto;
+    transform: none;
+    text-align: left;
+    animation: zm-dp-bubble-side-in 170ms cubic-bezier(0.22, 1, 0.36, 1) 1 backwards;
+  }
+
+  .desktop-bubble.is-place-right,
+  .desktop-hook-badge.is-place-right,
+  .desktop-pomo-done-wrap.is-place-right,
+  .desktop-perch-tip.is-place-right {
+    right: auto;
+    transform: none;
+    text-align: left;
+    animation: zm-dp-bubble-side-in 170ms cubic-bezier(0.22, 1, 0.36, 1) 1 backwards;
+  }
+
+  .desktop-bubble.is-note.is-place-left,
+  .desktop-bubble.is-note.is-place-right {
+    transform: rotate(-1.2deg);
+    animation: zm-dp-bubble-side-in 210ms cubic-bezier(0.22, 1, 0.36, 1) 1 backwards;
+  }
+
+  .desktop-bubble.is-place-left.is-leaving,
+  .desktop-bubble.is-place-right.is-leaving {
+    animation: zm-dp-bubble-side-out 150ms ease-in 1 forwards;
+  }
+
+  .desktop-bubble.is-interactive.is-place-left:hover,
+  .desktop-bubble.is-interactive.is-place-right:hover,
+  .desktop-hook-badge.is-place-left:hover,
+  .desktop-hook-badge.is-place-right:hover {
+    transform: translateY(-1px);
+  }
+
+  .desktop-bubble.is-interactive.is-place-left:active,
+  .desktop-bubble.is-interactive.is-place-right:active,
+  .desktop-hook-badge.is-place-left:active,
+  .desktop-hook-badge.is-place-right:active {
+    transform: scale(0.97);
+  }
+
+  /* Directional tails pointing right (left bubble), left (right bubble), or up (bottom bubble) */
+  .desktop-bubble.is-chat.is-place-left::after,
+  .desktop-bubble.is-mischief.is-place-left::after {
+    left: auto;
+    right: -4px;
+    top: 50%;
+    bottom: auto;
+    margin-left: 0;
+    margin-top: -3.5px;
+    border-left: 0;
+    border-bottom: 0;
+    border-right: 1px solid var(--border-subtle);
+    border-top: 1px solid var(--border-subtle);
+    transform: rotate(45deg);
+  }
+
+  .desktop-bubble.is-mischief.is-place-left::after {
+    border-right-color: var(--bubble-mischief-border);
+    border-top-color: var(--bubble-mischief-border);
+  }
+
+  .desktop-bubble.is-chat.is-place-right::after,
+  .desktop-bubble.is-mischief.is-place-right::after {
+    left: -4px;
+    right: auto;
+    top: 50%;
+    bottom: auto;
+    margin-left: 0;
+    margin-top: -3.5px;
+    border-right: 0;
+    border-top: 0;
+    border-left: 1px solid var(--border-subtle);
+    border-bottom: 1px solid var(--border-subtle);
+    transform: rotate(45deg);
+  }
+
+  .desktop-bubble.is-mischief.is-place-right::after {
+    border-left-color: var(--bubble-mischief-border);
+    border-bottom-color: var(--bubble-mischief-border);
+  }
+
+  .desktop-bubble.is-chat.is-place-bottom::after,
+  .desktop-bubble.is-mischief.is-place-bottom::after {
+    top: -4px;
+    bottom: auto;
+    left: 50%;
+    margin-left: -3.5px;
+    border-right: 0;
+    border-bottom: 0;
+    border-left: 1px solid var(--border-subtle);
+    border-top: 1px solid var(--border-subtle);
+    transform: rotate(45deg);
+  }
+
+  .desktop-bubble.is-mischief.is-place-bottom::after {
+    border-left-color: var(--bubble-mischief-border);
+    border-top-color: var(--bubble-mischief-border);
+  }
+
   .perch-tip-dot {
     width: 5px;
     height: 5px;
@@ -3647,6 +4155,12 @@
   /* SVG pet subtle positioning for cardboard box hide & edge peek skits */
   .desktop-pet-anchor.is-skit-box-hide .desktop-actor {
     transform: translate3d(0, 4px, 0);
+  }
+
+  /* Xiaoman's 1.16x overscan peek bust must tuck cleanly inside the cardboard box width */
+  .desktop-pet-anchor.is-xiaoman.is-skit-box-hide .desktop-actor {
+    transform: translate3d(0, -10px, 0) scale(0.68);
+    transform-origin: center bottom;
   }
 
   .desktop-pet-anchor.is-skit-peek-left .desktop-actor {
@@ -3838,11 +4352,24 @@
     align-items: flex-end;
     justify-content: center;
     transform-origin: center top;
-    transition: transform 90ms ease-out;
+    transition: transform 95ms ease-out;
   }
 
   .desktop-tilt-wrap.is-swinging {
-    transition: transform 28ms linear;
+    transition: transform 48ms ease-out;
+  }
+
+  .desktop-tilt-wrap.is-pickup-lift {
+    animation: zm-dp-pickup-lift 180ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+  }
+
+  /* Subtle 80px near-cursor look-up & curious lean (zero timers, 0% idle CPU) */
+  .desktop-look-wrap {
+    display: inline-flex;
+    align-items: flex-end;
+    justify-content: center;
+    transform-origin: center bottom;
+    transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   /* Crisp non-squashing pivot turn (130ms finite settle, width never dips below 92%) */
@@ -3859,6 +4386,14 @@
 
   .desktop-turn-wrap.is-turn-b {
     animation: zm-dp-turn-b 130ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+  }
+
+  .desktop-turn-wrap.is-xiaoman-turn.is-turn-a {
+    animation: zm-dp-turn-xm-a 115ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+  }
+
+  .desktop-turn-wrap.is-xiaoman-turn.is-turn-b {
+    animation: zm-dp-turn-xm-b 115ms cubic-bezier(0.22, 1, 0.36, 1) 1;
   }
 
   /* Instant facing flip: never interpolates scaleX through 0 (no paper-cutout squash!) */
@@ -4631,6 +5166,30 @@
     }
   }
 
+  @keyframes zm-dp-turn-xm-a {
+    0% {
+      transform: translate3d(0, -0.5px, 0) scale(0.96, 1.02);
+    }
+    60% {
+      transform: translate3d(0, 0, 0) scale(1.01, 0.99);
+    }
+    100% {
+      transform: translate3d(0, 0, 0) scale(1, 1);
+    }
+  }
+
+  @keyframes zm-dp-turn-xm-b {
+    0% {
+      transform: translate3d(0, -0.5px, 0) scale(0.96, 1.02);
+    }
+    60% {
+      transform: translate3d(0, 0, 0) scale(1.01, 0.99);
+    }
+    100% {
+      transform: translate3d(0, 0, 0) scale(1, 1);
+    }
+  }
+
   @keyframes zm-dp-ball-in {
     0% {
       opacity: 0;
@@ -4727,6 +5286,40 @@
     to {
       opacity: 1;
       transform: translateX(-50%) translateY(0);
+    }
+  }
+
+  @keyframes zm-dp-bubble-side-in {
+    from {
+      opacity: 0;
+      transform: translate3d(0, 3px, 0) scale(0.96);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0) scale(1);
+    }
+  }
+
+  @keyframes zm-dp-bubble-side-out {
+    from {
+      opacity: 1;
+      transform: translate3d(0, 0, 0) scale(1);
+    }
+    to {
+      opacity: 0;
+      transform: translate3d(0, -2px, 0) scale(0.96);
+    }
+  }
+
+  @keyframes zm-dp-pickup-lift {
+    0% {
+      transform: scale(1.04, 0.94);
+    }
+    45% {
+      transform: scale(0.94, 1.07);
+    }
+    100% {
+      transform: scale(1, 1);
     }
   }
 
@@ -4984,6 +5577,7 @@
     .desktop-pet-anchor,
     .desktop-flip,
     .desktop-tilt-wrap,
+    .desktop-look-wrap,
     .desktop-actor,
     .desktop-mystery-box,
     .desktop-coin-badge,
@@ -5003,6 +5597,7 @@
 
     .desktop-turn-wrap.is-turn-a,
     .desktop-turn-wrap.is-turn-b,
+    .desktop-tilt-wrap.is-pickup-lift,
     .desktop-ball-svg,
     .desktop-bubble,
     .desktop-bubble.is-note,

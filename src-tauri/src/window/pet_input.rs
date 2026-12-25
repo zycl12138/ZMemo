@@ -1,14 +1,20 @@
-//! Windows desktop-pet frameless protection, dynamic `WS_EX_TRANSPARENT` click-through hit
-//! testing (zero `SetWindowRgn`, so overscan sprite canvases like Xiaoman's 1.3x canvas are never
-//! visually clipped and Windows never falls back to a Win7 Basic titlebar), and outside-click /
-//! Escape dismiss watcher for the non-activating right-click menu.
-//!
-//! On macOS and other non-Windows platforms all window operations are clean no-ops
-//! because macOS already provides native per-pixel alpha hit-testing and standard menu blur.
+//! Cross-platform desktop-pet frameless protection, dynamic transparent click-through hit
+//! testing (macOS native event-driven `NSEvent` + `setIgnoresMouseEvents`; Windows dynamic
+//! `WS_EX_TRANSPARENT` without `SetWindowRgn`), 80px near-cursor proximity awareness, and
+//! Windows outside-click / Escape dismiss watcher for the non-activating right-click menu.
 
 use tauri::WebviewWindow;
 
 pub const EVENT_PET_MENU_DISMISS: &str = "zmemo://pet-menu-dismiss";
+pub const EVENT_PET_CURSOR_PROXIMITY: &str = "zmemo://pet-cursor-proximity";
+
+/// Distance (logical px from the pet's tight silhouette rect) within which the pet notices
+/// and looks up at the user's cursor anywhere on screen.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+pub const PET_CURSOR_NEAR_RADIUS_PX: f64 = 80.0;
+/// Hysteresis exit radius (logical px) preventing flicker when hovering near the 80px boundary.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+pub const PET_CURSOR_LEAVE_RADIUS_PX: f64 = 96.0;
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct PetHitRegion {
@@ -97,7 +103,7 @@ pub(crate) fn strip_borderless_popup_ex_style(ex_style: u32) -> u32 {
 }
 
 /// Rounded-rectangle hit test for a single logical CSS-pixel region.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn point_hits_region(local_x: f64, local_y: f64, region: &PetHitRegion) -> bool {
     let x = local_x - region.x;
     let y = local_y - region.y;
@@ -116,8 +122,8 @@ fn point_hits_region(local_x: f64, local_y: f64, region: &PetHitRegion) -> bool 
 }
 
 /// Return `true` when `(local_x, local_y)` (logical CSS px relative to client top-left) falls
-/// inside any interactive hit region (pet actor, bubble, mini-menu, badge, or prop).
-#[cfg(any(target_os = "windows", test))]
+/// inside any interactive hit region (pet actor, clickable bubble, mini-menu, badge, or prop).
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 pub(crate) fn point_hits_any_region(
     local_x: f64,
     local_y: f64,
@@ -126,6 +132,51 @@ pub(crate) fn point_hits_any_region(
     regions
         .iter()
         .any(|region| point_hits_region(local_x, local_y, region))
+}
+
+/// Pure distance & direction check for 80px near-cursor awareness relative to the pet body rect
+/// (`regions[0]`, logical CSS px). Returns `Some(payload)` when near or on the single exit edge.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+pub(crate) fn compute_cursor_proximity(
+    local_x: f64,
+    local_y: f64,
+    body: &PetHitRegion,
+    was_near: bool,
+) -> Option<crate::db::PetCursorProximityPayload> {
+    if !local_x.is_finite() || !local_y.is_finite() || body.width <= 0.0 || body.height <= 0.0 {
+        return None;
+    }
+    let clamped_x = local_x.clamp(body.x, body.x + body.width);
+    let clamped_y = local_y.clamp(body.y, body.y + body.height);
+    let dist = (local_x - clamped_x).hypot(local_y - clamped_y);
+    let threshold = if was_near {
+        PET_CURSOR_LEAVE_RADIUS_PX
+    } else {
+        PET_CURSOR_NEAR_RADIUS_PX
+    };
+    if dist <= threshold {
+        let cx = body.x + body.width * 0.5;
+        // Anchor gaze center near the pet's head/eyes (~35% from top of body silhouette)
+        let cy = body.y + body.height * 0.35;
+        let norm_span = (body.width.max(body.height) * 0.5 + PET_CURSOR_NEAR_RADIUS_PX).max(60.0);
+        let dx = ((local_x - cx) / norm_span).clamp(-1.0, 1.0);
+        let dy = ((local_y - cy) / norm_span).clamp(-1.0, 1.0);
+        Some(crate::db::PetCursorProximityPayload {
+            near: true,
+            dx: (dx * 100.0).round() / 100.0,
+            dy: (dy * 100.0).round() / 100.0,
+            dist: (dist * 10.0).round() / 10.0,
+        })
+    } else if was_near {
+        Some(crate::db::PetCursorProximityPayload {
+            near: false,
+            dx: 0.0,
+            dy: 0.0,
+            dist: (dist * 10.0).round() / 10.0,
+        })
+    } else {
+        None
+    }
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -175,7 +226,7 @@ fn should_dismiss_menu(
     (fresh_primary || fresh_secondary) && cursor_outside_window
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct PassthroughGate {
     passthrough_enabled: bool,
@@ -184,7 +235,7 @@ struct PassthroughGate {
     menu_open: bool,
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 impl PassthroughGate {
     fn is_suspended(&self) -> bool {
         self.ghost_suspended || self.drag_suspended
@@ -247,29 +298,34 @@ fn should_run_hit_test_probe(window_visible: bool, assume_visible: bool) -> bool
     window_visible || assume_visible
 }
 
-/// Install the desktop-pet Win32 frameless & input subclass immediately after window creation
-/// (before the window is shown) with 0 active timers until hit regions or the menu activate.
-/// On non-Windows platforms this is a clean no-op.
+/// Install the desktop-pet input handler immediately after window creation.
 pub fn install(window: &WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    {
+        mac::install(window);
+    }
     #[cfg(target_os = "windows")]
     {
         windows::install(window);
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = window;
     }
 }
 
-/// Validate, cache, and activate dynamic `WS_EX_TRANSPARENT` hit testing for the desktop-pet
-/// window. On non-Windows platforms this validates input and returns `Ok(())`.
+/// Validate, cache, and activate dynamic transparent click-through hit testing for the desktop-pet.
 pub fn set_hit_regions(window: &WebviewWindow, regions: Vec<PetHitRegion>) -> Result<(), String> {
     let sanitized = sanitize_hit_regions(regions)?;
+    #[cfg(target_os = "macos")]
+    {
+        mac::set_hit_regions(window, sanitized, true)
+    }
     #[cfg(target_os = "windows")]
     {
         windows::set_hit_regions(window, sanitized, true)
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = (window, sanitized);
         Ok(())
@@ -277,57 +333,89 @@ pub fn set_hit_regions(window: &WebviewWindow, regions: Vec<PetHitRegion>) -> Re
 }
 
 /// Validate and cache hit regions without activating dynamic passthrough (used while dragging,
-/// in Ghost click-through mode, or while hidden). Never mutates `WS_EX_TRANSPARENT`.
+/// in Ghost click-through mode, or while hidden).
 pub fn cache_hit_regions_deferred(
     window: &WebviewWindow,
     regions: Vec<PetHitRegion>,
 ) -> Result<(), String> {
     let sanitized = sanitize_hit_regions(regions)?;
+    #[cfg(target_os = "macos")]
+    {
+        mac::set_hit_regions(window, sanitized, false)
+    }
     #[cfg(target_os = "windows")]
     {
         windows::set_hit_regions(window, sanitized, false)
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = (window, sanitized);
         Ok(())
     }
 }
 
-/// Temporarily pause dynamic passthrough and ensure the window is clickable (`WS_EX_TRANSPARENT = false`)
-/// while keeping cached logical regions intact (used during active drag).
+/// Enable or disable 80px near-cursor proximity events (disabled while sleeping, hidden, ghost,
+/// dragging, or menu-open so settled sleep keeps 0.00% idle CPU).
+pub fn set_cursor_proximity_enabled(window: &WebviewWindow, enabled: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        mac::set_cursor_proximity_enabled(window, enabled);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::set_cursor_proximity_enabled(window, enabled);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (window, enabled);
+    }
+}
+
+/// Temporarily pause dynamic passthrough and ensure the window is clickable while keeping cached
+/// logical regions intact (used during active drag).
 pub fn clear_hit_regions(window: &WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    {
+        mac::clear_hit_regions(window);
+    }
     #[cfg(target_os = "windows")]
     {
         windows::clear_hit_regions(window);
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = window;
     }
 }
 
-/// Pause dynamic passthrough and stop the hit-test timer when entering Ghost mode, WITHOUT
-/// clearing `WS_EX_TRANSPARENT` so `pet.rs` retains full control of Ghost click-through.
+/// Pause dynamic passthrough when entering Ghost mode without clearing click-through.
 pub fn suspend_for_ghost(window: &WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    {
+        mac::suspend_for_ghost(window);
+    }
     #[cfg(target_os = "windows")]
     {
         windows::suspend_for_ghost(window);
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = window;
     }
 }
 
-/// Re-evaluate dynamic passthrough after a DPI/scale-factor change WITHOUT clearing Ghost or
+/// Re-evaluate dynamic passthrough after a DPI/scale-factor change without clearing Ghost or
 /// active-drag suspension flags.
 pub fn reapply_for_scale_change(window: &WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    {
+        mac::reapply_for_scale_change(window);
+    }
     #[cfg(target_os = "windows")]
     {
         windows::reapply_for_scale_change(window);
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = window;
     }
@@ -336,11 +424,15 @@ pub fn reapply_for_scale_change(window: &WebviewWindow) {
 /// Clear Ghost click-through suspension and resume dynamic passthrough when not dragging or
 /// displaying the right-click menu.
 pub fn resume_from_ghost(window: &WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    {
+        mac::resume_from_ghost(window);
+    }
     #[cfg(target_os = "windows")]
     {
         windows::resume_from_ghost(window);
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = window;
     }
@@ -349,39 +441,529 @@ pub fn resume_from_ghost(window: &WebviewWindow) {
 /// Clear drag suspension after drag finishes and resume dynamic passthrough when not in Ghost
 /// mode or displaying the right-click menu.
 pub fn resume_after_drag(window: &WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    {
+        mac::resume_after_drag(window);
+    }
     #[cfg(target_os = "windows")]
     {
         windows::resume_after_drag(window);
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = window;
     }
 }
 
-/// Toggle the lightweight outside-click & Escape dismiss watcher for the pet mini-menu.
-/// On non-Windows platforms this is a clean no-op.
+/// Toggle menu-open state (pauses dynamic passthrough while menu is open; on Windows also watches
+/// outside-click & Escape dismissal).
 pub fn set_menu_open(window: &WebviewWindow, open: bool) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        mac::set_menu_open(window, open)
+    }
     #[cfg(target_os = "windows")]
     {
         windows::set_menu_open(window, open)
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = (window, open);
         Ok(())
     }
 }
 
-/// Clean up cached hit regions, stop any timers, and remove the subclass on window destruction.
+/// Clean up cached hit regions, stop any monitors/timers, and detach on window destruction.
 pub fn remove(window: &WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    {
+        mac::remove(window);
+    }
     #[cfg(target_os = "windows")]
     {
         windows::remove(window);
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = window;
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use super::*;
+    use block2::RcBlock;
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2_app_kit::{NSEvent, NSEventMask, NSWindow};
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::ptr::NonNull;
+    use std::time::{Duration, Instant};
+    use tauri::{AppHandle, Emitter, Manager};
+
+    use crate::window::pet::DESKTOP_PET_LABEL;
+
+    const PROXIMITY_EMIT_THROTTLE: Duration = Duration::from_millis(33);
+    const FAR_MOVE_THROTTLE: Duration = Duration::from_millis(20);
+
+    struct MacPetInputEntry {
+        app: AppHandle,
+        window: Retained<NSWindow>,
+        cached_regions: Vec<PetHitRegion>,
+        gate: PassthroughGate,
+        proximity_enabled: bool,
+        was_near: bool,
+        last_proximity_emit: Option<Instant>,
+        last_far_refresh: Option<Instant>,
+    }
+
+    #[derive(Default)]
+    struct MacPetInputState {
+        entries: HashMap<isize, MacPetInputEntry>,
+        monitors: Vec<Retained<AnyObject>>,
+    }
+
+    impl MacPetInputState {
+        fn ensure_monitors(&mut self) {
+            if !self.monitors.is_empty() || self.entries.is_empty() {
+                return;
+            }
+            let mask = NSEventMask::MouseMoved
+                | NSEventMask::LeftMouseDown
+                | NSEventMask::RightMouseDown
+                | NSEventMask::LeftMouseUp
+                | NSEventMask::RightMouseUp;
+            let global = RcBlock::new(|_event: NonNull<NSEvent>| {
+                refresh_all(false);
+            });
+            let Some(global_tok) =
+                NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &global)
+            else {
+                return;
+            };
+            let local = RcBlock::new(|event: NonNull<NSEvent>| {
+                refresh_all(false);
+                event.as_ptr()
+            });
+            // SAFETY: local monitor forwards the original NSEvent unchanged.
+            let Some(local_tok) =
+                (unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &local) })
+            else {
+                unsafe { NSEvent::removeMonitor(&global_tok) };
+                return;
+            };
+            self.monitors.extend([global_tok, local_tok]);
+        }
+
+        fn teardown_monitors_if_empty(&mut self) {
+            if self.entries.is_empty() && !self.monitors.is_empty() {
+                for tok in self.monitors.drain(..) {
+                    // SAFETY: each monitor token came from AppKit and is removed once.
+                    unsafe { NSEvent::removeMonitor(&tok) };
+                }
+            }
+        }
+    }
+
+    thread_local! {
+        static MAC_PET_INPUT: RefCell<MacPetInputState> = RefCell::default();
+    }
+
+    fn evaluate_entry(entry: &mut MacPetInputEntry, force: bool) {
+        if !entry.window.isVisible() {
+            if entry.was_near {
+                entry.was_near = false;
+                let _ = entry.app.emit_to(
+                    DESKTOP_PET_LABEL,
+                    EVENT_PET_CURSOR_PROXIMITY,
+                    crate::db::PetCursorProximityPayload {
+                        near: false,
+                        dx: 0.0,
+                        dy: 0.0,
+                        dist: 999.0,
+                    },
+                );
+            }
+            return;
+        }
+
+        let mouse = NSEvent::mouseLocation();
+        let frame = entry.window.frame();
+        let local_x = mouse.x - frame.origin.x;
+        let local_y = frame.size.height - (mouse.y - frame.origin.y);
+        let pad = PET_CURSOR_LEAVE_RADIUS_PX + 16.0;
+        let near_window = local_x >= -pad
+            && local_x <= frame.size.width + pad
+            && local_y >= -pad
+            && local_y <= frame.size.height + pad;
+
+        let now = Instant::now();
+        if !force && !near_window && !entry.was_near {
+            if let Some(prev) = entry.last_far_refresh {
+                if now.saturating_duration_since(prev) < FAR_MOVE_THROTTLE {
+                    return;
+                }
+            }
+            entry.last_far_refresh = Some(now);
+        }
+
+        if entry
+            .gate
+            .can_probe_hit_test(!entry.cached_regions.is_empty())
+        {
+            let in_bounds = local_x >= 0.0
+                && local_x < frame.size.width
+                && local_y >= 0.0
+                && local_y < frame.size.height;
+            let hit = in_bounds && point_hits_any_region(local_x, local_y, &entry.cached_regions);
+            let want_ignore = !hit;
+            if entry.window.ignoresMouseEvents() != want_ignore {
+                entry.window.setIgnoresMouseEvents(want_ignore);
+            }
+        }
+
+        let can_proximity = entry.proximity_enabled
+            && !entry.gate.is_suspended()
+            && !entry.gate.menu_open
+            && !entry.cached_regions.is_empty();
+        if can_proximity {
+            if let Some(body_region) = entry.cached_regions.first() {
+                if let Some(payload) =
+                    compute_cursor_proximity(local_x, local_y, body_region, entry.was_near)
+                {
+                    let edge_change = payload.near != entry.was_near;
+                    let throttle_ok = entry
+                        .last_proximity_emit
+                        .map(|t| now.saturating_duration_since(t) >= PROXIMITY_EMIT_THROTTLE)
+                        .unwrap_or(true);
+                    if edge_change || throttle_ok {
+                        entry.was_near = payload.near;
+                        entry.last_proximity_emit = Some(now);
+                        let _ = entry.app.emit_to(
+                            DESKTOP_PET_LABEL,
+                            EVENT_PET_CURSOR_PROXIMITY,
+                            payload,
+                        );
+                    }
+                }
+            }
+        } else if entry.was_near {
+            entry.was_near = false;
+            entry.last_proximity_emit = Some(now);
+            let _ = entry.app.emit_to(
+                DESKTOP_PET_LABEL,
+                EVENT_PET_CURSOR_PROXIMITY,
+                crate::db::PetCursorProximityPayload {
+                    near: false,
+                    dx: 0.0,
+                    dy: 0.0,
+                    dist: 999.0,
+                },
+            );
+        }
+    }
+
+    fn refresh_all(force: bool) {
+        MAC_PET_INPUT.with(|cell| {
+            let mut st = cell.borrow_mut();
+            for entry in st.entries.values_mut() {
+                evaluate_entry(entry, force);
+            }
+        });
+    }
+
+    fn ensure_entry_on_main(window: &WebviewWindow) -> Option<isize> {
+        let raw = window.ns_window().ok()?;
+        if raw.is_null() {
+            return None;
+        }
+        let key = raw as isize;
+        let app = window.app_handle().clone();
+        MAC_PET_INPUT.with(|cell| {
+            let mut st = cell.borrow_mut();
+            if !st.entries.contains_key(&key) {
+                // SAFETY: called on macOS main thread with a live NSWindow managed by Tauri.
+                let ns_win = unsafe { Retained::retain(raw.cast::<NSWindow>()) }?;
+                st.entries.insert(
+                    key,
+                    MacPetInputEntry {
+                        app,
+                        window: ns_win,
+                        cached_regions: Vec::new(),
+                        gate: PassthroughGate::default(),
+                        proximity_enabled: true,
+                        was_near: false,
+                        last_proximity_emit: None,
+                        last_far_refresh: None,
+                    },
+                );
+            }
+            st.ensure_monitors();
+            Some(key)
+        })
+    }
+
+    pub fn install(window: &WebviewWindow) {
+        let win = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            let _ = ensure_entry_on_main(&win);
+        });
+    }
+
+    pub fn set_hit_regions(
+        window: &WebviewWindow,
+        regions: Vec<PetHitRegion>,
+        apply_now: bool,
+    ) -> Result<(), String> {
+        let win = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            let Some(key) = ensure_entry_on_main(&win) else {
+                return;
+            };
+            MAC_PET_INPUT.with(|cell| {
+                let mut st = cell.borrow_mut();
+                let Some(entry) = st.entries.get_mut(&key) else {
+                    return;
+                };
+                entry.cached_regions = regions;
+                let (should_probe, ensure_clickable) = entry
+                    .gate
+                    .on_set_hit_regions(apply_now, !entry.cached_regions.is_empty());
+                if ensure_clickable && !entry.gate.ghost_suspended {
+                    if entry.window.ignoresMouseEvents() {
+                        entry.window.setIgnoresMouseEvents(false);
+                    }
+                } else if should_probe {
+                    evaluate_entry(entry, true);
+                }
+            });
+        });
+        Ok(())
+    }
+
+    pub fn set_cursor_proximity_enabled(window: &WebviewWindow, enabled: bool) {
+        let win = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            let Ok(raw) = win.ns_window() else {
+                return;
+            };
+            if raw.is_null() {
+                return;
+            }
+            let key = raw as isize;
+            MAC_PET_INPUT.with(|cell| {
+                let mut st = cell.borrow_mut();
+                let Some(entry) = st.entries.get_mut(&key) else {
+                    return;
+                };
+                if entry.proximity_enabled == enabled {
+                    return;
+                }
+                entry.proximity_enabled = enabled;
+                if !enabled && entry.was_near {
+                    entry.was_near = false;
+                    let _ = entry.app.emit_to(
+                        DESKTOP_PET_LABEL,
+                        EVENT_PET_CURSOR_PROXIMITY,
+                        crate::db::PetCursorProximityPayload {
+                            near: false,
+                            dx: 0.0,
+                            dy: 0.0,
+                            dist: 999.0,
+                        },
+                    );
+                } else if enabled {
+                    evaluate_entry(entry, true);
+                }
+            });
+        });
+    }
+
+    pub fn clear_hit_regions(window: &WebviewWindow) {
+        let win = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            let Some(key) = ensure_entry_on_main(&win) else {
+                return;
+            };
+            MAC_PET_INPUT.with(|cell| {
+                let mut st = cell.borrow_mut();
+                if let Some(entry) = st.entries.get_mut(&key) {
+                    entry.gate.on_clear_for_drag();
+                    if !entry.gate.ghost_suspended && entry.window.ignoresMouseEvents() {
+                        entry.window.setIgnoresMouseEvents(false);
+                    }
+                    if entry.was_near {
+                        entry.was_near = false;
+                        let _ = entry.app.emit_to(
+                            DESKTOP_PET_LABEL,
+                            EVENT_PET_CURSOR_PROXIMITY,
+                            crate::db::PetCursorProximityPayload {
+                                near: false,
+                                dx: 0.0,
+                                dy: 0.0,
+                                dist: 999.0,
+                            },
+                        );
+                    }
+                }
+            });
+        });
+    }
+
+    pub fn suspend_for_ghost(window: &WebviewWindow) {
+        let win = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            let Some(key) = ensure_entry_on_main(&win) else {
+                return;
+            };
+            MAC_PET_INPUT.with(|cell| {
+                let mut st = cell.borrow_mut();
+                if let Some(entry) = st.entries.get_mut(&key) {
+                    entry.gate.on_suspend_for_ghost();
+                    if entry.was_near {
+                        entry.was_near = false;
+                        let _ = entry.app.emit_to(
+                            DESKTOP_PET_LABEL,
+                            EVENT_PET_CURSOR_PROXIMITY,
+                            crate::db::PetCursorProximityPayload {
+                                near: false,
+                                dx: 0.0,
+                                dy: 0.0,
+                                dist: 999.0,
+                            },
+                        );
+                    }
+                }
+            });
+        });
+    }
+
+    pub fn reapply_for_scale_change(window: &WebviewWindow) {
+        let win = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            let Ok(raw) = win.ns_window() else {
+                return;
+            };
+            if raw.is_null() {
+                return;
+            }
+            let key = raw as isize;
+            MAC_PET_INPUT.with(|cell| {
+                let mut st = cell.borrow_mut();
+                if let Some(entry) = st.entries.get_mut(&key) {
+                    if entry
+                        .gate
+                        .on_reapply_for_scale_change(!entry.cached_regions.is_empty())
+                    {
+                        evaluate_entry(entry, true);
+                    }
+                }
+            });
+        });
+    }
+
+    pub fn resume_from_ghost(window: &WebviewWindow) {
+        let win = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            let Some(key) = ensure_entry_on_main(&win) else {
+                return;
+            };
+            MAC_PET_INPUT.with(|cell| {
+                let mut st = cell.borrow_mut();
+                if let Some(entry) = st.entries.get_mut(&key) {
+                    if entry
+                        .gate
+                        .on_resume_from_ghost(!entry.cached_regions.is_empty())
+                    {
+                        evaluate_entry(entry, true);
+                    } else if !entry.gate.is_suspended() && entry.window.ignoresMouseEvents() {
+                        entry.window.setIgnoresMouseEvents(false);
+                    }
+                }
+            });
+        });
+    }
+
+    pub fn resume_after_drag(window: &WebviewWindow) {
+        let win = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            let Some(key) = ensure_entry_on_main(&win) else {
+                return;
+            };
+            MAC_PET_INPUT.with(|cell| {
+                let mut st = cell.borrow_mut();
+                if let Some(entry) = st.entries.get_mut(&key) {
+                    if entry
+                        .gate
+                        .on_resume_after_drag(!entry.cached_regions.is_empty())
+                    {
+                        evaluate_entry(entry, true);
+                    }
+                }
+            });
+        });
+    }
+
+    pub fn set_menu_open(window: &WebviewWindow, open: bool) -> Result<(), String> {
+        let win = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            let Ok(raw) = win.ns_window() else {
+                return;
+            };
+            if raw.is_null() {
+                return;
+            }
+            let key = raw as isize;
+            MAC_PET_INPUT.with(|cell| {
+                let mut st = cell.borrow_mut();
+                let Some(entry) = st.entries.get_mut(&key) else {
+                    return;
+                };
+                entry.gate.menu_open = open;
+                if open {
+                    if !entry.gate.ghost_suspended && entry.window.ignoresMouseEvents() {
+                        entry.window.setIgnoresMouseEvents(false);
+                    }
+                    if entry.was_near {
+                        entry.was_near = false;
+                        let _ = entry.app.emit_to(
+                            DESKTOP_PET_LABEL,
+                            EVENT_PET_CURSOR_PROXIMITY,
+                            crate::db::PetCursorProximityPayload {
+                                near: false,
+                                dx: 0.0,
+                                dy: 0.0,
+                                dist: 999.0,
+                            },
+                        );
+                    }
+                } else if entry
+                    .gate
+                    .can_probe_hit_test(!entry.cached_regions.is_empty())
+                {
+                    evaluate_entry(entry, true);
+                }
+            });
+        });
+        Ok(())
+    }
+
+    pub fn remove(window: &WebviewWindow) {
+        let Ok(raw) = window.ns_window() else {
+            return;
+        };
+        if raw.is_null() {
+            return;
+        }
+        let key = raw as isize;
+        let _ = window.run_on_main_thread(move || {
+            MAC_PET_INPUT.with(|cell| {
+                let mut st = cell.borrow_mut();
+                st.entries.remove(&key);
+                st.teardown_monitors_if_empty();
+            });
+        });
     }
 }
 
@@ -412,7 +994,7 @@ mod windows {
     const PET_MENU_TIMER_ID: usize = 0x5A4F;
     const PET_MENU_POLL_MS: u32 = 16;
     const PET_HIT_TEST_TIMER_ID: usize = 0x5A50;
-    const PET_HIT_TEST_FAST_POLL_MS: u32 = 80;
+    const PET_HIT_TEST_FAST_POLL_MS: u32 = 40;
     const PET_HIT_TEST_IDLE_POLL_MS: u32 = 250;
     const PET_HIT_TEST_STATIONARY_BACKOFF: Duration = Duration::from_secs(3);
 
@@ -428,6 +1010,8 @@ mod windows {
         timer_interval_ms: u32,
         menu_timer_active: bool,
         prev_input: MenuInputState,
+        proximity_enabled: bool,
+        was_near: bool,
     }
 
     thread_local! {
@@ -588,6 +1172,8 @@ mod windows {
                     timer_interval_ms: 0,
                     menu_timer_active: false,
                     prev_input: initial_input,
+                    proximity_enabled: true,
+                    was_near: false,
                 },
             );
         });
@@ -651,12 +1237,31 @@ mod windows {
         };
         let got_rect = GetWindowRect(hwnd, &mut rect) != 0;
 
-        let update_action: Option<(WebviewWindow, bool)> = PET_INPUTS.with(|map| {
+        let (update_action, proximity_emit): (
+            Option<(WebviewWindow, bool)>,
+            Option<(AppHandle, crate::db::PetCursorProximityPayload)>,
+        ) = PET_INPUTS.with(|map| {
             let mut map = map.borrow_mut();
-            let entry = map.get_mut(&key)?;
+            let Some(entry) = map.get_mut(&key) else {
+                return (None, None);
+            };
             if !entry.gate.can_probe_hit_test(!entry.cached_regions.is_empty()) {
                 set_hit_test_timer_interval(hwnd, entry, 0);
-                return None;
+                let clear_prox = if entry.was_near {
+                    entry.was_near = false;
+                    Some((
+                        entry.app.clone(),
+                        crate::db::PetCursorProximityPayload {
+                            near: false,
+                            dx: 0.0,
+                            dy: 0.0,
+                            dist: 999.0,
+                        },
+                    ))
+                } else {
+                    None
+                };
+                return (None, clear_prox);
             }
 
             let cursor_in_rect = got_rect
@@ -664,18 +1269,20 @@ mod windows {
             let probe_key = (pt.x, pt.y, rect.left, rect.top);
 
             if !force_probe && entry.last_cursor_pt == Some(cur_pt) {
-                if !cursor_in_rect && entry.current_transparent == Some(true) {
+                if !cursor_in_rect && entry.current_transparent == Some(true) && !entry.was_near {
                     // O(1) stationary early return outside the window rect: back off after >3s.
                     if now.duration_since(entry.last_move_at) >= PET_HIT_TEST_STATIONARY_BACKOFF {
                         set_hit_test_timer_interval(hwnd, entry, PET_HIT_TEST_IDLE_POLL_MS);
                     }
-                    return None;
+                    return (None, None);
                 }
-                if cursor_in_rect && entry.last_probe_key == Some(probe_key) {
-                    // Cursor and pet window are both stationary inside rect: stay responsive at 80ms
-                    // with O(1) early return.
-                    set_hit_test_timer_interval(hwnd, entry, PET_HIT_TEST_FAST_POLL_MS);
-                    return None;
+                if entry.last_probe_key == Some(probe_key) {
+                    if now.duration_since(entry.last_move_at) >= PET_HIT_TEST_STATIONARY_BACKOFF {
+                        set_hit_test_timer_interval(hwnd, entry, PET_HIT_TEST_IDLE_POLL_MS);
+                    } else {
+                        set_hit_test_timer_interval(hwnd, entry, PET_HIT_TEST_FAST_POLL_MS);
+                    }
+                    return (None, None);
                 }
             } else {
                 entry.last_cursor_pt = Some(cur_pt);
@@ -685,21 +1292,57 @@ mod windows {
             entry.last_probe_key = Some(probe_key);
             set_hit_test_timer_interval(hwnd, entry, PET_HIT_TEST_FAST_POLL_MS);
 
+            let scale = entry.window.scale_factor().unwrap_or(1.0).max(0.5);
+            let local_x = if got_rect {
+                (pt.x - rect.left) as f64 / scale
+            } else {
+                -9999.0
+            };
+            let local_y = if got_rect {
+                (pt.y - rect.top) as f64 / scale
+            } else {
+                -9999.0
+            };
+
             let want_transparent = if !cursor_in_rect {
                 true
             } else {
-                let scale = entry.window.scale_factor().unwrap_or(1.0).max(0.5);
-                let local_x = (pt.x - rect.left) as f64 / scale;
-                let local_y = (pt.y - rect.top) as f64 / scale;
                 !point_hits_any_region(local_x, local_y, &entry.cached_regions)
             };
 
-            if entry.current_transparent != Some(want_transparent) {
+            let prox = if entry.proximity_enabled && got_rect {
+                entry.cached_regions.first().and_then(|body| {
+                    compute_cursor_proximity(local_x, local_y, body, entry.was_near).map(|p| {
+                        entry.was_near = p.near;
+                        (entry.app.clone(), p)
+                    })
+                })
+            } else if entry.was_near {
+                entry.was_near = false;
+                Some((
+                    entry.app.clone(),
+                    crate::db::PetCursorProximityPayload {
+                        near: false,
+                        dx: 0.0,
+                        dy: 0.0,
+                        dist: 999.0,
+                    },
+                ))
+            } else {
+                None
+            };
+
+            let trans_action = if entry.current_transparent != Some(want_transparent) {
                 Some((entry.window.clone(), want_transparent))
             } else {
                 None
-            }
+            };
+            (trans_action, prox)
         });
+
+        if let Some((app, payload)) = proximity_emit {
+            let _ = app.emit_to(DESKTOP_PET_LABEL, EVENT_PET_CURSOR_PROXIMITY, payload);
+        }
 
         if let Some((win, want_transparent)) = update_action {
             if crate::platform::windows::set_desktop_pet_click_through(&win, want_transparent)
@@ -923,6 +1566,37 @@ mod windows {
             }
         });
         Ok(())
+    }
+
+    pub fn set_cursor_proximity_enabled(window: &WebviewWindow, enabled: bool) {
+        let Ok(hwnd) = valid_hwnd(window) else {
+            return;
+        };
+        dispatch_to_ui_thread(window, hwnd, false, move |h| {
+            let key = h as isize;
+            let clear_emit = PET_INPUTS.with(|map| {
+                let mut map = map.borrow_mut();
+                let entry = map.get_mut(&key)?;
+                entry.proximity_enabled = enabled;
+                if !enabled && entry.was_near {
+                    entry.was_near = false;
+                    return Some(entry.app.clone());
+                }
+                None
+            });
+            if let Some(app) = clear_emit {
+                let _ = app.emit_to(
+                    DESKTOP_PET_LABEL,
+                    EVENT_PET_CURSOR_PROXIMITY,
+                    crate::db::PetCursorProximityPayload {
+                        near: false,
+                        dx: 0.0,
+                        dy: 0.0,
+                        dist: 999.0,
+                    },
+                );
+            }
+        });
     }
 
     pub fn clear_hit_regions(window: &WebviewWindow) {
@@ -1493,5 +2167,41 @@ mod tests {
         assert!(!should_run_hit_test_probe(false, false));
         assert!(should_run_hit_test_probe(false, true));
         assert!(should_run_hit_test_probe(true, false));
+    }
+
+    #[test]
+    fn compute_cursor_proximity_honors_80px_enter_and_96px_leave_hysteresis() {
+        let body = PetHitRegion {
+            x: 80.0,
+            y: 120.0,
+            width: 100.0,
+            height: 100.0,
+            radius: 20.0,
+        };
+
+        // Far outside (> 80px) when not near -> None
+        assert!(compute_cursor_proximity(270.0, 170.0, &body, false).is_none());
+
+        // Inside 80px to the right of body (body right edge = 180, cursor x = 240 -> dist = 60) -> near=true, dx > 0
+        let right_near = compute_cursor_proximity(240.0, 155.0, &body, false).unwrap();
+        assert!(right_near.near);
+        assert!(right_near.dx > 0.0);
+        assert!((right_near.dist - 60.0).abs() < 0.2);
+
+        // Inside hysteresis band (dist = 88px: >80px enter, <=96px leave) -> stays near when was_near=true, ignored when false
+        assert!(compute_cursor_proximity(268.0, 170.0, &body, false).is_none());
+        let hyst = compute_cursor_proximity(268.0, 170.0, &body, true).unwrap();
+        assert!(hyst.near);
+
+        // Beyond 96px leave edge -> emits single near=false when was_near=true, then None on subsequent probes
+        let exit = compute_cursor_proximity(280.0, 170.0, &body, true).unwrap();
+        assert!(!exit.near);
+        assert!(compute_cursor_proximity(280.0, 170.0, &body, false).is_none());
+
+        // Above-left of head -> dx < 0, dy < 0
+        let above_left = compute_cursor_proximity(40.0, 80.0, &body, false).unwrap();
+        assert!(above_left.near);
+        assert!(above_left.dx < 0.0);
+        assert!(above_left.dy < 0.0);
     }
 }

@@ -20,8 +20,6 @@ use crate::window::geometry::{DockSide, MonitorRect};
 use crate::window::pet_events::{self, PetEventFrequency, MICRO_EVENT_LIFETIME};
 use crate::window::pet_input::{self, PetHitRegion};
 use crate::window::pet_memory::{self, CivilDate, MealSlot, PetLifeEventDto, PetMemorySummaryDto};
-#[cfg(any(not(target_os = "macos"), test))]
-use crate::window::pet_physics::monitor_scale_at;
 use crate::window::pet_physics::habits::{
     resolve_habit_profile, select_habit, HabitContext, HabitEffect, HabitLocation, HabitProfile,
     HabitTimeBand,
@@ -34,14 +32,16 @@ use crate::window::pet_physics::{
     compute_bottom_strip_x_bounds, compute_jump_to_perch, compute_release_velocity_scaled,
     ensure_pet_on_visible_monitors, find_nearest_monitor_index,
     find_nearest_screen_outer_edge_target, find_nearest_visible_window_climb_target,
-    initial_pet_position_for_size, resolve_locomotion_anim, step_air, step_ball,
-    step_bottom_strip_walk_with_braking, step_chase_cursor, step_chase_cursor_with_stop_dist,
-    step_climb, step_drag_pendulum_with_velocity, step_floor_walk_with_braking, step_mantle,
-    step_walk_toward_x, step_window_top_walk_with_braking, try_air_wall_catch,
-    try_attach_climb_target, try_attach_screen_edge_climb_within, try_attach_window_climb,
-    try_start_window_climb_down, validate_supporting_surface, ClimbDirection, ClimbTarget,
-    ClimbTargetKind, PetBody, PetDesktopZoneMode, PetFacing, PetStripAlign, PetSurface,
-    WalkTowardStatus, MAX_DIRECT_CLIMB_ATTACH_DIST, PET_WALK_SPEED, PET_WINDOW_SIZE,
+    find_neighbor_below, has_horizontal_neighbor, initial_pet_position_for_size,
+    is_window_perchable, is_window_top_occluded, monitor_scale_at, resolve_locomotion_anim,
+    sanitize_scale, step_air, step_ball, step_bottom_strip_walk_with_braking, step_chase_cursor,
+    step_chase_cursor_with_stop_dist, step_climb, step_drag_pendulum_with_velocity,
+    step_floor_walk_with_braking, step_mantle, step_walk_toward_x,
+    step_window_top_walk_with_braking, try_air_wall_catch, try_attach_climb_target,
+    try_attach_screen_edge_climb_within, try_attach_window_climb, try_start_window_climb_down,
+    validate_supporting_surface, ClimbDirection, ClimbTarget, ClimbTargetKind, PetBody,
+    PetDesktopZoneMode, PetFacing, PetStripAlign, PetSurface, WalkTowardStatus,
+    MAX_DIRECT_CLIMB_ATTACH_DIST, PET_WALK_SPEED, PET_WINDOW_SIZE,
 };
 use crate::window::pet_expedition::PetPostcardDto;
 use crate::window::pet_hook;
@@ -122,6 +122,13 @@ const PET_MENU_WIDTH: f64 = 228.0;
 const PET_MENU_GAP: f64 = 10.0;
 const PET_MENU_MAX_HEIGHT: f64 = 468.0;
 const PET_MENU_PAD: f64 = 8.0;
+const PET_BUBBLE_WING_HORIZ_MAX: f64 = 176.0;
+const PET_BUBBLE_WING_BOTTOM_MAX: f64 = 68.0;
+const DRAG_SCRUFF_EASE_SECS: f64 = 0.16;
+const DRAG_FACING_FLIP_VX: f64 = 220.0;
+const DRAG_FACING_FLIP_COOLDOWN: Duration = Duration::from_millis(380);
+const TEASE_PAW_COOLDOWN: Duration = Duration::from_secs(5);
+const HOVER_GREET_COOLDOWN: Duration = Duration::from_secs(10);
 const WINDOW_TOP_CHECK_INTERVAL: Duration = Duration::from_millis(2500);
 const ZMEMO_MOVE_NOTIFY_DEBOUNCE: Duration = Duration::from_millis(200);
 const CHASING_SLEEP_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -254,6 +261,31 @@ impl SedentaryTracker {
 }
 
 static PET_CLICK_THROUGH_CACHE: AtomicBool = AtomicBool::new(false);
+static PET_BUBBLE_WINGS: Mutex<(f64, f64, f64)> = Mutex::new((0.0, 0.0, 0.0));
+
+fn current_bubble_wings() -> (f64, f64, f64) {
+    PET_BUBBLE_WINGS
+        .lock()
+        .map(|g| *g)
+        .unwrap_or((0.0, 0.0, 0.0))
+}
+
+fn set_bubble_wings(next: (f64, f64, f64)) {
+    if let Ok(mut g) = PET_BUBBLE_WINGS.lock() {
+        *g = next;
+    }
+}
+
+fn reset_bubble_wings() -> bool {
+    match PET_BUBBLE_WINGS.lock() {
+        Ok(mut g) => {
+            let had = g.0 > 0.5 || g.1 > 0.5 || g.2 > 0.5;
+            *g = (0.0, 0.0, 0.0);
+            had
+        }
+        Err(_) => false,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PetActivityLevel {
@@ -352,6 +384,42 @@ const XIAOMAN_PURR_LINES: &[&str] = &[
     "呼噜呼噜～小满的小脑袋只给你摸",
     "下巴这里，对，就是这里 💖",
     "小满很满意，准许再摸一会儿",
+];
+
+const HEAD_RUB_LINES_CAT: &[&str] = &[
+    "摸头杀！小满最吃这一套啦～",
+    "耳后挠一挠，呼噜引擎启动 💖",
+    "呼噜呼噜…再摸两下我就融化啦",
+];
+
+const HEAD_RUB_LINES_OTHER: &[&str] = &[
+    "摸摸头最舒服啦～精力回满 ✨",
+    "乖乖仰起小脑袋等你再摸一下 💖",
+    "蹭蹭手心，今天也要一起加油！",
+];
+
+const BELLY_TRUST_LINES: &[&str] = &[
+    "好吧，只准摸一下软肚皮哦 💖",
+    "翻肚皮给你看！说明超信任你啦 ✨",
+    "呼噜～软乎乎的小肚子借你暖手",
+];
+
+const BELLY_SHY_LINES: &[&str] = &[
+    "痒痒的！肚皮可是很敏感的啦～",
+    "欸嘿，先多陪我一会儿才给摸肚皮哦～",
+    "呜哇！突然偷袭小肚子犯规啦",
+];
+
+const TAIL_POKE_LINES: &[&str] = &[
+    "尾巴不能随便戳啦！",
+    "再摸尾巴我要拍你鼠标咯～",
+    "尾巴是我的平衡器，轻一点呀！",
+];
+
+const TEASE_PAW_LINES: &[&str] = &[
+    "别晃啦，我抓到你鼠标了！",
+    "啪！抓到小光标～",
+    "哼哼，在眼前晃来晃去是想逗我玩嘛？",
 ];
 
 /// Single switch mirroring `src/lib/pet/xiaoman/clips.ts::XIAOMAN_ROLL_ENABLED`.
@@ -463,12 +531,18 @@ struct PetRuntime {
     habit_profile: HabitProfile,
     dragging: bool,
     drag_anchor: (f64, f64),
+    drag_grab_anchor: (f64, f64),
+    drag_scruff_anchor: (f64, f64),
     drag_started_at: Option<Instant>,
     drag_start_pos: (f64, f64),
     drag_prev_cursor: Option<(f64, f64, Instant)>,
     drag_prev_vx: f64,
+    last_drag_flip_at: Option<Instant>,
     drag_samples: Vec<(f64, f64, Instant)>,
     last_drag_emit: Option<Instant>,
+    last_tease_at: Option<Instant>,
+    last_hover_greet_at: Option<Instant>,
+    cached_monitors: Vec<MonitorRect>,
     bubble_clear_at: Option<Instant>,
     pose_reset_at: Option<Instant>,
     pending_reset_kind: RestSettleKind,
@@ -574,12 +648,18 @@ impl PetRuntime {
             habit_profile: HabitProfile::Cat,
             dragging: false,
             drag_anchor: (PET_WINDOW_SIZE * 0.5, PET_WINDOW_SIZE * 0.5),
+            drag_grab_anchor: (PET_WINDOW_SIZE * 0.5, PET_WINDOW_SIZE * 0.5),
+            drag_scruff_anchor: (PET_WINDOW_SIZE * 0.5, PET_WINDOW_SIZE * 0.35),
             drag_started_at: None,
             drag_start_pos: (200.0, 200.0),
             drag_prev_cursor: None,
             drag_prev_vx: 0.0,
+            last_drag_flip_at: None,
             drag_samples: Vec::with_capacity(16),
             last_drag_emit: None,
+            last_tease_at: None,
+            last_hover_greet_at: None,
+            cached_monitors: Vec::new(),
             bubble_clear_at: None,
             pose_reset_at: None,
             pending_reset_kind: RestSettleKind::Natural,
@@ -716,7 +796,45 @@ impl PetRuntime {
                 }
             }
         }
+        let has_hook_badge = !dto.sleeping
+            && !self.menu_open
+            && self.focus_mode != PetFocusMode::Muted
+            && self.focus_mode != PetFocusMode::Ghost
+            && self.focus_mode != PetFocusMode::Hidden
+            && dto
+                .hook_state
+                .as_deref()
+                .map(|s| {
+                    let t = s.trim();
+                    !t.is_empty() && !t.eq_ignore_ascii_case("idle")
+                })
+                .unwrap_or(false)
+            && dto
+                .hook_summary
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+        let has_bubble_overlay = dto.bubble_text.is_some() || has_hook_badge;
+        let (placement, visible_top, wing_left, wing_right, wing_bottom) =
+            compute_pet_bubble_layout(
+                &self.cached_monitors,
+                &self.body,
+                has_bubble_overlay,
+                self.menu_open,
+                self.dragging,
+            );
+        dto.bubble_placement = placement;
+        dto.visible_top_in_stage = visible_top;
+        dto.bubble_wing_left = wing_left;
+        dto.bubble_wing_right = wing_right;
+        dto.bubble_wing_bottom = wing_bottom;
         dto
+    }
+
+    fn update_cached_monitors(&mut self, monitors: &[MonitorRect]) {
+        if !monitors.is_empty() {
+            self.cached_monitors = monitors.to_vec();
+        }
     }
 
     /// Defer only expired background sampling timers (mouse charge + system metrics) during
@@ -2271,10 +2389,15 @@ impl PetRuntime {
             self.body.active_toy = None;
             self.activity = PetActivity::Idle;
             if let Some(anim) = eff.settle_anim {
+                let dur_ms = anim_visual_duration_ms(anim, self.is_xiaoman()).max(1400);
+                let until = now + Duration::from_millis(dur_ms);
                 self.body.pose = "sit".to_string();
                 self.body.anim = anim.to_string();
                 self.body.mood = "cozy".to_string();
-                self.pose_reset_at = Some(now + Duration::from_millis(1400));
+                self.pose_reset_at = Some(until);
+                if is_big_action_anim(anim) {
+                    self.big_action_until = Some(until);
+                }
                 self.pending_reset_kind = RestSettleKind::Natural;
             } else {
                 self.settle_to_rest(now, local_hour, RestSettleKind::AfterMove);
@@ -2407,11 +2530,16 @@ impl PetRuntime {
         self.clear_meal_bowl();
         self.dragging = true;
         let win_size = self.body.window_size.max(PET_WINDOW_SIZE);
-        self.drag_anchor = (anchor_x.clamp(0.0, win_size), anchor_y.clamp(0.0, win_size));
+        let clamped_anchor = (anchor_x.clamp(0.0, win_size), anchor_y.clamp(0.0, win_size));
+        let scruff_y = (win_size - self.body.sprite_width * 0.96).clamp(16.0, win_size * 0.55);
+        self.drag_grab_anchor = clamped_anchor;
+        self.drag_scruff_anchor = (win_size * 0.5, scruff_y);
+        self.drag_anchor = clamped_anchor;
         self.drag_started_at = Some(now);
         self.drag_start_pos = (self.body.x, self.body.y);
         self.drag_prev_cursor = cursor.map(|(cx, cy)| (cx, cy, now));
         self.drag_prev_vx = 0.0;
+        self.last_drag_flip_at = None;
         self.drag_samples.clear();
         let (init_x, init_y) = (self.body.x, self.body.y);
         self.drag_samples.push((init_x, init_y, now));
@@ -3162,10 +3290,17 @@ impl PetRuntime {
                     } else {
                         "pat".to_string()
                     };
+                    let dur_ms = if xiaoman_in_place {
+                        2400
+                    } else {
+                        anim_visual_duration_ms("roll", self.is_xiaoman()).max(2400)
+                    };
+                    let until = now + Duration::from_millis(dur_ms);
                     self.body.bubble_kind = "chat".to_string();
                     self.body.bubble_text = Some(line);
-                    self.bubble_clear_at = Some(now + Duration::from_millis(3200));
-                    self.pose_reset_at = Some(now + Duration::from_millis(2400));
+                    self.bubble_clear_at = Some(now + Duration::from_millis(dur_ms.max(3200)));
+                    self.pose_reset_at = Some(until);
+                    self.big_action_until = Some(until);
                     self.pending_reset_kind = if xiaoman_in_place {
                         RestSettleKind::Preserve
                     } else {
@@ -3204,6 +3339,269 @@ impl PetRuntime {
         self.next_autonomy_at = now + delay;
         self.apply_affection_delta(delta);
         delta
+    }
+
+    /// Multi-zone body click reaction (`"head"` | `"belly"` | `"tail"`).
+    /// Respects big-action non-interruption and preserves rest pose cleanly.
+    fn handle_zone_click(&mut self, zone: &str, now: Instant) -> i64 {
+        self.last_interaction_at = now;
+        self.record_user_activity(now);
+        self.last_explicit_interaction_at = Some(now);
+
+        if self.big_action_until.map(|t| now < t).unwrap_or(false) {
+            self.last_click_at = Some(now);
+            let should_update_bubble = self
+                .last_click_bubble_at
+                .map(|t| now.saturating_duration_since(t) >= CLICK_BUBBLE_THROTTLE)
+                .unwrap_or(true);
+            if should_update_bubble {
+                self.last_click_bubble_at = Some(now);
+                let line = match zone {
+                    "head" => self.pick_from(if self.habit_profile == HabitProfile::Cat {
+                        HEAD_RUB_LINES_CAT
+                    } else {
+                        HEAD_RUB_LINES_OTHER
+                    }),
+                    "belly" => self.pick_from(BELLY_SHY_LINES),
+                    _ => self.pick_from(TAIL_POKE_LINES),
+                };
+                self.body.bubble_kind = "chat".to_string();
+                self.body.bubble_text = Some(line);
+                self.bubble_clear_at = Some(now + Duration::from_millis(2400));
+            }
+            return self.apply_affection_delta(1);
+        }
+
+        if self
+            .small_click_lock_until
+            .map(|t| now < t)
+            .unwrap_or(false)
+            && is_small_click_anim(&self.body.anim)
+        {
+            return self.apply_affection_delta(1);
+        }
+
+        if let Some(rp) = RestPose::parse(&self.body.pose) {
+            self.last_rest_pose = rp;
+        }
+        self.interrupt_for_user_interaction(now);
+        self.last_click_at = Some(now);
+        self.last_click_bubble_at = Some(now);
+
+        let step = self.click_cycle;
+        self.click_cycle = self.click_cycle.wrapping_add(1);
+
+        let delta = match zone {
+            "head" => {
+                let anim = match step % 3 {
+                    0 => "pat",
+                    1 => "shy",
+                    _ => "tilt",
+                };
+                let dur_ms = anim_visual_duration_ms(anim, self.is_xiaoman());
+                let line = self.pick_from(if self.habit_profile == HabitProfile::Cat {
+                    HEAD_RUB_LINES_CAT
+                } else {
+                    HEAD_RUB_LINES_OTHER
+                });
+                self.body.mood = "happy".to_string();
+                self.body.pose = self.last_rest_pose.as_str().to_string();
+                self.body.anim = anim.to_string();
+                self.body.bubble_kind = "chat".to_string();
+                self.body.bubble_text = Some(line);
+                self.small_click_lock_until = Some(now + SMALL_CLICK_LOCK_DURATION);
+                self.pose_reset_at = Some(now + Duration::from_millis(dur_ms));
+                self.pending_reset_kind = RestSettleKind::Preserve;
+                self.bubble_clear_at = Some(now + Duration::from_millis(dur_ms.max(2400) + 500));
+                1
+            }
+            "belly" => {
+                let grounded = matches!(self.body.surface, PetSurface::Floor | PetSurface::WindowTop);
+                if self.habit_profile == HabitProfile::Cat
+                    && self.body.affection >= 35
+                    && grounded
+                    && (!self.is_xiaoman() || XIAOMAN_ROLL_ENABLED)
+                {
+                    let anim = if (step & 1) == 0 { "roll" } else { "knead" };
+                    let dur_ms = anim_visual_duration_ms(anim, self.is_xiaoman());
+                    let until = now + Duration::from_millis(dur_ms);
+                    let line = self.pick_from(BELLY_TRUST_LINES);
+                    self.body.mood = "happy".to_string();
+                    self.body.pose = "happy".to_string();
+                    self.body.anim = anim.to_string();
+                    self.body.bubble_kind = "chat".to_string();
+                    self.body.bubble_text = Some(line);
+                    self.big_action_until = Some(until);
+                    self.pose_reset_at = Some(until);
+                    self.pending_reset_kind = RestSettleKind::Preserve;
+                    self.bubble_clear_at =
+                        Some(now + Duration::from_millis(dur_ms.max(2600) + 600));
+                    2
+                } else {
+                    let anim = match self.habit_profile {
+                        HabitProfile::Puppy => "wag",
+                        HabitProfile::Pixel => "nod",
+                        HabitProfile::Cat => "shy",
+                    };
+                    let dur_ms = anim_visual_duration_ms(anim, self.is_xiaoman());
+                    let line = self.pick_from(BELLY_SHY_LINES);
+                    self.body.mood = "cozy".to_string();
+                    self.body.pose = self.last_rest_pose.as_str().to_string();
+                    self.body.anim = anim.to_string();
+                    self.body.bubble_kind = "chat".to_string();
+                    self.body.bubble_text = Some(line);
+                    self.small_click_lock_until = Some(now + SMALL_CLICK_LOCK_DURATION);
+                    self.pose_reset_at = Some(now + Duration::from_millis(dur_ms));
+                    self.pending_reset_kind = RestSettleKind::Preserve;
+                    self.bubble_clear_at =
+                        Some(now + Duration::from_millis(dur_ms.max(2400) + 500));
+                    1
+                }
+            }
+            _ => {
+                // "tail"
+                let grounded = matches!(self.body.surface, PetSurface::Floor | PetSurface::WindowTop);
+                let (pose, anim, is_big) = if self.habit_profile == HabitProfile::Cat && grounded {
+                    if (step & 1) == 0 {
+                        ("sit", "bat-edge", true)
+                    } else {
+                        (self.last_rest_pose.as_str(), "snub", false)
+                    }
+                } else {
+                    (self.last_rest_pose.as_str(), "alert", false)
+                };
+                let dur_ms = anim_visual_duration_ms(anim, self.is_xiaoman());
+                let until = now + Duration::from_millis(dur_ms);
+                let line = self.pick_from(TAIL_POKE_LINES);
+                self.body.mood = if is_big { "mischief" } else { "cozy" }.to_string();
+                self.body.pose = pose.to_string();
+                self.body.anim = anim.to_string();
+                self.body.bubble_kind = "chat".to_string();
+                self.body.bubble_text = Some(line);
+                if is_big {
+                    self.big_action_until = Some(until);
+                } else {
+                    self.small_click_lock_until = Some(now + SMALL_CLICK_LOCK_DURATION);
+                }
+                self.pose_reset_at = Some(until);
+                self.pending_reset_kind = RestSettleKind::Preserve;
+                self.bubble_clear_at = Some(now + Duration::from_millis(dur_ms.max(2400) + 500));
+                1
+            }
+        };
+
+        let delay = self.next_autonomy_delay();
+        self.next_autonomy_at = now + delay;
+        self.apply_affection_delta(delta);
+        delta
+    }
+
+    /// Face-front cursor tease -> playful paw swat (`bat-edge` / `hop`) with cooldown guard.
+    fn handle_tease_paw(&mut self, now: Instant) -> i64 {
+        if self.dragging
+            || self.body.sleeping
+            || self.activity != PetActivity::Idle
+            || !matches!(self.body.surface, PetSurface::Floor | PetSurface::WindowTop)
+            || self.big_action_until.map(|t| now < t).unwrap_or(false)
+        {
+            return 0;
+        }
+        if self
+            .last_tease_at
+            .map(|t| now.saturating_duration_since(t) < TEASE_PAW_COOLDOWN)
+            .unwrap_or(false)
+        {
+            return 0;
+        }
+        self.last_tease_at = Some(now);
+        self.last_interaction_at = now;
+        self.record_user_activity(now);
+        if let Some(rp) = RestPose::parse(&self.body.pose) {
+            self.last_rest_pose = rp;
+        }
+
+        let anim = match self.habit_profile {
+            HabitProfile::Cat => "bat-edge",
+            HabitProfile::Puppy => "hop",
+            HabitProfile::Pixel => "perk",
+        };
+        let dur_ms = anim_visual_duration_ms(anim, self.is_xiaoman());
+        let until = now + Duration::from_millis(dur_ms);
+        let line = self.pick_from(TEASE_PAW_LINES);
+        self.body.mood = "excited".to_string();
+        self.body.pose = if anim == "bat-edge" {
+            "sit".to_string()
+        } else {
+            self.last_rest_pose.as_str().to_string()
+        };
+        self.body.anim = anim.to_string();
+        self.body.bubble_kind = "chat".to_string();
+        self.body.bubble_text = Some(line);
+        self.pose_reset_at = Some(until);
+        self.big_action_until = Some(until);
+        self.pending_reset_kind = RestSettleKind::Preserve;
+        self.bubble_clear_at = Some(now + Duration::from_millis(dur_ms.max(2200) + 400));
+        self.apply_affection_delta(1);
+        1
+    }
+
+    /// Lightweight facing turn toward a nearby cursor without interrupting actions or autonomy.
+    fn handle_cursor_look(&mut self, facing: PetFacing, now: Instant) -> bool {
+        if self.dragging
+            || self.menu_open
+            || self.off_work_away
+            || self.body.sleeping
+            || self.deep_sleep_active
+            || self.activity != PetActivity::Idle
+            || !matches!(self.body.surface, PetSurface::Floor | PetSurface::WindowTop)
+            || self.big_action_until.map(|t| now < t).unwrap_or(false)
+            || self.pose_reset_at.map(|t| now < t).unwrap_or(false)
+        {
+            return false;
+        }
+        if self.body.facing == facing {
+            return false;
+        }
+        self.body.facing = facing;
+        true
+    }
+
+    /// Subtle first-approach near-cursor greeting (silent micro-perk/tilt, zero bubble spam).
+    fn handle_hover_greet(&mut self, now: Instant) -> bool {
+        if self.dragging
+            || self.menu_open
+            || self.off_work_away
+            || self.body.sleeping
+            || self.deep_sleep_active
+            || self.activity != PetActivity::Idle
+            || !matches!(self.body.surface, PetSurface::Floor | PetSurface::WindowTop)
+            || self.big_action_until.map(|t| now < t).unwrap_or(false)
+            || self.pose_reset_at.map(|t| now < t).unwrap_or(false)
+        {
+            return false;
+        }
+        if self
+            .last_hover_greet_at
+            .map(|t| now.saturating_duration_since(t) < HOVER_GREET_COOLDOWN)
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        self.last_hover_greet_at = Some(now);
+        if let Some(rp) = RestPose::parse(&self.body.pose) {
+            self.last_rest_pose = rp;
+        }
+        let anim = if (self.next_rand() & 1) == 0 {
+            "perk"
+        } else {
+            "tilt"
+        };
+        let dur_ms = anim_visual_duration_ms(anim, self.is_xiaoman()).min(850);
+        self.body.pose = self.last_rest_pose.as_str().to_string();
+        self.body.anim = anim.to_string();
+        self.pose_reset_at = Some(now + Duration::from_millis(dur_ms));
+        self.pending_reset_kind = RestSettleKind::Preserve;
+        true
     }
 
     fn start_ball_play(
@@ -3797,72 +4195,126 @@ fn anim_visual_duration_ms(anim: &str, is_xiaoman: bool) -> u64 {
         "nod" => 1650,
         "shy" => 1500,
         "pat" => 1500,
-        "hop" => 1050,
-        "celebrate" => 1150,
+        "hop" => {
+            if is_xiaoman {
+                1450
+            } else {
+                1050
+            }
+        }
+        "celebrate" => {
+            if is_xiaoman {
+                1500
+            } else {
+                1150
+            }
+        }
         "land" => 400,
         "pickup" => 190,
         "mantle" => 360,
-        "alert" => 580,
+        "alert" => {
+            if is_xiaoman {
+                1350
+            } else {
+                580
+            }
+        }
         "stretch" => {
             if is_xiaoman {
-                2150
+                3000
             } else {
                 2000
             }
         }
         "lick-paw" => {
             if is_xiaoman {
-                1950
+                2550
             } else {
                 2000
             }
         }
         "knead" => {
             if is_xiaoman {
-                1920
+                2750
             } else {
                 2100
             }
         }
         "loaf" => 2550,
-        "pounce" => 1400,
-        "bat-edge" | "wave" | "push-ball" => 1550,
-        "snub" => 1750,
+        "pounce" => {
+            if is_xiaoman {
+                2200
+            } else {
+                1400
+            }
+        }
+        "bat-edge" | "wave" | "push-ball" => {
+            if is_xiaoman {
+                2200
+            } else {
+                1550
+            }
+        }
+        "snub" => {
+            if is_xiaoman {
+                2000
+            } else {
+                1750
+            }
+        }
         "chase-tail" => 1950,
         "dig" => 1550,
         "wait-lie" => 2400,
         "fetch-ball" => 2050,
-        "greet" => 1850,
+        "greet" => {
+            if is_xiaoman {
+                2200
+            } else {
+                1850
+            }
+        }
         "wag" => 1800,
         "pixel-beep" => 1750,
         "pixel-scan" => 1800,
         "pixel-charge" => 1850,
         "roll" => {
             if is_xiaoman {
-                2150
+                3050
             } else {
                 1100
             }
         }
         "eat" | "munch" => {
             if is_xiaoman {
-                2120
+                2650
             } else {
                 1350
             }
         }
         "yawn" => {
             if is_xiaoman {
-                2350
+                2950
             } else {
                 2150
             }
         }
-        "pout" => 1800,
-        "worried-shake" => 1250,
+        "pout" => {
+            if is_xiaoman {
+                2000
+            } else {
+                1800
+            }
+        }
+        "worried-shake" => {
+            if is_xiaoman {
+                2200
+            } else {
+                1250
+            }
+        }
         "scratch" => {
             if is_xiaoman {
-                1750
+                2200
             } else {
                 1650
             }
@@ -4176,6 +4628,141 @@ fn collect_desktop_monitors(app: &AppHandle) -> Vec<MonitorRect> {
     Vec::new()
 }
 
+/// Pure 4-way anti-overflow bubble layout calculator.
+/// Returns `(placement, visible_top_in_stage, wing_left, wing_right, wing_bottom)` in logical CSS px.
+/// Wings are only allocated when an active bubble/hook overlay needs side/bottom space outside the
+/// compact pet square, keeping the pet's exact screen coordinates locked (`win_x + wing_left * scale == body.x`).
+pub(crate) fn compute_pet_bubble_layout(
+    monitors: &[MonitorRect],
+    body: &PetBody,
+    has_bubble_overlay: bool,
+    menu_open: bool,
+    dragging: bool,
+) -> (String, f64, f64, f64, f64) {
+    if monitors.is_empty() {
+        return ("top".to_string(), 0.0, 0.0, 0.0, 0.0);
+    }
+    let scale = sanitize_scale(body.current_scale);
+    let stage = body.window_size.max(PET_WINDOW_SIZE);
+    let pet_desk = stage * scale;
+    let mon_idx =
+        find_nearest_monitor_index(monitors, body.x + pet_desk * 0.5, body.y + pet_desk * 0.5)
+            .unwrap_or(0);
+    let mon = &monitors[mon_idx];
+    let mon_scale = sanitize_scale(mon.scale_factor);
+    let eff_scale = if (mon_scale - scale).abs() > 0.05 {
+        mon_scale
+    } else {
+        scale
+    };
+    let eff_pet_desk = stage * eff_scale;
+
+    let visible_top_in_stage = ((mon.work_y - body.y) / eff_scale).clamp(0.0, stage);
+    let head_height = match body.pose.as_str() {
+        "lie" | "sleep" => body.sprite_width * 0.62,
+        "sit" => body.sprite_width * 0.80,
+        "climb" => body.sprite_width * 1.05,
+        _ => body.sprite_width * 0.96,
+    };
+    let head_top_in_stage = (stage - head_height).clamp(0.0, stage);
+    let visible_above_head = (head_top_in_stage - visible_top_in_stage).max(0.0);
+
+    let space_left = ((body.x - mon.work_x) / eff_scale).max(0.0);
+    let space_right =
+        (((mon.work_x + mon.work_width) - (body.x + eff_pet_desk)) / eff_scale).max(0.0);
+    let space_bottom =
+        (((mon.work_y + mon.work_height) - (body.y + eff_pet_desk)) / eff_scale).max(0.0);
+
+    let placement = match body.surface {
+        PetSurface::ClimbRight => {
+            if space_left >= 96.0 {
+                "left"
+            } else if visible_above_head >= 68.0 {
+                "top"
+            } else if space_right >= 96.0 {
+                "right"
+            } else if space_bottom >= 56.0 {
+                "bottom"
+            } else {
+                "left"
+            }
+        }
+        PetSurface::ClimbLeft => {
+            if space_right >= 96.0 {
+                "right"
+            } else if visible_above_head >= 68.0 {
+                "top"
+            } else if space_left >= 96.0 {
+                "left"
+            } else if space_bottom >= 56.0 {
+                "bottom"
+            } else {
+                "right"
+            }
+        }
+        _ => {
+            if visible_above_head >= 68.0 {
+                "top"
+            } else if space_left.max(space_right) >= 120.0 {
+                if space_right >= 156.0 && space_left >= 156.0 {
+                    match body.facing {
+                        PetFacing::Left => "left",
+                        PetFacing::Right => "right",
+                    }
+                } else if space_right >= space_left {
+                    "right"
+                } else {
+                    "left"
+                }
+            } else if space_bottom >= 56.0 {
+                "bottom"
+            } else if space_left.max(space_right) >= 72.0 {
+                if space_right >= space_left {
+                    "right"
+                } else {
+                    "left"
+                }
+            } else {
+                "top"
+            }
+        }
+    };
+
+    let allow_wings =
+        has_bubble_overlay && !menu_open && !dragging && body.surface != PetSurface::Air;
+    let quantize_wing = |avail: f64, max_wing: f64| -> f64 {
+        if avail >= max_wing {
+            max_wing
+        } else {
+            let q = (avail / 16.0).floor() * 16.0;
+            if q >= 24.0 {
+                q
+            } else {
+                0.0
+            }
+        }
+    };
+
+    let (wing_left, wing_right, wing_bottom) = if !allow_wings {
+        (0.0, 0.0, 0.0)
+    } else {
+        match placement {
+            "left" => (quantize_wing(space_left, PET_BUBBLE_WING_HORIZ_MAX), 0.0, 0.0),
+            "right" => (0.0, quantize_wing(space_right, PET_BUBBLE_WING_HORIZ_MAX), 0.0),
+            "bottom" => (0.0, 0.0, quantize_wing(space_bottom, PET_BUBBLE_WING_BOTTOM_MAX)),
+            _ => (0.0, 0.0, 0.0),
+        }
+    };
+
+    (
+        placement.to_string(),
+        (visible_top_in_stage * 10.0).round() / 10.0,
+        wing_left,
+        wing_right,
+        wing_bottom,
+    )
+}
+
 fn move_pet_window(
     win: &WebviewWindow,
     _monitors: &[MonitorRect],
@@ -4186,10 +4773,13 @@ fn move_pet_window(
 ) {
     crate::diagnostics::record_pet_move();
     let base_size = logical_window_size.max(PET_WINDOW_SIZE);
+    let (wl, wr, wb) = current_bubble_wings();
+    let win_w = base_size + wl + wr;
+    let win_h = base_size + wb;
     #[cfg(target_os = "macos")]
     {
         let _ = cur_scale;
-        let _ = platform::set_window_frame_logical(win, x, y, base_size, base_size, None);
+        let _ = platform::set_window_frame_logical(win, x - wl, y, win_w, win_h, None);
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -4207,8 +4797,14 @@ fn move_pet_window(
         } else {
             safe_cur_scale
         };
-        let size = base_size * scale;
-        let _ = platform::set_window_frame_desktop(win, x, y, size, size, None);
+        let _ = platform::set_window_frame_desktop(
+            win,
+            x - wl * scale,
+            y,
+            win_w * scale,
+            win_h * scale,
+            None,
+        );
     }
 }
 
@@ -4444,6 +5040,7 @@ fn close_menu_window_if_open(app: &AppHandle, monitors: &[MonitorRect]) {
             ))
         });
     if let Some((x, y, win_size, cur_scale)) = restore {
+        reset_bubble_wings();
         if let Some(win) = app.get_webview_window(DESKTOP_PET_LABEL) {
             let _ = pet_input::set_menu_open(&win, false);
             move_pet_window(&win, monitors, x, y, win_size, cur_scale);
@@ -4519,7 +5116,9 @@ fn apply_focus_mode_window(app: &AppHandle, mode: PetFocusMode) -> Result<bool, 
         PetFocusMode::Hidden => {
             let monitors = collect_desktop_monitors(app);
             close_menu_window_if_open(app, &monitors);
+            reset_bubble_wings();
             let _ = pet_input::set_menu_open(&win, false);
+            pet_input::set_cursor_proximity_enabled(&win, false);
             if let Err(err) = apply_desktop_pet_click_through(&win, false, false) {
                 crate::diagnostics::record_log(
                     "WARN",
@@ -4535,6 +5134,8 @@ fn apply_focus_mode_window(app: &AppHandle, mode: PetFocusMode) -> Result<bool, 
         PetFocusMode::Ghost => {
             let monitors = collect_desktop_monitors(app);
             close_menu_window_if_open(app, &monitors);
+            reset_bubble_wings();
+            pet_input::set_cursor_proximity_enabled(&win, false);
             apply_desktop_pet_click_through(&win, true, !was_visible)?;
             if !was_visible {
                 if let Err(err) = platform::show_desktop_pet_window(&win) {
@@ -6021,7 +6622,56 @@ pub fn sync_inwindow_pet_host(app: &AppHandle, reason: &str) {
     let _ = update_inwindow_host_and_emit(app, None, reason, true);
 }
 
+fn sync_pet_window_bubble_wings(app: &AppHandle, dto: &DesktopPetStateDto) {
+    let desired = (
+        dto.bubble_wing_left,
+        dto.bubble_wing_right,
+        dto.bubble_wing_bottom,
+    );
+    let current = current_bubble_wings();
+    let changed = (desired.0 - current.0).abs() > 0.5
+        || (desired.1 - current.1).abs() > 0.5
+        || (desired.2 - current.2).abs() > 0.5;
+    if !changed {
+        return;
+    }
+    let (can_apply, cur_scale) = engine()
+        .inner
+        .lock()
+        .map(|rt| {
+            let ok = rt.active
+                && !rt.dragging
+                && !rt.menu_open
+                && !rt.off_work_away
+                && rt.focus_mode != PetFocusMode::Hidden;
+            (ok, rt.body.current_scale)
+        })
+        .unwrap_or((false, 1.0));
+    if !can_apply {
+        return;
+    }
+    set_bubble_wings(desired);
+    if let Some(win) = app.get_webview_window(DESKTOP_PET_LABEL) {
+        let monitors = collect_desktop_monitors(app);
+        move_pet_window(&win, &monitors, dto.x, dto.y, dto.window_size, cur_scale);
+    }
+}
+
 fn emit_state(app: &AppHandle, dto: &DesktopPetStateDto) {
+    sync_pet_window_bubble_wings(app, dto);
+    if let Some(win) = app.get_webview_window(DESKTOP_PET_LABEL) {
+        let suppressed = engine()
+            .inner
+            .lock()
+            .map(|rt| rt.menu_open || rt.off_work_away || !rt.interactive_enabled)
+            .unwrap_or(false);
+        let should_track = !dto.sleeping
+            && !suppressed
+            && dto.surface != "drag"
+            && dto.focus_mode != "hidden"
+            && dto.focus_mode != "ghost";
+        pet_input::set_cursor_proximity_enabled(&win, should_track);
+    }
     crate::diagnostics::record_pet_emit();
     let _ = app.emit_to(DESKTOP_PET_LABEL, EVENT_DESKTOP_PET_STATE, dto);
 }
@@ -6104,6 +6754,7 @@ pub fn sync_pet_settings(app: &AppHandle, settings: &AppSettingsDto) {
             Err(_) => return,
         };
         let now = Instant::now();
+        rt.update_cached_monitors(&monitors);
         let species_changed = rt.concrete_species() != active_species;
         rt.pet_id = settings.pet_id.clone();
         rt.skin_id = settings.skin_id.clone();
@@ -6430,6 +7081,7 @@ fn destroy_desktop_pet(app: &AppHandle) {
     }
     crate::platform::tray::refresh_tray_off_work_state(false);
     PET_CLICK_THROUGH_CACHE.store(false, Ordering::Relaxed);
+    reset_bubble_wings();
     platform::reset_desktop_pet_window_state();
     engine().wake.notify_all();
 
@@ -6490,6 +7142,7 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
             Err(_) => return,
         };
         let was_active = rt.active;
+        rt.update_cached_monitors(&monitors);
         rt.mischief_enabled = settings.pet_mischief_enabled;
         rt.routine_enabled = settings.pet_routine_enabled;
         rt.activity_level = PetActivityLevel::parse(&settings.pet_activity_level);
@@ -6853,11 +7506,24 @@ pub fn pet_claim_micro_event(app: &AppHandle, event_id: String) -> Result<PetRpg
     Ok(rpg_dto)
 }
 
-pub fn get_desktop_pet_state(_app: &AppHandle) -> Result<DesktopPetStateDto, String> {
-    let rt = engine()
+pub fn get_desktop_pet_state(app: &AppHandle) -> Result<DesktopPetStateDto, String> {
+    let need_monitors = engine()
+        .inner
+        .lock()
+        .map(|rt| rt.cached_monitors.is_empty())
+        .unwrap_or(false);
+    let fresh_monitors = if need_monitors {
+        collect_desktop_monitors(app)
+    } else {
+        Vec::new()
+    };
+    let mut rt = engine()
         .inner
         .lock()
         .map_err(|e| format!("pet engine lock poisoned: {e}"))?;
+    if !fresh_monitors.is_empty() {
+        rt.update_cached_monitors(&fresh_monitors);
+    }
     Ok(rt.dto())
 }
 
@@ -6920,6 +7586,7 @@ pub fn pet_drag_start(
             return Ok(rt.dto());
         }
         let was_menu_open = rt.menu_open;
+        let had_wings = reset_bubble_wings();
         rt.menu_open = false;
         #[cfg(not(target_os = "macos"))]
         {
@@ -6931,7 +7598,7 @@ pub fn pet_drag_start(
             rt.body.current_scale = init_scale;
         }
         rt.begin_drag(anchor_x, anchor_y, cursor, Instant::now());
-        let compact = if was_menu_open {
+        let compact = if was_menu_open || had_wings {
             Some((
                 rt.body.x,
                 rt.body.y,
@@ -6975,9 +7642,19 @@ fn step_active_drag(
         .map(|t| now.saturating_duration_since(t).as_secs_f64())
         .unwrap_or(1.0);
 
-    // Smooth 85ms pickup easing so grabbing the pet never snaps violently
-    let raw_x = cursor.0 - rt.drag_anchor.0 * anchor_scale;
-    let raw_y = cursor.1 - rt.drag_anchor.1 * anchor_scale;
+    // Smoothly slide the effective grab anchor from the initial touch point to the scruff
+    // over 160ms so grabbing belly/back never leaves the cursor floating off the scruff.
+    let scruff_t = (elapsed_drag / DRAG_SCRUFF_EASE_SECS).clamp(0.0, 1.0);
+    let scruff_ease = scruff_t * scruff_t * (3.0 - 2.0 * scruff_t);
+    let eff_anchor_x =
+        rt.drag_grab_anchor.0 + (rt.drag_scruff_anchor.0 - rt.drag_grab_anchor.0) * scruff_ease;
+    let eff_anchor_y =
+        rt.drag_grab_anchor.1 + (rt.drag_scruff_anchor.1 - rt.drag_grab_anchor.1) * scruff_ease;
+    rt.drag_anchor = (eff_anchor_x, eff_anchor_y);
+
+    // Smooth 85ms initial pickup easing so grabbing the pet never snaps violently
+    let raw_x = cursor.0 - eff_anchor_x * anchor_scale;
+    let raw_y = cursor.1 - eff_anchor_y * anchor_scale;
     let (next_x, next_y) = if elapsed_drag < 0.085 {
         let t = (elapsed_drag / 0.085).clamp(0.0, 1.0);
         let ease = 1.0 - (1.0 - t) * (1.0 - t);
@@ -7018,12 +7695,22 @@ fn step_active_drag(
         rt.body.anim = "dangle".to_string();
     }
 
-    let dx = next_x - rt.body.x;
+    // Anti-jitter facing turn: only flip on a deliberate horizontal sweep with 380ms cooldown.
     let prev_facing = rt.body.facing;
-    if dx > 2.5 * anchor_scale {
-        rt.body.facing = PetFacing::Right;
-    } else if dx < -2.5 * anchor_scale {
-        rt.body.facing = PetFacing::Left;
+    let flip_cooldown_ok = rt
+        .last_drag_flip_at
+        .map(|t| now.saturating_duration_since(t) >= DRAG_FACING_FLIP_COOLDOWN)
+        .unwrap_or(true);
+    if flip_cooldown_ok && rt.drag_prev_vx.abs() > DRAG_FACING_FLIP_VX {
+        let wanted = if rt.drag_prev_vx > 0.0 {
+            PetFacing::Right
+        } else {
+            PetFacing::Left
+        };
+        if wanted != rt.body.facing {
+            rt.body.facing = wanted;
+            rt.last_drag_flip_at = Some(now);
+        }
     }
 
     rt.body.current_scale = anchor_scale;
@@ -7113,9 +7800,11 @@ fn finish_drag_inner(
     rt.dragging = false;
     rt.drag_started_at = None;
     rt.drag_prev_cursor = None;
+    rt.last_drag_flip_at = None;
     rt.last_interaction_at = now;
     rt.record_user_activity(now);
     rt.last_explicit_interaction_at = Some(now);
+    rt.update_cached_monitors(monitors);
 
     let release_scale = find_nearest_monitor_index(monitors, rt.body.center_x(), rt.body.center_y())
         .map(|i| monitors[i].scale_factor.clamp(0.5, 4.0))
@@ -7127,6 +7816,7 @@ fn finish_drag_inner(
     let logical_vx = vx / release_scale.max(0.5);
     let logical_vy = vy / release_scale.max(0.5);
     let gentle_release = logical_vx.abs() < 220.0 && logical_vy.abs() < 260.0;
+    let soft_put_down = logical_vx.abs() < 110.0 && logical_vy.abs() < 120.0;
     let in_bottom_strip = rt.zone_mode == PetDesktopZoneMode::BottomStrip;
     let attached_climb = !in_bottom_strip
         && gentle_release
@@ -7143,21 +7833,134 @@ fn finish_drag_inner(
             rt.body.window_size,
             rt.body.current_scale,
         );
-        (rt.dto(), Some(pos))
-    } else {
-        rt.body.vx = vx;
-        rt.body.vy = vy;
-        rt.body.surface = PetSurface::Air;
-        rt.body.anchored_window = None;
-        rt.body.screen_edge_climb = None;
-        rt.body.mantle = None;
-        rt.body.pose = "fall".to_string();
-        rt.body.anim = "fall".to_string();
-        rt.activity = PetActivity::Airborne {
-            allow_wall_catch: !in_bottom_strip && (gentle_release || logical_vx.abs() < 420.0),
-        };
-        (rt.dto(), None)
+        return (rt.dto(), Some(pos));
     }
+
+    // Gentle put-down within 36px of a perchable window top or the monitor floor settles
+    // directly with a soft cushion instead of snapping into airborne `fall`.
+    if soft_put_down && !monitors.is_empty() {
+        let cx = rt.body.center_x();
+        let feet_y = rt.body.feet_y();
+        if !in_bottom_strip {
+            for (idx, win) in all_windows.iter().enumerate() {
+                if !is_window_perchable(monitors, win) {
+                    continue;
+                }
+                let win_scale = monitor_scale_at(monitors, cx, win.y);
+                let win_pet_size = rt.body.window_size * win_scale;
+                let edge_margin = (rt.body.sprite_width * 0.32).max(20.0) * win_scale;
+                if cx < win.x + edge_margin || cx > win.right() - edge_margin {
+                    continue;
+                }
+                let gap = win.y - feet_y;
+                if gap >= -18.0 * win_scale && gap <= 36.0 * win_scale {
+                    if is_window_top_occluded(all_windows, idx, cx, win.y) {
+                        continue;
+                    }
+                    rt.body.current_scale = win_scale;
+                    rt.body.x = cx - win_pet_size * 0.5;
+                    rt.body.y = win.y - win_pet_size;
+                    rt.body.vx = 0.0;
+                    rt.body.vy = 0.0;
+                    rt.body.drag_tilt_deg = 0.0;
+                    rt.body.drag_tilt_vel = 0.0;
+                    rt.body.landing_impact = 0.14;
+                    rt.body.surface = PetSurface::WindowTop;
+                    rt.body.anchored_window = Some(*win);
+                    rt.body.screen_edge_climb = None;
+                    rt.body.mantle = None;
+                    rt.body.pose = rt.last_rest_pose.as_str().to_string();
+                    rt.body.anim = "land".to_string();
+                    rt.body.mood = "cozy".to_string();
+                    rt.pose_reset_at = Some(now + Duration::from_millis(320));
+                    rt.pending_reset_kind = RestSettleKind::Preserve;
+                    rt.activity = PetActivity::Idle;
+                    let delay = rt.next_autonomy_delay();
+                    rt.next_autonomy_at = now + delay;
+                    let pos = (
+                        rt.body.x,
+                        rt.body.y,
+                        rt.body.window_size,
+                        rt.body.current_scale,
+                    );
+                    return (rt.dto(), Some(pos));
+                }
+            }
+        }
+
+        if let Some(mon_idx) = find_nearest_monitor_index(monitors, cx, rt.body.center_y()) {
+            let mon = &monitors[mon_idx];
+            if find_neighbor_below(monitors, mon_idx, cx).is_none() {
+                let mon_scale = sanitize_scale(mon.scale_factor);
+                let mon_pet_size = rt.body.window_size * mon_scale;
+                let floor_y = mon.work_y + mon.work_height;
+                let gap = floor_y - feet_y;
+                if gap >= -18.0 * mon_scale && gap <= 36.0 * mon_scale {
+                    let mut final_x = cx - mon_pet_size * 0.5;
+                    if in_bottom_strip {
+                        let (min_x, max_x) = compute_bottom_strip_x_bounds(
+                            mon,
+                            mon_pet_size,
+                            rt.strip_width_pct,
+                            rt.strip_align,
+                        );
+                        final_x = final_x.clamp(min_x, max_x);
+                    } else {
+                        if !has_horizontal_neighbor(monitors, mon_idx, DockSide::Left)
+                            && final_x < mon.work_x
+                        {
+                            final_x = mon.work_x;
+                        }
+                        if !has_horizontal_neighbor(monitors, mon_idx, DockSide::Right)
+                            && final_x + mon_pet_size > mon.work_x + mon.work_width
+                        {
+                            final_x = (mon.work_x + mon.work_width - mon_pet_size).max(mon.work_x);
+                        }
+                    }
+                    rt.body.current_scale = mon_scale;
+                    rt.body.x = final_x;
+                    rt.body.y = floor_y - mon_pet_size;
+                    rt.body.vx = 0.0;
+                    rt.body.vy = 0.0;
+                    rt.body.drag_tilt_deg = 0.0;
+                    rt.body.drag_tilt_vel = 0.0;
+                    rt.body.landing_impact = 0.14;
+                    rt.body.surface = PetSurface::Floor;
+                    rt.body.anchored_window = None;
+                    rt.body.screen_edge_climb = None;
+                    rt.body.mantle = None;
+                    rt.body.pose = rt.last_rest_pose.as_str().to_string();
+                    rt.body.anim = "land".to_string();
+                    rt.body.mood = "cozy".to_string();
+                    rt.pose_reset_at = Some(now + Duration::from_millis(320));
+                    rt.pending_reset_kind = RestSettleKind::Preserve;
+                    rt.activity = PetActivity::Idle;
+                    let delay = rt.next_autonomy_delay();
+                    rt.next_autonomy_at = now + delay;
+                    let pos = (
+                        rt.body.x,
+                        rt.body.y,
+                        rt.body.window_size,
+                        rt.body.current_scale,
+                    );
+                    return (rt.dto(), Some(pos));
+                }
+            }
+        }
+    }
+
+    rt.body.vx = vx;
+    rt.body.vy = vy;
+    rt.body.surface = PetSurface::Air;
+    rt.body.anchored_window = None;
+    rt.body.screen_edge_climb = None;
+    rt.body.mantle = None;
+    rt.body.pose = "fall".to_string();
+    rt.body.anim = "fall".to_string();
+    rt.activity = PetActivity::Airborne {
+        allow_wall_catch: !in_bottom_strip && (gentle_release || logical_vx.abs() < 420.0),
+    };
+    (rt.dto(), None)
 }
 
 pub fn pet_drag_end(app: &AppHandle) -> Result<DesktopPetStateDto, String> {
@@ -7252,10 +8055,22 @@ pub fn pet_set_chase_cursor(app: &AppHandle, enabled: bool) -> Result<DesktopPet
     Ok(dto)
 }
 
-/// With interaction off only left-click reactions and hover petting are ignored; drags and menu
-/// commands are explicit user requests and still run.
+/// With interaction off only left-click / cursor-proximity reactions and hover petting are ignored;
+/// drags and menu commands are explicit user requests and still run.
 fn quiet_ignores_action(interactive_enabled: bool, action: &str) -> bool {
-    !interactive_enabled && matches!(action, "click" | "petted")
+    !interactive_enabled
+        && matches!(
+            action,
+            "click"
+                | "click-head"
+                | "click-belly"
+                | "click-tail"
+                | "petted"
+                | "tease-paw"
+                | "look-left"
+                | "look-right"
+                | "hover-greet"
+        )
 }
 
 pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetStateDto, String> {
@@ -7279,6 +8094,34 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
         sync_inwindow_pet_host(app, "sync");
         if let Some(ref updated) = updated_settings {
             let _ = app.emit(EVENT_SETTINGS_CHANGED, updated);
+        }
+        return Ok(dto);
+    }
+
+    // Lightweight cursor-proximity look-at / micro-greeting: zero SQLite writes, never closes menu.
+    if matches!(
+        normalized.as_str(),
+        "look-left" | "look-right" | "hover-greet"
+    ) {
+        let (changed, dto) = {
+            let mut rt = engine()
+                .inner
+                .lock()
+                .map_err(|e| format!("pet engine lock poisoned: {e}"))?;
+            if rt.off_work_away || quiet_ignores_action(rt.interactive_enabled, &normalized) {
+                return Ok(rt.dto());
+            }
+            let now = Instant::now();
+            let did_change = match normalized.as_str() {
+                "look-left" => rt.handle_cursor_look(PetFacing::Left, now),
+                "look-right" => rt.handle_cursor_look(PetFacing::Right, now),
+                _ => rt.handle_hover_greet(now),
+            };
+            (did_change, rt.dto())
+        };
+        if changed {
+            engine().wake.notify_all();
+            emit_state(app, &dto);
         }
         return Ok(dto);
     }
@@ -7455,6 +8298,7 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
             .lock()
             .map_err(|e| format!("pet engine lock poisoned: {e}"))?;
         let now = Instant::now();
+        rt.update_cached_monitors(&monitors);
         rt.record_user_activity(now);
         let mut move_to: Option<(f64, f64, f64, f64)> = None;
         let mut bond_delta: i64 = 0;
@@ -7466,6 +8310,18 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
             "click" => {
                 let _ = rt.handle_species_click(now);
                 bond_delta = 1;
+            }
+            "click-head" => {
+                bond_delta = rt.handle_zone_click("head", now);
+            }
+            "click-belly" => {
+                bond_delta = rt.handle_zone_click("belly", now);
+            }
+            "click-tail" => {
+                bond_delta = rt.handle_zone_click("tail", now);
+            }
+            "tease-paw" => {
+                bond_delta = rt.handle_tease_paw(now);
             }
             "trick" => {
                 bond_delta = rt.handle_trick_action(now);
@@ -7729,27 +8585,35 @@ pub fn pet_set_menu_open(app: &AppHandle, open: bool) -> Result<Option<PetMenuLa
     let monitors = collect_desktop_monitors(app);
 
     if !open {
-        let restore = {
+        let (restore, maybe_dto) = {
             let mut rt = engine()
                 .inner
                 .lock()
                 .map_err(|e| format!("pet engine lock poisoned: {e}"))?;
+            rt.update_cached_monitors(&monitors);
             let was_open = rt.menu_open;
             rt.menu_open = false;
             if was_open {
-                Some((
-                    rt.body.x,
-                    rt.body.y,
-                    rt.body.window_size,
-                    rt.body.current_scale,
-                ))
+                (
+                    Some((
+                        rt.body.x,
+                        rt.body.y,
+                        rt.body.window_size,
+                        rt.body.current_scale,
+                    )),
+                    Some(rt.dto()),
+                )
             } else {
-                None
+                (None, None)
             }
         };
         let res = pet_input::set_menu_open(&win, false);
+        reset_bubble_wings();
         if let Some((x, y, win_size, cur_scale)) = restore {
             move_pet_window(&win, &monitors, x, y, win_size, cur_scale);
+        }
+        if let Some(dto) = maybe_dto {
+            emit_state(app, &dto);
         }
         engine().wake.notify_all();
         res?;
@@ -7804,6 +8668,8 @@ pub fn pet_set_menu_open(app: &AppHandle, open: bool) -> Result<Option<PetMenuLa
     };
 
     let (pet_x, pet_y, win_size, cur_scale, maybe_dto) = open_snapshot;
+    reset_bubble_wings();
+    pet_input::set_cursor_proximity_enabled(&win, false);
     let coord_scale =
         resolve_pet_menu_coord_scale(&win, &monitors, pet_x, pet_y, win_size, cur_scale);
     let (wx, wy, layout) =
@@ -8293,6 +9159,11 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
     let mut last_emit = Instant::now();
     let mut last_gait_speed = 0.0;
     let mut cached_monitors: Vec<MonitorRect> = collect_desktop_monitors(&app);
+    if !cached_monitors.is_empty() {
+        if let Ok(mut rt) = engine().inner.lock() {
+            rt.update_cached_monitors(&cached_monitors);
+        }
+    }
     let mut monitors_refreshed_at = Instant::now();
     let mut cached_zmemo: Vec<ExternalWindowRect> = Vec::new();
     let mut cached_all_windows: Vec<ExternalWindowRect> = Vec::new();
@@ -8815,6 +9686,9 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             let fresh = collect_desktop_monitors(&app);
             if !fresh.is_empty() {
                 cached_monitors = fresh;
+                if let Ok(mut rt) = engine().inner.lock() {
+                    rt.update_cached_monitors(&cached_monitors);
+                }
             }
             monitors_refreshed_at = now;
         }
@@ -13760,5 +14634,242 @@ mod tests {
         assert!(!rt.apply_pet_signal("all-done", None, t0));
         assert_eq!(rt.body.pose, "climb");
         assert_eq!(rt.body.anim, "climb");
+    }
+
+    #[test]
+    fn bubble_layout_flips_away_from_top_overflow_and_walls() {
+        let mon = MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1440.0,
+            height: 900.0,
+            work_x: 0.0,
+            work_y: 25.0,
+            work_width: 1440.0,
+            work_height: 875.0,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let mut body = PetBody::default();
+        body.sprite_width = 100.0;
+        body.window_size = 244.0;
+        body.current_scale = 1.0;
+        body.pose = "sit".to_string();
+
+        // 1. Perched on a high top input box (win.y = 135 -> body.y = -109): top is off-screen!
+        body.x = 500.0;
+        body.y = -109.0;
+        body.surface = PetSurface::WindowTop;
+        body.facing = PetFacing::Right;
+        let (place, vis_top, wl, wr, wb) =
+            compute_pet_bubble_layout(&[mon.clone()], &body, true, false, false);
+        assert_eq!(place, "right");
+        assert!((vis_top - 134.0).abs() < 0.2);
+        assert_eq!(wl, 0.0);
+        assert_eq!(wr, PET_BUBBLE_WING_HORIZ_MAX);
+        assert_eq!(wb, 0.0);
+
+        // Facing left with plenty of space on both sides prefers left wing
+        body.facing = PetFacing::Left;
+        let (place_l, _, wl_l, wr_l, _) =
+            compute_pet_bubble_layout(&[mon.clone()], &body, true, false, false);
+        assert_eq!(place_l, "left");
+        assert_eq!(wl_l, PET_BUBBLE_WING_HORIZ_MAX);
+        assert_eq!(wr_l, 0.0);
+
+        // No bubble overlay -> still computes side placement, but zero wings
+        let (place_idle, _, wl_i, wr_i, wb_i) =
+            compute_pet_bubble_layout(&[mon.clone()], &body, false, false, false);
+        assert_eq!(place_idle, "left");
+        assert_eq!((wl_i, wr_i, wb_i), (0.0, 0.0, 0.0));
+
+        // Menu open or dragging -> zero wings
+        let (_, _, wl_m, wr_m, wb_m) =
+            compute_pet_bubble_layout(&[mon.clone()], &body, true, true, false);
+        assert_eq!((wl_m, wr_m, wb_m), (0.0, 0.0, 0.0));
+
+        // 2. ClimbRight -> bubble placed on left away from wall
+        body.x = 1196.0;
+        body.y = 320.0;
+        body.surface = PetSurface::ClimbRight;
+        body.pose = "climb".to_string();
+        let (place_cr, _, wl_cr, wr_cr, _) =
+            compute_pet_bubble_layout(&[mon.clone()], &body, true, false, false);
+        assert_eq!(place_cr, "left");
+        assert_eq!(wl_cr, PET_BUBBLE_WING_HORIZ_MAX);
+        assert_eq!(wr_cr, 0.0);
+
+        // 3. ClimbLeft -> bubble placed on right away from wall
+        body.x = 0.0;
+        body.surface = PetSurface::ClimbLeft;
+        let (place_cl, _, wl_cl, wr_cl, _) =
+            compute_pet_bubble_layout(&[mon.clone()], &body, true, false, false);
+        assert_eq!(place_cl, "right");
+        assert_eq!(wl_cl, 0.0);
+        assert_eq!(wr_cl, PET_BUBBLE_WING_HORIZ_MAX);
+
+        // 4. Narrow screen top with neither side >= 120px -> falls back to bottom wing
+        let narrow = MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 320.0,
+            height: 700.0,
+            work_x: 0.0,
+            work_y: 25.0,
+            work_width: 320.0,
+            work_height: 675.0,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        body.x = 38.0;
+        body.y = -109.0;
+        body.surface = PetSurface::WindowTop;
+        body.pose = "sit".to_string();
+        let (place_b, _, wl_b, wr_b, wb_b) =
+            compute_pet_bubble_layout(&[narrow], &body, true, false, false);
+        assert_eq!(place_b, "bottom");
+        assert_eq!((wl_b, wr_b, wb_b), (0.0, 0.0, PET_BUBBLE_WING_BOTTOM_MAX));
+
+        // 5. Normal floor -> classic top with zero wings
+        body.x = 600.0;
+        body.y = 656.0;
+        body.surface = PetSurface::Floor;
+        let (place_f, vis_top_f, wl_f, wr_f, wb_f) =
+            compute_pet_bubble_layout(&[mon], &body, true, false, false);
+        assert_eq!(place_f, "top");
+        assert_eq!(vis_top_f, 0.0);
+        assert_eq!((wl_f, wr_f, wb_f), (0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn smooth_drag_scruff_ease_anti_jitter_facing_and_soft_put_down() {
+        let mon = MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1440.0,
+            height: 900.0,
+            work_x: 0.0,
+            work_y: 25.0,
+            work_width: 1440.0,
+            work_height: 875.0,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let t0 = Instant::now();
+        let mut rt = PetRuntime::new_at(t0);
+        rt.body.sprite_width = 100.0;
+        rt.body.window_size = 244.0;
+        rt.body.current_scale = 1.0;
+        rt.body.x = 400.0;
+        rt.body.y = 656.0;
+        rt.body.facing = PetFacing::Right;
+        rt.last_rest_pose = RestPose::Sit;
+
+        // Grab belly/lower-right (160, 210) instead of scruff
+        rt.begin_drag(160.0, 210.0, Some((560.0, 866.0)), t0);
+        assert_eq!(rt.drag_grab_anchor, (160.0, 210.0));
+        assert!(rt.drag_scruff_anchor.1 < 160.0);
+
+        // Tiny 3px horizontal tremor must NOT flip facing
+        let _ = step_active_drag(&mut rt, (557.0, 864.0), 1.0, t0 + Duration::from_millis(40));
+        assert_eq!(rt.body.facing, PetFacing::Right);
+
+        // After 180ms, effective drag_anchor has eased cleanly to scruff_anchor
+        let _ = step_active_drag(&mut rt, (556.0, 845.0), 1.0, t0 + Duration::from_millis(180));
+        assert!((rt.drag_anchor.0 - rt.drag_scruff_anchor.0).abs() < 0.01);
+        assert!((rt.drag_anchor.1 - rt.drag_scruff_anchor.1).abs() < 0.01);
+
+        // Deliberate fast leftward sweep flips facing cleanly
+        let _ = step_active_drag(&mut rt, (520.0, 845.0), 1.0, t0 + Duration::from_millis(200));
+        assert_eq!(rt.body.facing, PetFacing::Left);
+
+        // Gentle put-down 16px above the floor settles directly onto Floor with soft land (NOT fall!)
+        rt.body.x = 500.0;
+        rt.body.y = (mon.work_y + mon.work_height - rt.body.window_size) - 16.0;
+        rt.drag_samples.clear();
+        rt.drag_samples
+            .push((rt.body.x, rt.body.y, t0 + Duration::from_millis(260)));
+        rt.drag_samples
+            .push((rt.body.x, rt.body.y, t0 + Duration::from_millis(300)));
+        let (dto, snap) = finish_drag_inner(&mut rt, &[mon.clone()], &[], t0 + Duration::from_millis(300));
+        assert!(snap.is_some());
+        assert_eq!(dto.surface, "floor");
+        assert_eq!(dto.anim, "land");
+        assert_eq!(dto.pose, "sit");
+        assert!((dto.landing_impact - 0.14).abs() < 0.01);
+
+        // Gentle put-down 20px above a visible perchable window top settles onto WindowTop!
+        let perch_win = ExternalWindowRect {
+            window_key: 42,
+            x: 200.0,
+            y: 380.0,
+            width: 500.0,
+            height: 360.0,
+            zmemo_type: Some("compose"),
+        };
+        rt.begin_drag(122.0, 120.0, Some((450.0, 260.0)), t0 + Duration::from_secs(1));
+        rt.body.x = 450.0 - rt.body.window_size * 0.5;
+        rt.body.y = perch_win.y - rt.body.window_size - 20.0;
+        rt.drag_samples.clear();
+        rt.drag_samples
+            .push((rt.body.x, rt.body.y, t0 + Duration::from_millis(1200)));
+        let (dto_win, snap_win) =
+            finish_drag_inner(&mut rt, &[mon], &[perch_win], t0 + Duration::from_millis(1240));
+        assert!(snap_win.is_some());
+        assert_eq!(dto_win.surface, "window-top");
+        assert_eq!(dto_win.anim, "land");
+    }
+
+    #[test]
+    fn zone_clicks_tease_paw_and_cursor_look_behave_naturally() {
+        let t0 = Instant::now();
+        let mut rt = PetRuntime::new_at(t0);
+        rt.pet_id = "xiaoman".to_string();
+        rt.habit_profile = HabitProfile::Cat;
+        rt.body.surface = PetSurface::Floor;
+        rt.body.pose = "sit".to_string();
+        rt.body.facing = PetFacing::Right;
+        rt.body.affection = 50;
+
+        // Head click -> gentle pat/shy/tilt preserving rest pose
+        assert_eq!(rt.handle_zone_click("head", t0), 1);
+        assert!(matches!(rt.body.anim.as_str(), "pat" | "shy" | "tilt"));
+        assert!(rt.body.bubble_text.is_some());
+
+        // High-affection belly click -> belly_roll or knead
+        let t1 = t0 + Duration::from_secs(4);
+        assert_eq!(rt.handle_zone_click("belly", t1), 2);
+        assert!(matches!(rt.body.anim.as_str(), "roll" | "knead"));
+
+        // Tail click -> bat-edge or snub
+        let t2 = t1 + Duration::from_secs(5);
+        assert_eq!(rt.handle_zone_click("tail", t2), 1);
+        assert!(matches!(rt.body.anim.as_str(), "bat-edge" | "snub" | "alert"));
+
+        // Tease paw respects cooldown
+        let t3 = t2 + Duration::from_secs(5);
+        rt.big_action_until = None;
+        rt.pose_reset_at = None;
+        assert_eq!(rt.handle_tease_paw(t3), 1);
+        assert_eq!(rt.body.anim, "bat-edge");
+        rt.big_action_until = None;
+        assert_eq!(rt.handle_tease_paw(t3 + Duration::from_secs(1)), 0);
+
+        // Look-at turns facing quietly while awake & idle, ignored while sleeping
+        let t4 = t3 + Duration::from_secs(6);
+        rt.big_action_until = None;
+        rt.pose_reset_at = None;
+        assert!(rt.handle_cursor_look(PetFacing::Left, t4));
+        assert_eq!(rt.body.facing, PetFacing::Left);
+        rt.body.sleeping = true;
+        assert!(!rt.handle_cursor_look(PetFacing::Right, t4 + Duration::from_secs(1)));
+
+        // Hover greet fires silently without bubble spam and honors cooldown
+        rt.body.sleeping = false;
+        rt.body.bubble_text = None;
+        assert!(rt.handle_hover_greet(t4 + Duration::from_secs(2)));
+        assert!(rt.body.bubble_text.is_none());
+        rt.pose_reset_at = None;
+        assert!(!rt.handle_hover_greet(t4 + Duration::from_secs(5)));
     }
 }

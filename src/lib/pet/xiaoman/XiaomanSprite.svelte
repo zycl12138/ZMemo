@@ -9,7 +9,10 @@
   import {
     CLIPS,
     IDLE_BREATHE_DURATION_MS,
+    LOAF_SLOW_BLINK_DURATIONS,
+    LOAF_SLOW_BLINK_FRAMES,
     MICRO_STEP_MS,
+    SIT_CURIOUS_DURATION_MS,
     computeLocomotionFrameMs,
     idleBreatheMotionAt,
     isContinuousClip,
@@ -19,6 +22,7 @@
     microAnimDurationMs,
     microMotionAt,
     resolveClip,
+    sitCuriousMotionAt,
     type AtlasId,
     type ClipId,
     type RestClipId,
@@ -53,9 +57,23 @@
     peek?: boolean;
     /** Actual horizontal/2D movement speed in logical px/s for slip-free walk/trot cadence. */
     moveSpeed?: number;
+    /** Current drag pendulum angle in degrees for swing-responsive dangle cadence. */
+    dragTiltDeg?: number;
+    /** Reports currently displayed clip so desktop hit-testing tightens to exact cat silhouette. */
+    onclipchange?: (clip: ClipId) => void;
   }
 
-  let { pose, anim, width, height, paused = false, peek = false, moveSpeed }: Props = $props();
+  let {
+    pose,
+    anim,
+    width,
+    height,
+    paused = false,
+    peek = false,
+    moveSpeed,
+    dragTiltDeg = 0,
+    onclipchange
+  }: Props = $props();
 
   const IDLE_SIGN_MIN_MS = 12_000;
   const IDLE_SIGN_RANGE_MS = 8_000;
@@ -66,6 +84,7 @@
   let displayedClip = $state<ClipId>('stand');
   let transitionTag = $state<string>('');
   let loopActive = $state<boolean>(false);
+  let hasQueuedScene = $state<boolean>(false);
 
   const scene = $derived<SceneInput>({ pose, anim, peek });
   const showBall = $derived(anim === 'push-ball' && displayedClip === 'bat_paw');
@@ -93,13 +112,17 @@
   let curClipStepIdx = 0;
   let curScene: SceneInput = { pose: 'sit', anim: 'none', peek: false };
   let curSpeed: number | undefined = undefined;
+  let curDragTiltDeg = 0;
   let curWidth = 140;
+  let lastReportedClip: ClipId | null = null;
   let lastRestClip: RestClipId = 'stand';
 
   let activeTransition: ActiveTransitionState | null = null;
+  let pendingScene: SceneInput | null = null;
+  let loadingTargetClip: ClipId | null = null;
   let microAnim: PetAnim = 'none';
   let microElapsedMs = 0;
-  let idleSignKind: 'clip' | 'breathe' = 'clip';
+  let idleSignKind: 'clip' | 'loaf-blink' | 'breathe' | 'sit-curious' = 'clip';
   let idleSignStep = 0;
   let idleSignElapsedMs = 0;
 
@@ -115,6 +138,48 @@
 
   function isDormant(): boolean {
     return destroyed || isPaused || (typeof document !== 'undefined' && document.hidden);
+  }
+
+  function isImmediateInterruptClip(clip: ClipId): boolean {
+    return (
+      clip === 'dangle' ||
+      clip === 'airborne' ||
+      clip === 'climb' ||
+      clip === 'peek' ||
+      clip === 'walk' ||
+      clip === 'trot'
+    );
+  }
+
+  function isFiniteActionClip(clip: ClipId | null, s: SceneInput): boolean {
+    if (!clip || isRestClip(clip) || clip === 'sleep') return false;
+    return !isContinuousClip(clip, s);
+  }
+
+  function isRestSettleScene(s: SceneInput): boolean {
+    if (s.anim !== 'none') return false;
+    const clip = resolveClip(s, lastRestClip);
+    return isRestClip(clip) || clip === 'sleep';
+  }
+
+  function scenesEqual(a: SceneInput, b: SceneInput): boolean {
+    return a.pose === b.pose && a.anim === b.anim && a.peek === b.peek;
+  }
+
+  function setPendingScene(next: SceneInput | null): void {
+    pendingScene = next;
+    hasQueuedScene = next !== null;
+  }
+
+  function flushPendingScene(): boolean {
+    if (!pendingScene || isDormant()) {
+      setPendingScene(null);
+      return false;
+    }
+    const next = pendingScene;
+    setPendingScene(null);
+    void applySceneChange(next, false);
+    return true;
   }
 
   function clearStepTimer(): void {
@@ -259,6 +324,10 @@
       displayedClip = curClip;
       if (!skipRedraw) drawCurrentStatic();
     }
+    if (pendingScene && !isDormant()) {
+      flushPendingScene();
+      return;
+    }
     const sleeping = curScene.pose === 'sleep' || curClip === 'sleep';
     if (isDormant() || sleeping) {
       clearIdleTimer();
@@ -285,9 +354,22 @@
       stepIdleSign();
       return;
     }
-    if (curClip === 'sit' || curClip === 'loaf') {
+    if (curClip === 'loaf') {
       mode = 'idle-sign';
-      idleSignKind = 'breathe';
+      if (getCachedAtlas('sleep') && Math.random() < 0.65) {
+        idleSignKind = 'loaf-blink';
+        idleSignStep = 0;
+      } else {
+        idleSignKind = 'breathe';
+        idleSignElapsedMs = 0;
+      }
+      loopActive = true;
+      stepIdleSign();
+      return;
+    }
+    if (curClip === 'sit') {
+      mode = 'idle-sign';
+      idleSignKind = Math.random() < 0.55 ? 'sit-curious' : 'breathe';
       idleSignElapsedMs = 0;
       loopActive = true;
       stepIdleSign();
@@ -315,12 +397,30 @@
       return;
     }
 
-    // Subtle foot-anchored breathe sign for `sit` / `loaf`
-    if (idleSignElapsedMs >= IDLE_BREATHE_DURATION_MS) {
+    if (idleSignKind === 'loaf-blink') {
+      if (idleSignStep >= LOAF_SLOW_BLINK_FRAMES.length) {
+        settleNow();
+        return;
+      }
+      curAtlas = 'sleep';
+      curFrame = LOAF_SLOW_BLINK_FRAMES[idleSignStep] ?? 2;
+      drawCurrentStatic();
+      const dur = LOAF_SLOW_BLINK_DURATIONS[idleSignStep] ?? 160;
+      idleSignStep += 1;
+      stepTimer = setTimeout(stepIdleSign, dur);
+      return;
+    }
+
+    const totalMs =
+      idleSignKind === 'sit-curious' ? SIT_CURIOUS_DURATION_MS : IDLE_BREATHE_DURATION_MS;
+    if (idleSignElapsedMs >= totalMs) {
       settleNow();
       return;
     }
-    const motion = idleBreatheMotionAt(idleSignElapsedMs);
+    const motion =
+      idleSignKind === 'sit-curious'
+        ? sitCuriousMotionAt(idleSignElapsedMs)
+        : idleBreatheMotionAt(idleSignElapsedMs);
     const def = CLIPS[curClip];
     drawMicroTransform(def.atlas, def.settleFrame, motion);
     idleSignElapsedMs += MICRO_STEP_MS;
@@ -383,7 +483,8 @@
     const continuous = isContinuousClip(clip, curScene);
     const locomotionStopped =
       isLocomotionClip(clip) && curSpeed !== undefined && Number.isFinite(curSpeed) && curSpeed <= 1;
-    if (isDormant() || locomotionStopped || (reducedMotion && !continuous)) {
+    const climbPaused = clip === 'climb' && !continuous;
+    if (isDormant() || locomotionStopped || climbPaused || (reducedMotion && !continuous)) {
       curFrame = def.settleFrame;
       settleNow();
       return;
@@ -446,7 +547,11 @@
     const waitMs =
       curClip === 'walk' || curClip === 'trot'
         ? computeLocomotionFrameMs(curClip, baseMs, curSpeed, curWidth)
-        : baseMs;
+        : curClip === 'dangle'
+          ? Math.round(
+              Math.max(135, Math.min(275, 255 - Math.min(18, Math.abs(curDragTiltDeg)) * 6.5))
+            )
+          : baseMs;
 
     curClipStepIdx += 1;
 
@@ -511,6 +616,20 @@
         curFrame = CLIPS[destClip].settleFrame;
         displayedClip = destClip;
         settleNow();
+      } else if (
+        pendingScene &&
+        !isDormant() &&
+        !(isFiniteActionClip(destClip, curScene) && isRestSettleScene(pendingScene))
+      ) {
+        // Transition finished into a rest clip (or user requested a new action): hand off via full
+        // pose-graph transition instead of cutting mid-transition.
+        const destDef = CLIPS[destClip];
+        curClip = destClip;
+        curAtlas = destDef.atlas;
+        curFrame = destDef.frames[startIdx] ?? destDef.settleFrame;
+        displayedClip = destClip;
+        mode = 'settled';
+        flushPendingScene();
       } else {
         startClipPlayback(destClip, startIdx, true);
       }
@@ -579,7 +698,7 @@
     }
 
     const totalSteps = Math.max(1, seg.steps);
-    const stepMs = Math.max(24, Math.round(seg.durationMs / totalSteps));
+    const stepMs = Math.max(16, Math.round(seg.durationMs / totalSteps));
     const stepNum = tr.stepIdx + 1;
     const progress = stepNum / totalSteps;
 
@@ -611,18 +730,18 @@
 
   async function applySceneChange(nextScene: SceneInput, forceSnap = false): Promise<void> {
     if (destroyed || !canvas) return;
-    const prevScene = curScene;
-    curScene = nextScene;
-
-    const targetClip = resolveClip(nextScene, lastRestClip);
-    if (isRestClip(targetClip)) {
-      lastRestClip = targetClip;
-    }
-
     const dormant = isDormant();
+    const targetClip = resolveClip(nextScene, lastRestClip);
+    const immediate = isImmediateInterruptClip(targetClip);
 
     // 1. First mount, forced snap, or dormant/hidden -> draw target directly with zero transition
     if (!curClip || forceSnap || dormant) {
+      setPendingScene(null);
+      loadingTargetClip = null;
+      curScene = nextScene;
+      if (isRestClip(targetClip)) {
+        lastRestClip = targetClip;
+      }
       const seq = ++loadSeq;
       const targetDef = CLIPS[targetClip];
       try {
@@ -662,9 +781,70 @@
       return;
     }
 
-    // 2. Same clip while NOT transitioning -> handle in-place micro-reactions or calm stay
+    // 2. Graceful Finish-Then-Transition Queue:
+    //    Non-urgent scene changes NEVER chop an in-flight finite action clip, finite micro-reaction,
+    //    or active pose-graph transition in half. They wait for the current action/transition to
+    //    reach its natural final frame and then transition cleanly via full `planTransition`.
+    if (!immediate && !reducedMotion) {
+      // Async atlas preload in flight for a finite action clip when a rest settle arrives early
+      if (
+        loadingTargetClip &&
+        !isRestClip(loadingTargetClip) &&
+        loadingTargetClip !== 'sleep' &&
+        isRestSettleScene(nextScene)
+      ) {
+        setPendingScene(nextScene);
+        return;
+      }
+
+      if (mode === 'transition' && activeTransition) {
+        if (
+          activeTransition.toClip === targetClip &&
+          scenesEqual(nextScene, curScene) &&
+          pendingScene === null
+        ) {
+          return;
+        }
+        setPendingScene(nextScene);
+        return;
+      }
+
+      if (mode === 'clip' && isFiniteActionClip(curClip, curScene)) {
+        if (scenesEqual(nextScene, curScene)) {
+          return;
+        }
+        setPendingScene(nextScene);
+        return;
+      }
+
+      if (mode === 'micro' && microAnim !== 'type') {
+        if (scenesEqual(nextScene, curScene)) {
+          return;
+        }
+        if (targetClip === curClip && nextScene.anim === 'none' && pendingScene === null) {
+          // Let the active micro-reaction finish cleanly back to neutral before settling
+          curScene = nextScene;
+          return;
+        }
+        setPendingScene(nextScene);
+        return;
+      }
+    }
+
+    if (immediate) {
+      setPendingScene(null);
+    }
+
+    const prevScene = curScene;
+    curScene = nextScene;
+    if (isRestClip(targetClip)) {
+      lastRestClip = targetClip;
+    }
+
+    // 3. Same clip while NOT transitioning -> handle in-place micro-reactions or calm stay
     if (mode !== 'transition' && curClip === targetClip) {
       loadSeq += 1;
+      loadingTargetClip = null;
       const animChanged = prevScene.anim !== nextScene.anim || prevScene.pose !== nextScene.pose;
       if (!animChanged) return;
 
@@ -678,7 +858,11 @@
         return;
       }
 
-      if (nextScene.anim === 'none' && isContinuousClip(targetClip, prevScene) && !isContinuousClip(targetClip, nextScene)) {
+      if (
+        nextScene.anim === 'none' &&
+        isContinuousClip(targetClip, prevScene) &&
+        !isContinuousClip(targetClip, nextScene)
+      ) {
         settleNow();
         return;
       }
@@ -695,11 +879,12 @@
       return;
     }
 
-    // 3. Clip changed (or interrupting an active transition) -> preload route atlases and run pose-graph plan!
+    // 4. Clip changed (or urgent physical interrupt) -> preload route atlases and run pose-graph plan!
     const seq = ++loadSeq;
+    loadingTargetClip = targetClip;
     const isInterrupting = mode === 'transition' && activeTransition !== null;
     if (isInterrupting && activeTransition?.toClip === targetClip) {
-      // Already smoothly transitioning into this exact target clip!
+      loadingTargetClip = null;
       return;
     }
 
@@ -711,14 +896,32 @@
     try {
       await preloadAtlases(neededAtlases);
       if (destroyed || seq !== loadSeq) return;
+      loadingTargetClip = null;
 
       const fromTag: ClipId | '_live_' =
         mode === 'transition' ? '_live_' : curClip ?? '_live_';
       startTransition(fromTag, targetClip, plan);
     } catch (err) {
+      loadingTargetClip = null;
       console.error('[ZMemo] xiaoman transition atlas failed to load:', err);
     }
   }
+
+  // Sync dragTiltDeg non-reactively for swing-responsive dangle cadence
+  $effect(() => {
+    curDragTiltDeg = Number.isFinite(dragTiltDeg) ? dragTiltDeg : 0;
+  });
+
+  // Notify host whenever Xiaoman's displayed clip changes so silhouette hit regions stay tight
+  $effect(() => {
+    const clip = displayedClip;
+    untrack(() => {
+      if (clip !== lastReportedClip) {
+        lastReportedClip = clip;
+        onclipchange?.(clip);
+      }
+    });
+  });
 
   // Keep moveSpeed & width synced non-reactively without interrupting playback!
   // Mirror PetSvgLayer's moveSpeed <= 1 locomotion pause so zero timers run while halted in walk/trot.
@@ -795,6 +998,8 @@
     };
     const onVisibility = (): void => {
       if (document.hidden) {
+        setPendingScene(null);
+        loadingTargetClip = null;
         clearStepTimer();
         clearIdleTimer();
         clearEvictTimer();
@@ -825,6 +1030,7 @@
           displayedClip,
           transitionTag,
           loopActive,
+          hasPendingScene: pendingScene !== null,
           hasStepTimer: stepTimer !== undefined,
           hasIdleTimer: idleTimer !== undefined,
           hasEvictTimer: evictTimer !== undefined
@@ -834,6 +1040,8 @@
 
     return () => {
       destroyed = true;
+      setPendingScene(null);
+      loadingTargetClip = null;
       clearAllTimers();
       clearSnapA();
       if (canvas) {
@@ -856,6 +1064,7 @@
   data-clip={displayedClip}
   data-transition={transitionTag || undefined}
   data-active={loopActive ? 'true' : 'false'}
+  data-queued={hasQueuedScene ? 'true' : undefined}
   aria-hidden="true"
 >
   <canvas
