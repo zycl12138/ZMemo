@@ -21,9 +21,9 @@ pub const EVENT_UPDATE_DRAFT_REPLY: &str = "zmemo://update-draft-reply";
 
 const PRE_INSTALL_PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
 
-const CANONICAL_RELEASES_PREFIX: &str = "https://github.com/zycl12138/ZMemo-releases/";
+const CANONICAL_RELEASES_PREFIX: &str = "https://github.com/zycl12138/ZMemo/";
 const CANONICAL_LATEST_MANIFEST_URL: &str =
-    "https://github.com/zycl12138/ZMemo-releases/releases/latest/download/latest.json";
+    "https://github.com/zycl12138/ZMemo/releases/latest/download/latest.json";
 
 const BUILTIN_MIRRORS: &[(&str, &str)] = &[
     ("gh-proxy.com", "https://gh-proxy.com/"),
@@ -674,8 +674,8 @@ fn is_download_size_exceeded(content_length: Option<u64>, downloaded: u64) -> bo
         || downloaded > MAX_UPDATE_DOWNLOAD_BYTES
 }
 
-/// Rewrite a canonical `ZMemo-releases` GitHub URL with an optional HTTPS mirror prefix.
-/// Strictly allowlists official `ZMemo-releases` and GitHub release-asset hosts, and never
+/// Rewrite a canonical `ZMemo` GitHub release URL with an optional HTTPS mirror prefix.
+/// Strictly allowlists official `ZMemo` and GitHub release-asset hosts, and never
 /// blindly prefixes non-`CANONICAL_RELEASES_PREFIX` asset URLs.
 fn rewrite_release_url(canonical_url: &str, mirror_prefix: Option<&str>) -> Result<Url, String> {
     let parsed_canonical = Url::parse(canonical_url)
@@ -1350,21 +1350,21 @@ mod tests {
             rewrite_release_url(manifest, Some("https://gh-proxy.com"))
                 .unwrap()
                 .as_str(),
-            "https://gh-proxy.com/https://github.com/zycl12138/ZMemo-releases/releases/latest/download/latest.json"
+            "https://gh-proxy.com/https://github.com/zycl12138/ZMemo/releases/latest/download/latest.json"
         );
 
-        let bin = "https://github.com/zycl12138/ZMemo-releases/releases/download/v0.3.0/ZMemo_0.3.0_x64-setup.exe";
+        let bin = "https://github.com/zycl12138/ZMemo/releases/download/v0.3.0/ZMemo_0.3.0_x64-setup.exe";
         assert_eq!(
             rewrite_release_url(bin, Some("https://my.cdn.test/proxy/"))
                 .unwrap()
                 .as_str(),
-            "https://my.cdn.test/proxy/https://github.com/zycl12138/ZMemo-releases/releases/download/v0.3.0/ZMemo_0.3.0_x64-setup.exe"
+            "https://my.cdn.test/proxy/https://github.com/zycl12138/ZMemo/releases/download/v0.3.0/ZMemo_0.3.0_x64-setup.exe"
         );
 
         // Direct (None) leaves canonical URL untouched
         assert_eq!(rewrite_release_url(bin, None).unwrap().as_str(), bin);
 
-        // Non-ZMemo-releases URL is NEVER blindly prefixed
+        // Non-ZMemo URL is NEVER blindly prefixed
         let external = "https://objects.githubusercontent.com/some/asset.tar.gz";
         assert_eq!(
             rewrite_release_url(external, Some("https://gh-proxy.com/"))
@@ -1417,7 +1417,7 @@ mod tests {
 
         let sample_errors = [
             format!(
-                "error sending request for url ({secret_url}https://github.com/zycl12138/ZMemo-releases/releases/latest/download/latest.json): dns error: failed to lookup address information for corp-mirror.internal.test"
+                "error sending request for url ({secret_url}https://github.com/zycl12138/ZMemo/releases/latest/download/latest.json): dns error: failed to lookup address information for corp-mirror.internal.test"
             ),
             format!("HTTP status 502 Bad Gateway for url ({secret_url}latest.json)"),
             format!("request timed out connecting to {secret_url}"),
@@ -1604,14 +1604,14 @@ mod tests {
         for forbidden in [
             "https://evil.example.com/ZMemo.exe",
             "https://github.com/otheruser/otherrepo/releases/download/v1.0/app.exe",
-            "https://github.com/zycl12138/ZMemo-releases/../../other/repo/app.exe",
-            "https://user:pass@github.com/zycl12138/ZMemo-releases/releases/latest/download/latest.json",
+            "https://github.com/zycl12138/ZMemo/../../other/repo/app.exe",
+            "https://user:pass@github.com/zycl12138/ZMemo/releases/latest/download/latest.json",
             "https://token@objects.githubusercontent.com/some/asset.tar.gz",
-            "http://github.com/zycl12138/ZMemo-releases/releases/latest/download/latest.json",
+            "http://github.com/zycl12138/ZMemo/releases/latest/download/latest.json",
             "https://127.0.0.1/latest.json",
             "https://[::1]/latest.json",
             "https://192.168.1.10/ZMemo.exe",
-            "https://github.com:8443/zycl12138/ZMemo-releases/releases/latest/download/latest.json",
+            "https://github.com:8443/zycl12138/ZMemo/releases/latest/download/latest.json",
         ] {
             assert!(
                 rewrite_release_url(forbidden, None).is_err(),
@@ -1629,7 +1629,7 @@ mod tests {
         let _policy = build_updater_redirect_policy();
 
         for allowed in [
-            "https://github.com/zycl12138/ZMemo-releases/releases/download/v0.3.1/ZMemo.dmg",
+            "https://github.com/zycl12138/ZMemo/releases/download/v0.3.1/ZMemo.dmg",
             "https://objects.githubusercontent.com/github-production-release-asset/123",
             "https://release-assets.githubusercontent.com/asset.exe",
             "https://172.32.0.1/public-cdn.bin",
@@ -1642,7 +1642,7 @@ mod tests {
         }
 
         for blocked in [
-            "http://github.com/zycl12138/ZMemo-releases/releases/latest/download/latest.json",
+            "http://github.com/zycl12138/ZMemo/releases/latest/download/latest.json",
             "https://user:pass@objects.githubusercontent.com/asset.bin",
             "https://127.0.0.1/secret",
             "https://127.5.6.7:443/secret",

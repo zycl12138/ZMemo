@@ -3,6 +3,8 @@ name = "zmemo"
 version = "0.3.3"
 description = "ZMemo — lightweight edge-docking sticky memo desktop app"
 authors = ["ZMemo"]
+license = "MIT"
+repository = "https://github.com/zycl12138/ZMemo"
 edition = "2021"
 
 [lib]

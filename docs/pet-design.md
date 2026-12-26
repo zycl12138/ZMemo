@@ -230,7 +230,7 @@ flowchart TD
 
 ```mermaid
 sequenceDiagram
-    participant A1 as Agent A（如 N27 后端）
+    participant A1 as Agent A（如后端服务）
     participant A2 as Agent B（如 ZMemo 打包）
     participant Hook as 本地 HTTP 127.0.0.1（纯内存 · 0写盘）
     participant Engine as Rust 宠物引擎（聚合仲裁器）
@@ -258,13 +258,13 @@ sequenceDiagram
 
     rect rgb(255, 248, 236)
         Note over A1,UI: 场景 C：多 Agent 并发 Hook（纯内存本地 HTTP · 0 磁盘写入 + 优先级仲裁）
-        A1->>Hook: POST /pet-hook {agentId: "n27", state: "coding", label: "N27后端"}
+        A1->>Hook: POST /pet-hook {agentId: "backend", state: "coding", label: "后端服务"}
         A2->>Hook: POST /pet-hook {agentId: "zmemo", state: "running", label: "ZMemo打包"}
         Hook->>Engine: 事件驱动唤醒，纯内存 HashMap 聚合 2 个活跃 Agent（上限 16）
         Engine->>UI: 保持搬砖姿态，气泡「2 个 Agent 正在并行干活…」
-        A1->>Hook: POST /pet-hook {agentId: "n27", state: "needs_attention", note: "方案待确认"}
+        A1->>Hook: POST /pet-hook {agentId: "backend", state: "needs_attention", note: "方案待确认"}
         Engine->>Engine: 仲裁：needs_attention 优先于 Agent B 的 running
-        Engine->>UI: 举牌点名提醒「[N27后端] 方案待确认 · 另有 1 个干活中」
+        Engine->>UI: 举牌点名提醒「[后端服务] 方案待确认 · 另有 1 个干活中」
         A2->>Hook: POST /pet-hook {agentId: "zmemo", state: "success", eventId: "r-012"}
         Engine->>Engine: 按 agentId+eventId 幂等发奖（仅内存累加），短暂庆祝 6s 后继续显示待确认
         Note over Store: 全程 0 字节写盘；累计奖励随 5~10 分钟节流周期或退出时合并落盘
@@ -274,7 +274,7 @@ sequenceDiagram
 
 #### 多 Agent 并发 Hook 协议与聚合细则（零伤盘版）
 - **纯内存传输（绝不写盘、绝不互相覆盖）**：采用 `127.0.0.1:47891`（端口被占自动顺延并在 `pet-hub` 显示）极轻本地 HTTP（仅绑定本机回环，校验无跨域 `Origin` + 本地随机 Token `X-ZMemo-Token`，防浏览器 CSRF），所有 Agent 状态直接存在 Rust 内存 `HashMap`（最多 16 槽，单条请求 `<2KB`）。**全程 0 字节磁盘写入、0 目录轮询**；无请求时监听线程阻塞在内核 `accept`，**空闲 0% CPU**；默认关闭时不启监听线程。
-- **标准 JSON 字段**：`agentId`（唯一标识）、`label`（短展示名，如 `N27后端`）、`state`（7 态枚举）、`note`（可选短提示，截断至 28 字）、`eventId`（可选，用于 `success` 奖励幂等去重）、`ttlSec`（可选超时秒数，默认 600s、上限 3600s，防止长编译/训练任务被误判过期）；`POST` 一次仅 ~1ms，`curl` / 任意脚本跨 macOS & Windows 通用。
+- **标准 JSON 字段**：`agentId`（唯一标识）、`label`（短展示名，如 `后端服务`）、`state`（7 态枚举）、`note`（可选短提示，截断至 28 字）、`eventId`（可选，用于 `success` 奖励幂等去重）、`ttlSec`（可选超时秒数，默认 600s、上限 3600s，防止长编译/训练任务被误判过期）；`POST` 一次仅 ~1ms，`curl` / 任意脚本跨 macOS & Windows 通用。
 - **聚合优先级**：`needs_attention`（等你拍板） > `error`（报错提醒） > `success`（刚完成，短暂庆祝 6 秒） > `running / coding / thinking`（干活中） > `idle`（全部空闲或全部超时）。
 - **防刷与隐私**：`success` 同 `agentId + eventId` 只发 1 次奖（内存环形去重 64 条）并受每小时上限保护；不记录代码/对话正文，所有状态仅驻留本机内存（重启自然清空）；`pet-hub` 的「外部联动」页展示全部活跃 Agent 卡片列表，支持手动「结束/清除」与一键复制 `curl` / Agent 通用接入提示词。
 

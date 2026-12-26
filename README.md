@@ -12,3 +12,12 @@
 ## 架构文档
 
 详见 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)。
+
+## 下载与更新
+
+安装包与更新日志发布在 [GitHub Releases](https://github.com/zycl12138/ZMemo/releases)，支持应用内自动检查更新。
+
+## 开源协议
+
+本项目基于 [MIT License](./LICENSE) 开源。
+

@@ -84,10 +84,11 @@ jobs:
         id: release-notes
         run: node scripts/extract-release-notes.mjs --version "${{ steps.version.outputs.version }}" --github-output
 
-      - name: Create or reuse draft release on ZMemo-releases
+      - name: Create or reuse draft release on ZMemo
         id: draft-release
         env:
-          GITHUB_TOKEN: ${{ secrets.RELEASE_REPO_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_SHA: ${{ github.sha }}
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
           RELEASE_BODY: ${{ steps.release-notes.outputs.body }}
         run: |
@@ -98,12 +99,13 @@ jobs:
           const version = process.env.RELEASE_VERSION;
           const body = process.env.RELEASE_BODY || '';
           const owner = 'zycl12138';
-          const repo = 'ZMemo-releases';
+          const repo = 'ZMemo';
+          const targetCommitish = process.env.GITHUB_SHA || 'main';
           const tagName = `v${version}`;
           const releaseName = `ZMemo v${version}`;
 
           if (!token) {
-            console.error('RELEASE_REPO_TOKEN is missing');
+            console.error('GITHUB_TOKEN is missing');
             process.exit(1);
           }
 
@@ -142,7 +144,7 @@ jobs:
                 method: 'PATCH',
                 body: JSON.stringify({
                   tag_name: tagName,
-                  target_commitish: 'main',
+                  target_commitish: targetCommitish,
                   name: releaseName,
                   body,
                   draft: true,
@@ -155,7 +157,7 @@ jobs:
                 method: 'POST',
                 body: JSON.stringify({
                   tag_name: tagName,
-                  target_commitish: 'main',
+                  target_commitish: targetCommitish,
                   name: releaseName,
                   body,
                   draft: true,
@@ -231,14 +233,13 @@ jobs:
       - name: Build signed bundles & upload to shared draft release with latest.json
         uses: tauri-apps/tauri-action@v0
         env:
-          # The source repo is private; releases go to the public ZMemo-releases repo so the
-          # updater can fetch latest.json without login. This fine-grained token may only write there.
-          GITHUB_TOKEN: ${{ secrets.RELEASE_REPO_TOKEN }}
+          # Single public repository release: uses the built-in GITHUB_TOKEN with contents:write.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           owner: zycl12138
-          repo: ZMemo-releases
+          repo: ZMemo
           releaseId: ${{ needs.prepare-release.outputs.release_id }}
           updaterJsonPreferNsis: true
           tagName: v${{ needs.prepare-release.outputs.version }}
@@ -257,7 +258,7 @@ jobs:
     steps:
       - name: Flip draft release to published
         env:
-          GITHUB_TOKEN: ${{ secrets.RELEASE_REPO_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_ID: ${{ needs.prepare-release.outputs.release_id }}
           RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
         run: |
@@ -266,7 +267,7 @@ jobs:
           const releaseId = process.env.RELEASE_ID;
           const version = process.env.RELEASE_VERSION;
           const owner = 'zycl12138';
-          const repo = 'ZMemo-releases';
+          const repo = 'ZMemo';
 
           if (!token || !releaseId) {
             console.error('Missing GITHUB_TOKEN or RELEASE_ID');

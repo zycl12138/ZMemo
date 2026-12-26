@@ -711,7 +711,7 @@ fn v2_event_payloads_serialize_in_exact_contract_camel_case() {
         active_props: vec!["prop-coffee-mug".to_string()],
         expedition_active: true,
         hook_state: Some("coding".to_string()),
-        hook_summary: Some("[N27后端] 编写代码中".to_string()),
+        hook_summary: Some("[后端服务] 编写代码中".to_string()),
         active_micro_event: Some(PetMicroEventDto {
             id: "coin-1".to_string(),
             kind: "coin".to_string(),
@@ -738,7 +738,7 @@ fn v2_event_payloads_serialize_in_exact_contract_camel_case() {
     assert_eq!(pet["activeProps"][0], "prop-coffee-mug");
     assert_eq!(pet["expeditionActive"], true);
     assert_eq!(pet["hookState"], "coding");
-    assert_eq!(pet["hookSummary"], "[N27后端] 编写代码中");
+    assert_eq!(pet["hookSummary"], "[后端服务] 编写代码中");
     assert_eq!(pet["activeMicroEvent"]["id"], "coin-1");
     assert_eq!(pet["activeMicroEvent"]["kind"], "coin");
     assert_eq!(pet["activeMicroEvent"]["bubbleText"], "发现小鱼干");

@@ -21,4 +21,5 @@ Thumbs.db
 *.swp
 *.log
 
+.codegraph/
 pic/

@@ -1304,8 +1304,8 @@ mod tests {
         let (status_att, _) = core
             .ingest_event(
                 IncomingHookEvent {
-                    agent_id: "n27-be".to_string(),
-                    label: Some("N27后端".to_string()),
+                    agent_id: "api-be".to_string(),
+                    label: Some("后端服务".to_string()),
                     state: "needs_attention".to_string(),
                     note: Some("方案待确认".to_string()),
                     event_id: None,
@@ -1319,7 +1319,7 @@ mod tests {
         assert_eq!(status_att.primary_state.as_deref(), Some("needs_attention"));
         assert_eq!(
             status_att.summary.as_deref(),
-            Some("[N27后端] 方案待确认 · 另有 2 个干活中")
+            Some("[后端服务] 方案待确认 · 另有 2 个干活中")
         );
 
         // 2. Add Agent D reporting `success` while `needs_attention` is still active -> `needs_attention` still wins
@@ -1344,7 +1344,7 @@ mod tests {
         );
 
         // 3. Clear `needs_attention` -> within 6s, `success` celebrates above `coding` / `running`
-        let status_success = core.clear_agent(Some("n27-be"), t0 + 1000);
+        let status_success = core.clear_agent(Some("api-be"), t0 + 1000);
         assert_eq!(status_success.primary_state.as_deref(), Some("success"));
         assert_eq!(
             status_success.summary.as_deref(),
@@ -1526,7 +1526,7 @@ mod tests {
         assert_eq!(code, 401, "invalid token must be rejected with 401");
 
         // 3. Valid POST /pet-hook -> 200 OK, token redacted in HTTP response
-        let payload = r#"{"agentId":"worker-1","label":"N27后端","state":"needs_attention","note":"方案待确认","eventId":"e1"}"#;
+        let payload = r#"{"agentId":"worker-1","label":"后端服务","state":"needs_attention","note":"方案待确认","eventId":"e1"}"#;
         let post_req = format!(
             "POST /pet-hook HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-ZMemo-Token: testToken123456789012345\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
             payload.len(),
@@ -1537,7 +1537,7 @@ mod tests {
         let dto: PetHookStatusDto = serde_json::from_str(&body).expect("parse PetHookStatusDto");
         assert!(dto.token.is_empty(), "token must be redacted in HTTP response");
         assert_eq!(dto.primary_state.as_deref(), Some("needs_attention"));
-        assert_eq!(dto.summary.as_deref(), Some("[N27后端] 方案待确认"));
+        assert_eq!(dto.summary.as_deref(), Some("[后端服务] 方案待确认"));
 
         // 4. GET /pet-hook/status returns active agent
         let get_req = format!(
