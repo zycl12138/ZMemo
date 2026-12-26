@@ -1,6 +1,6 @@
 [package]
 name = "zmemo"
-version = "0.3.3"
+version = "0.4.0"
 description = "ZMemo — lightweight edge-docking sticky memo desktop app"
 authors = ["ZMemo"]
 license = "MIT"
