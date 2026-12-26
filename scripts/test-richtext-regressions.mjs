@@ -1,12 +1,20 @@
 import assert from 'node:assert/strict';
 
 import {
+  combineNoteBodyAndAttachments,
   escapePlainTextToHtml,
+  extractAttachmentsFromHtml,
+  extractFirstUrl,
   hasRichHtmlMarkup,
+  linkifyPlainTextToHtml,
   normalizeNoteHtml,
   richHtmlToPlainText,
+  sanitizeAttachmentFilename,
+  sanitizeExternalHref,
   sanitizeRichHtml,
-  serializeEditorHtml
+  serializeEditorHtml,
+  splitTextWithLinks,
+  stripAttachmentTagsFromHtml
 } from '../src/lib/utils/richtext.ts';
 
 /**
@@ -490,6 +498,62 @@ function runSuite(modeLabel, MockElement = null) {
   // 7. XSS payloads are stripped cleanly
   assert.equal(serializeEditorHtml('<script>alert(1)</script><b>ok</b>'), '<b>ok</b>');
   assert.equal(serializeEditorHtml('<img src=x onerror=alert(1)>safe'), 'safe');
+  assert.equal(
+    serializeEditorHtml('<a href="javascript:alert(1)">click</a> <a href="file:///etc/passwd">local</a>'),
+    'click local'
+  );
+  assert.equal(
+    serializeEditorHtml('<img data-zmemo-att="../secret.png" alt="bad"><img data-zmemo-att="01JABC123456.webp" alt="截图">'),
+    '<img data-zmemo-att="01JABC123456.webp" alt="截图">'
+  );
+  assert.equal(
+    richHtmlToPlainText('<img data-zmemo-att="01JABC123456.webp" alt="截图">'),
+    '[图片]'
+  );
+  assert.equal(
+    normalizeNoteHtml('<img data-zmemo-att="01JABC123456.webp" alt="截图">'),
+    '<img data-zmemo-att="01JABC123456.webp" alt="截图">'
+  );
+  assert.deepEqual(
+    extractAttachmentsFromHtml('hello<img data-zmemo-att="01JABC123456.webp" alt="截图"><img data-zmemo-att="../bad.png"><img data-zmemo-att="01JXYZ987654.png">'),
+    ['01JABC123456.webp', '01JXYZ987654.png']
+  );
+  assert.equal(
+    stripAttachmentTagsFromHtml('hello<img data-zmemo-att="01JABC123456.webp" alt="截图">'),
+    'hello'
+  );
+  assert.equal(
+    combineNoteBodyAndAttachments('hello', ['01JABC123456.webp']),
+    'hello<img data-zmemo-att="01JABC123456.webp" alt="截图">'
+  );
+  assert.equal(
+    combineNoteBodyAndAttachments('', ['01JABC123456.webp']),
+    '<img data-zmemo-att="01JABC123456.webp" alt="截图">'
+  );
+
+  // 7b. Safe http(s) auto-linking + CJK boundary + strict protocol check
+  assert.equal(sanitizeExternalHref('https://example.com/docs?a=1'), 'https://example.com/docs?a=1');
+  assert.equal(sanitizeExternalHref('javascript:alert(1)'), null);
+  assert.equal(sanitizeExternalHref('file:///tmp/a'), null);
+  assert.equal(sanitizeAttachmentFilename('01JABC123456.webp'), '01JABC123456.webp');
+  assert.equal(sanitizeAttachmentFilename('../evil.webp'), null);
+  assert.equal(sanitizeAttachmentFilename('bad.svg'), null);
+
+  const linkHtml = linkifyPlainTextToHtml('看下https://example.com/a?x=1&y=2这个文档，还有(https://github.com/zmemo)。');
+  assert.equal(
+    linkHtml,
+    '看下<a href="https://example.com/a?x=1&amp;y=2" target="_blank" rel="noopener noreferrer">https://example.com/a?x=1&amp;y=2</a>这个文档，还有(<a href="https://github.com/zmemo" target="_blank" rel="noopener noreferrer">https://github.com/zmemo</a>)。'
+  );
+  assert.equal(serializeEditorHtml(linkHtml), linkHtml);
+  assert.equal(extractFirstUrl('看下https://example.com/a这个文档'), 'https://example.com/a');
+  assert.deepEqual(
+    splitTextWithLinks('a https://foo.bar/1, b'),
+    [
+      { text: 'a ', href: null },
+      { text: 'https://foo.bar/1', href: 'https://foo.bar/1' },
+      { text: ', b', href: null }
+    ]
+  );
   if (MockElement) {
     assert.equal(
       sanitizeRichHtml('<span style="color: red; background-image: url(javascript:1)" onclick="evil()">hi</span>'),

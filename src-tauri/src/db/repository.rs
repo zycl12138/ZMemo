@@ -4,6 +4,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
+use serde::Deserialize;
 use serde_json::json;
 use ulid::Ulid;
 
@@ -19,8 +20,8 @@ use crate::db::models::{
     normalize_pet_sedentary_minutes, normalize_pet_strip_width_pct,
     normalize_reminder_auto_dismiss_seconds, normalize_reminder_pet_advance_minutes,
     normalize_update_check_interval_minutes, normalize_update_mirror_url, now_ms, AppSettingsDto,
-    CreateGroupInput,
-    CreateNoteInput, GroupDto, ListNotesQuery, NoteDto, StickyWindowDto, TrayBadgeInfo,
+    CreateGroupInput, CreateNoteInput, GroupDto, ListNotesQuery, NoteBackupImportPreviewDto,
+    NoteBackupImportResultDto, NoteDto, StickyWindowDto, TrayBadgeInfo, UpdateGroupInput,
     UpdateNoteInput, UpdateSettingsInput,
 };
 use crate::db::schema::{
@@ -341,6 +342,59 @@ impl NoteRepository {
         })
     }
 
+    pub fn update_group(&self, input: UpdateGroupInput) -> Result<GroupDto, String> {
+        let id = input.id.trim().to_string();
+        if id.is_empty() {
+            return Err("group id cannot be empty".to_string());
+        }
+
+        let conn = self.lock_conn()?;
+        let mut group: GroupDto = conn
+            .query_row(
+                "SELECT id, name, color, sort_order, created_at, updated_at, version
+                 FROM groups
+                 WHERE id = ?1 AND deleted_at IS NULL",
+                params![id],
+                map_group_row,
+            )
+            .optional()
+            .map_err(|e| format!("failed to load group '{id}': {e}"))?
+            .ok_or_else(|| format!("group not found: {id}"))?;
+
+        if let Some(raw_name) = input.name {
+            let trimmed = raw_name.trim().to_string();
+            if trimmed.is_empty() {
+                return Err("分组名称不能为空".to_string());
+            }
+            if trimmed.chars().count() > 24 {
+                return Err("分组名称不能超过 24 个字符".to_string());
+            }
+            group.name = trimmed;
+        }
+        if let Some(raw_color) = input.color {
+            let trimmed = raw_color.trim().to_string();
+            if !is_valid_hex_color(&trimmed) {
+                return Err(format!("无效的分组颜色: {trimmed}"));
+            }
+            group.color = trimmed;
+        }
+
+        let ts = now_ms();
+        group.updated_at = ts;
+        group.version += 1;
+
+        conn.execute(
+            "UPDATE groups
+             SET name = ?1, color = ?2, updated_at = ?3, version = ?4, sync_status = 'pending'
+             WHERE id = ?5 AND deleted_at IS NULL",
+            params![group.name, group.color, group.updated_at, group.version, group.id],
+        )
+        .map_err(|e| format!("failed to update group: {e}"))?;
+        crate::diagnostics::record_db_write("other");
+
+        Ok(group)
+    }
+
     pub fn delete_group(&self, id: &str) -> Result<(), String> {
         let mut conn = self.lock_conn()?;
         let tx = conn
@@ -399,6 +453,12 @@ impl NoteRepository {
             .map(|g| g.trim().to_string())
             .filter(|g| !g.is_empty());
 
+        let remind_repeat = if input.remind_at.is_some() {
+            normalize_remind_repeat(input.remind_repeat.as_deref())?
+        } else {
+            None
+        };
+
         let conn = self.lock_conn()?;
         if let Some(ref gid) = group_id {
             ensure_active_group_exists(&conn, gid)?;
@@ -418,9 +478,9 @@ impl NoteRepository {
         conn.execute(
             "INSERT INTO notes
                 (id, group_id, title, content, is_done, done_at, is_pinned, is_menubar_pinned,
-                 is_archived, sort_order, remind_at, created_at, updated_at, deleted_at, version,
-                 device_id, sync_status)
-             VALUES (?1, ?2, ?3, ?4, 0, NULL, 0, 0, 0, ?5, ?6, ?7, ?8, NULL, 1, ?9, 'pending')",
+                 is_archived, sort_order, remind_at, remind_repeat, created_at, updated_at,
+                 deleted_at, version, device_id, sync_status)
+             VALUES (?1, ?2, ?3, ?4, 0, NULL, 0, 0, 0, ?5, ?6, ?7, ?8, ?9, NULL, 1, ?10, 'pending')",
             params![
                 id,
                 group_id,
@@ -428,6 +488,7 @@ impl NoteRepository {
                 content,
                 next_order,
                 input.remind_at,
+                remind_repeat,
                 ts,
                 ts,
                 device_id
@@ -448,8 +509,10 @@ impl NoteRepository {
             is_archived: false,
             sort_order: next_order,
             remind_at: input.remind_at,
+            remind_repeat,
             created_at: ts,
             updated_at: ts,
+            deleted_at: None,
             version: 1,
             device_id,
             sync_status: "pending".to_string(),
@@ -493,12 +556,23 @@ impl NoteRepository {
             input.remind_at.map(Some)
         };
 
+        let next_repeat_patch: Option<Option<String>> = if input.clear_remind.unwrap_or(false)
+            || input.clear_remind_repeat.unwrap_or(false)
+        {
+            Some(None)
+        } else if let Some(ref raw) = input.remind_repeat {
+            Some(normalize_remind_repeat(Some(raw.as_str()))?)
+        } else {
+            None
+        };
+
         if let Some(expected_version) = input.expected_version {
             if current_version != expected_version {
                 let has_field_bases = input.base_title.is_some()
                     || input.base_content.is_some()
                     || input.base_group_id.is_some()
                     || input.base_remind_at.is_some()
+                    || input.base_remind_repeat.is_some()
                     || input.base_is_pinned.is_some();
 
                 if !has_field_bases {
@@ -544,6 +618,15 @@ impl NoteRepository {
                         conflicting_fields.push("提醒");
                     }
                 }
+                if let Some(ref incoming) = next_repeat_patch {
+                    let conflicted = match input.base_remind_repeat.as_ref() {
+                        Some(base) => note.remind_repeat != *base && note.remind_repeat != *incoming,
+                        None => note.remind_repeat != *incoming,
+                    };
+                    if conflicted && !conflicting_fields.contains(&"提醒") {
+                        conflicting_fields.push("提醒");
+                    }
+                }
                 if let Some(incoming) = input.is_pinned {
                     let conflicted = match input.base_is_pinned {
                         Some(base) => note.is_pinned != base && note.is_pinned != incoming,
@@ -578,6 +661,12 @@ impl NoteRepository {
         if let Some(remind_at) = next_remind_patch {
             note.remind_at = remind_at;
         }
+        if let Some(remind_repeat) = next_repeat_patch {
+            note.remind_repeat = remind_repeat;
+        }
+        if note.remind_at.is_none() {
+            note.remind_repeat = None;
+        }
 
         let ts = now_ms();
         note.updated_at = ts;
@@ -588,14 +677,15 @@ impl NoteRepository {
             .execute(
                 "UPDATE notes
                  SET title = ?1, content = ?2, group_id = ?3, is_pinned = ?4, remind_at = ?5,
-                     updated_at = ?6, version = ?7, sync_status = 'pending'
-                 WHERE id = ?8 AND version = ?9 AND deleted_at IS NULL",
+                     remind_repeat = ?6, updated_at = ?7, version = ?8, sync_status = 'pending'
+                 WHERE id = ?9 AND version = ?10 AND deleted_at IS NULL",
                 params![
                     note.title,
                     note.content,
                     note.group_id,
                     bool_to_i64(note.is_pinned),
                     note.remind_at,
+                    note.remind_repeat,
                     note.updated_at,
                     note.version,
                     note.id,
@@ -616,9 +706,64 @@ impl NoteRepository {
     }
 
     pub fn toggle_note_done_at(&self, id: &str, ts: i64) -> Result<NoteDto, String> {
-        let conn = self.lock_conn()?;
+        let mut conn = self.lock_conn()?;
         let mut note =
             read_note_by_id(&conn, id, false)?.ok_or_else(|| format!("note not found: {id}"))?;
+
+        // Recurring undone note: atomically record a completed check-in for today AND roll the
+        // original note forward to the next future cycle so torn-off stickies stay intact!
+        if !note.is_done {
+            if let (Some(base_remind), Some(repeat_rule)) =
+                (note.remind_at, note.remind_repeat.clone())
+            {
+                if let Some(next_remind) = compute_next_repeat_ms(base_remind, &repeat_rule, ts) {
+                    let device_id = read_device_id(&conn)?;
+                    let tx = conn
+                        .transaction()
+                        .map_err(|e| format!("failed to start recurring toggle tx: {e}"))?;
+                    let checkin_id = Ulid::new().to_string();
+                    tx.execute(
+                        "INSERT INTO notes
+                            (id, group_id, title, content, is_done, done_at, is_pinned,
+                             is_menubar_pinned, is_archived, sort_order, remind_at, remind_repeat,
+                             created_at, updated_at, deleted_at, version, device_id, sync_status)
+                         VALUES (?1, ?2, ?3, ?4, 1, ?5, 0, 0, 0, ?6, ?7, NULL, ?8, ?9, NULL, 1, ?10, 'pending')",
+                        params![
+                            checkin_id,
+                            note.group_id,
+                            note.title,
+                            note.content,
+                            ts,
+                            note.sort_order,
+                            base_remind,
+                            ts,
+                            ts,
+                            device_id
+                        ],
+                    )
+                    .map_err(|e| format!("failed to insert recurring check-in record: {e}"))?;
+
+                    note.remind_at = Some(next_remind);
+                    note.updated_at = ts;
+                    note.version += 1;
+                    note.sync_status = "pending".to_string();
+
+                    tx.execute(
+                        "UPDATE notes
+                         SET is_done = 0, done_at = NULL, remind_at = ?1,
+                             updated_at = ?2, version = ?3, sync_status = 'pending'
+                         WHERE id = ?4 AND deleted_at IS NULL",
+                        params![note.remind_at, note.updated_at, note.version, note.id],
+                    )
+                    .map_err(|e| format!("failed to roll recurring note forward: {e}"))?;
+
+                    tx.commit()
+                        .map_err(|e| format!("failed to commit recurring toggle tx: {e}"))?;
+                    crate::diagnostics::record_db_write("notes");
+                    return Ok(note);
+                }
+            }
+        }
 
         note.is_done = !note.is_done;
         note.done_at = if note.is_done { Some(ts) } else { None };
@@ -648,7 +793,7 @@ impl NoteRepository {
     /// Returns:
     /// - `Ok(None)` if the note does not exist (or is soft-deleted).
     /// - `Ok(Some((note, false, note.done_at)))` if already done (zero DB writes).
-    /// - `Ok(Some((updated, true, prev_done_at)))` if transitioned from undone to done.
+    /// - `Ok(Some((updated, true, prev_done_at)))` if transitioned from undone to done (or rolled forward for recurring notes).
     pub fn mark_note_done(&self, id: &str) -> Result<Option<(NoteDto, bool, Option<i64>)>, String> {
         self.mark_note_done_at(id, now_ms())
     }
@@ -658,8 +803,8 @@ impl NoteRepository {
         id: &str,
         ts: i64,
     ) -> Result<Option<(NoteDto, bool, Option<i64>)>, String> {
-        let conn = self.lock_conn()?;
-        let Some(note) = read_note_by_id(&conn, id, false)? else {
+        let mut conn = self.lock_conn()?;
+        let Some(mut note) = read_note_by_id(&conn, id, false)? else {
             return Ok(None);
         };
         if note.is_done {
@@ -668,6 +813,57 @@ impl NoteRepository {
         }
 
         let prev_done_at = note.done_at;
+        if let (Some(base_remind), Some(repeat_rule)) =
+            (note.remind_at, note.remind_repeat.clone())
+        {
+            if let Some(next_remind) = compute_next_repeat_ms(base_remind, &repeat_rule, ts) {
+                let device_id = read_device_id(&conn)?;
+                let tx = conn
+                    .transaction()
+                    .map_err(|e| format!("failed to start recurring mark_done tx: {e}"))?;
+                let checkin_id = Ulid::new().to_string();
+                tx.execute(
+                    "INSERT INTO notes
+                        (id, group_id, title, content, is_done, done_at, is_pinned,
+                         is_menubar_pinned, is_archived, sort_order, remind_at, remind_repeat,
+                         created_at, updated_at, deleted_at, version, device_id, sync_status)
+                     VALUES (?1, ?2, ?3, ?4, 1, ?5, 0, 0, 0, ?6, ?7, NULL, ?8, ?9, NULL, 1, ?10, 'pending')",
+                    params![
+                        checkin_id,
+                        note.group_id,
+                        note.title,
+                        note.content,
+                        ts,
+                        note.sort_order,
+                        base_remind,
+                        ts,
+                        ts,
+                        device_id
+                    ],
+                )
+                .map_err(|e| format!("failed to insert recurring check-in record: {e}"))?;
+
+                note.remind_at = Some(next_remind);
+                note.updated_at = ts;
+                note.version += 1;
+                note.sync_status = "pending".to_string();
+
+                tx.execute(
+                    "UPDATE notes
+                     SET is_done = 0, done_at = NULL, remind_at = ?1,
+                         updated_at = ?2, version = ?3, sync_status = 'pending'
+                     WHERE id = ?4 AND deleted_at IS NULL AND is_done = 0",
+                    params![note.remind_at, note.updated_at, note.version, note.id],
+                )
+                .map_err(|e| format!("failed to roll recurring note forward: {e}"))?;
+
+                tx.commit()
+                    .map_err(|e| format!("failed to commit recurring mark_done tx: {e}"))?;
+                crate::diagnostics::record_db_write("notes");
+                return Ok(Some((note, true, prev_done_at)));
+            }
+        }
+
         let affected = conn
             .execute(
                 "UPDATE notes
@@ -838,6 +1034,324 @@ impl NoteRepository {
             .ok_or_else(|| format!("failed to reload restored note: {id}"))
     }
 
+    // ==================== Trash (Soft-Deleted Notes) ====================
+
+    pub fn list_deleted_notes(&self) -> Result<Vec<NoteDto>, String> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, group_id, title, content, is_done, done_at, is_pinned,
+                        is_menubar_pinned, is_archived, sort_order, remind_at, remind_repeat,
+                        created_at, updated_at, deleted_at, version, device_id, sync_status
+                 FROM notes
+                 WHERE deleted_at IS NOT NULL
+                 ORDER BY deleted_at DESC, updated_at DESC",
+            )
+            .map_err(|e| format!("failed to prepare list_deleted_notes: {e}"))?;
+
+        let rows = stmt
+            .query_map([], map_note_row)
+            .map_err(|e| format!("failed to query deleted notes: {e}"))?;
+
+        let mut notes = Vec::new();
+        for row in rows {
+            notes.push(row.map_err(|e| format!("failed to decode deleted note row: {e}"))?);
+        }
+        Ok(notes)
+    }
+
+    pub fn purge_deleted_note(&self, id: &str) -> Result<bool, String> {
+        let conn = self.lock_conn()?;
+        let affected = conn
+            .execute(
+                "DELETE FROM notes WHERE id = ?1 AND deleted_at IS NOT NULL",
+                params![id],
+            )
+            .map_err(|e| format!("failed to purge deleted note '{id}': {e}"))?;
+        if affected > 0 {
+            crate::diagnostics::record_db_write("notes");
+        }
+        Ok(affected > 0)
+    }
+
+    pub fn empty_trash(&self) -> Result<u64, String> {
+        let conn = self.lock_conn()?;
+        let affected = conn
+            .execute("DELETE FROM notes WHERE deleted_at IS NOT NULL", [])
+            .map_err(|e| format!("failed to empty trash: {e}"))?;
+        if affected > 0 {
+            crate::diagnostics::record_db_write("notes");
+        }
+        Ok(affected as u64)
+    }
+
+    pub fn purge_expired_trash(&self, max_age_days: u64) -> Result<u64, String> {
+        self.purge_expired_trash_at(now_ms(), max_age_days)
+    }
+
+    pub fn purge_expired_trash_at(&self, current_ms: i64, max_age_days: u64) -> Result<u64, String> {
+        if max_age_days == 0 {
+            return Ok(0);
+        }
+        let cutoff = current_ms.saturating_sub(
+            i64::try_from(max_age_days)
+                .unwrap_or(30)
+                .saturating_mul(86_400_000),
+        );
+        let conn = self.lock_conn()?;
+        let affected = conn
+            .execute(
+                "DELETE FROM notes WHERE deleted_at IS NOT NULL AND deleted_at <= ?1",
+                params![cutoff],
+            )
+            .map_err(|e| format!("failed to purge expired trash: {e}"))?;
+        if affected > 0 {
+            crate::diagnostics::record_db_write("notes");
+        }
+        Ok(affected as u64)
+    }
+
+    /// Collect every attachment filename (`data-zmemo-att="..."`) still referenced by any row in
+    /// `notes` (active, archived, or recoverable in trash) so orphan pruning stays 100% safe.
+    pub fn collect_referenced_attachments(&self) -> Result<HashSet<String>, String> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare("SELECT content FROM notes WHERE content LIKE '%data-zmemo-att=%'")
+            .map_err(|e| format!("failed to query attachment references: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| format!("failed to scan attachment references: {e}"))?;
+        let mut referenced = HashSet::new();
+        for row in rows {
+            if let Ok(content) = row {
+                extract_attachment_names_from_html(&content, &mut referenced);
+            }
+        }
+        Ok(referenced)
+    }
+
+    // ==================== JSON Backup Preview & Idempotent Import ====================
+
+    pub fn preview_notes_import(&self, raw_json: &str) -> Result<NoteBackupImportPreviewDto, String> {
+        let backup = parse_notes_backup_json(raw_json)?;
+        let conn = self.lock_conn()?;
+        let existing_groups = load_all_group_timestamps(&conn)?;
+        let existing_notes = load_all_note_timestamps(&conn)?;
+
+        let mut groups_to_add = 0usize;
+        let mut groups_to_update = 0usize;
+        for g in &backup.groups {
+            match existing_groups.get(&g.id) {
+                None => groups_to_add += 1,
+                Some(&(local_updated, local_deleted)) => {
+                    if g.updated_at > local_updated || (local_deleted && g.updated_at >= local_updated) {
+                        groups_to_update += 1;
+                    }
+                }
+            }
+        }
+
+        let mut notes_to_add = 0usize;
+        let mut notes_to_update = 0usize;
+        let mut notes_skipped = 0usize;
+        for n in &backup.notes {
+            match existing_notes.get(&n.id) {
+                None => notes_to_add += 1,
+                Some(&(local_updated, local_deleted)) => {
+                    if n.updated_at > local_updated || (local_deleted && n.updated_at >= local_updated) {
+                        notes_to_update += 1;
+                    } else {
+                        notes_skipped += 1;
+                    }
+                }
+            }
+        }
+
+        Ok(NoteBackupImportPreviewDto {
+            groups_to_add,
+            groups_to_update,
+            notes_to_add,
+            notes_to_update,
+            notes_skipped,
+            total_groups: backup.groups.len(),
+            total_notes: backup.notes.len(),
+        })
+    }
+
+    pub fn import_notes_json(&self, raw_json: &str) -> Result<NoteBackupImportResultDto, String> {
+        let backup = parse_notes_backup_json(raw_json)?;
+        let mut conn = self.lock_conn()?;
+        let fallback_device_id = read_device_id(&conn)?;
+        let existing_groups = load_all_group_timestamps(&conn)?;
+        let existing_notes = load_all_note_timestamps(&conn)?;
+
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("failed to start import_notes_json tx: {e}"))?;
+
+        let mut groups_added = 0usize;
+        let mut groups_updated = 0usize;
+        for g in &backup.groups {
+            match existing_groups.get(&g.id) {
+                None => {
+                    tx.execute(
+                        "INSERT INTO groups
+                            (id, name, color, sort_order, created_at, updated_at, deleted_at,
+                             version, device_id, sync_status)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, 'pending')",
+                        params![
+                            g.id,
+                            g.name,
+                            g.color,
+                            g.sort_order,
+                            g.created_at,
+                            g.updated_at,
+                            g.version.max(1),
+                            fallback_device_id
+                        ],
+                    )
+                    .map_err(|e| format!("failed to insert imported group '{}': {e}", g.id))?;
+                    groups_added += 1;
+                }
+                Some(&(local_updated, local_deleted)) => {
+                    if g.updated_at > local_updated || (local_deleted && g.updated_at >= local_updated) {
+                        tx.execute(
+                            "UPDATE groups
+                             SET name = ?1, color = ?2, sort_order = ?3, updated_at = ?4,
+                                 deleted_at = NULL, version = MAX(version, ?5) + 1, sync_status = 'pending'
+                             WHERE id = ?6",
+                            params![
+                                g.name,
+                                g.color,
+                                g.sort_order,
+                                g.updated_at,
+                                g.version.max(1),
+                                g.id
+                            ],
+                        )
+                        .map_err(|e| format!("failed to update imported group '{}': {e}", g.id))?;
+                        groups_updated += 1;
+                    }
+                }
+            }
+        }
+
+        // Collect all currently active group IDs inside the transaction so foreign keys never break
+        let active_group_ids: HashSet<String> = {
+            let mut stmt = tx
+                .prepare("SELECT id FROM groups WHERE deleted_at IS NULL")
+                .map_err(|e| format!("failed to list active groups during import: {e}"))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| format!("failed to read active groups during import: {e}"))?;
+            let mut set = HashSet::new();
+            for row in rows {
+                if let Ok(gid) = row {
+                    set.insert(gid);
+                }
+            }
+            set
+        };
+
+        let mut notes_added = 0usize;
+        let mut notes_updated = 0usize;
+        let mut notes_skipped = 0usize;
+        for n in &backup.notes {
+            let safe_group_id = n
+                .group_id
+                .as_ref()
+                .filter(|gid| active_group_ids.contains(gid.as_str()))
+                .cloned();
+            let safe_repeat = if n.remind_at.is_some() {
+                normalize_remind_repeat(n.remind_repeat.as_deref()).unwrap_or(None)
+            } else {
+                None
+            };
+            let dev = n
+                .device_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&fallback_device_id);
+
+            match existing_notes.get(&n.id) {
+                None => {
+                    tx.execute(
+                        "INSERT INTO notes
+                            (id, group_id, title, content, is_done, done_at, is_pinned,
+                             is_menubar_pinned, is_archived, sort_order, remind_at, remind_repeat,
+                             created_at, updated_at, deleted_at, version, device_id, sync_status)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13, NULL, ?14, ?15, 'pending')",
+                        params![
+                            n.id,
+                            safe_group_id,
+                            n.title,
+                            n.content,
+                            bool_to_i64(n.is_done),
+                            n.done_at,
+                            bool_to_i64(n.is_pinned),
+                            bool_to_i64(n.is_archived),
+                            n.sort_order,
+                            n.remind_at,
+                            safe_repeat,
+                            n.created_at,
+                            n.updated_at,
+                            n.version.max(1),
+                            dev
+                        ],
+                    )
+                    .map_err(|e| format!("failed to insert imported note '{}': {e}", n.id))?;
+                    notes_added += 1;
+                }
+                Some(&(local_updated, local_deleted)) => {
+                    if n.updated_at > local_updated || (local_deleted && n.updated_at >= local_updated) {
+                        tx.execute(
+                            "UPDATE notes
+                             SET group_id = ?1, title = ?2, content = ?3, is_done = ?4, done_at = ?5,
+                                 is_pinned = ?6, is_archived = ?7, sort_order = ?8, remind_at = ?9,
+                                 remind_repeat = ?10, updated_at = ?11, deleted_at = NULL,
+                                 version = MAX(version, ?12) + 1, sync_status = 'pending'
+                             WHERE id = ?13",
+                            params![
+                                safe_group_id,
+                                n.title,
+                                n.content,
+                                bool_to_i64(n.is_done),
+                                n.done_at,
+                                bool_to_i64(n.is_pinned),
+                                bool_to_i64(n.is_archived),
+                                n.sort_order,
+                                n.remind_at,
+                                safe_repeat,
+                                n.updated_at,
+                                n.version.max(1),
+                                n.id
+                            ],
+                        )
+                        .map_err(|e| format!("failed to update imported note '{}': {e}", n.id))?;
+                        notes_updated += 1;
+                    } else {
+                        notes_skipped += 1;
+                    }
+                }
+            }
+        }
+
+        tx.commit()
+            .map_err(|e| format!("failed to commit import_notes_json tx: {e}"))?;
+        if groups_added + groups_updated + notes_added + notes_updated > 0 {
+            crate::diagnostics::record_db_write("notes");
+        }
+
+        Ok(NoteBackupImportResultDto {
+            groups_added,
+            groups_updated,
+            notes_added,
+            notes_updated,
+            notes_skipped,
+        })
+    }
+
     pub fn run_auto_archive(&self) -> Result<u64, String> {
         let settings = self.get_settings()?;
         self.run_auto_archive_at(now_ms(), settings.auto_archive_done_hours)
@@ -965,8 +1479,8 @@ impl NoteRepository {
         let mut stmt = conn
             .prepare(
                 "SELECT id, group_id, title, content, is_done, done_at, is_pinned,
-                        is_menubar_pinned, is_archived, sort_order, remind_at,
-                        created_at, updated_at, version, device_id, sync_status
+                        is_menubar_pinned, is_archived, sort_order, remind_at, remind_repeat,
+                        created_at, updated_at, deleted_at, version, device_id, sync_status
                  FROM notes
                  WHERE deleted_at IS NULL
                    AND is_archived = 0
@@ -1001,8 +1515,8 @@ impl NoteRepository {
         let mut stmt = conn
             .prepare(
                 "SELECT id, group_id, title, content, is_done, done_at, is_pinned,
-                        is_menubar_pinned, is_archived, sort_order, remind_at,
-                        created_at, updated_at, version, device_id, sync_status
+                        is_menubar_pinned, is_archived, sort_order, remind_at, remind_repeat,
+                        created_at, updated_at, deleted_at, version, device_id, sync_status
                  FROM notes
                  WHERE deleted_at IS NULL
                    AND is_archived = 0
@@ -1855,8 +2369,8 @@ fn list_groups_with_conn(conn: &Connection) -> Result<Vec<GroupDto>, String> {
 fn list_notes_with_conn(conn: &Connection, query: &ListNotesQuery) -> Result<Vec<NoteDto>, String> {
     let mut sql = String::from(
         "SELECT id, group_id, title, content, is_done, done_at, is_pinned,
-                is_menubar_pinned, is_archived, sort_order, remind_at,
-                created_at, updated_at, version, device_id, sync_status
+                is_menubar_pinned, is_archived, sort_order, remind_at, remind_repeat,
+                created_at, updated_at, deleted_at, version, device_id, sync_status
          FROM notes
          WHERE deleted_at IS NULL",
     );
@@ -1939,13 +2453,13 @@ fn read_note_by_id(
 ) -> Result<Option<NoteDto>, String> {
     let sql = if include_deleted {
         "SELECT id, group_id, title, content, is_done, done_at, is_pinned,
-                is_menubar_pinned, is_archived, sort_order, remind_at,
-                created_at, updated_at, version, device_id, sync_status
+                is_menubar_pinned, is_archived, sort_order, remind_at, remind_repeat,
+                created_at, updated_at, deleted_at, version, device_id, sync_status
          FROM notes WHERE id = ?1"
     } else {
         "SELECT id, group_id, title, content, is_done, done_at, is_pinned,
-                is_menubar_pinned, is_archived, sort_order, remind_at,
-                created_at, updated_at, version, device_id, sync_status
+                is_menubar_pinned, is_archived, sort_order, remind_at, remind_repeat,
+                created_at, updated_at, deleted_at, version, device_id, sync_status
          FROM notes WHERE id = ?1 AND deleted_at IS NULL"
     };
 
@@ -1979,11 +2493,13 @@ fn map_note_row(row: &Row<'_>) -> rusqlite::Result<NoteDto> {
         is_archived: row.get::<_, i64>(8)? != 0,
         sort_order: row.get(9)?,
         remind_at: row.get(10)?,
-        created_at: row.get(11)?,
-        updated_at: row.get(12)?,
-        version: row.get(13)?,
-        device_id: row.get(14)?,
-        sync_status: row.get(15)?,
+        remind_repeat: row.get(11)?,
+        created_at: row.get(12)?,
+        updated_at: row.get(13)?,
+        deleted_at: row.get(14)?,
+        version: row.get(15)?,
+        device_id: row.get(16)?,
+        sync_status: row.get(17)?,
     })
 }
 
@@ -2439,7 +2955,13 @@ pub fn html_to_markdown(raw: &str) -> String {
                 }
                 last_was_br = false;
             }
-            // Strip remaining formatting wrappers (span, mark, u, etc.) cleanly
+            (false, "img") => {
+                ensure_blockquote_prefix(&mut out, in_blockquote, &mut at_line_start);
+                out.push_str("[图片]");
+                at_line_start = false;
+                last_was_br = false;
+            }
+            // Strip remaining formatting wrappers (span, mark, u, a, etc.) cleanly
             _ => {}
         }
 
@@ -2447,4 +2969,587 @@ pub fn html_to_markdown(raw: &str) -> String {
     }
 
     out.trim_end_matches('\n').to_string()
+}
+
+pub(crate) fn normalize_remind_repeat(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let norm = val.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "" | "none" => Ok(None),
+        "daily" | "weekdays" | "weekly" | "monthly" => Ok(Some(norm)),
+        other => Err(format!("不支持的重复周期: {other}")),
+    }
+}
+
+fn is_valid_hex_color(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.first() != Some(&b'#') {
+        return false;
+    }
+    let hex = &bytes[1..];
+    (hex.len() == 3 || hex.len() == 6) && hex.iter().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
+/// Howard Hinnant's civil-to-days algorithm: days since 1970-01-01.
+fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
+    let y = i64::from(year) - if month <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+/// Howard Hinnant's days-to-civil algorithm: returns (year, month 1..12, day 1..31).
+fn civil_from_days(z: i64) -> (i32, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (y + if m <= 2 { 1 } else { 0 }) as i32;
+    (year, m as u32, d as u32)
+}
+
+/// ISO weekday: 1 = Monday .. 7 = Sunday.
+fn iso_weekday(year: i32, month: u32, day: u32) -> u32 {
+    let days = days_from_civil(year, month, day);
+    ((days + 3).rem_euclid(7) + 1) as u32
+}
+
+fn advance_civil_date(
+    year: i32,
+    month: u32,
+    day: u32,
+    repeat: &str,
+    anchor_dom: u32,
+) -> Option<(i32, u32, u32)> {
+    match repeat {
+        "daily" => Some(civil_from_days(days_from_civil(year, month, day) + 1)),
+        "weekdays" => {
+            let mut next_days = days_from_civil(year, month, day) + 1;
+            for _ in 0..7 {
+                let (ny, nm, nd) = civil_from_days(next_days);
+                if iso_weekday(ny, nm, nd) <= 5 {
+                    return Some((ny, nm, nd));
+                }
+                next_days += 1;
+            }
+            None
+        }
+        "weekly" => Some(civil_from_days(days_from_civil(year, month, day) + 7)),
+        "monthly" => {
+            let (ny, nm) = if month >= 12 {
+                (year + 1, 1)
+            } else {
+                (year, month + 1)
+            };
+            let clamped_day = anchor_dom.min(days_in_month(ny, nm));
+            Some((ny, nm, clamped_day))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(unix)]
+fn epoch_ms_to_local_parts(epoch_ms: i64) -> (i32, u32, u32, u32, u32, u32, u32) {
+    #[repr(C)]
+    struct LibcTm {
+        tm_sec: i32,
+        tm_min: i32,
+        tm_hour: i32,
+        tm_mday: i32,
+        tm_mon: i32,
+        tm_year: i32,
+        tm_wday: i32,
+        tm_yday: i32,
+        tm_isdst: i32,
+        _pad: [i64; 4],
+    }
+    extern "C" {
+        fn localtime_r(timep: *const i64, result: *mut LibcTm) -> *mut LibcTm;
+    }
+    let secs = epoch_ms.div_euclid(1000);
+    let ms = epoch_ms.rem_euclid(1000) as u32;
+    let mut out = LibcTm {
+        tm_sec: 0,
+        tm_min: 0,
+        tm_hour: 0,
+        tm_mday: 1,
+        tm_mon: 0,
+        tm_year: 70,
+        tm_wday: 0,
+        tm_yday: 0,
+        tm_isdst: 0,
+        _pad: [0; 4],
+    };
+    let ptr = unsafe { localtime_r(&secs, &mut out) };
+    if !ptr.is_null() {
+        return (
+            out.tm_year + 1900,
+            (out.tm_mon + 1).clamp(1, 12) as u32,
+            out.tm_mday.clamp(1, 31) as u32,
+            out.tm_hour.clamp(0, 23) as u32,
+            out.tm_min.clamp(0, 59) as u32,
+            out.tm_sec.clamp(0, 59) as u32,
+            ms,
+        );
+    }
+    let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
+    let rem = secs.rem_euclid(86_400) as u32;
+    (y, m, d, rem / 3600, (rem % 3600) / 60, rem % 60, ms)
+}
+
+#[cfg(unix)]
+fn local_parts_to_epoch_ms(
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    min: u32,
+    sec: u32,
+    ms: u32,
+) -> Option<i64> {
+    #[repr(C)]
+    struct LibcTm {
+        tm_sec: i32,
+        tm_min: i32,
+        tm_hour: i32,
+        tm_mday: i32,
+        tm_mon: i32,
+        tm_year: i32,
+        tm_wday: i32,
+        tm_yday: i32,
+        tm_isdst: i32,
+        _pad: [i64; 4],
+    }
+    extern "C" {
+        fn mktime(tm: *mut LibcTm) -> i64;
+    }
+    let mut tm = LibcTm {
+        tm_sec: sec as i32,
+        tm_min: min as i32,
+        tm_hour: hour as i32,
+        tm_mday: day as i32,
+        tm_mon: (month as i32) - 1,
+        tm_year: year - 1900,
+        tm_wday: 0,
+        tm_yday: 0,
+        tm_isdst: -1,
+        _pad: [0; 4],
+    };
+    let secs = unsafe { mktime(&mut tm) };
+    if secs == -1 && year > 1970 {
+        return None;
+    }
+    Some(secs.saturating_mul(1000).saturating_add(i64::from(ms)))
+}
+
+#[cfg(target_os = "windows")]
+fn epoch_ms_to_local_parts(epoch_ms: i64) -> (i32, u32, u32, u32, u32, u32, u32) {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct WinFileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct WinSystemTime {
+        w_year: u16,
+        w_month: u16,
+        w_day_of_week: u16,
+        w_day: u16,
+        w_hour: u16,
+        w_minute: u16,
+        w_second: u16,
+        w_milliseconds: u16,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn FileTimeToSystemTime(ft: *const WinFileTime, st: *mut WinSystemTime) -> i32;
+        fn SystemTimeToTzSpecificLocalTime(
+            tz: *const core::ffi::c_void,
+            utc: *const WinSystemTime,
+            local: *mut WinSystemTime,
+        ) -> i32;
+    }
+    const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
+    if epoch_ms >= 0 {
+        let ticks = EPOCH_DIFF_100NS.saturating_add((epoch_ms as u64).saturating_mul(10_000));
+        let ft = WinFileTime {
+            dw_low_date_time: (ticks & 0xFFFF_FFFF) as u32,
+            dw_high_date_time: (ticks >> 32) as u32,
+        };
+        let mut utc = WinSystemTime::default();
+        let mut local = WinSystemTime::default();
+        let ok = unsafe {
+            FileTimeToSystemTime(&ft, &mut utc) != 0
+                && SystemTimeToTzSpecificLocalTime(core::ptr::null(), &utc, &mut local) != 0
+        };
+        if ok {
+            return (
+                i32::from(local.w_year),
+                u32::from(local.w_month),
+                u32::from(local.w_day),
+                u32::from(local.w_hour),
+                u32::from(local.w_minute),
+                u32::from(local.w_second),
+                u32::from(local.w_milliseconds),
+            );
+        }
+    }
+    let secs = epoch_ms.div_euclid(1000);
+    let ms = epoch_ms.rem_euclid(1000) as u32;
+    let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
+    let rem = secs.rem_euclid(86_400) as u32;
+    (y, m, d, rem / 3600, (rem % 3600) / 60, rem % 60, ms)
+}
+
+#[cfg(target_os = "windows")]
+fn local_parts_to_epoch_ms(
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    min: u32,
+    sec: u32,
+    ms: u32,
+) -> Option<i64> {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct WinFileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct WinSystemTime {
+        w_year: u16,
+        w_month: u16,
+        w_day_of_week: u16,
+        w_day: u16,
+        w_hour: u16,
+        w_minute: u16,
+        w_second: u16,
+        w_milliseconds: u16,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn TzSpecificLocalTimeToSystemTime(
+            tz: *const core::ffi::c_void,
+            local: *const WinSystemTime,
+            utc: *mut WinSystemTime,
+        ) -> i32;
+        fn SystemTimeToFileTime(st: *const WinSystemTime, ft: *mut WinFileTime) -> i32;
+    }
+    const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
+    let local = WinSystemTime {
+        w_year: year as u16,
+        w_month: month as u16,
+        w_day_of_week: 0,
+        w_day: day as u16,
+        w_hour: hour as u16,
+        w_minute: min as u16,
+        w_second: sec as u16,
+        w_milliseconds: ms as u16,
+    };
+    let mut utc = WinSystemTime::default();
+    let mut ft = WinFileTime::default();
+    let ok = unsafe {
+        TzSpecificLocalTimeToSystemTime(core::ptr::null(), &local, &mut utc) != 0
+            && SystemTimeToFileTime(&utc, &mut ft) != 0
+    };
+    if !ok {
+        return None;
+    }
+    let ticks = (u64::from(ft.dw_high_date_time) << 32) | u64::from(ft.dw_low_date_time);
+    let diff = ticks.checked_sub(EPOCH_DIFF_100NS)?;
+    Some((diff / 10_000) as i64)
+}
+
+/// Compute the next local-timezone reminder timestamp strictly greater than both `base_ms` and `now_ms`.
+pub(crate) fn compute_next_repeat_ms(base_ms: i64, repeat: &str, now_ms: i64) -> Option<i64> {
+    let (mut y, mut m, mut d, hour, min, sec, ms) = epoch_ms_to_local_parts(base_ms);
+    let anchor_dom = d;
+    for _ in 0..4000 {
+        let (ny, nm, nd) = advance_civil_date(y, m, d, repeat, anchor_dom)?;
+        y = ny;
+        m = nm;
+        d = nd;
+        if let Some(cand) = local_parts_to_epoch_ms(y, m, d, hour, min, sec, ms) {
+            if cand > now_ms && cand > base_ms {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+/// Deterministic timezone-offset variant for unit testing across any host timezone.
+#[cfg(test)]
+pub(crate) fn compute_next_repeat_ms_with_offset(
+    base_ms: i64,
+    repeat: &str,
+    now_ms: i64,
+    tz_offset_secs: i64,
+) -> Option<i64> {
+    let offset_ms = tz_offset_secs * 1000;
+    let local_base = base_ms + offset_ms;
+    let base_secs = local_base.div_euclid(1000);
+    let ms = local_base.rem_euclid(1000);
+    let (mut y, mut m, mut d) = civil_from_days(base_secs.div_euclid(86_400));
+    let tod_secs = base_secs.rem_euclid(86_400);
+    let anchor_dom = d;
+
+    for _ in 0..4000 {
+        let (ny, nm, nd) = advance_civil_date(y, m, d, repeat, anchor_dom)?;
+        y = ny;
+        m = nm;
+        d = nd;
+        let cand_local_secs = days_from_civil(y, m, d) * 86_400 + tod_secs;
+        let cand = cand_local_secs * 1000 + ms - offset_ms;
+        if cand > now_ms && cand > base_ms {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn extract_attachment_names_from_html(html: &str, out: &mut HashSet<String>) {
+    let needle = "data-zmemo-att=\"";
+    let mut rest = html;
+    while let Some(idx) = rest.find(needle) {
+        let after = &rest[idx + needle.len()..];
+        if let Some(end) = after.find('"') {
+            let name = after[..end].trim();
+            if is_valid_attachment_filename(name) {
+                out.insert(name.to_string());
+            }
+            rest = &after[end + 1..];
+        } else {
+            break;
+        }
+    }
+}
+
+pub fn is_valid_attachment_filename(name: &str) -> bool {
+    if name.len() < 10 || name.len() > 72 {
+        return false;
+    }
+    if name.contains('/') || name.contains('\\') || name.contains("..") {
+        return false;
+    }
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    if stem.len() < 6 || !stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        return false;
+    }
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "webp" | "png" | "jpg" | "jpeg"
+    )
+}
+
+const MAX_IMPORT_JSON_BYTES: usize = 16 * 1024 * 1024;
+const MAX_IMPORT_GROUPS: usize = 500;
+const MAX_IMPORT_NOTES: usize = 10_000;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupPayload {
+    #[serde(default)]
+    groups: Vec<BackupGroup>,
+    #[serde(default)]
+    notes: Vec<BackupNote>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupGroup {
+    id: String,
+    name: String,
+    color: String,
+    #[serde(default = "default_import_sort")]
+    sort_order: f64,
+    #[serde(default)]
+    created_at: i64,
+    #[serde(default)]
+    updated_at: i64,
+    #[serde(default = "default_import_version")]
+    version: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupNote {
+    id: String,
+    #[serde(default)]
+    group_id: Option<String>,
+    title: String,
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    is_done: bool,
+    #[serde(default)]
+    done_at: Option<i64>,
+    #[serde(default)]
+    is_pinned: bool,
+    #[serde(default)]
+    is_archived: bool,
+    #[serde(default = "default_import_sort")]
+    sort_order: f64,
+    #[serde(default)]
+    remind_at: Option<i64>,
+    #[serde(default)]
+    remind_repeat: Option<String>,
+    #[serde(default)]
+    created_at: i64,
+    #[serde(default)]
+    updated_at: i64,
+    #[serde(default = "default_import_version")]
+    version: i64,
+    #[serde(default)]
+    device_id: Option<String>,
+}
+
+fn default_import_sort() -> f64 {
+    1000.0
+}
+
+fn default_import_version() -> i64 {
+    1
+}
+
+fn parse_notes_backup_json(raw_json: &str) -> Result<BackupPayload, String> {
+    if raw_json.len() > MAX_IMPORT_JSON_BYTES {
+        return Err("备份文件超过 16 MB 上限".to_string());
+    }
+    let mut payload: BackupPayload = serde_json::from_str(raw_json)
+        .map_err(|e| format!("备份 JSON 格式无效，请确认是 ZMemo 导出的 JSON 文件（{e}）"))?;
+
+    if payload.groups.len() > MAX_IMPORT_GROUPS {
+        return Err(format!("分组数量超过上限（最多 {MAX_IMPORT_GROUPS} 个）"));
+    }
+    if payload.notes.len() > MAX_IMPORT_NOTES {
+        return Err(format!("便签数量超过上限（最多 {MAX_IMPORT_NOTES} 条）"));
+    }
+
+    let now = now_ms();
+    let mut seen_groups = HashSet::new();
+    payload.groups.retain_mut(|g| {
+        g.id = g.id.trim().to_string();
+        g.name = g.name.trim().to_string();
+        g.color = g.color.trim().to_string();
+        if g.id.is_empty() || g.name.is_empty() || !seen_groups.insert(g.id.clone()) {
+            return false;
+        }
+        if !is_valid_hex_color(&g.color) {
+            g.color = "#5AC8FA".to_string();
+        }
+        if g.created_at <= 0 {
+            g.created_at = now;
+        }
+        if g.updated_at <= 0 {
+            g.updated_at = g.created_at;
+        }
+        true
+    });
+
+    let mut seen_notes = HashSet::new();
+    payload.notes.retain_mut(|n| {
+        n.id = n.id.trim().to_string();
+        n.title = n.title.trim().to_string();
+        if n.id.is_empty() || n.title.is_empty() || !seen_notes.insert(n.id.clone()) {
+            return false;
+        }
+        if n.created_at <= 0 {
+            n.created_at = now;
+        }
+        if n.updated_at <= 0 {
+            n.updated_at = n.created_at;
+        }
+        n.group_id = n
+            .group_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        true
+    });
+
+    if payload.groups.is_empty() && payload.notes.is_empty() {
+        return Err("备份文件中没有可导入的有效分组或便签".to_string());
+    }
+    Ok(payload)
+}
+
+fn load_all_group_timestamps(conn: &Connection) -> Result<HashMap<String, (i64, bool)>, String> {
+    let mut stmt = conn
+        .prepare("SELECT id, updated_at, deleted_at IS NOT NULL FROM groups")
+        .map_err(|e| format!("failed to read existing groups for import: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                (row.get::<_, i64>(1)?, row.get::<_, i64>(2)? != 0),
+            ))
+        })
+        .map_err(|e| format!("failed to map existing groups for import: {e}"))?;
+    let mut map = HashMap::new();
+    for row in rows {
+        if let Ok((id, meta)) = row {
+            map.insert(id, meta);
+        }
+    }
+    Ok(map)
+}
+
+fn load_all_note_timestamps(conn: &Connection) -> Result<HashMap<String, (i64, bool)>, String> {
+    let mut stmt = conn
+        .prepare("SELECT id, updated_at, deleted_at IS NOT NULL FROM notes")
+        .map_err(|e| format!("failed to read existing notes for import: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                (row.get::<_, i64>(1)?, row.get::<_, i64>(2)? != 0),
+            ))
+        })
+        .map_err(|e| format!("failed to map existing notes for import: {e}"))?;
+    let mut map = HashMap::new();
+    for row in rows {
+        if let Ok((id, meta)) = row {
+            map.insert(id, meta);
+        }
+    }
+    Ok(map)
 }

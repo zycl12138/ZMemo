@@ -32,6 +32,8 @@ import {
   type InstallUpdateOptions,
   type ListDensity,
   type ListNotesQuery,
+  type NoteBackupImportPreviewDto,
+  type NoteBackupImportResultDto,
   type NoteDto,
   type OpenStickyInput,
   type PetActivityLevel,
@@ -54,8 +56,10 @@ import {
   type PetStripAlign,
   type PetToyKind,
   type PlatformKind,
+  type RemindRepeat,
   type ReminderCardItemDto,
   type ReminderCardStateDto,
+  type SavedAttachmentDto,
   type StickyTargetType,
   type StickyWindowDto,
   type SyncStatusDto,
@@ -64,6 +68,7 @@ import {
   type UpdateDraftProbePayload,
   type UpdateDraftReadyPayload,
   type UpdateDraftReplyPayload,
+  type UpdateGroupInput,
   type UpdateNoteInput,
   type UpdatePetDatesInput
 } from './types';
@@ -1051,6 +1056,25 @@ export async function mockCreateGroup(input: CreateGroupInput): Promise<GroupDto
   return { ...group };
 }
 
+export async function mockUpdateGroup(input: UpdateGroupInput): Promise<GroupDto> {
+  const store = readStore();
+  const target = store.groups.find((g) => g.id === input.id);
+  if (!target) throw new Error(`group not found: ${input.id}`);
+  if (input.name !== undefined) {
+    const trimmed = input.name.trim();
+    if (!trimmed) throw new Error('分组名称不能为空');
+    target.name = trimmed.slice(0, 24);
+  }
+  if (input.color !== undefined) {
+    target.color = input.color.trim() || target.color;
+  }
+  target.updatedAt = Date.now();
+  target.version += 1;
+  persistStore(store);
+  emitEvent(EVENT_NOTES_CHANGED, { reason: 'group-updated' });
+  return { ...target };
+}
+
 export async function mockDeleteGroup(id: string): Promise<void> {
   const store = readStore();
   store.groups = store.groups.filter((g) => g.id !== id);
@@ -1107,6 +1131,7 @@ export async function mockCreateNote(input: CreateNoteInput): Promise<NoteDto> {
     isArchived: false,
     sortOrder: maxOrder + 1,
     remindAt: input.remindAt ?? null,
+    remindRepeat: input.remindAt ? (input.remindRepeat ?? null) : null,
     createdAt: now,
     updatedAt: now,
     version: 1,
@@ -1151,6 +1176,17 @@ export async function mockUpdateNote(input: UpdateNoteInput): Promise<NoteDto> {
     : input.remindAt !== undefined
       ? input.remindAt
       : undefined;
+
+  const hasRepeatPatch =
+    Boolean(input.clearRemind) ||
+    Boolean(input.clearRemindRepeat) ||
+    input.remindRepeat !== undefined;
+  const nextRemindRepeat: RemindRepeat | null | undefined =
+    input.clearRemind || input.clearRemindRepeat
+      ? null
+      : input.remindRepeat !== undefined
+        ? input.remindRepeat
+        : undefined;
 
   if (input.expectedVersion !== undefined && target.version !== input.expectedVersion) {
     const hasFieldBases =
@@ -1215,6 +1251,8 @@ export async function mockUpdateNote(input: UpdateNoteInput): Promise<NoteDto> {
   if (hasGroupPatch) target.groupId = nextGroupId ?? null;
   if (input.isPinned !== undefined) target.isPinned = input.isPinned;
   if (hasRemindPatch) target.remindAt = nextRemindAt ?? null;
+  if (hasRepeatPatch) target.remindRepeat = nextRemindRepeat ?? null;
+  if (target.remindAt === null) target.remindRepeat = null;
   target.updatedAt = Date.now();
   target.version += 1;
   target.syncStatus = 'pending';
@@ -1224,6 +1262,30 @@ export async function mockUpdateNote(input: UpdateNoteInput): Promise<NoteDto> {
   return stripDeleted(target);
 }
 
+function computeMockNextRepeatMs(baseMs: number, repeat: RemindRepeat, now: number): number {
+  const d = new Date(baseMs);
+  const anchorDay = d.getDate();
+  for (let i = 0; i < 400; i += 1) {
+    if (repeat === 'daily') {
+      d.setDate(d.getDate() + 1);
+    } else if (repeat === 'weekdays') {
+      do {
+        d.setDate(d.getDate() + 1);
+      } while (d.getDay() === 0 || d.getDay() === 6);
+    } else if (repeat === 'weekly') {
+      d.setDate(d.getDate() + 7);
+    } else if (repeat === 'monthly') {
+      const targetMonth = d.getMonth() + 1;
+      const targetYear = d.getFullYear() + Math.floor(targetMonth / 12);
+      const normMonth = targetMonth % 12;
+      const maxDom = new Date(targetYear, normMonth + 1, 0).getDate();
+      d.setFullYear(targetYear, normMonth, Math.min(anchorDay, maxDom));
+    }
+    if (d.getTime() > now && d.getTime() > baseMs) return d.getTime();
+  }
+  return now + 86_400_000;
+}
+
 export async function mockToggleNoteDone(id: string): Promise<NoteDto> {
   const store = readStore();
   const target = store.notes.find((n) => n.id === id);
@@ -1231,6 +1293,31 @@ export async function mockToggleNoteDone(id: string): Promise<NoteDto> {
     throw new Error(`Note not found: ${id}`);
   }
   const now = Date.now();
+  if (!target.isDone && target.remindAt !== null && target.remindRepeat) {
+    const checkin: MockNoteRecord = {
+      ...target,
+      id: makeId('note'),
+      isDone: true,
+      doneAt: now,
+      isPinned: false,
+      isMenubarPinned: false,
+      isArchived: false,
+      remindRepeat: null,
+      createdAt: now,
+      updatedAt: now,
+      version: 1,
+      deletedAt: null
+    };
+    store.notes.unshift(checkin);
+    target.remindAt = computeMockNextRepeatMs(target.remindAt, target.remindRepeat, now);
+    target.updatedAt = now;
+    target.version += 1;
+    target.syncStatus = 'pending';
+    persistStore(store);
+    emitEvent(EVENT_NOTES_CHANGED, { reason: 'note-toggled' });
+    syncMockRemindersAfterNoteMutation();
+    return stripDeleted(target);
+  }
   target.isDone = !target.isDone;
   target.doneAt = target.isDone ? now : null;
   target.updatedAt = now;
@@ -1298,6 +1385,138 @@ export async function mockRestoreNote(id: string): Promise<NoteDto> {
   persistStore(store);
   emitEvent(EVENT_NOTES_CHANGED, { reason: 'note-restored' });
   return stripDeleted(target);
+}
+
+export async function mockListDeletedNotes(): Promise<NoteDto[]> {
+  const store = readStore();
+  return store.notes
+    .filter((n) => n.deletedAt !== null)
+    .sort((a, b) => (b.deletedAt ?? 0) - (a.deletedAt ?? 0))
+    .map((n) => ({ ...n }));
+}
+
+export async function mockPurgeNote(id: string): Promise<boolean> {
+  const store = readStore();
+  const before = store.notes.length;
+  store.notes = store.notes.filter((n) => !(n.id === id && n.deletedAt !== null));
+  if (store.notes.length !== before) {
+    persistStore(store);
+    emitEvent(EVENT_NOTES_CHANGED, { reason: 'note-purged' });
+    return true;
+  }
+  return false;
+}
+
+export async function mockEmptyTrash(): Promise<number> {
+  const store = readStore();
+  const before = store.notes.length;
+  store.notes = store.notes.filter((n) => n.deletedAt === null);
+  const removed = before - store.notes.length;
+  if (removed > 0) {
+    persistStore(store);
+    emitEvent(EVENT_NOTES_CHANGED, { reason: 'trash-emptied' });
+  }
+  return removed;
+}
+
+export async function mockPreviewNotesImport(
+  rawJson: string
+): Promise<NoteBackupImportPreviewDto> {
+  const parsed = JSON.parse(rawJson) as { groups?: GroupDto[]; notes?: NoteDto[] };
+  const groups = Array.isArray(parsed.groups) ? parsed.groups : [];
+  const notes = Array.isArray(parsed.notes) ? parsed.notes : [];
+  const store = readStore();
+  const gMap = new Map(store.groups.map((g) => [g.id, g]));
+  const nMap = new Map(store.notes.map((n) => [n.id, n]));
+  let groupsToAdd = 0;
+  let groupsToUpdate = 0;
+  for (const g of groups) {
+    const local = gMap.get(g.id);
+    if (!local) groupsToAdd += 1;
+    else if ((g.updatedAt ?? 0) > local.updatedAt) groupsToUpdate += 1;
+  }
+  let notesToAdd = 0;
+  let notesToUpdate = 0;
+  let notesSkipped = 0;
+  for (const n of notes) {
+    const local = nMap.get(n.id);
+    if (!local) notesToAdd += 1;
+    else if ((n.updatedAt ?? 0) > local.updatedAt || local.deletedAt !== null) notesToUpdate += 1;
+    else notesSkipped += 1;
+  }
+  return {
+    groupsToAdd,
+    groupsToUpdate,
+    notesToAdd,
+    notesToUpdate,
+    notesSkipped,
+    totalGroups: groups.length,
+    totalNotes: notes.length
+  };
+}
+
+export async function mockImportNotesJson(rawJson: string): Promise<NoteBackupImportResultDto> {
+  const parsed = JSON.parse(rawJson) as { groups?: GroupDto[]; notes?: NoteDto[] };
+  const groups = Array.isArray(parsed.groups) ? parsed.groups : [];
+  const notes = Array.isArray(parsed.notes) ? parsed.notes : [];
+  const store = readStore();
+  let groupsAdded = 0;
+  let groupsUpdated = 0;
+  for (const g of groups) {
+    const idx = store.groups.findIndex((item) => item.id === g.id);
+    if (idx < 0) {
+      store.groups.push({ ...g });
+      groupsAdded += 1;
+    } else if ((g.updatedAt ?? 0) > store.groups[idx].updatedAt) {
+      store.groups[idx] = { ...g };
+      groupsUpdated += 1;
+    }
+  }
+  let notesAdded = 0;
+  let notesUpdated = 0;
+  let notesSkipped = 0;
+  for (const n of notes) {
+    const idx = store.notes.findIndex((item) => item.id === n.id);
+    if (idx < 0) {
+      store.notes.unshift({ ...n, deletedAt: null });
+      notesAdded += 1;
+    } else if ((n.updatedAt ?? 0) > store.notes[idx].updatedAt || store.notes[idx].deletedAt !== null) {
+      store.notes[idx] = { ...n, deletedAt: null };
+      notesUpdated += 1;
+    } else {
+      notesSkipped += 1;
+    }
+  }
+  persistStore(store);
+  emitEvent(EVENT_NOTES_CHANGED, { reason: 'notes-imported' });
+  return { groupsAdded, groupsUpdated, notesAdded, notesUpdated, notesSkipped };
+}
+
+export async function mockOpenExternalUrl(url: string): Promise<void> {
+  if (typeof window !== 'undefined' && /^https?:\/\//i.test(url.trim())) {
+    window.open(url.trim(), '_blank', 'noopener,noreferrer');
+  }
+}
+
+const mockAttachmentMap = new Map<string, string>();
+
+export function resolveMockAttachmentUrl(filename: string): string {
+  return mockAttachmentMap.get(filename) ?? '';
+}
+
+export async function mockSaveNoteAttachment(dataBase64: string): Promise<SavedAttachmentDto> {
+  const filename = `${makeId('att')}.webp`;
+  const dataUrl = dataBase64.startsWith('data:') ? dataBase64 : `data:image/webp;base64,${dataBase64}`;
+  mockAttachmentMap.set(filename, dataUrl);
+  return {
+    filename,
+    url: dataUrl,
+    sizeBytes: Math.round((dataBase64.length * 3) / 4)
+  };
+}
+
+export async function mockDeleteNoteAttachment(filename: string): Promise<boolean> {
+  return mockAttachmentMap.delete(filename);
 }
 
 export async function mockRunAutoArchive(): Promise<number> {

@@ -2,6 +2,7 @@ import type { PetAnim, PetPose, PetSpecies } from '../species';
 import alertSheet from './assets/sheets/alert.webp';
 import batPawSheet from './assets/sheets/bat_paw.webp';
 import bellyRollSheet from './assets/sheets/belly_roll.webp';
+import blinkPurrSheet from './assets/sheets/blink_purr.webp';
 import climbSheet from './assets/sheets/climb.webp';
 import dangleSheet from './assets/sheets/dangle.webp';
 import eatSheet from './assets/sheets/eat.webp';
@@ -35,6 +36,7 @@ export type AtlasId =
   | 'walk'
   | 'trot'
   | 'stand_idle'
+  | 'blink_purr'
   | 'stand_to_lie'
   | 'sleep'
   | 'stretch'
@@ -73,6 +75,15 @@ export const ATLASES: Readonly<Record<AtlasId, AtlasDef>> = {
   stand_idle: {
     id: 'stand_idle',
     src: standIdleSheet,
+    cols: 4,
+    rows: 2,
+    frameCount: 8,
+    tileSize: 256,
+    core: true
+  },
+  blink_purr: {
+    id: 'blink_purr',
+    src: blinkPurrSheet,
     cols: 4,
     rows: 2,
     frameCount: 8,
@@ -119,7 +130,11 @@ export const ATLASES: Readonly<Record<AtlasId, AtlasDef>> = {
   pout: { id: 'pout', src: poutSheet, cols: 2, rows: 2, frameCount: 4, tileSize: 256 }
 };
 
-export const CORE_ATLASES: ReadonlySet<AtlasId> = new Set<AtlasId>(['stand_idle', 'sleep']);
+export const CORE_ATLASES: ReadonlySet<AtlasId> = new Set<AtlasId>([
+  'stand_idle',
+  'sleep',
+  'blink_purr'
+]);
 
 export type ClipId =
   | 'stand'
@@ -128,6 +143,7 @@ export type ClipId =
   | 'sit'
   | 'loaf'
   | 'sleep'
+  | 'pet_purr'
   | 'stretch'
   | 'groom'
   | 'yawn'
@@ -144,6 +160,21 @@ export type ClipId =
   | 'peek'
   | 'alert'
   | 'pout';
+
+/** Expressive slow clips enhanced with sub-frame opaque-overlap optical tweening (~18-20fps). */
+export const SMOOTH_TWEEN_CLIPS: ReadonlySet<ClipId> = new Set<ClipId>([
+  'pet_purr',
+  'belly_roll',
+  'knead',
+  'groom',
+  'stretch',
+  'yawn',
+  'pout',
+  'alert',
+  'stand'
+]);
+
+export const TWEEN_SUBSTEP_MS = 52;
 
 export type RestClipId = 'stand' | 'sit' | 'loaf';
 
@@ -193,8 +224,9 @@ export const CLIPS: Readonly<Record<ClipId, ClipDef>> = {
   stand: {
     id: 'stand',
     atlas: 'stand_idle',
-    frames: SEQ_8,
-    durations: [240, 220, 200, 140, 170, 200, 220, 260],
+    // Symmetric crisp blink (3->4->3) during tail sway so eyes never freeze shut or snap open.
+    frames: [0, 1, 2, 3, 4, 3, 5, 6, 7],
+    durations: [160, 145, 140, 42, 70, 42, 140, 150, 160],
     settleFrame: 0,
     loop: false
   },
@@ -220,6 +252,15 @@ export const CLIPS: Readonly<Record<ClipId, ClipDef>> = {
     frames: SEQ_8,
     durations: [105, 105, 110, 110, 115, 115, 120, 140],
     settleFrame: 7,
+    loop: false
+  },
+  pet_purr: {
+    id: 'pet_purr',
+    atlas: 'blink_purr',
+    // Seated blissful purr & cheek-nuzzle cycle (all 4 paws anchored cleanly to sleep[0]).
+    frames: [4, 5, 6, 7, 6, 7, 5, 4],
+    durations: [95, 90, 150, 210, 150, 210, 110, 110],
+    settleFrame: 4,
     loop: false
   },
   stretch: {
@@ -283,7 +324,7 @@ export const CLIPS: Readonly<Record<ClipId, ClipDef>> = {
     id: 'belly_roll',
     atlas: 'belly_roll',
     frames: SEQ_8,
-    durations: [280, 200, 190, 250, 400, 220, 240, 340],
+    durations: [180, 150, 145, 185, 270, 170, 180, 210],
     settleFrame: 7,
     loop: false
   },
@@ -417,8 +458,11 @@ export function resolveClip(
   if (anim === 'run') return 'trot';
   if (pose === 'walk' || anim === 'walk') return 'walk';
 
-  if (pose === 'petted' || anim === 'petted' || anim === 'roll') {
+  if (anim === 'roll') {
     return XIAOMAN_ROLL_ENABLED ? 'belly_roll' : restClipForPose(pose, fallbackRestClip);
+  }
+  if (pose === 'petted' || anim === 'petted') {
+    return 'pet_purr';
   }
 
   switch (anim) {
@@ -507,7 +551,8 @@ export interface MicroMotionPose {
   rotateDeg: number;
   dxFrac: number;
   dyFrac: number;
-  /** Optional real blink/reaction frame inside the current atlas (`stand_idle` F3/F4 or `peek` F2). */
+  /** Optional real blink/reaction frame override (`blink_purr` for zero-jitter stand/sit eyes). */
+  atlasOverride?: AtlasId;
   frameOverride?: number;
 }
 
@@ -542,18 +587,27 @@ const smoothstep = (a: number, b: number, x: number): number => {
 const envBell = (u: number, riseEnd = 0.22, fallStart = 0.72): number =>
   smoothstep(0, riseEnd, u) * (1 - smoothstep(fallStart, 1, u));
 
-function blinkOverrideForClip(clip: ClipId, u: number): number | undefined {
+function blinkOverrideForClip(
+  clip: ClipId,
+  u: number
+): { atlasOverride?: AtlasId; frameOverride?: number } {
+  // Crisp symmetric real-cat blink window (~180-200ms inside ~800ms micro reactions).
   if (clip === 'stand') {
-    if (u >= 0.2 && u <= 0.44) return 3;
-    if (u > 0.44 && u <= 0.68) return 4;
+    if (u >= 0.25 && u < 0.32) return { atlasOverride: 'blink_purr', frameOverride: 1 };
+    if (u >= 0.32 && u <= 0.44) return { atlasOverride: 'blink_purr', frameOverride: 2 };
+    if (u > 0.44 && u <= 0.51) return { atlasOverride: 'blink_purr', frameOverride: 1 };
+  } else if (clip === 'sit' || clip === 'pet_purr') {
+    if (u >= 0.25 && u < 0.32) return { atlasOverride: 'blink_purr', frameOverride: 5 };
+    if (u >= 0.32 && u <= 0.44) return { atlasOverride: 'blink_purr', frameOverride: 6 };
+    if (u > 0.44 && u <= 0.51) return { atlasOverride: 'blink_purr', frameOverride: 5 };
   } else if (clip === 'loaf') {
-    if (u >= 0.16 && u <= 0.32) return 3;
-    if (u > 0.32 && u <= 0.62) return 4;
-    if (u > 0.62 && u <= 0.78) return 3;
+    if (u >= 0.25 && u < 0.32) return { frameOverride: 3 };
+    if (u >= 0.32 && u <= 0.44) return { frameOverride: 4 };
+    if (u > 0.44 && u <= 0.51) return { frameOverride: 3 };
   } else if (clip === 'peek') {
-    if (u >= 0.22 && u <= 0.66) return 2;
+    if (u >= 0.27 && u <= 0.48) return { frameOverride: 2 };
   }
-  return undefined;
+  return {};
 }
 
 /**
@@ -596,7 +650,7 @@ export function microMotionAt(anim: PetAnim, clip: ClipId, elapsedMs: number): M
         rotateDeg: 2.2 * dip * e,
         dxFrac: 0,
         dyFrac: 0.008 * dip * e,
-        frameOverride: blinkOverrideForClip(clip, u)
+        ...blinkOverrideForClip(clip, u)
       };
     }
     case 'shy': {
@@ -607,7 +661,7 @@ export function microMotionAt(anim: PetAnim, clip: ClipId, elapsedMs: number): M
         rotateDeg: 2.6 * e,
         dxFrac: -0.006 * e,
         dyFrac: 0.008 * e,
-        frameOverride: blinkOverrideForClip(clip, u)
+        ...blinkOverrideForClip(clip, u)
       };
     }
     case 'pat': {
@@ -619,7 +673,7 @@ export function microMotionAt(anim: PetAnim, clip: ClipId, elapsedMs: number): M
         rotateDeg: 2.1 * sway,
         dxFrac: 0.006 * sway,
         dyFrac: 0.01 * e,
-        frameOverride: blinkOverrideForClip(clip, u)
+        ...blinkOverrideForClip(clip, u)
       };
     }
     case 'land': {
@@ -650,8 +704,18 @@ export function microMotionAt(anim: PetAnim, clip: ClipId, elapsedMs: number): M
 }
 
 export const IDLE_BREATHE_DURATION_MS = 980;
-export const LOAF_SLOW_BLINK_FRAMES = [2, 3, 4, 4, 3, 2] as const;
-export const LOAF_SLOW_BLINK_DURATIONS = [130, 155, 220, 220, 165, 140] as const;
+/** Zero-jitter real-eyelid blink cycles across all 3 resting postures. */
+export const STAND_BLINK_FRAMES = [0, 1, 2, 1, 0] as const;
+export const SIT_BLINK_FRAMES = [4, 5, 6, 5, 4] as const;
+export const LOAF_BLINK_FRAMES = [2, 3, 4, 3, 2] as const;
+export const PEEK_BLINK_FRAMES = [0, 2, 0] as const;
+/** Crisp physiological real-cat blink (~180ms total: 38ms close -> 68ms closed -> 38ms open). */
+export const QUICK_BLINK_DURATIONS = [28, 38, 68, 38, 28] as const;
+/** Occasional affectionate feline slow-blink ("cat kiss", ~330ms total). */
+export const SLOW_KISS_BLINK_DURATIONS = [40, 58, 126, 58, 40] as const;
+export const PEEK_BLINK_DURATIONS = [32, 82, 32] as const;
+export const LOAF_SLOW_BLINK_FRAMES = LOAF_BLINK_FRAMES;
+export const LOAF_SLOW_BLINK_DURATIONS = QUICK_BLINK_DURATIONS;
 
 /**
  * Calm one-shot foot-anchored breathe/settle sign for `sit` / `loaf` (shared `sleep` atlas).
@@ -700,6 +764,7 @@ export const CLIP_HITBOXES: Readonly<Record<ClipId, ClipHitbox>> = {
   sit: { x0: 0.055, y0: 0.301, x1: 0.852, y1: 0.953 },
   loaf: { x0: 0.07, y0: 0.523, x1: 0.887, y1: 0.953 },
   sleep: { x0: 0.078, y0: 0.594, x1: 0.926, y1: 0.953 },
+  pet_purr: { x0: 0.031, y0: 0.199, x1: 0.852, y1: 0.953 },
   stretch: { x0: 0.07, y0: 0.098, x1: 0.93, y1: 0.953 },
   groom: { x0: 0.145, y0: 0.266, x1: 0.789, y1: 0.953 },
   yawn: { x0: 0.07, y0: 0.27, x1: 0.844, y1: 0.953 },

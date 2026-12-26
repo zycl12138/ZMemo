@@ -41,7 +41,9 @@ const RICH_FORMAT_TAGS = new Set([
   'ol',
   'li',
   'mark',
-  'span'
+  'span',
+  'a',
+  'img'
 ]);
 
 const ALLOWED_TAGS = new Set([...RICH_FORMAT_TAGS, 'br', 'p', 'div']);
@@ -101,13 +103,210 @@ const SAFE_RGB_RE =
 const SAFE_RGBA_RE =
   /^rgba\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(0(?:\.\d+)?|1(?:\.0+)?|\.\d+)\s*\)$/i;
 
+const SAFE_ATTACHMENT_FILENAME_RE = /^[A-Za-z0-9_-]{6,64}\.(?:webp|png|jpe?g)$/i;
+const PLAIN_URL_RE = /https?:\/\/[^\s<>"'\u3000-\u303F\uFF00-\uFFEF\u4E00-\u9FFF]+/gi;
+
 // Matches closing tags `</tag>`, bare/self-closing tags `<tag>` / `<tag/>`, or opening tags
 // with valid `name=value` HTML attributes — never plain-text comparisons like `if (x<b && y>0)`.
 const WHITELISTED_HTML_TAG_RE =
-  /(?:<\/(?:b|strong|i|em|u|s|del|strike|code|blockquote|ul|ol|li|br|p|div|mark|span|font)\s*>|<(?:b|strong|i|em|u|s|del|strike|code|blockquote|ul|ol|li|br|p|div|mark|span|font)(?:\s+[a-zA-Z_:][a-zA-Z0-9_.:-]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))*\s*\/?>)/i;
+  /(?:<\/(?:b|strong|i|em|u|s|del|strike|code|blockquote|ul|ol|li|br|p|div|mark|span|font|a|img)\s*>|<(?:b|strong|i|em|u|s|del|strike|code|blockquote|ul|ol|li|br|p|div|mark|span|font|a|img)(?:\s+[a-zA-Z_:][a-zA-Z0-9_.:-]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))*\s*\/?>)/i;
 
 const RICH_FORMAT_TAG_RE =
-  /<\/?(?:b|strong|i|em|u|s|del|code|blockquote|ul|ol|li|mark|span)(?:\s[^>]*)?>/i;
+  /<\/?(?:b|strong|i|em|u|s|del|code|blockquote|ul|ol|li|mark|span|a|img)(?:\s[^>]*)?>/i;
+
+export function sanitizeExternalHref(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048) return null;
+  if (/[\u0000-\u001F\u007F]/.test(trimmed)) return null;
+  if (!/^https?:\/\//i.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (!parsed.hostname) return null;
+    return trimmed;
+  } catch {
+    return null;
+  }
+}
+
+export function sanitizeAttachmentFilename(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  return SAFE_ATTACHMENT_FILENAME_RE.test(trimmed) ? trimmed : null;
+}
+
+function trimMatchedUrl(raw: string): string {
+  let url = raw;
+  while (url.length > 0) {
+    const last = url[url.length - 1];
+    if ('.,;:!?'.includes(last)) {
+      url = url.slice(0, -1);
+      continue;
+    }
+    if (last === ')') {
+      const opens = (url.match(/\(/g) ?? []).length;
+      const closes = (url.match(/\)/g) ?? []).length;
+      if (closes > opens) {
+        url = url.slice(0, -1);
+        continue;
+      }
+    }
+    if (last === ']') {
+      const opens = (url.match(/\[/g) ?? []).length;
+      const closes = (url.match(/\]/g) ?? []).length;
+      if (closes > opens) {
+        url = url.slice(0, -1);
+        continue;
+      }
+    }
+    if (last === '}') {
+      const opens = (url.match(/\{/g) ?? []).length;
+      const closes = (url.match(/\}/g) ?? []).length;
+      if (closes > opens) {
+        url = url.slice(0, -1);
+        continue;
+      }
+    }
+    break;
+  }
+  return url;
+}
+
+export interface TextLinkSegment {
+  text: string;
+  href: string | null;
+}
+
+/**
+ * Splits plain text into plain segments and safe `http://`/`https://` URL segments.
+ */
+export function splitTextWithLinks(text: string): TextLinkSegment[] {
+  if (!text) return [];
+  const segments: TextLinkSegment[] = [];
+  PLAIN_URL_RE.lastIndex = 0;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = PLAIN_URL_RE.exec(text)) !== null) {
+    const rawMatched = match[0];
+    const cleanUrl = trimMatchedUrl(rawMatched);
+    const safeUrl = sanitizeExternalHref(cleanUrl);
+    if (!safeUrl) continue;
+    if (match.index > lastIndex) {
+      segments.push({ text: text.slice(lastIndex, match.index), href: null });
+    }
+    segments.push({ text: cleanUrl, href: safeUrl });
+    lastIndex = match.index + cleanUrl.length;
+    if (cleanUrl.length < rawMatched.length) {
+      PLAIN_URL_RE.lastIndex = lastIndex;
+    }
+  }
+  if (lastIndex < text.length) {
+    segments.push({ text: text.slice(lastIndex), href: null });
+  }
+  return segments;
+}
+
+export function extractFirstUrl(raw: string): string | null {
+  if (!raw) return null;
+  const plain = hasRichHtmlMarkup(raw) ? richHtmlToPlainText(raw) : raw;
+  const segments = splitTextWithLinks(plain);
+  for (const seg of segments) {
+    if (seg.href) return seg.href;
+  }
+  return null;
+}
+
+/**
+ * Like `escapePlainTextToHtml`, additionally wrapping valid `http://`/`https://` URLs
+ * in safe external `<a>` anchors.
+ */
+export function linkifyPlainTextToHtml(text: string): string {
+  if (!text) return '';
+  const cleaned = text.replace(/\u200B/g, '').replace(/\r\n?/g, '\n');
+  return cleaned
+    .split('\n')
+    .map((line) => {
+      const normalizedSpaces = line.replace(/\u00A0/g, ' ');
+      const segments = splitTextWithLinks(normalizedSpaces);
+      if (segments.length === 0) return '';
+      const rawJoined = segments
+        .map((seg) => {
+          if (seg.href) {
+            const safeHref = escapeHtml(seg.href);
+            const label = escapeHtml(seg.text);
+            return `<a href="${safeHref}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+          }
+          return escapeHtml(seg.text)
+            .replace(/ {2,}/g, (m) => ` ${'&nbsp;'.repeat(m.length - 1)}`);
+        })
+        .join('');
+      return rawJoined
+        .replace(/^ +/, (m) => '&nbsp;'.repeat(m.length))
+        .replace(/ +$/, (m) => '&nbsp;'.repeat(m.length));
+    })
+    .join('<br>');
+}
+
+/**
+ * Extracts validated attachment filenames referenced via `<img data-zmemo-att="...">`.
+ */
+export function extractAttachmentsFromHtml(raw: string): string[] {
+  if (!raw) return [];
+  const found: string[] = [];
+  const seen = new Set<string>();
+  const re = /data-zmemo-att\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/gi;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(raw)) !== null) {
+    const candidate = match[1] ?? match[2] ?? match[3] ?? '';
+    const safe = sanitizeAttachmentFilename(candidate);
+    if (safe && !seen.has(safe)) {
+      seen.add(safe);
+      found.push(safe);
+    }
+  }
+  return found;
+}
+
+/**
+ * Strips `<img ...>` attachment tags from stored HTML so `contenteditable` only renders
+ * clean text/formatting while screenshots live in the dedicated thumbnail strip.
+ */
+export function stripAttachmentTagsFromHtml(raw: string): string {
+  if (!raw || !/<img\b/i.test(raw)) return raw;
+  return raw.replace(/<img\b[^>]*\/?>/gi, '');
+}
+
+/**
+ * Recombines canonical body HTML and validated attachment filenames into stored `notes.content`.
+ */
+export function combineNoteBodyAndAttachments(
+  bodyCanonical: string,
+  attachments: readonly string[]
+): string {
+  const validAtts: string[] = [];
+  const seen = new Set<string>();
+  for (const att of attachments) {
+    const safe = sanitizeAttachmentFilename(att);
+    if (safe && !seen.has(safe)) {
+      seen.add(safe);
+      validAtts.push(safe);
+    }
+  }
+  const cleanBody = stripAttachmentTagsFromHtml(bodyCanonical).trim();
+  if (validAtts.length === 0) {
+    return stripAttachmentTagsFromHtml(bodyCanonical);
+  }
+  const imgTags = validAtts
+    .map((att) => `<img data-zmemo-att="${att}" alt="截图">`)
+    .join('');
+  if (!cleanBody) {
+    return imgTags;
+  }
+  if (hasRichHtmlMarkup(bodyCanonical)) {
+    return `${stripAttachmentTagsFromHtml(bodyCanonical)}${imgTags}`;
+  }
+  return `${escapePlainTextToHtml(bodyCanonical)}${imgTags}`;
+}
 
 export interface SanitizeRichHtmlOptions {
   /** When true (e.g. external clipboard paste), drops opaque neutral page backgrounds. */
@@ -323,6 +522,31 @@ function sanitizeNode(
     return targetDoc.createElement('br');
   }
 
+  if (tag === 'img') {
+    const att = sanitizeAttachmentFilename(el.getAttribute('data-zmemo-att') ?? '');
+    if (!att) return null;
+    const imgEl = targetDoc.createElement('img');
+    imgEl.setAttribute('data-zmemo-att', att);
+    imgEl.setAttribute('alt', '截图');
+    return imgEl;
+  }
+
+  if (tag === 'a') {
+    const safeHref = sanitizeExternalHref(el.getAttribute('href') ?? '');
+    if (!safeHref) {
+      return childrenFrag.childNodes.length > 0 ? childrenFrag : null;
+    }
+    if (childrenFrag.childNodes.length === 0) {
+      return null;
+    }
+    const anchorEl = targetDoc.createElement('a');
+    anchorEl.setAttribute('href', safeHref);
+    anchorEl.setAttribute('target', '_blank');
+    anchorEl.setAttribute('rel', 'noopener noreferrer');
+    anchorEl.appendChild(childrenFrag);
+    return anchorEl;
+  }
+
   const cleanEl = targetDoc.createElement(tag);
 
   if (tag === 'span' || tag === 'mark') {
@@ -388,11 +612,35 @@ function fallbackSanitizeRichHtml(raw: string): string {
   const withoutDangerous = raw
     .replace(/<(script|style|iframe|object|embed|svg|math|noscript|template)[^>]*>[\s\S]*?<\/\1>/gi, '')
     .replace(/<(script|style|iframe|object|embed|svg|math|noscript|template)[^>]*\/?>/gi, '');
-  return withoutDangerous.replace(/<\/?([a-zA-Z0-9-]+)(?:\s[^>]*)?>/g, (match, name: string) => {
+  let strippedAnchorDepth = 0;
+  return withoutDangerous.replace(/<\/?([a-zA-Z0-9-]+)([^>]*)>/g, (match, name: string, attrPart: string) => {
     const tag = name.toLowerCase();
     if (!ALLOWED_TAGS.has(tag)) return '';
-    if (match.startsWith('</')) return `</${tag}>`;
-    return tag === 'br' ? '<br>' : `<${tag}>`;
+    if (match.startsWith('</')) {
+      if (tag === 'a' && strippedAnchorDepth > 0) {
+        strippedAnchorDepth -= 1;
+        return '';
+      }
+      if (tag === 'img') return '';
+      return `</${tag}>`;
+    }
+    if (tag === 'br') return '<br>';
+    if (tag === 'img') {
+      const attMatch = /data-zmemo-att\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i.exec(attrPart);
+      const safeAtt = sanitizeAttachmentFilename(attMatch?.[1] ?? attMatch?.[2] ?? attMatch?.[3] ?? '');
+      return safeAtt ? `<img data-zmemo-att="${safeAtt}" alt="截图">` : '';
+    }
+    if (tag === 'a') {
+      const hrefMatch = /href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i.exec(attrPart);
+      const rawHref = decodeHtmlEntities(hrefMatch?.[1] ?? hrefMatch?.[2] ?? hrefMatch?.[3] ?? '');
+      const safeHref = sanitizeExternalHref(rawHref);
+      if (!safeHref) {
+        strippedAnchorDepth += 1;
+        return '';
+      }
+      return `<a href="${escapeHtml(safeHref)}" target="_blank" rel="noopener noreferrer">`;
+    }
+    return `<${tag}>`;
   });
 }
 
@@ -477,6 +725,17 @@ function extractPlainTextFromDom(root: Element): string {
       return;
     }
 
+    if (tag === 'img') {
+      const safeAtt = sanitizeAttachmentFilename(el.getAttribute('data-zmemo-att') ?? '');
+      if (!safeAtt) return;
+      if (afterBlock) {
+        pushNewLine();
+      }
+      lines[lines.length - 1] += hasInlineOnCurrentLine ? ' [图片]' : '[图片]';
+      hasInlineOnCurrentLine = true;
+      return;
+    }
+
     if (BLOCK_TAGS.has(tag)) {
       if (hasInlineOnCurrentLine || afterBlock) {
         pushNewLine();
@@ -537,6 +796,18 @@ function extractPlainTextFromFallbackHtml(raw: string): string {
       }
       if (/^<br\b/.test(lower)) {
         pushNewLine();
+        continue;
+      }
+      if (/^<img\b/.test(lower)) {
+        const attMatch = /data-zmemo-att\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i.exec(token);
+        const safeAtt = sanitizeAttachmentFilename(attMatch?.[1] ?? attMatch?.[2] ?? attMatch?.[3] ?? '');
+        if (safeAtt) {
+          if (afterBlock) {
+            pushNewLine();
+          }
+          lines[lines.length - 1] += hasInlineOnCurrentLine ? ' [图片]' : '[图片]';
+          hasInlineOnCurrentLine = true;
+        }
         continue;
       }
       const openMatch = /^<([a-z0-9-]+)\b/.exec(lower);

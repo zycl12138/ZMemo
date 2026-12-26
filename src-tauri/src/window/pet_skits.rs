@@ -4,10 +4,11 @@ use crate::db::PetToyStateDto;
 use crate::window::geometry::MonitorRect;
 use crate::window::pet_physics::habits::HabitProfile;
 use crate::window::pet_physics::{
-    compute_bottom_strip_x_bounds, find_nearest_monitor_index, resolve_locomotion_anim,
-    sanitize_scale, step_walk_toward_x, PetBody, PetDesktopZoneMode, PetFacing, PetStripAlign,
-    PetSurface, WalkTowardStatus, PET_CHASE_ACCEL, PET_WINDOW_SIZE,
+    compute_bottom_strip_x_bounds, find_nearest_monitor_index, paw_reach_physical,
+    resolve_locomotion_anim, sanitize_scale, step_walk_toward_x, PetBody, PetDesktopZoneMode,
+    PetFacing, PetStripAlign, PetSurface, WalkTowardStatus, PET_CHASE_ACCEL, PET_WINDOW_SIZE,
 };
+use crate::window::pet_toy_window::{NativeToyFrame, NativeToyKind};
 
 pub const TOY_LASER_DURATION: Duration = Duration::from_secs(9);
 pub const TOY_FLOATING_DURATION: Duration = Duration::from_secs(8);
@@ -210,8 +211,17 @@ pub struct FloatingToyState {
     pub y: f64,
     pub vx: f64,
     pub vy: f64,
-    pub base_x: f64,
-    pub base_y: f64,
+    pub world_x: f64,
+    /// Height above the pet's desktop floor line in logical px (`38..=155`).
+    pub height: f64,
+    /// Target height in logical px (dips low to tease, rises high when fleeing a pounce!).
+    pub target_height: f64,
+    pub world_y: f64,
+    pub cruise_dir: f64,
+    pub cruise_speed: f64,
+    pub leg_distance: f64,
+    pub leg_target_dist: f64,
+    pub flee_until: Option<Instant>,
     pub drift_seed: f64,
     pub phase: u8,
     pub phase_accum: f64,
@@ -229,6 +239,14 @@ pub struct ThrowToyState {
     pub started_at: Instant,
     pub ends_at: Instant,
     pub from_left: bool,
+    /// Independent world X where the thrown toy launches.
+    pub launch_world_x: f64,
+    /// Independent world X where the toy swoops down into paw-catch range.
+    pub catch_world_x: f64,
+    /// Current independent world coordinates of the flying toy.
+    pub world_x: f64,
+    pub world_y: f64,
+    pub floor_world_y: f64,
     pub x: f64,
     pub y: f64,
     pub vx: f64,
@@ -280,6 +298,12 @@ pub enum ToyInteractEffect {
         reward_affection: i64,
         bubble: String,
     },
+}
+
+fn laser_hop_range_logical(zone_span_logical: f64) -> (f64, f64) {
+    let min_dist = (zone_span_logical * 0.18).clamp(95.0, 220.0);
+    let max_dist = (zone_span_logical * 0.38).clamp(min_dist + 40.0, 460.0);
+    (min_dist, max_dist)
 }
 
 fn pick_laser_hop_x(
@@ -335,14 +359,17 @@ impl ToySession {
         let zone_right = (max_x + pet_sz * 0.88).max(zone_left);
         let floor_dot_y = (body.y + pet_sz * 0.78).clamp(work_top + 16.0 * scale, work_bottom - 8.0 * scale);
 
+        let zone_span_logical = ((zone_right - zone_left) / scale).max(1.0);
+        let (hop_min, hop_max) = laser_hop_range_logical(zone_span_logical);
+
         let initial_x = if let Some((cx, cy)) = cursor {
             if cx >= min_x && cx <= max_x + pet_sz && cy >= work_top && cy <= work_bottom {
                 cx.clamp(zone_left, zone_right)
             } else {
-                pick_laser_hop_x(body.center_x(), zone_left, zone_right, scale, 110.0, 200.0, rng)
+                pick_laser_hop_x(body.center_x(), zone_left, zone_right, scale, hop_min, hop_max, rng)
             }
         } else {
-            pick_laser_hop_x(body.center_x(), zone_left, zone_right, scale, 110.0, 200.0, rng)
+            pick_laser_hop_x(body.center_x(), zone_left, zone_right, scale, hop_min, hop_max, rng)
         };
 
         let stage = body.window_size.max(PET_WINDOW_SIZE);
@@ -391,27 +418,62 @@ impl ToySession {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn start_floating(
         now: Instant,
         body: &mut PetBody,
+        monitors: &[MonitorRect],
+        zone_mode: PetDesktopZoneMode,
+        strip_width_pct: i32,
+        strip_align: PetStripAlign,
         kind: &'static str,
         duration: Duration,
         rng: u64,
     ) -> Self {
+        let (min_pet_x, max_pet_x, work_top, _wb, scale) =
+            allowed_pet_x_bounds(body, monitors, zone_mode, strip_width_pct, strip_align);
+        body.sync_scale_preserving_feet(scale);
         let stage = body.window_size.max(PET_WINDOW_SIZE);
+        let pet_sz = stage * scale;
+        let paw_reach = paw_reach_physical(body, scale);
+        let floor_world_y = body.y + (stage - 14.0) * scale;
         let min_x = 24.0;
         let max_x = (stage - 24.0).max(min_x + 20.0);
         let min_y = (stage * 0.30).max(58.0);
         let max_y = (stage * 0.62).max(min_y + 20.0);
-        let base_x = (stage * 0.5).clamp(min_x, max_x);
-        let base_y = ((min_y + max_y) * 0.5).clamp(min_y, max_y);
         let seed = ((rng % 360) as f64).to_radians();
-        let init_x = (base_x + seed.cos() * (stage * 0.22)).clamp(min_x, max_x);
-        let init_y = (base_y + seed.sin() * (stage * 0.10)).clamp(min_y, max_y);
+
+        let room_left = (body.x - min_pet_x).max(0.0);
+        let room_right = (max_pet_x - body.x).max(0.0);
+        let cruise_dir = if room_right > room_left + 40.0 * scale {
+            1.0
+        } else if room_left > room_right + 40.0 * scale {
+            -1.0
+        } else if (rng & 1) == 0 {
+            1.0
+        } else {
+            -1.0
+        };
+        let cruise_speed = if kind == "bubbles" {
+            95.0 + (rng % 35) as f64
+        } else {
+            145.0 + (rng % 45) as f64
+        };
+        let leg_target_dist = (320.0 + ((rng >> 3) % 360) as f64) * scale;
+
+        let world_min_x = min_pet_x + 28.0 * scale;
+        let world_max_x = (max_pet_x + pet_sz - 28.0 * scale).max(world_min_x + 24.0 * scale);
+        // Spawn clearly ahead of the pet's nose (never sitting on her forehead!)
+        let init_lead = paw_reach + 68.0 * scale;
+        let world_x = (body.center_x() + cruise_dir * init_lead).clamp(world_min_x, world_max_x);
+        let height = if kind == "bubbles" { 98.0 } else { 112.0 };
+        let world_y = (floor_world_y - height * scale).max(work_top + 28.0 * scale);
+        let init_x = ((world_x - body.x) / scale).clamp(min_x, max_x);
+        let init_y = ((world_y - body.y) / scale).clamp(min_y, max_y);
         let count = if kind == "bubbles" { 3 } else { 1 };
 
         body.vx = 0.0;
-        body.facing = if init_x < stage * 0.5 {
+        body.facing = if world_x < body.center_x() {
             PetFacing::Left
         } else {
             PetFacing::Right
@@ -423,7 +485,7 @@ impl ToySession {
             kind: kind.to_string(),
             x: init_x,
             y: init_y,
-            vx: 24.0,
+            vx: cruise_dir * cruise_speed,
             vy: -10.0,
             visible: true,
             clickable: true,
@@ -438,10 +500,17 @@ impl ToySession {
             elapsed: 0.0,
             x: init_x,
             y: init_y,
-            vx: 24.0,
+            vx: cruise_dir * cruise_speed,
             vy: -10.0,
-            base_x,
-            base_y,
+            world_x,
+            height,
+            target_height: 76.0,
+            world_y,
+            cruise_dir,
+            cruise_speed,
+            leg_distance: 0.0,
+            leg_target_dist,
+            flee_until: None,
             drift_seed: seed,
             phase: 0,
             phase_accum: 0.0,
@@ -453,42 +522,71 @@ impl ToySession {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn start_throw(
         now: Instant,
         body: &mut PetBody,
+        monitors: &[MonitorRect],
+        zone_mode: PetDesktopZoneMode,
+        strip_width_pct: i32,
+        strip_align: PetStripAlign,
         profile: HabitProfile,
         rng: u64,
     ) -> Self {
+        let (min_pet_x, max_pet_x, work_top, _wb, scale) =
+            allowed_pet_x_bounds(body, monitors, zone_mode, strip_width_pct, strip_align);
+        body.sync_scale_preserving_feet(scale);
         let kind = throw_toy_kind_for_profile(profile);
         let stage = body.window_size.max(PET_WINDOW_SIZE);
-        let from_left = (rng & 1) == 0;
-        let init_x = if from_left { 16.0 } else { stage - 16.0 };
-        let init_y = match profile {
-            HabitProfile::Puppy => stage * 0.44,
-            HabitProfile::Cat => stage * 0.30,
-            HabitProfile::Pixel => stage * 0.28,
+        let pet_sz = stage * scale;
+        let paw_reach = paw_reach_physical(body, scale);
+        let floor_world_y = body.y + (stage - 14.0) * scale;
+
+        let room_left = (body.x - min_pet_x).max(0.0);
+        let room_right = (max_pet_x - body.x).max(0.0);
+        // `from_left == true` means toy flies left -> right (`dir = +1`)
+        let from_left = if room_right > room_left + 40.0 * scale {
+            true
+        } else if room_left > room_right + 40.0 * scale {
+            false
+        } else {
+            (rng & 1) == 0
         };
-        let init_vx = if from_left { 120.0 } else { -120.0 };
+        let dir = if from_left { 1.0 } else { -1.0 };
+
+        let world_min_x = min_pet_x + 28.0 * scale;
+        let world_max_x = (max_pet_x + pet_sz - 28.0 * scale).max(world_min_x + 24.0 * scale);
+        let runway = (max_pet_x - min_pet_x).max(0.0);
+
+        // Independent wide desktop glide: launches clearly AHEAD of pet's nose and swoops down
+        // 460..=780px away across the desktop so the pet always chases BEHIND the gliding toy!
+        let desired_flight = (460.0 + ((rng >> 2) % 320) as f64) * scale;
+        let flight_dist = desired_flight.min((runway * 0.85).max(160.0 * scale));
+        let launch_lead = (paw_reach + 44.0 * scale).min((flight_dist * 0.25).max(32.0 * scale));
+        let launch_world_x = (body.center_x() + dir * launch_lead).clamp(world_min_x, world_max_x);
+        let catch_world_x = (launch_world_x + dir * flight_dist)
+            .clamp(min_pet_x + paw_reach + 20.0 * scale, max_pet_x + pet_sz - paw_reach - 20.0 * scale)
+            .clamp(world_min_x, world_max_x);
+
+        let init_height = match profile {
+            HabitProfile::Cat => 148.0,
+            HabitProfile::Puppy => 132.0,
+            HabitProfile::Pixel => 142.0,
+        };
+        let world_y = (floor_world_y - init_height * scale).max(work_top + 28.0 * scale);
+        let init_x = ((launch_world_x - body.x) / scale).clamp(16.0, stage - 16.0);
+        let init_y = ((world_y - body.y) / scale).clamp(18.0, stage * 0.62);
+        let init_vx = dir * 240.0;
 
         body.vx = 0.0;
-        body.facing = if from_left {
+        body.facing = if launch_world_x < body.center_x() {
             PetFacing::Left
         } else {
             PetFacing::Right
         };
         body.mood = "excited".to_string();
-        body.pose = match profile {
-            HabitProfile::Puppy => "walk",
-            HabitProfile::Cat => "stand",
-            HabitProfile::Pixel => "stand",
-        }
-        .to_string();
-        body.anim = match profile {
-            HabitProfile::Puppy => "fetch-ball",
-            HabitProfile::Cat => "perk",
-            HabitProfile::Pixel => "pixel-scan",
-        }
-        .to_string();
+        body.pose = "stand".to_string();
+        body.anim = "alert".to_string();
 
         body.active_toy = Some(PetToyStateDto {
             kind: kind.to_string(),
@@ -509,6 +607,11 @@ impl ToySession {
             started_at: now,
             ends_at: now + TOY_THROW_DURATION,
             from_left,
+            launch_world_x,
+            catch_world_x,
+            world_x: launch_world_x,
+            world_y,
+            floor_world_y,
             x: init_x,
             y: init_y,
             vx: init_vx,
@@ -518,6 +621,56 @@ impl ToySession {
             caught: false,
             catch_announced: false,
         })
+    }
+
+    /// Build the independent native toy sprite frame (true world screen coordinates) for the
+    /// zero-WebView native overlay window.
+    pub fn native_frame(&self, body: &PetBody, opacity: f64) -> Option<NativeToyFrame> {
+        let scale = sanitize_scale(body.current_scale);
+        match self {
+            Self::Laser(st) => Some(NativeToyFrame {
+                kind: NativeToyKind::Laser,
+                world_x: st.target_x,
+                world_y: st.target_y,
+                scale,
+                vx: 0.0,
+                vy: 0.0,
+                rot_rad: 0.0,
+                phase: st.phase,
+                count: 1,
+                caught: false,
+                clickable: false,
+                opacity,
+            }),
+            Self::Floating(st) => NativeToyKind::from_toy_str(st.kind).map(|kind| NativeToyFrame {
+                kind,
+                world_x: st.world_x,
+                world_y: st.world_y,
+                scale,
+                vx: st.vx,
+                vy: st.vy,
+                rot_rad: 0.0,
+                phase: st.phase,
+                count: st.count,
+                caught: st.caught,
+                clickable: !st.caught,
+                opacity,
+            }),
+            Self::Throw(st) => NativeToyKind::from_toy_str(st.kind).map(|kind| NativeToyFrame {
+                kind,
+                world_x: st.world_x,
+                world_y: st.world_y,
+                scale,
+                vx: st.vx,
+                vy: st.vy,
+                rot_rad: 0.0,
+                phase: st.phase,
+                count: 1,
+                caught: st.caught,
+                clickable: false,
+                opacity,
+            }),
+        }
     }
 
     pub fn interact(&mut self, now: Instant, body: &mut PetBody, rng: u64) -> ToyInteractEffect {
@@ -530,14 +683,18 @@ impl ToySession {
         let stage = body.window_size.max(PET_WINDOW_SIZE);
         if st.kind == "bubbles" && st.count > 1 {
             st.count -= 1;
-            // Shift remaining bubbles slightly for crisp pop feedback
+            // Shift remaining bubbles cleanly for crisp pop feedback
+            let scale = body.current_scale.clamp(0.5, 4.0);
             let min_x = 24.0;
             let max_x = (stage - 24.0).max(min_x + 20.0);
             let min_y = (stage * 0.30).max(58.0);
             let max_y = (stage * 0.62).max(min_y + 20.0);
             let dir = if (rng & 1) == 0 { 1.0 } else { -1.0 };
-            st.x = (st.x + dir * 24.0).clamp(min_x, max_x);
-            st.y = (st.y - 10.0).clamp(min_y, max_y);
+            st.world_x += dir * 36.0 * scale;
+            st.height = (st.height + 16.0).clamp(48.0, 145.0);
+            st.world_y -= 16.0 * scale;
+            st.x = ((st.world_x - body.x) / scale).clamp(min_x, max_x);
+            st.y = ((st.world_y - body.y) / scale).clamp(min_y, max_y);
             st.drift_seed += 1.1;
             st.bat_anim_until = Some(now + Duration::from_millis(420));
             body.pose = "happy".to_string();
@@ -618,8 +775,27 @@ impl ToySession {
                 cursor,
                 rng,
             ),
-            Self::Floating(st) => step_floating_toy(st, now, dt, body, rng),
-            Self::Throw(st) => step_throw_toy(st, now, dt, body),
+            Self::Floating(st) => step_floating_toy(
+                st,
+                now,
+                dt,
+                body,
+                monitors,
+                zone_mode,
+                strip_width_pct,
+                strip_align,
+                rng,
+            ),
+            Self::Throw(st) => step_throw_toy(
+                st,
+                now,
+                dt,
+                body,
+                monitors,
+                zone_mode,
+                strip_width_pct,
+                strip_align,
+            ),
         }
     }
 }
@@ -719,20 +895,22 @@ fn step_laser_toy(
             st.next_hop_at = now + Duration::from_millis(1500);
         }
     } else {
-        // Fallback autonomous orbit/hop 90..=220 logical px ahead so the laser NEVER stalls!
+        // Fallback autonomous wide orbit/hop scaled to zone width (18%..=38%, up to 460px!)
+        let zone_span_logical = ((zone_right - zone_left) / scale).max(1.0);
+        let (hop_min, hop_max) = laser_hop_range_logical(zone_span_logical);
         if now >= st.next_hop_at {
             let hop_x = pick_laser_hop_x(
                 body.center_x(),
                 zone_left,
                 zone_right,
                 scale,
-                90.0,
-                220.0,
+                hop_min,
+                hop_max,
                 rng,
             );
             st.anchor_x = hop_x;
             st.anchor_y = floor_dot_y;
-            let next_ms = 1450 + (rng % 700);
+            let next_ms = 1750 + (rng % 850);
             st.next_hop_at = now + Duration::from_millis(next_ms);
         }
         let jitter_x = st.orbit_angle.sin() * 14.0 * scale;
@@ -758,9 +936,10 @@ fn step_laser_toy(
     } else {
         st.pounce_until = None;
         let pet_cx = body.center_x();
+        let paw_reach = paw_reach_physical(body, scale);
         let dx = st.target_x - pet_cx;
-        if dx.abs() <= 48.0 * scale {
-            // Caught up to the dot -> brief pounce (380ms) + jump dot 110..=210px away!
+        if dx.abs() <= paw_reach + 14.0 * scale {
+            // Caught up to the red dot at paw reach -> pounce (380ms) + jump dot 200..=460px away!
             st.pounce_count = st.pounce_count.saturating_add(1);
             st.pounce_until = Some(now + Duration::from_millis(380));
             body.vx = 0.0;
@@ -768,13 +947,15 @@ fn step_laser_toy(
             body.anim = "pounce".to_string();
             eff.transient_badge = Some(("sparkle", Duration::from_millis(600)));
 
+            let zone_span_logical = ((zone_right - zone_left) / scale).max(1.0);
+            let (hop_min, hop_max) = laser_hop_range_logical(zone_span_logical);
             let jumped_x = pick_laser_hop_x(
                 pet_cx,
                 zone_left,
                 zone_right,
                 scale,
-                110.0,
-                210.0,
+                hop_min,
+                hop_max,
                 rng.wrapping_add(st.pounce_count as u64 * 31),
             );
             st.target_x = jumped_x;
@@ -782,10 +963,12 @@ fn step_laser_toy(
             st.target_y = floor_dot_y;
             st.anchor_y = floor_dot_y;
             st.last_cursor_moved_at = None;
-            st.next_hop_at = now + Duration::from_millis(1800);
+            st.next_hop_at = now + Duration::from_millis(2000);
         } else {
             let desired_dir = dx.signum();
-            let desired_speed = (215.0 * scale).min((dx.abs() * 3.8).max(75.0 * scale));
+            let stop_target_x = (st.target_x - desired_dir * paw_reach - pet_sz * 0.5).clamp(min_x, max_x);
+            let run_dx = stop_target_x - body.x;
+            let desired_speed = (255.0 * scale).min((run_dx.abs() * 4.2).max(95.0 * scale));
             let target_vx = desired_dir * desired_speed;
             let max_dv = PET_CHASE_ACCEL * scale * dt;
             let dv = (target_vx - body.vx).clamp(-max_dv, max_dv);
@@ -831,17 +1014,29 @@ fn step_laser_toy(
     eff
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step_floating_toy(
     st: &mut FloatingToyState,
     now: Instant,
     dt: f64,
     body: &mut PetBody,
+    monitors: &[MonitorRect],
+    zone_mode: PetDesktopZoneMode,
+    strip_width_pct: i32,
+    strip_align: PetStripAlign,
     rng: u64,
 ) -> ToyStepEffect {
     let mut eff = ToyStepEffect::default();
+    let (min_pet_x, max_pet_x, work_top, _wb, scale) =
+        allowed_pet_x_bounds(body, monitors, zone_mode, strip_width_pct, strip_align);
+    body.sync_scale_preserving_feet(scale);
     let stage = body.window_size.max(PET_WINDOW_SIZE);
+    let pet_sz = stage * scale;
+    let paw_reach = paw_reach_physical(body, scale);
+    let floor_world_y = body.y + (stage - 14.0) * scale;
 
     if st.caught {
+        body.vx = 0.0;
         if st.caught_until.map(|t| now >= t).unwrap_or(true) {
             body.active_toy = None;
             eff.finished = true;
@@ -850,6 +1045,7 @@ fn step_floating_toy(
     }
 
     if now >= st.ends_at {
+        body.vx = 0.0;
         body.active_toy = None;
         eff.finished = true;
         eff.bubble = Some("飞走啦～下次一定抓到！".to_string());
@@ -867,38 +1063,146 @@ fn step_floating_toy(
     let max_x = (stage - 24.0).max(min_x + 20.0);
     let min_y = (stage * 0.30).max(58.0);
     let max_y = (stage * 0.62).max(min_y + 20.0);
-    let amp_x = ((max_x - min_x) * 0.42).max(16.0);
-    let amp_y = ((max_y - min_y) * 0.36).max(10.0);
     let t = st.elapsed + st.drift_seed;
 
-    let nx = (st.base_x + (t * 1.45).sin() * amp_x).clamp(min_x, max_x);
-    let ny = (st.base_y + (t * 2.25).cos() * amp_y).clamp(min_y, max_y);
-    st.vx = ((nx - st.x) / dt).clamp(-300.0, 300.0);
-    st.vy = ((ny - st.y) / dt).clamp(-300.0, 300.0);
-    st.x = nx;
-    st.y = ny;
+    let world_min_x = min_pet_x + 28.0 * scale;
+    let world_max_x = (max_pet_x + pet_sz - 28.0 * scale).max(world_min_x + 24.0 * scale);
+    let roam_span = (max_pet_x - min_pet_x).max(0.0);
 
-    body.facing = if st.x < stage * 0.5 {
-        PetFacing::Left
+    let prev_world_x = st.world_x;
+    let prev_world_y = st.world_y;
+    let fleeing = st.flee_until.map(|u| now < u).unwrap_or(false);
+
+    // 1. Completely independent desktop butterfly / bubble flight (NO leash to pet window!)
+    if roam_span > 24.0 * scale {
+        let speed_boost = if fleeing { 1.75 } else { 1.0 };
+        let flutter_x = (t * 2.4).sin() * 32.0;
+        let dx_world = (st.cruise_dir * st.cruise_speed * speed_boost + flutter_x) * scale * dt;
+        let next_world = st.world_x + dx_world;
+        st.leg_distance += dx_world.abs();
+
+        let margin = 12.0 * scale;
+        if next_world <= world_min_x + margin {
+            st.world_x = world_min_x + margin;
+            st.cruise_dir = 1.0;
+            st.leg_distance = 0.0;
+            st.leg_target_dist = (320.0 + (rng % 380) as f64) * scale;
+        } else if next_world >= world_max_x - margin {
+            st.world_x = world_max_x - margin;
+            st.cruise_dir = -1.0;
+            st.leg_distance = 0.0;
+            st.leg_target_dist = (320.0 + (rng % 380) as f64) * scale;
+        } else {
+            st.world_x = next_world;
+            if !fleeing && st.leg_distance >= st.leg_target_dist {
+                st.cruise_dir = -st.cruise_dir;
+                st.leg_distance = 0.0;
+                st.leg_target_dist = (320.0 + (rng % 380) as f64) * scale;
+            }
+        }
     } else {
-        PetFacing::Right
-    };
+        let center_world = (world_min_x + world_max_x) * 0.5;
+        let amp_x = ((max_x - min_x) * 0.42).max(16.0) * scale;
+        st.world_x = (center_world + (t * 1.45).sin() * amp_x).clamp(world_min_x, world_max_x);
+    }
 
-    if now >= st.next_bat_at {
+    // Undulating tease altitude: periodically dips down to paw height (~55px) then rises high (~135px)
+    let wave_height = if fleeing {
+        138.0 + (t * 3.8).sin() * 14.0
+    } else {
+        92.0 + (t * 1.35).sin() * 46.0 + (t * 2.9).cos() * 10.0
+    };
+    st.target_height = wave_height.clamp(42.0, 158.0);
+    st.height += (st.target_height - st.height) * (dt * 4.5).min(1.0);
+    st.world_y = (floor_world_y - st.height * scale).max(work_top + 28.0 * scale);
+
+    // 2. Authentic cat stalking / waiting / pouncing rhythm (NEVER runs blindly under the butterfly!)
+    let dx_center = st.world_x - body.center_x();
+    let side = if dx_center.abs() > 2.0 * scale {
+        dx_center.signum()
+    } else {
+        st.cruise_dir
+    };
+    let paw_gap = dx_center.abs() - paw_reach;
+    let in_bat = st.bat_anim_until.map(|end| now < end).unwrap_or(false);
+
+    if dx_center.abs() > 4.0 * scale {
+        body.facing = if dx_center < 0.0 {
+            PetFacing::Left
+        } else {
+            PetFacing::Right
+        };
+    }
+
+    if in_bat {
+        body.vx *= 0.72;
+        if body.vx.abs() < 6.0 * scale {
+            body.vx = 0.0;
+        }
+    } else if paw_gap <= 24.0 * scale && st.height <= 94.0 && now >= st.next_bat_at {
+        // Butterfly dipped low right in front of paws -> POUNCE & startle butterfly away!
         let bat_anim = match rng % 3 {
             0 => "hop",
             1 => "pounce",
             _ => "bat-edge",
         };
+        body.vx = 0.0;
         body.pose = "happy".to_string();
         body.anim = bat_anim.to_string();
         st.bat_anim_until = Some(now + Duration::from_millis(450));
-        st.next_bat_at = now + Duration::from_millis(1450 + (rng % 700));
-    } else if st.bat_anim_until.map(|t| now >= t).unwrap_or(false) {
+        st.next_bat_at = now + Duration::from_millis(1600 + (rng % 700));
+        // Startled butterfly flutters high & darts toward whichever side has more desktop room!
+        let room_left = (st.world_x - world_min_x).max(0.0);
+        let room_right = (world_max_x - st.world_x).max(0.0);
+        st.cruise_dir = if room_right > room_left + 80.0 * scale {
+            1.0
+        } else if room_left > room_right + 80.0 * scale {
+            -1.0
+        } else {
+            -st.cruise_dir
+        };
+        st.leg_distance = 0.0;
+        st.leg_target_dist = (240.0 + (rng % 220) as f64) * scale;
+        st.flee_until = Some(now + Duration::from_millis(900));
+    } else if paw_gap > 24.0 * scale {
+        // Butterfly is away -> trot/run cleanly to paw-reach spot in front of it
         st.bat_anim_until = None;
+        let desired_pet_x = (st.world_x - side * paw_reach - pet_sz * 0.5).clamp(min_pet_x, max_pet_x);
+        let run_dx = desired_pet_x - body.x;
+        let max_chase = if st.kind == "bubbles" { 155.0 } else { 205.0 };
+        if run_dx.abs() > 6.0 * scale {
+            let target_vx = run_dx.signum() * (max_chase * scale).min((run_dx.abs() * 3.6).max(80.0 * scale));
+            let max_dv = PET_CHASE_ACCEL * 0.75 * scale * dt;
+            body.vx += (target_vx - body.vx).clamp(-max_dv, max_dv);
+            let old_x = body.x;
+            body.x = (body.x + body.vx * dt).clamp(min_pet_x, max_pet_x);
+            if (body.x - old_x).abs() > 0.05 {
+                eff.moved = true;
+            }
+            let speed_logical = body.vx.abs() / scale;
+            body.pose = "walk".to_string();
+            body.anim = resolve_locomotion_anim(&body.anim, speed_logical).to_string();
+        } else {
+            body.vx = 0.0;
+            body.pose = "stand".to_string();
+            body.anim = "perk".to_string();
+        }
+    } else {
+        // Already at paw-reach while butterfly flutters HIGH overhead -> STOP & watch intently!
+        st.bat_anim_until = None;
+        body.vx *= 0.68;
+        if body.vx.abs() < 6.0 * scale {
+            body.vx = 0.0;
+        }
         body.pose = "stand".to_string();
         body.anim = "perk".to_string();
     }
+
+    st.vx = ((st.world_x - prev_world_x) / (scale * dt)).clamp(-360.0, 360.0);
+    st.vy = ((st.world_y - prev_world_y) / (scale * dt)).clamp(-360.0, 360.0);
+    // Clamped local fallback coords for browser preview / DTO parity
+    st.x = ((st.world_x - body.x) / scale).clamp(min_x, max_x);
+    st.y = ((st.world_y - body.y) / scale).clamp(min_y, max_y);
 
     body.active_toy = Some(PetToyStateDto {
         kind: st.kind.to_string(),
@@ -915,16 +1219,29 @@ fn step_floating_toy(
     eff
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step_throw_toy(
     st: &mut ThrowToyState,
     now: Instant,
     dt: f64,
     body: &mut PetBody,
+    monitors: &[MonitorRect],
+    zone_mode: PetDesktopZoneMode,
+    strip_width_pct: i32,
+    strip_align: PetStripAlign,
 ) -> ToyStepEffect {
     let mut eff = ToyStepEffect::default();
+    let (min_pet_x, max_pet_x, work_top, _wb, scale) =
+        allowed_pet_x_bounds(body, monitors, zone_mode, strip_width_pct, strip_align);
+    body.sync_scale_preserving_feet(scale);
     let stage = body.window_size.max(PET_WINDOW_SIZE);
+    let pet_sz = stage * scale;
+    let paw_reach = paw_reach_physical(body, scale);
+    let floor_world_y = body.y + (stage - 14.0) * scale;
+    st.floor_world_y = floor_world_y;
 
     if now >= st.ends_at {
+        body.vx = 0.0;
         body.active_toy = None;
         eff.finished = true;
         eff.reward_affection = 2;
@@ -939,19 +1256,30 @@ fn step_throw_toy(
 
     let elapsed = now.saturating_duration_since(st.started_at).as_secs_f64();
     let catch_start = (TOY_THROW_DURATION.as_secs_f64() - TOY_CAUGHT_HOLD.as_secs_f64()).max(3.5);
+    let dir = if st.from_left { 1.0 } else { -1.0 };
 
     if elapsed >= catch_start {
         st.caught = true;
         st.vx = 0.0;
         st.vy = 0.0;
-        st.x = stage * 0.5;
-        st.y = match st.profile {
-            HabitProfile::Puppy => stage * 0.48,
-            HabitProfile::Cat => stage * 0.38,
-            HabitProfile::Pixel => stage * 0.34,
+        body.vx = 0.0;
+        let catch_height = match st.profile {
+            HabitProfile::Puppy => 56.0,
+            HabitProfile::Cat => 54.0,
+            HabitProfile::Pixel => 88.0,
         };
+        st.world_x = (body.center_x() + dir * paw_reach * 0.82)
+            .clamp(min_pet_x + 20.0 * scale, max_pet_x + pet_sz - 20.0 * scale);
+        st.world_y = (floor_world_y - catch_height * scale).max(work_top + 28.0 * scale);
+        st.x = ((st.world_x - body.x) / scale).clamp(16.0, stage - 16.0);
+        st.y = ((st.world_y - body.y) / scale).clamp(18.0, stage * 0.62);
         if !st.catch_announced {
             st.catch_announced = true;
+            body.facing = if dir < 0.0 {
+                PetFacing::Left
+            } else {
+                PetFacing::Right
+            };
             body.pose = "happy".to_string();
             match st.profile {
                 HabitProfile::Puppy => {
@@ -972,70 +1300,118 @@ fn step_throw_toy(
             }
         }
     } else {
-        // Smooth two-phase flight across the upper/mid stage converging at mid-stage for catch
-        let progress = (elapsed / catch_start).clamp(0.0, 1.0);
-        let dir = if st.from_left { 1.0 } else { -1.0 };
-        let center = stage * 0.5;
-        let span = (stage * 0.38).max(40.0);
+        // 1. Independent desktop 2D flight curve (`launch_world_x -> catch_world_x`)
+        //    Smooth ease-out horizontal glide: zooms briskly ahead of the pet first, then slows
+        //    as it swoops down to paw height. Strictly monotonic so nose ALWAYS points forward!
+        let p = (elapsed / catch_start).clamp(0.0, 1.0);
+        let prev_wx = st.world_x;
+        let prev_wy = st.world_y;
 
-        let (nx, ny) = match st.profile {
-            HabitProfile::Puppy => {
-                // Frisbee sweeps across and arcs smoothly into mid-stage catch
-                let x = center + dir * (progress * std::f64::consts::PI * 1.5).cos() * -span * (1.0 - progress * 0.65);
-                let y = stage * 0.44 - (progress * std::f64::consts::PI * 2.0).sin().abs() * (stage * 0.14);
-                (x, y)
-            }
+        let ease_x = 1.0 - (1.0 - p).powf(1.60);
+        let next_wx = st.launch_world_x + (st.catch_world_x - st.launch_world_x) * ease_x;
+        let height = match st.profile {
             HabitProfile::Cat => {
-                // Paper-plane glides in a graceful loop across the upper stage
-                let x = center + dir * ((progress * std::f64::consts::PI * 2.0).sin()) * span * (1.0 - progress * 0.35);
-                let y = stage * 0.28 + (progress * std::f64::consts::PI * 2.5).sin() * (stage * 0.10);
-                (x, y)
+                // Paper plane: high launch -> gentle thermal rise -> graceful swooping glide down to paw height
+                let thermal = (p * std::f64::consts::PI).sin() * 26.0;
+                (148.0 * (1.0 - p) + 52.0 * p + thermal).max(46.0)
+            }
+            HabitProfile::Puppy => {
+                // Frisbee: flat fast arc dipping smoothly into catch height
+                let loft = (p * std::f64::consts::PI).sin() * 22.0;
+                (132.0 * (1.0 - p) + 54.0 * p + loft).max(48.0)
             }
             HabitProfile::Pixel => {
-                // UFO zips briskly across upper stage then hovers to center for beam capture
-                let x = center + dir * (progress * std::f64::consts::PI * 3.0).cos() * -span * (1.0 - progress * 0.7);
-                let y = stage * 0.26 + (progress * std::f64::consts::PI * 4.0).sin() * (stage * 0.06);
-                (x, y)
+                // UFO: fast upper hover cruise descending to beam height
+                let bob = (p * std::f64::consts::PI * 3.0).sin() * 14.0;
+                (142.0 * (1.0 - p) + 90.0 * p + bob).max(76.0)
             }
         };
+        let next_wy = (floor_world_y - height * scale).max(work_top + 28.0 * scale);
+        st.world_x = next_wx;
+        st.world_y = next_wy;
 
-        let clamped_x = nx.clamp(16.0, (stage - 16.0).max(16.0));
-        let clamped_y = ny.clamp(18.0, (stage * 0.62).max(18.0));
-        st.vx = ((clamped_x - st.x) / dt).clamp(-500.0, 500.0);
-        st.vy = ((clamped_y - st.y) / dt).clamp(-500.0, 500.0);
-        st.x = clamped_x;
-        st.y = clamped_y;
-
-        body.facing = if st.x < stage * 0.5 {
-            PetFacing::Left
+        // Exact world velocity so PaperPlane nose & Frisbee tilt match true flight direction!
+        let raw_vx = (st.world_x - prev_wx) / (scale * dt);
+        let raw_vy = (st.world_y - prev_wy) / (scale * dt);
+        st.vx = if raw_vx.abs() > 1.0 {
+            raw_vx.clamp(-650.0, 650.0)
         } else {
-            PetFacing::Right
+            dir * 160.0
         };
+        st.vy = raw_vy.clamp(-450.0, 450.0);
 
-        match st.profile {
-            HabitProfile::Puppy => {
-                if progress >= 0.62 {
-                    body.pose = "happy".to_string();
-                    body.anim = "hop".to_string();
-                } else {
-                    body.pose = "walk".to_string();
-                    body.anim = "fetch-ball".to_string();
+        // 2. Natural pet pursuit: NEVER overtakes the flying toy! Chases cleanly behind
+        //    `st.world_x - dir * paw_reach` until the toy swoops into paw reach at `catch_world_x`.
+        let dx_to_toy = st.world_x - body.center_x();
+        let chase_world_x = if dir > 0.0 {
+            st.world_x.min(st.catch_world_x)
+        } else {
+            st.world_x.max(st.catch_world_x)
+        };
+        let intercept_pet_x = (chase_world_x - dir * paw_reach - pet_sz * 0.5).clamp(min_pet_x, max_pet_x);
+
+        if p < 0.10 {
+            // Brief alert lock-on as toy zooms out across the desktop sky
+            body.vx = 0.0;
+            body.facing = if dx_to_toy < 0.0 {
+                PetFacing::Left
+            } else {
+                PetFacing::Right
+            };
+            body.pose = "stand".to_string();
+            body.anim = "alert".to_string();
+        } else {
+            let run_dx = intercept_pet_x - body.x;
+            if run_dx.abs() > 14.0 * scale {
+                let desired_speed = (240.0 * scale).min((run_dx.abs() * 3.4).max(95.0 * scale));
+                let target_vx = run_dx.signum() * desired_speed;
+                let max_dv = PET_CHASE_ACCEL * scale * dt;
+                body.vx += (target_vx - body.vx).clamp(-max_dv, max_dv);
+                let old_x = body.x;
+                body.x = (body.x + body.vx * dt).clamp(min_pet_x, max_pet_x);
+                if (body.x - old_x).abs() > 0.05 {
+                    eff.moved = true;
                 }
-            }
-            HabitProfile::Cat => {
-                if progress >= 0.55 {
+                body.facing = if run_dx < 0.0 {
+                    PetFacing::Left
+                } else {
+                    PetFacing::Right
+                };
+                let speed_logical = body.vx.abs() / scale;
+                body.pose = "walk".to_string();
+                body.anim = resolve_locomotion_anim(&body.anim, speed_logical).to_string();
+            } else {
+                // Reached intercept spot ahead of landing -> STOP, face incoming toy, wait & leap!
+                body.vx *= 0.65;
+                if body.vx.abs() < 6.0 * scale {
+                    body.vx = 0.0;
+                }
+                body.facing = if dx_to_toy < 0.0 {
+                    PetFacing::Left
+                } else {
+                    PetFacing::Right
+                };
+                if p >= 0.86 {
                     body.pose = "happy".to_string();
-                    body.anim = "bat-edge".to_string();
+                    body.anim = match st.profile {
+                        HabitProfile::Puppy => "hop",
+                        HabitProfile::Cat => "bat-edge",
+                        HabitProfile::Pixel => "pixel-scan",
+                    }
+                    .to_string();
                 } else {
                     body.pose = "stand".to_string();
-                    body.anim = "perk".to_string();
+                    body.anim = match st.profile {
+                        HabitProfile::Pixel => "pixel-scan",
+                        _ => "perk",
+                    }
+                    .to_string();
                 }
             }
-            HabitProfile::Pixel => {
-                body.pose = "stand".to_string();
-                body.anim = "pixel-scan".to_string();
-            }
         }
+
+        st.x = ((st.world_x - body.x) / scale).clamp(16.0, stage - 16.0);
+        st.y = ((st.world_y - body.y) / scale).clamp(18.0, stage * 0.62);
     }
 
     body.active_toy = Some(PetToyStateDto {

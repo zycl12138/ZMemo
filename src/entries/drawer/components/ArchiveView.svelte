@@ -1,6 +1,13 @@
 <script lang="ts">
   import { ICONS } from '../../../lib/components/icons';
-  import { listNotes } from '../../../lib/ipc';
+  import {
+    emptyTrash,
+    listDeletedNotes,
+    listNotes,
+    openExternalUrl,
+    purgeNote,
+    restoreNote
+  } from '../../../lib/ipc';
   import type { GroupDto, NoteDto } from '../../../lib/ipc/types';
   import {
     formatShortDateTime,
@@ -11,10 +18,11 @@
     type ArchiveTimeRangeKind
   } from '../../../lib/utils/format';
   import { copyPlainText } from '../../../lib/utils/clipboard';
-  import { richHtmlToPlainText } from '../../../lib/utils/richtext';
+  import { richHtmlToPlainText, splitTextWithLinks } from '../../../lib/utils/richtext';
 
   type TimeRangeKind = ArchiveTimeRangeKind;
   type StatusFilterKind = 'all' | 'done' | 'archived';
+  type ViewTabKind = 'history' | 'trash';
 
   interface Props {
     groups: GroupDto[];
@@ -22,10 +30,21 @@
     nowTick?: number;
     onrestore: (note: NoteDto) => Promise<void>;
     ondelete: (note: NoteDto) => Promise<void>;
+    onchanged?: () => Promise<void>;
+    onnotify?: (message: string) => void;
     onclose: () => void;
   }
 
-  let { groups, refreshToken, nowTick, onrestore, ondelete, onclose }: Props = $props();
+  let {
+    groups,
+    refreshToken,
+    nowTick,
+    onrestore,
+    ondelete,
+    onchanged,
+    onnotify,
+    onclose
+  }: Props = $props();
 
   const RANGE_OPTIONS: readonly { id: TimeRangeKind; label: string }[] = [
     { id: 'today', label: '今天' },
@@ -41,19 +60,40 @@
     { id: 'archived', label: '仅已归档' }
   ];
 
+  let activeTab = $state<ViewTabKind>('history');
   let search = $state('');
   let rangeKind = $state<TimeRangeKind>('all');
   let statusFilter = $state<StatusFilterKind>('all');
   let collapsedDays = $state<Record<string, boolean>>({});
   let results = $state<NoteDto[]>([]);
+  let trashItems = $state<NoteDto[]>([]);
   let loading = $state(false);
+  let trashLoading = $state(false);
+  let trashBusy = $state(false);
+  let emptyTrashArmed = $state(false);
   let copiedFeedback = $state(false);
   let nowAnchor = $state(Date.now());
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
   let copyFeedbackTimer: ReturnType<typeof setTimeout> | null = null;
   let fetchSeq = 0;
+  let trashFetchSeq = 0;
 
   const groupMap = $derived(new Map(groups.map((g) => [g.id, g])));
+
+  async function fetchTrash(seq: number, isAlive: () => boolean): Promise<void> {
+    trashLoading = true;
+    try {
+      const items = await listDeletedNotes();
+      if (!isAlive() || seq !== trashFetchSeq) return;
+      trashItems = items;
+    } catch {
+      // Ignore transient errors
+    } finally {
+      if (isAlive() && seq === trashFetchSeq) {
+        trashLoading = false;
+      }
+    }
+  }
 
   async function fetchHistory(queryText: string, seq: number, isAlive: () => boolean): Promise<void> {
     loading = true;
@@ -90,6 +130,16 @@
         clearTimeout(debounceTimer);
         debounceTimer = null;
       }
+    };
+  });
+
+  $effect(() => {
+    void refreshToken;
+    let alive = true;
+    const seq = ++trashFetchSeq;
+    void fetchTrash(seq, () => alive);
+    return () => {
+      alive = false;
     };
   });
 
@@ -146,6 +196,72 @@
     };
   }
 
+  async function handleRestoreTrash(note: NoteDto): Promise<void> {
+    if (trashBusy) return;
+    trashBusy = true;
+    emptyTrashArmed = false;
+    try {
+      await restoreNote(note.id);
+      trashItems = trashItems.filter((item) => item.id !== note.id);
+      await onchanged?.();
+      onnotify?.(`已恢复「${note.title.slice(0, 14)}」`);
+    } catch {
+      onnotify?.('恢复备忘失败');
+    } finally {
+      trashBusy = false;
+    }
+  }
+
+  async function handlePurgeTrash(note: NoteDto): Promise<void> {
+    if (trashBusy) return;
+    trashBusy = true;
+    emptyTrashArmed = false;
+    try {
+      await purgeNote(note.id);
+      trashItems = trashItems.filter((item) => item.id !== note.id);
+      onnotify?.(`已彻底删除「${note.title.slice(0, 14)}」`);
+    } catch {
+      onnotify?.('彻底删除失败');
+    } finally {
+      trashBusy = false;
+    }
+  }
+
+  async function handleEmptyTrash(): Promise<void> {
+    if (trashBusy || trashItems.length === 0) return;
+    if (!emptyTrashArmed) {
+      emptyTrashArmed = true;
+      return;
+    }
+    trashBusy = true;
+    emptyTrashArmed = false;
+    try {
+      const removed = await emptyTrash();
+      trashItems = [];
+      onnotify?.(`已清空回收站（共彻底删除 ${removed} 条）`);
+    } catch {
+      onnotify?.('清空回收站失败');
+    } finally {
+      trashBusy = false;
+    }
+  }
+
+  function handleOpenArchiveLink(event: MouseEvent, href: string): void {
+    event.preventDefault();
+    event.stopPropagation();
+    void openExternalUrl(href).catch(() => {});
+  }
+
+  const filteredTrashItems = $derived.by(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return trashItems;
+    return trashItems.filter(
+      (item) =>
+        item.title.toLowerCase().includes(q) ||
+        richHtmlToPlainText(item.content).toLowerCase().includes(q)
+    );
+  });
+
   async function handleCopySummary(): Promise<void> {
     if (dayGroups.length === 0) return;
     const rangeLabel = RANGE_OPTIONS.find((r) => r.id === rangeKind)?.label ?? '全部';
@@ -180,6 +296,36 @@
 
 <div class="archive-view">
   <div class="archive-top">
+    <div class="archive-tab-bar" role="tablist" aria-label="归档与回收站切换">
+      <button
+        type="button"
+        role="tab"
+        aria-selected={activeTab === 'history'}
+        class="archive-tab-btn"
+        class:is-active={activeTab === 'history'}
+        onclick={() => {
+          activeTab = 'history';
+          emptyTrashArmed = false;
+        }}
+      >
+        历史复盘
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={activeTab === 'trash'}
+        class="archive-tab-btn"
+        class:is-active={activeTab === 'trash'}
+        onclick={() => {
+          activeTab = 'trash';
+          emptyTrashArmed = false;
+        }}
+      >
+        回收站{#if trashItems.length > 0}<span class="trash-count-badge">{trashItems.length}</span>{/if}
+      </button>
+      <button type="button" class="back-btn" onclick={onclose}>返回清单</button>
+    </div>
+
     <div class="search-box">
       <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
         <path d={ICONS.search} />
@@ -187,8 +333,8 @@
       <input
         type="text"
         bind:value={search}
-        placeholder="搜索归档或全部备忘…"
-        aria-label="搜索历史备忘"
+        placeholder={activeTab === 'trash' ? '搜索回收站备忘…' : '搜索归档或全部备忘…'}
+        aria-label={activeTab === 'trash' ? '搜索回收站备忘' : '搜索历史备忘'}
       />
       {#if search}
         <button
@@ -204,57 +350,132 @@
       {/if}
     </div>
 
-    <div class="archive-range-row" role="tablist" aria-label="按时间范围筛选">
-      {#each RANGE_OPTIONS as opt (opt.id)}
+    {#if activeTab === 'history'}
+      <div class="archive-range-row" role="tablist" aria-label="按时间范围筛选">
+        {#each RANGE_OPTIONS as opt (opt.id)}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={rangeKind === opt.id}
+            class="range-chip"
+            class:is-active={rangeKind === opt.id}
+            onclick={() => {
+              rangeKind = opt.id;
+            }}
+          >
+            {opt.label}
+          </button>
+        {/each}
+      </div>
+
+      <div class="archive-filter-row">
+        {#each STATUS_OPTIONS as opt (opt.id)}
+          <button
+            type="button"
+            class="filter-chip"
+            class:is-active={statusFilter === opt.id}
+            onclick={() => {
+              statusFilter = opt.id;
+            }}
+          >
+            {opt.label}
+          </button>
+        {/each}
+      </div>
+
+      <div class="archive-summary-bar">
+        <span class="summary-text">
+          共 <strong>{summaryStats.total}</strong> 条 · 已完成 <strong>{summaryStats.done}</strong> · 进行中 <strong>{summaryStats.active}</strong>
+        </span>
         <button
           type="button"
-          role="tab"
-          aria-selected={rangeKind === opt.id}
-          class="range-chip"
-          class:is-active={rangeKind === opt.id}
-          onclick={() => {
-            rangeKind = opt.id;
-          }}
+          class="copy-summary-btn"
+          disabled={dayGroups.length === 0}
+          title="按天复制当前筛选范围的复盘文本（方便写日报/周报）"
+          onclick={() => void handleCopySummary()}
         >
-          {opt.label}
+          {copiedFeedback ? '已复制 ✓' : '复制复盘'}
         </button>
-      {/each}
-    </div>
-
-    <div class="archive-filter-row">
-      {#each STATUS_OPTIONS as opt (opt.id)}
+      </div>
+    {:else}
+      <div class="archive-summary-bar is-trash-bar">
+        <span class="summary-text">已删内容保留 30 天后自动清理</span>
         <button
           type="button"
-          class="filter-chip"
-          class:is-active={statusFilter === opt.id}
-          onclick={() => {
-            statusFilter = opt.id;
-          }}
+          class="trash-empty-btn"
+          class:is-armed={emptyTrashArmed}
+          disabled={trashBusy || trashItems.length === 0}
+          onclick={() => void handleEmptyTrash()}
         >
-          {opt.label}
+          {emptyTrashArmed ? '确认清空？' : '清空回收站'}
         </button>
-      {/each}
-      <button type="button" class="back-btn" onclick={onclose}>返回清单</button>
-    </div>
-
-    <div class="archive-summary-bar">
-      <span class="summary-text">
-        共 <strong>{summaryStats.total}</strong> 条 · 已完成 <strong>{summaryStats.done}</strong> · 进行中 <strong>{summaryStats.active}</strong>
-      </span>
-      <button
-        type="button"
-        class="copy-summary-btn"
-        disabled={dayGroups.length === 0}
-        title="按天复制当前筛选范围的复盘文本（方便写日报/周报）"
-        onclick={() => void handleCopySummary()}
-      >
-        {copiedFeedback ? '已复制 ✓' : '复制复盘'}
-      </button>
-    </div>
+      </div>
+    {/if}
   </div>
 
   <div class="archive-list zm-scroll">
-    {#if loading && visibleItems.length === 0}
+    {#if activeTab === 'trash'}
+      {#if trashLoading && trashItems.length === 0}
+        <div class="empty-tip">加载回收站…</div>
+      {:else if filteredTrashItems.length === 0}
+        <div class="empty-tip">
+          {search.trim() ? '回收站中未找到匹配备忘' : '回收站空空如也'}
+        </div>
+      {:else}
+        <div class="archive-day-items">
+          {#each filteredTrashItems as note (note.id)}
+            {@const grp = note.groupId ? groupMap.get(note.groupId) : undefined}
+            {@const plainContent = richHtmlToPlainText(note.content)}
+            <div class="archive-card is-trash-card">
+              <div class="archive-main">
+                <div class="archive-title">{note.title}</div>
+                {#if plainContent}
+                  <div class="archive-content">{plainContent}</div>
+                {/if}
+                <div class="archive-meta">
+                  {#if note.deletedAt}
+                    <span class="meta-time">
+                      删除于 {formatShortDateTime(note.deletedAt, nowAnchor)}
+                    </span>
+                  {/if}
+                  {#if grp}
+                    <span class="meta-dot">
+                      <span class="dot" style={`background:${grp.color}`}></span>
+                      {grp.name}
+                    </span>
+                  {/if}
+                </div>
+              </div>
+
+              <div class="archive-actions">
+                <button
+                  type="button"
+                  class="arch-btn is-accent"
+                  title="恢复到清单"
+                  disabled={trashBusy}
+                  onclick={() => void handleRestoreTrash(note)}
+                >
+                  <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                    <path d={ICONS.restore} />
+                  </svg>
+                </button>
+                <button
+                  type="button"
+                  class="arch-btn is-danger"
+                  title="彻底删除（不可恢复）"
+                  disabled={trashBusy}
+                  onclick={() => void handlePurgeTrash(note)}
+                >
+                  <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                    <path d={ICONS.trash} />
+                  </svg>
+                </button>
+              </div>
+            </div>
+          {/each}
+        </div>
+      {/if}
+    {:else if loading && visibleItems.length === 0}
       <div class="empty-tip">检索中…</div>
     {:else if dayGroups.length === 0}
       <div class="empty-tip">
@@ -299,15 +520,39 @@
               {#each dayGroup.items as note (note.id)}
                 {@const grp = note.groupId ? groupMap.get(note.groupId) : undefined}
                 {@const plainContent = richHtmlToPlainText(note.content)}
+                {@const titleSegs = splitTextWithLinks(note.title)}
+                {@const contentSegs = splitTextWithLinks(plainContent)}
                 {@const crossDayDone =
                   note.doneAt !== null && !isSameLocalDay(note.createdAt, note.doneAt)}
                 <div class="archive-card">
                   <div class="archive-main">
                     <div class="archive-title" class:is-done={note.isDone || note.isArchived}>
-                      {note.title}
+                      {#each titleSegs as seg, idx (idx)}
+                        {#if seg.href}
+                          <a
+                            class="archive-link"
+                            href={seg.href}
+                            onclick={(e) => handleOpenArchiveLink(e, seg.href!)}
+                          >{seg.text}</a>
+                        {:else}
+                          {seg.text}
+                        {/if}
+                      {/each}
                     </div>
                     {#if plainContent}
-                      <div class="archive-content">{plainContent}</div>
+                      <div class="archive-content">
+                        {#each contentSegs as seg, idx (idx)}
+                          {#if seg.href}
+                            <a
+                              class="archive-link"
+                              href={seg.href}
+                              onclick={(e) => handleOpenArchiveLink(e, seg.href!)}
+                            >{seg.text}</a>
+                          {:else}
+                            {seg.text}
+                          {/if}
+                        {/each}
+                      </div>
                     {/if}
                     <div class="archive-meta">
                       <span class="meta-time" title={`录入时间：${formatShortDateTime(note.createdAt, nowAnchor)}`}>
@@ -383,6 +628,78 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
+  }
+
+  .archive-tab-bar {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px;
+    border-radius: 9px;
+    background: var(--bg-chip);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .archive-tab-btn {
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    padding: 4px 10px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
+  }
+
+  .archive-tab-btn.is-active {
+    background: var(--bg-card);
+    color: var(--accent);
+    font-weight: 600;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+  }
+
+  .trash-count-badge {
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1.45;
+  }
+
+  .trash-empty-btn {
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    background: var(--bg-card);
+    color: var(--danger);
+    font-size: 10.5px;
+    font-weight: 500;
+    padding: 2px 7px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .trash-empty-btn.is-armed {
+    background: var(--danger);
+    border-color: var(--danger);
+    color: #ffffff;
+    font-weight: 600;
+  }
+
+  .trash-empty-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .archive-link {
+    color: var(--accent);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    cursor: pointer;
   }
 
   .search-box {

@@ -5,6 +5,7 @@ export type UpdateMirrorMode = 'auto' | 'direct' | 'custom';
 export type DrawerResizeEdge = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
 export type StickyTargetType = 'note' | 'group' | 'list' | 'compose';
 export type ExportFormat = 'markdown' | 'json';
+export type RemindRepeat = 'daily' | 'weekdays' | 'weekly' | 'monthly';
 export type PetId = 'auto' | 'none' | 'puppy' | 'cat' | 'pixel' | 'xiaoman';
 export type PetMode = 'in-window' | 'desktop';
 export type PetSize = 'auto' | 'small' | 'medium' | 'large' | 'xlarge';
@@ -37,11 +38,43 @@ export interface NoteDto {
   isArchived: boolean;
   sortOrder: number;
   remindAt: number | null;
+  remindRepeat?: RemindRepeat | null;
   createdAt: number;
   updatedAt: number;
+  deletedAt?: number | null;
   version: number;
   deviceId: string;
   syncStatus: 'pending' | 'synced';
+}
+
+export interface UpdateGroupInput {
+  id: string;
+  name?: string;
+  color?: string;
+}
+
+export interface NoteBackupImportPreviewDto {
+  groupsToAdd: number;
+  groupsToUpdate: number;
+  notesToAdd: number;
+  notesToUpdate: number;
+  notesSkipped: number;
+  totalGroups: number;
+  totalNotes: number;
+}
+
+export interface NoteBackupImportResultDto {
+  groupsAdded: number;
+  groupsUpdated: number;
+  notesAdded: number;
+  notesUpdated: number;
+  notesSkipped: number;
+}
+
+export interface SavedAttachmentDto {
+  filename: string;
+  url: string;
+  sizeBytes: number;
 }
 
 export interface StickyWindowDto {
@@ -155,6 +188,7 @@ export interface CreateNoteInput {
   content?: string;
   groupId?: string | null;
   remindAt?: number | null;
+  remindRepeat?: RemindRepeat | null;
 }
 
 export interface UpdateNoteInput {
@@ -166,11 +200,14 @@ export interface UpdateNoteInput {
   isPinned?: boolean;
   remindAt?: number | null;
   clearRemind?: boolean;
+  remindRepeat?: RemindRepeat | null;
+  clearRemindRepeat?: boolean;
   expectedVersion?: number;
   baseTitle?: string;
   baseContent?: string;
   baseGroupId?: string | null;
   baseRemindAt?: number | null;
+  baseRemindRepeat?: RemindRepeat | null;
   baseIsPinned?: boolean;
 }
 
@@ -353,6 +390,9 @@ export interface DesktopPetStateDto {
   bubbleWingLeft?: number;
   bubbleWingRight?: number;
   bubbleWingBottom?: number;
+  nativeToyActive?: boolean;
+  toyWorldX?: number | null;
+  toyWorldY?: number | null;
 }
 
 export type PetSignalKind =

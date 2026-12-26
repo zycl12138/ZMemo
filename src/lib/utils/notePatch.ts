@@ -1,14 +1,15 @@
-import type { NoteDto, UpdateNoteInput } from '../ipc/types';
+import type { NoteDto, RemindRepeat, UpdateNoteInput } from '../ipc/types';
 
 export const NOTE_CONFLICT_PREFIX = 'NOTE_CONFLICT:';
 
-export type NoteEditableField = 'title' | 'content' | 'groupId' | 'remindAt';
+export type NoteEditableField = 'title' | 'content' | 'groupId' | 'remindAt' | 'remindRepeat';
 
 const ALL_EDITABLE_FIELDS: readonly NoteEditableField[] = [
   'title',
   'content',
   'groupId',
-  'remindAt'
+  'remindAt',
+  'remindRepeat'
 ];
 
 export interface NoteEditSnapshot {
@@ -17,6 +18,7 @@ export interface NoteEditSnapshot {
   content: string;
   groupId: string | null;
   remindAt: number | null;
+  remindRepeat?: RemindRepeat | null;
 }
 
 export interface NoteEditDraft {
@@ -24,6 +26,7 @@ export interface NoteEditDraft {
   content: string;
   groupId: string | null;
   remindAt: number | null;
+  remindRepeat?: RemindRepeat | null;
 }
 
 export interface NoteEditSyncResult {
@@ -99,25 +102,31 @@ export function resolveDraftRemindAt(
 }
 
 export function createNoteEditSnapshot(
-  note: Pick<NoteDto, 'version' | 'title' | 'content' | 'groupId' | 'remindAt'>
+  note: Pick<NoteDto, 'version' | 'title' | 'content' | 'groupId' | 'remindAt'> & {
+    remindRepeat?: RemindRepeat | null;
+  }
 ): NoteEditSnapshot {
   return {
     version: note.version,
     title: note.title,
     content: note.content,
     groupId: note.groupId,
-    remindAt: note.remindAt
+    remindAt: note.remindAt,
+    remindRepeat: note.remindRepeat ?? null
   };
 }
 
 export function createNoteEditDraft(
-  note: Pick<NoteDto, 'title' | 'content' | 'groupId' | 'remindAt'>
+  note: Pick<NoteDto, 'title' | 'content' | 'groupId' | 'remindAt'> & {
+    remindRepeat?: RemindRepeat | null;
+  }
 ): NoteEditDraft {
   return {
     title: note.title,
     content: note.content,
     groupId: note.groupId,
-    remindAt: note.remindAt
+    remindAt: note.remindAt,
+    remindRepeat: note.remindRepeat ?? null
   };
 }
 
@@ -148,6 +157,12 @@ export function getDirtyNoteFields(
     } else if (field === 'remindAt') {
       if (draft.remindAt !== snapshot.remindAt) {
         dirty.push('remindAt');
+      }
+    } else if (field === 'remindRepeat') {
+      const nextRepeat = draft.remindAt === null ? null : (draft.remindRepeat ?? null);
+      const baseRepeat = snapshot.remindRepeat ?? null;
+      if (nextRepeat !== baseRepeat) {
+        dirty.push('remindRepeat');
       }
     }
   }
@@ -185,6 +200,9 @@ export function syncNoteEditStateWithRemote(
       } else if (field === 'remindAt') {
         nextDraft.remindAt = latest.remindAt;
         nextSnapshot.remindAt = latest.remindAt;
+      } else if (field === 'remindRepeat') {
+        nextDraft.remindRepeat = latest.remindRepeat ?? null;
+        nextSnapshot.remindRepeat = latest.remindRepeat ?? null;
       }
       continue;
     }
@@ -205,6 +223,13 @@ export function syncNoteEditStateWithRemote(
     } else if (field === 'remindAt') {
       if (latest.remindAt !== snapshot.remindAt && latest.remindAt !== draft.remindAt) {
         remoteConflictingFields.push('remindAt');
+      }
+    } else if (field === 'remindRepeat') {
+      const latestRep = latest.remindRepeat ?? null;
+      const snapRep = snapshot.remindRepeat ?? null;
+      const draftRep = draft.remindAt === null ? null : (draft.remindRepeat ?? null);
+      if (latestRep !== snapRep && latestRep !== draftRep) {
+        remoteConflictingFields.push('remindRepeat');
       }
     }
   }
@@ -267,6 +292,16 @@ export function buildNoteUpdatePatch(
         payload.remindAt = draft.remindAt;
       }
       if (!force) payload.baseRemindAt = snapshot.remindAt;
+    } else if (field === 'remindRepeat') {
+      if (draft.remindAt !== null) {
+        const nextRepeat = draft.remindRepeat ?? null;
+        if (nextRepeat === null) {
+          payload.clearRemindRepeat = true;
+        } else {
+          payload.remindRepeat = nextRepeat;
+        }
+        if (!force) payload.baseRemindRepeat = snapshot.remindRepeat ?? null;
+      }
     }
   }
 
@@ -286,7 +321,9 @@ export function reconcileAfterSaveResponse(
   currentDraft: NoteEditDraft,
   submittedDraft: NoteEditDraft,
   submittedSnapshot: NoteEditSnapshot,
-  updated: Pick<NoteDto, 'version' | 'title' | 'content' | 'groupId' | 'remindAt'>,
+  updated: Pick<NoteDto, 'version' | 'title' | 'content' | 'groupId' | 'remindAt'> & {
+    remindRepeat?: RemindRepeat | null;
+  },
   patchedFields: readonly NoteEditableField[],
   fields: readonly NoteEditableField[] = ALL_EDITABLE_FIELDS
 ): SaveReconcileResult {
@@ -392,6 +429,26 @@ export function reconcileAfterSaveResponse(
               : submittedSnapshot.remindAt;
         }
       }
+    } else if (field === 'remindRepeat') {
+      const curRep = currentDraft.remindAt === null ? null : (currentDraft.remindRepeat ?? null);
+      const subRep = submittedDraft.remindAt === null ? null : (submittedDraft.remindRepeat ?? null);
+      const snapRep = submittedSnapshot.remindRepeat ?? null;
+      const updRep = updatedSnap.remindRepeat ?? null;
+      const editedDuringFlight = curRep !== subRep;
+      if (!editedDuringFlight) {
+        nextDraft.remindRepeat = updRep;
+        nextSnapshot.remindRepeat = updRep;
+      } else {
+        hasPostSubmitEdits = true;
+        if (patchedSet.has('remindRepeat')) {
+          nextSnapshot.remindRepeat = updRep;
+        } else if (updRep !== snapRep && updRep !== curRep) {
+          remoteConflictingFields.push('remindRepeat');
+          nextSnapshot.remindRepeat = snapRep;
+        } else {
+          nextSnapshot.remindRepeat = updRep === curRep ? updRep : snapRep;
+        }
+      }
     }
   }
 
@@ -410,6 +467,9 @@ export function reconcileAfterSaveResponse(
     } else if (field === 'remindAt') {
       nextDraft.remindAt = updatedSnap.remindAt;
       nextSnapshot.remindAt = updatedSnap.remindAt;
+    } else if (field === 'remindRepeat') {
+      nextDraft.remindRepeat = updatedSnap.remindRepeat ?? null;
+      nextSnapshot.remindRepeat = updatedSnap.remindRepeat ?? null;
     }
   }
 
@@ -449,7 +509,8 @@ export function formatConflictFieldLabels(fields: readonly NoteEditableField[]):
     title: '标题',
     content: '内容',
     groupId: '分组',
-    remindAt: '提醒'
+    remindAt: '提醒',
+    remindRepeat: '重复规则'
   };
   return fields.map((f) => map[f]).join('、');
 }

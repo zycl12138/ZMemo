@@ -4,27 +4,43 @@
     formatLocalDateInput,
     roundUpToMinute
   } from './DateTimePicker.svelte';
+  import type { RemindRepeat } from '../ipc/types';
   import { fromDatetimeLocalValue, toDatetimeLocalValue } from '../utils/format';
 
   interface Props {
     value: number | null;
-    onsave: (next: number | null) => void;
+    repeat?: RemindRepeat | null;
+    onsave: (next: number | null, repeat: RemindRepeat | null) => void;
     oncancel: () => void;
   }
 
-  let { value, onsave, oncancel }: Props = $props();
+  let { value, repeat = null, onsave, oncancel }: Props = $props();
+
+  const REPEAT_OPTIONS: readonly { id: RemindRepeat | null; label: string }[] = [
+    { id: null, label: '不重复' },
+    { id: 'daily', label: '每天' },
+    { id: 'weekdays', label: '工作日' },
+    { id: 'weekly', label: '每周' },
+    { id: 'monthly', label: '每月' }
+  ];
 
   const MINUTE_MS = 60_000;
 
   let panelEl = $state<HTMLDivElement | null>(null);
   let pickerRef = $state<ReturnType<typeof DateTimePicker> | null>(null);
   let draft = $state('');
+  let draftRepeat = $state<RemindRepeat | null>(null);
   let nowMs = $state(Date.now());
 
   const presets = $derived(buildRemindPresets(nowMs));
   const draftMs = $derived(fromDatetimeLocalValue(draft));
   const draftInPast = $derived(draftMs !== null && draftMs <= nowMs);
-  const canSave = $derived(draftMs !== null && !draftInPast && draftMs !== value);
+  const effectiveBaseRepeat = $derived(repeat ?? null);
+  const canSave = $derived(
+    draftMs !== null &&
+      !draftInPast &&
+      (draftMs !== value || draftRepeat !== effectiveBaseRepeat)
+  );
   const minDate = $derived(formatLocalDateInput(nowMs));
 
   // Seed the draft once on open (default: existing time, else 1 hour from now)
@@ -34,6 +50,7 @@
     draft = toDatetimeLocalValue(
       value !== null && value > start ? value : roundUpToMinute(start + 60 * MINUTE_MS)
     );
+    draftRepeat = repeat ?? null;
     queueMicrotask(() => pickerRef?.focus());
   });
 
@@ -57,8 +74,9 @@
     const freshNow = Date.now();
     nowMs = freshNow;
     const ms = fromDatetimeLocalValue(draft);
-    if (ms === null || ms <= freshNow || ms === value) return;
-    onsave(ms);
+    if (ms === null || ms <= freshNow) return;
+    if (ms === value && draftRepeat === effectiveBaseRepeat) return;
+    onsave(ms, draftRepeat);
   }
 
   function handleKeydown(event: KeyboardEvent): void {
@@ -91,10 +109,28 @@
         onclick={() => {
           const freshNow = Date.now();
           nowMs = freshNow;
-          onsave(preset.resolveAt(freshNow));
+          onsave(preset.resolveAt(freshNow), draftRepeat);
         }}
       >
         {preset.label}
+      </button>
+    {/each}
+  </div>
+
+  <div class="remind-repeat-row" role="radiogroup" aria-label="重复提醒周期">
+    <span class="remind-repeat-label">重复</span>
+    {#each REPEAT_OPTIONS as opt (opt.id ?? 'none')}
+      <button
+        type="button"
+        role="radio"
+        aria-checked={draftRepeat === opt.id}
+        class="remind-repeat-pill"
+        class:is-active={draftRepeat === opt.id}
+        onclick={() => {
+          draftRepeat = opt.id;
+        }}
+      >
+        {opt.label}
       </button>
     {/each}
   </div>
@@ -125,7 +161,7 @@
     {#if draftInPast}
       <span class="remind-hint is-error">请选择晚于现在的时间</span>
     {:else if value !== null}
-      <button type="button" class="remind-link is-danger" onclick={() => onsave(null)}>
+      <button type="button" class="remind-link is-danger" onclick={() => onsave(null, null)}>
         清除提醒
       </button>
     {:else}
@@ -172,6 +208,43 @@
     background: var(--accent-soft);
     border-color: var(--accent);
     color: var(--accent);
+  }
+
+  .remind-repeat-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .remind-repeat-label {
+    font-size: 10.5px;
+    color: var(--text-muted);
+    margin-right: 2px;
+  }
+
+  .remind-repeat-pill {
+    padding: 1.5px 7px;
+    border: 1px solid var(--border-subtle, rgba(15, 23, 42, 0.1));
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 10.5px;
+    line-height: 1.45;
+    cursor: pointer;
+    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+  }
+
+  .remind-repeat-pill:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .remind-repeat-pill.is-active {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent);
+    font-weight: 500;
   }
 
   .remind-custom-row {

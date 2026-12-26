@@ -216,6 +216,57 @@ export function drawAtlasFrame(
 }
 
 /**
+ * Lightweight same-atlas opaque-overlap optical blend between `frameA` and `frameB` at `t` in `[0, 1]`.
+ * Overlapping fur stays 95%-100% solid opaque (zero ghosting) and requires zero offscreen snapshot copy.
+ */
+export function drawFrameBlend(
+  target: HTMLCanvasElement,
+  atlasId: AtlasId,
+  img: HTMLImageElement,
+  frameA: number,
+  frameB: number,
+  t: number,
+  transform?: DrawTransform
+): boolean {
+  const p = clamp01(t);
+  if (p <= 0.004 || frameA === frameB) {
+    return drawAtlasFrame(target, atlasId, img, frameA, transform);
+  }
+  if (p >= 0.996) {
+    return drawAtlasFrame(target, atlasId, img, frameB, transform);
+  }
+
+  const ctx = target.getContext('2d');
+  if (!ctx) return false;
+  const { width, height } = target;
+  if (width <= 0 || height <= 0) return false;
+
+  atlasLastUsed.set(atlasId, Date.now());
+  const alphaA = 1 - smoothstep(0.55, 1.0, p);
+  const alphaB = smoothstep(0.0, 0.95, p);
+  const rectA = tileRect(atlasId, frameA);
+  const rectB = tileRect(atlasId, frameB);
+
+  ctx.clearRect(0, 0, width, height);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+
+  drawWithFootTransform(ctx, width, height, transform, () => {
+    if (alphaA > 0.004) {
+      ctx.globalAlpha = alphaA;
+      ctx.drawImage(img, rectA.sx, rectA.sy, rectA.size, rectA.size, 0, 0, width, height);
+    }
+    if (alphaB > 0.004) {
+      ctx.globalAlpha = alphaB;
+      ctx.drawImage(img, rectB.sx, rectB.sy, rectB.size, rectB.size, 0, 0, width, height);
+    }
+  });
+
+  ctx.globalAlpha = 1;
+  return true;
+}
+
+/**
  * Zero-ghosting opaque-overlap 2D optical bridge between `snapA` (exact previous canvas snapshot)
  * and target tile `(atlasB, frameB)` at normalized progress `t` in `[0, 1]`.
  *

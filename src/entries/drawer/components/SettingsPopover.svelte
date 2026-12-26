@@ -7,11 +7,13 @@
     exportNotes,
     exportNotesToFile,
     getAppVersion,
+    importNotesJson,
     installUpdate,
     isTauriRuntime,
     onUpdateProgress,
     petOpenHub,
     petSetFocusMode,
+    previewNotesImport,
     runAutoArchive
   } from '../../../lib/ipc';
   import type {
@@ -19,6 +21,7 @@
     DockSide,
     ExportFormat,
     ListDensity,
+    NoteBackupImportPreviewDto,
     PetActivityLevel,
     PetDesktopZoneMode,
     PetDoubleClickAction,
@@ -255,6 +258,12 @@
   let mirrorUrlError = $state<string | null>(null);
   let savingMirrorUrl = $state(false);
   let busy = $state(false);
+  let importFileInputEl = $state<HTMLInputElement | null>(null);
+  let importingJson = $state(false);
+  let pendingImportJson = $state<string | null>(null);
+  let pendingImportFileName = $state('');
+  let importPreview = $state<NoteBackupImportPreviewDto | null>(null);
+  let importError = $state<string | null>(null);
   let appVersion = $state(
     typeof __APP_VERSION__ !== 'undefined' && __APP_VERSION__ ? __APP_VERSION__ : '0.1.0'
   );
@@ -1083,6 +1092,67 @@
       );
     } finally {
       busy = false;
+    }
+  }
+
+  function clearImportPreview(): void {
+    pendingImportJson = null;
+    pendingImportFileName = '';
+    importPreview = null;
+    importError = null;
+  }
+
+  async function handleImportFileSelected(event: Event): Promise<void> {
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file) return;
+
+    importError = null;
+    importPreview = null;
+    pendingImportJson = null;
+    pendingImportFileName = file.name;
+
+    if (file.size > 20 * 1024 * 1024) {
+      importError = '备份文件过大（上限 20 MB）';
+      return;
+    }
+
+    importingJson = true;
+    try {
+      const text = await file.text();
+      const preview = await previewNotesImport(text);
+      pendingImportJson = text;
+      importPreview = preview;
+    } catch (err) {
+      importError =
+        err instanceof Error && err.message.trim()
+          ? err.message.trim()
+          : '无法解析该 JSON 备份文件';
+    } finally {
+      importingJson = false;
+    }
+  }
+
+  async function handleConfirmImport(): Promise<void> {
+    if (!pendingImportJson || importingJson) return;
+    importingJson = true;
+    importError = null;
+    try {
+      const res = await importNotesJson(pendingImportJson);
+      clearImportPreview();
+      await onarchived();
+      const totalAdded = res.notesAdded + res.groupsAdded;
+      const totalUpdated = res.notesUpdated + res.groupsUpdated;
+      onnotify(
+        `导入完成：新增 ${res.notesAdded} 条便签 / ${res.groupsAdded} 个分组，更新 ${totalUpdated} 项，跳过 ${res.notesSkipped} 条` +
+          (totalAdded === 0 && totalUpdated === 0 ? '（数据已是最新）' : '')
+      );
+    } catch (err) {
+      importError =
+        err instanceof Error && err.message.trim() ? err.message.trim() : '导入 JSON 备份失败';
+    } finally {
+      importingJson = false;
     }
   }
 </script>
@@ -1941,6 +2011,60 @@
             下载 JSON
           </button>
         </div>
+
+        <input
+          bind:this={importFileInputEl}
+          type="file"
+          accept=".json,application/json"
+          class="import-hidden-input"
+          onchange={(e) => void handleImportFileSelected(e)}
+        />
+        <button
+          type="button"
+          class="guide-replay-btn import-trigger-btn"
+          disabled={busy || importingJson}
+          onclick={() => importFileInputEl?.click()}
+        >
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d={ICONS.upload} />
+          </svg>
+          <span>{importingJson && !importPreview ? '正在校验备份…' : '导入 JSON 备份（智能合并）'}</span>
+        </button>
+
+        {#if importError}
+          <p class="update-status is-error">{importError}</p>
+        {/if}
+
+        {#if importPreview}
+          <div class="import-preview-card" role="region" aria-label="导入备份预览">
+            <div class="import-preview-head">
+              <strong>确认导入：{pendingImportFileName || 'JSON 备份'}</strong>
+            </div>
+            <div class="import-preview-stats">
+              <span>分组：新增 <strong>{importPreview.groupsToAdd}</strong> · 更新 <strong>{importPreview.groupsToUpdate}</strong></span>
+              <span>便签：新增 <strong>{importPreview.notesToAdd}</strong> · 更新 <strong>{importPreview.notesToUpdate}</strong> · 跳过 <strong>{importPreview.notesSkipped}</strong></span>
+            </div>
+            <p class="import-preview-hint">按记录 ID 幂等合并，冲突时保留较新的修改，不丢失现有未导出内容。</p>
+            <div class="import-preview-actions">
+              <button
+                type="button"
+                class="import-confirm-btn"
+                disabled={importingJson}
+                onclick={() => void handleConfirmImport()}
+              >
+                {importingJson ? '导入中…' : '确认合并导入'}
+              </button>
+              <button
+                type="button"
+                class="import-cancel-btn"
+                disabled={importingJson}
+                onclick={clearImportPreview}
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        {/if}
 
         <button
           type="button"
@@ -3149,6 +3273,90 @@
 
   .update-status.is-error {
     color: #ff6b6b;
+  }
+
+  .import-hidden-input {
+    display: none;
+  }
+
+  .import-trigger-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+  }
+
+  .import-preview-card {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 9px;
+    border-radius: 9px;
+    background: var(--bg-card);
+    border: 1px solid var(--accent);
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .import-preview-head strong {
+    color: var(--text-primary);
+    font-size: 11.5px;
+    word-break: break-all;
+  }
+
+  .import-preview-stats {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .import-preview-stats strong {
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .import-preview-hint {
+    margin: 0;
+    font-size: 10px;
+    line-height: 1.4;
+    color: var(--text-muted);
+  }
+
+  .import-preview-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .import-confirm-btn {
+    flex: 1;
+    border: 0;
+    border-radius: 7px;
+    background: var(--accent);
+    color: var(--accent-contrast, #ffffff);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 5px 8px;
+    cursor: pointer;
+  }
+
+  .import-confirm-btn:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+
+  .import-cancel-btn {
+    border: 1px solid var(--border-subtle);
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11px;
+    padding: 4.5px 9px;
+    cursor: pointer;
+  }
+
+  .import-cancel-btn:hover {
+    color: var(--text-primary);
   }
 
   @media (prefers-reduced-motion: reduce) {

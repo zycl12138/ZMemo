@@ -1,4 +1,5 @@
 <script module lang="ts">
+  import type { RemindRepeat } from '../../../lib/ipc/types';
   import type { NoteEditSnapshot } from '../../../lib/utils/notePatch';
 
   export interface InlineEditSession {
@@ -7,6 +8,7 @@
     draftContent: string;
     draftGroupId: string;
     draftRemind: string;
+    draftRemindRepeat: RemindRepeat | null;
     snapshot: NoteEditSnapshot;
     conflictMessage: string | null;
     saveError: string | null;
@@ -47,6 +49,7 @@
   import RichNoteEditor from '../../../lib/components/RichNoteEditor.svelte';
   import TodoCheckbox from '../../../lib/components/TodoCheckbox.svelte';
   import { ICONS } from '../../../lib/components/icons';
+  import { openExternalUrl } from '../../../lib/ipc';
   import type { GroupDto, NoteDto, UpdateNoteInput } from '../../../lib/ipc/types';
   import type { ConcreteSkinId } from '../../../lib/skins/types';
   import {
@@ -55,6 +58,7 @@
     isCrossDayNote,
     toDatetimeLocalValue
   } from '../../../lib/utils/format';
+  import { formatRemindRepeatLabel } from '../../../lib/utils/quickParse';
   import {
     buildNoteUpdatePatch,
     createNoteEditSnapshot,
@@ -67,7 +71,11 @@
     syncNoteEditStateWithRemote,
     type NoteEditDraft
   } from '../../../lib/utils/notePatch';
-  import { richHtmlToPlainText } from '../../../lib/utils/richtext';
+  import {
+    extractAttachmentsFromHtml,
+    richHtmlToPlainText,
+    splitTextWithLinks
+  } from '../../../lib/utils/richtext';
 
   interface Props {
     note: NoteDto;
@@ -121,10 +129,19 @@
     onboardingMode = 'none'
   }: Props = $props();
 
+  const REPEAT_OPTIONS: readonly { id: RemindRepeat | null; label: string }[] = [
+    { id: null, label: '不重复' },
+    { id: 'daily', label: '每天' },
+    { id: 'weekdays', label: '工作日' },
+    { id: 'weekly', label: '每周' },
+    { id: 'monthly', label: '每月' }
+  ];
+
   let draftTitle = $state('');
   let draftContent = $state('');
   let draftGroupId = $state('');
   let draftRemind = $state('');
+  let draftRemindRepeat = $state<RemindRepeat | null>(null);
   let editSnapshot = $state<NoteEditSnapshot | null>(null);
   let conflictMessage = $state<string | null>(null);
   let saveError = $state<string | null>(null);
@@ -172,11 +189,13 @@
 
   function buildCurrentDraft(snapshotOverride?: NoteEditSnapshot | null): NoteEditDraft {
     const snap = snapshotOverride ?? editSnapshot;
+    const resolvedRemindAt = resolveDraftRemindAt(draftRemind, snap?.remindAt ?? note.remindAt);
     return {
       title: draftTitle,
       content: draftContent,
       groupId: draftGroupId || null,
-      remindAt: resolveDraftRemindAt(draftRemind, snap?.remindAt ?? note.remindAt)
+      remindAt: resolvedRemindAt,
+      remindRepeat: resolvedRemindAt === null ? null : draftRemindRepeat
     };
   }
 
@@ -185,6 +204,7 @@
     draftContent = nextDraft.content;
     draftGroupId = nextDraft.groupId ?? '';
     draftRemind = toDatetimeLocalValue(nextDraft.remindAt);
+    draftRemindRepeat = nextDraft.remindAt === null ? null : (nextDraft.remindRepeat ?? null);
     editSnapshot = nextSnap;
   }
 
@@ -196,6 +216,7 @@
       draftContent,
       draftGroupId,
       draftRemind,
+      draftRemindRepeat,
       snapshot: editSnapshot,
       conflictMessage,
       saveError
@@ -218,6 +239,7 @@
         draftContent = existing.draftContent;
         draftGroupId = existing.draftGroupId;
         draftRemind = existing.draftRemind;
+        draftRemindRepeat = existing.draftRemindRepeat ?? null;
         editSnapshot = existing.snapshot;
         conflictMessage = existing.conflictMessage;
         saveError = existing.saveError;
@@ -227,7 +249,8 @@
               title: existing.draftTitle,
               content: existing.draftContent,
               groupId: existing.draftGroupId || null,
-              remindAt: resolveDraftRemindAt(existing.draftRemind, existing.snapshot.remindAt)
+              remindAt: resolveDraftRemindAt(existing.draftRemind, existing.snapshot.remindAt),
+              remindRepeat: existing.draftRemindRepeat ?? null
             },
             existing.snapshot,
             remoteSnap
@@ -242,6 +265,7 @@
         draftContent = note.content;
         draftGroupId = note.groupId ?? '';
         draftRemind = toDatetimeLocalValue(note.remindAt);
+        draftRemindRepeat = note.remindRepeat ?? null;
         editSnapshot = remoteSnap;
         conflictMessage = null;
         saveError = null;
@@ -286,6 +310,7 @@
       draftContent,
       draftGroupId,
       draftRemind,
+      draftRemindRepeat,
       snapshot: editSnapshot,
       conflictMessage,
       saveError
@@ -342,9 +367,22 @@
       draftRemindMs !== null &&
       draftRemindMs <= Math.max(remindCheckNow, nowTick ?? 0)
   );
-  const contentPreview = $derived(
-    richHtmlToPlainText(note.content).replace(/\s+/g, ' ').trim()
-  );
+  const attachmentCount = $derived(extractAttachmentsFromHtml(note.content).length);
+  const contentPreview = $derived.by(() => {
+    const plain = richHtmlToPlainText(note.content).replace(/\s+/g, ' ').trim();
+    if (attachmentCount > 0) {
+      return plain.replace(/\[图片\]/g, '').replace(/\s+/g, ' ').trim();
+    }
+    return plain;
+  });
+  const titleSegments = $derived(splitTextWithLinks(note.title));
+  const previewSegments = $derived(splitTextWithLinks(contentPreview));
+
+  function handleReadonlyLinkClick(event: MouseEvent, href: string): void {
+    event.preventDefault();
+    event.stopPropagation();
+    void openExternalUrl(href).catch(() => {});
+  }
 
   function toggleExpand(): void {
     onexpand(expanded ? null : note.id);
@@ -356,6 +394,7 @@
     draftContent = note.content;
     draftGroupId = note.groupId ?? '';
     draftRemind = toDatetimeLocalValue(note.remindAt);
+    draftRemindRepeat = note.remindRepeat ?? null;
     editSnapshot = latestSnap;
     lastSeenRemoteVersion = note.version;
     conflictMessage = null;
@@ -442,6 +481,7 @@
       if (draftRemind === submittedRemindInput) {
         draftRemind = toDatetimeLocalValue(nextDraft.remindAt);
       }
+      draftRemindRepeat = nextDraft.remindAt === null ? null : (nextDraft.remindRepeat ?? null);
       editSnapshot = nextSnapshot;
       lastSeenRemoteVersion = latestVersion;
 
@@ -510,20 +550,40 @@
     />
   </span>
 
-  <button
-    type="button"
+  <div
+    role="button"
+    tabindex="0"
     class="todo-body-btn"
     onclick={toggleExpand}
+    onkeydown={(e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        toggleExpand();
+      }
+    }}
     title="点击展开备注与提醒"
   >
     <div class="todo-headline">
       {#if skinId === 'cyber-neon'}
         <span class="cyber-prompt" aria-hidden="true">&gt;</span>
       {/if}
-      <span class="todo-title-text" class:is-done={note.isDone}>{note.title}</span>
+      <span class="todo-title-text" class:is-done={note.isDone}>
+        {#each titleSegments as seg, idx (idx)}
+          {#if seg.href}
+            <a
+              class="readonly-note-link"
+              href={seg.href}
+              title={`点击打开 ${seg.href}`}
+              onclick={(e) => handleReadonlyLinkClick(e, seg.href!)}
+            >{seg.text}</a>
+          {:else}
+            {seg.text}
+          {/if}
+        {/each}
+      </span>
     </div>
 
-    {#if !expanded && (group || contentPreview || note.remindAt || isCrossDay || note.isPinned || note.isMenubarPinned)}
+    {#if !expanded && (group || contentPreview || attachmentCount > 0 || note.remindAt || isCrossDay || note.isPinned || note.isMenubarPinned)}
       <div class="todo-meta">
         {#if group}
           <span class="meta-dot-tag">
@@ -551,16 +611,43 @@
           </span>
         {/if}
         {#if note.remindAt}
-          <span class="meta-remind" class:is-overdue={isOverdue}>
-            {formatShortDateTime(note.remindAt, effectiveNow)}
+          <span
+            class="meta-remind"
+            class:is-overdue={isOverdue}
+            title={note.remindRepeat
+              ? `提醒：${formatShortDateTime(note.remindAt, effectiveNow)}（${formatRemindRepeatLabel(note.remindRepeat)}重复）`
+              : `提醒：${formatShortDateTime(note.remindAt, effectiveNow)}`}
+          >
+            {formatShortDateTime(note.remindAt, effectiveNow)}{#if note.remindRepeat}<span class="meta-repeat-badge">↻{formatRemindRepeatLabel(note.remindRepeat)}</span>{/if}
+          </span>
+        {/if}
+        {#if attachmentCount > 0}
+          <span class="meta-att-badge" title={`包含 ${attachmentCount} 张截图`}>
+            <svg viewBox="0 0 16 16" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d={ICONS.image} />
+            </svg>
+            {attachmentCount}
           </span>
         {/if}
         {#if contentPreview}
-          <span class="meta-snippet">{contentPreview}</span>
+          <span class="meta-snippet">
+            {#each previewSegments as seg, idx (idx)}
+              {#if seg.href}
+                <a
+                  class="readonly-note-link"
+                  href={seg.href}
+                  title={`点击打开 ${seg.href}`}
+                  onclick={(e) => handleReadonlyLinkClick(e, seg.href!)}
+                >{seg.text}</a>
+              {:else}
+                {seg.text}
+              {/if}
+            {/each}
+          </span>
         {/if}
       </div>
     {/if}
-  </button>
+  </div>
 
   <div
     class="todo-actions"
@@ -706,6 +793,25 @@
             remindCheckNow = Date.now();
           }}
         />
+        {#if draftRemind.trim()}
+          <div class="editor-repeat-row" role="radiogroup" aria-label="重复提醒周期">
+            <span class="editor-repeat-label">重复</span>
+            {#each REPEAT_OPTIONS as opt (opt.id ?? 'none')}
+              <button
+                type="button"
+                role="radio"
+                aria-checked={draftRemindRepeat === opt.id}
+                class="editor-repeat-chip"
+                class:is-active={draftRemindRepeat === opt.id}
+                onclick={() => {
+                  draftRemindRepeat = opt.id;
+                }}
+              >
+                {opt.label}
+              </button>
+            {/each}
+          </div>
+        {/if}
         {#if isDraftRemindPast}
           <span class="editor-remind-warning" role="alert">请选择晚于现在的时间</span>
         {/if}
@@ -763,6 +869,7 @@
           class="editor-link-btn"
           onclick={() => {
             draftRemind = '';
+            draftRemindRepeat = null;
             remindCheckNow = Date.now();
           }}
         >
@@ -906,6 +1013,16 @@
     font-weight: 500;
   }
 
+  .meta-repeat-badge {
+    margin-left: 3px;
+    padding: 0 4px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: calc(var(--zm-font-meta, 11px) - 1px);
+    font-weight: 500;
+  }
+
   .meta-snippet {
     flex: 1 1 0;
     min-width: 0;
@@ -913,6 +1030,29 @@
     text-overflow: ellipsis;
     white-space: nowrap;
     color: var(--text-muted);
+  }
+
+  .meta-att-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--bg-chip);
+    color: var(--text-secondary);
+    font-size: calc(var(--zm-font-meta, 11px) - 0.5px);
+    flex-shrink: 0;
+  }
+
+  .readonly-note-link {
+    color: var(--accent);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    cursor: pointer;
+  }
+
+  .readonly-note-link:hover {
+    opacity: 0.85;
   }
 
   /* Floating pill toolbar aligned to first line, zero resting width */
@@ -1106,6 +1246,44 @@
     background: var(--accent-soft);
     border-color: var(--accent);
     color: var(--accent);
+  }
+
+  .editor-repeat-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    margin-top: 2px;
+  }
+
+  .editor-repeat-label {
+    font-size: 10.5px;
+    color: var(--text-muted);
+    margin-right: 2px;
+  }
+
+  .editor-repeat-chip {
+    padding: 1.5px 7px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 10.5px;
+    line-height: 1.45;
+    cursor: pointer;
+    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+  }
+
+  .editor-repeat-chip:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .editor-repeat-chip.is-active {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent);
+    font-weight: 500;
   }
 
   .editor-remind-warning {

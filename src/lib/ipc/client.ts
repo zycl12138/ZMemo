@@ -12,6 +12,7 @@ import {
   mockCreateNote,
   mockDeleteGroup,
   mockDeleteNote,
+  mockDeleteNoteAttachment,
   mockDismissReminder,
   mockDrawerCollapse,
   mockDrawerDragEnd,
@@ -28,6 +29,7 @@ import {
   mockEmitUpdateDraftProbe,
   mockEmitUpdateDraftReady,
   mockEmitUpdateDraftReply,
+  mockEmptyTrash,
   mockExportDiagnostics,
   mockExportNotes,
   mockExportNotesToFile,
@@ -41,11 +43,14 @@ import {
   mockGetSettings,
   mockGetStickyWindow,
   mockGetSyncStatus,
+  mockImportNotesJson,
   mockInstallUpdate,
+  mockListDeletedNotes,
   mockListGroups,
   mockListNotes,
   mockListStickyWindows,
   mockListen,
+  mockOpenExternalUrl,
   mockOpenStickyWindow,
   mockPetDragEnd,
   mockPetDragMove,
@@ -57,19 +62,24 @@ import {
   mockPetTriggerAction,
   mockPinNoteToMenubar,
   mockPollPetLifeEvent,
+  mockPreviewNotesImport,
+  mockPurgeNote,
   mockResizeReminderWindow,
   mockRestoreAllClickThrough,
   mockRestoreNote,
   mockRunAutoArchive,
+  mockSaveNoteAttachment,
   mockSetNoteArchived,
   mockSetStickyAlwaysOnTop,
   mockSetStickyClickThrough,
   mockSetStickySkin,
   mockToggleNoteDone,
   mockTransferInWindowPet,
+  mockUpdateGroup,
   mockUpdateNote,
   mockUpdatePetDates,
-  mockUpdateSettings
+  mockUpdateSettings,
+  resolveMockAttachmentUrl
 } from './mock';
 import {
   EVENT_DESKTOP_PET_STATE,
@@ -117,6 +127,8 @@ import {
   type ListNotesQuery,
   type MysteryBoxRewardDto,
   type NativeHoverEvent,
+  type NoteBackupImportPreviewDto,
+  type NoteBackupImportResultDto,
   type NoteDto,
   type NotesChangedEvent,
   type OpenStickyInput,
@@ -138,6 +150,7 @@ import {
   type PetSignalKind,
   type PlatformKind,
   type ReminderCardStateDto,
+  type SavedAttachmentDto,
   type StickyHoverEvent,
   type StickySleepEvent,
   type StickyWindowDto,
@@ -148,6 +161,7 @@ import {
   type UpdateDraftProbePayload,
   type UpdateDraftReadyPayload,
   type UpdateDraftReplyPayload,
+  type UpdateGroupInput,
   type UpdateNoteInput,
   type UpdatePetDatesInput,
   type UpdateProgressEvent,
@@ -203,6 +217,11 @@ export async function createGroup(input: CreateGroupInput): Promise<GroupDto> {
   return invoke<GroupDto>('create_group', { input });
 }
 
+export async function updateGroup(input: UpdateGroupInput): Promise<GroupDto> {
+  if (!isTauriRuntime()) return mockUpdateGroup(input);
+  return invoke<GroupDto>('update_group', { input });
+}
+
 export async function deleteGroup(id: string): Promise<void> {
   if (!isTauriRuntime()) return mockDeleteGroup(id);
   return invoke<void>('delete_group', { id });
@@ -248,6 +267,21 @@ export async function restoreNote(id: string): Promise<NoteDto> {
   return invoke<NoteDto>('restore_note', { id });
 }
 
+export async function listDeletedNotes(): Promise<NoteDto[]> {
+  if (!isTauriRuntime()) return mockListDeletedNotes();
+  return invoke<NoteDto[]>('list_deleted_notes');
+}
+
+export async function purgeNote(id: string): Promise<boolean> {
+  if (!isTauriRuntime()) return mockPurgeNote(id);
+  return invoke<boolean>('purge_note', { id });
+}
+
+export async function emptyTrash(): Promise<number> {
+  if (!isTauriRuntime()) return mockEmptyTrash();
+  return invoke<number>('empty_trash');
+}
+
 export async function runAutoArchive(): Promise<number> {
   if (!isTauriRuntime()) return mockRunAutoArchive();
   return invoke<number>('run_auto_archive');
@@ -261,6 +295,42 @@ export async function exportNotes(format: ExportFormat): Promise<string> {
 export async function exportNotesToFile(format: ExportFormat): Promise<FileExportDto> {
   if (!isTauriRuntime()) return mockExportNotesToFile(format);
   return invoke<FileExportDto>('export_notes_to_file', { format });
+}
+
+export async function previewNotesImport(rawJson: string): Promise<NoteBackupImportPreviewDto> {
+  if (!isTauriRuntime()) return mockPreviewNotesImport(rawJson);
+  return invoke<NoteBackupImportPreviewDto>('preview_notes_import', { rawJson });
+}
+
+export async function importNotesJson(rawJson: string): Promise<NoteBackupImportResultDto> {
+  if (!isTauriRuntime()) return mockImportNotesJson(rawJson);
+  return invoke<NoteBackupImportResultDto>('import_notes_json', { rawJson });
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  if (!isTauriRuntime()) return mockOpenExternalUrl(url);
+  return invoke<void>('open_external_url', { url });
+}
+
+export async function saveNoteAttachment(dataBase64: string): Promise<SavedAttachmentDto> {
+  if (!isTauriRuntime()) return mockSaveNoteAttachment(dataBase64);
+  return invoke<SavedAttachmentDto>('save_note_attachment', { dataBase64 });
+}
+
+export async function deleteNoteAttachment(filename: string): Promise<boolean> {
+  if (!isTauriRuntime()) return mockDeleteNoteAttachment(filename);
+  return invoke<boolean>('delete_note_attachment', { filename });
+}
+
+export function resolveAttachmentUrl(filename: string): string {
+  const safe = filename.trim();
+  if (!safe) return '';
+  if (!isTauriRuntime()) {
+    return resolveMockAttachmentUrl(safe);
+  }
+  return detectInitialPlatform() === 'windows'
+    ? `http://zmemo-att.localhost/${safe}`
+    : `zmemo-att://localhost/${safe}`;
 }
 
 // ============================================================

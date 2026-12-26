@@ -83,11 +83,14 @@
     type PetSpecies
   } from '../../lib/pet/species';
   import { isBigActionAnim } from '../../lib/pet/clickReaction';
+  import { PET_CURSOR_VARS_STYLE } from '../../lib/pet/cursors';
   import { getClipHitbox, type ClipId } from '../../lib/pet/xiaoman/clips';
   import { applySkinAttributes, resolveSkinId } from '../../lib/skins/registry';
 
+  const STROKE_LIVE_PX = 8;
   const STROKE_SOFT_PX = 16;
-  const STROKE_TRIGGER_PX = 42;
+  const STROKE_TRIGGER_PX = 38;
+  const LIVE_PETTING_HOLD_MS = 520;
   const TEASE_COOLDOWN_MS = 6000;
   const CURSOR_TURN_COOLDOWN_MS = 2400;
   const CURSOR_GREET_COOLDOWN_MS = 10000;
@@ -361,6 +364,10 @@
   let lastSoftStrokeAt = 0;
   let lastPettedSentAt = 0;
   let lastTeaseSentAt = 0;
+  let livePetting = $state(false);
+  let petHandBias = $state(0);
+  let petHandLift = $state(0);
+  let livePettingTimer: ReturnType<typeof setTimeout> | null = null;
   let lastCursorTurnAt = 0;
   let lastCursorGreetAt = 0;
   let prevCursorNear = false;
@@ -953,6 +960,7 @@
   });
 
   function clearTransientTimers(): void {
+    clearLivePetting();
     if (dragRaf !== null) {
       cancelAnimationFrame(dragRaf);
       dragRaf = null;
@@ -1049,6 +1057,7 @@
     strokeSegDist = 0;
     strokeTotalDist = 0;
     strokeReversals = 0;
+    clearLivePetting();
     if (dragRaf !== null) {
       cancelAnimationFrame(dragRaf);
       dragRaf = null;
@@ -1370,9 +1379,12 @@
     });
   });
 
-  // Smooth wool ball appear & fade-out exit
+  // Smooth wool ball appear & fade-out exit (suppressed in WebView when native toy window draws it)
   const showDesktopBall = $derived(
-    petState.ballActive && effectiveAnim !== 'push-ball' && effectiveAnim !== 'fetch-ball'
+    petState.ballActive &&
+      !petState.nativeToyActive &&
+      effectiveAnim !== 'push-ball' &&
+      effectiveAnim !== 'fetch-ball'
   );
   $effect(() => {
     const shown = showDesktopBall;
@@ -1988,6 +2000,45 @@
     return Math.max(0, Math.min(stageSize, Math.round(v)));
   }
 
+  function clearLivePetting(): void {
+    if (livePettingTimer !== null) {
+      clearTimeout(livePettingTimer);
+      livePettingTimer = null;
+    }
+    livePetting = false;
+    petHandBias = 0;
+    petHandLift = 0;
+  }
+
+  function engageLivePetting(clientX: number, clientY: number): void {
+    if (
+      isSleeping ||
+      isDragging ||
+      effectiveDragging ||
+      menuOpen ||
+      !petInteractive ||
+      isClimbingSurface
+    ) {
+      return;
+    }
+    const frac = resolvePointerBodyFraction(clientX, clientY);
+    if (frac) {
+      const localBias = (frac.frontFrac - 0.5) * 2;
+      petHandBias = Math.max(-1, Math.min(1, Number(localBias.toFixed(2))));
+      petHandLift = Math.max(-1, Math.min(1, Number(((frac.ny - 0.42) * 2).toFixed(2))));
+    }
+    livePetting = true;
+    if (livePettingTimer !== null) {
+      clearTimeout(livePettingTimer);
+    }
+    livePettingTimer = setTimeout(() => {
+      livePettingTimer = null;
+      livePetting = false;
+      petHandBias = 0;
+      petHandLift = 0;
+    }, LIVE_PETTING_HOLD_MS);
+  }
+
   function handleActorPointerEnter(): void {
     if (!isDesktopPetMode || !petInteractive || isGhostFocus || isHiddenFocus) return;
     actorHovered = true;
@@ -1996,6 +2047,7 @@
   function handleActorPointerDown(event: PointerEvent): void {
     // Dragging stays available with interaction off so the pet can always be moved out of the way.
     if (!isDesktopPetMode || event.button !== 0 || isGhostFocus || isHiddenFocus) return;
+    clearLivePetting();
     if (menuOpen) {
       menuOpen = false;
       return;
@@ -2085,6 +2137,16 @@
       const nowWall = Date.now();
       const frac = resolvePointerBodyFraction(event.clientX, event.clientY);
 
+      // Instant real-time hand-following purr as soon as gentle stroking starts (>= 8px)
+      if (
+        strokeTotalDist >= STROKE_LIVE_PX &&
+        !isSleeping &&
+        !isClimbingSurface &&
+        (!isBigActionAnim(effectiveAnim) || effectiveAnim === 'petted')
+      ) {
+        engageLivePetting(event.clientX, event.clientY);
+      }
+
       // Face-front teasing wave -> playful paw swat (`bat-edge` / `bat_paw`)
       if (
         frac &&
@@ -2100,6 +2162,7 @@
         lastTeaseSentAt = nowWall;
         strokeTotalDist = 0;
         strokeReversals = 0;
+        clearLivePetting();
         void petTriggerAction('tease-paw')
           .then((nextState) => {
             applyIncomingPetState(nextState);
@@ -2111,7 +2174,6 @@
       // Stage 1 gentle brush feedback: instant soft perk/hearts without spamming Rust
       if (
         strokeTotalDist >= STROKE_SOFT_PX &&
-        strokeReversals === 0 &&
         nowWall - lastSoftStrokeAt >= 900 &&
         nowWall - lastPettedSentAt >= 1100
       ) {
@@ -2186,6 +2248,7 @@
     strokeSegDist = 0;
     strokeTotalDist = 0;
     strokeReversals = 0;
+    clearLivePetting();
   }
 
   function resolveClickZoneAction(event?: MouseEvent): DesktopPetAction {
@@ -2663,7 +2726,7 @@
   class:is-focus-ghost={isGhostFocus}
   class:is-focus-muted={isMutedFocus}
   class:is-focus-hidden={isHiddenFocus || !isDesktopPetMode}
-  style={`width:${rootWidth}px;height:${rootHeight}px;`}
+  style={`width:${rootWidth}px;height:${rootHeight}px;${PET_CURSOR_VARS_STYLE}`}
   data-surface={petState.surface}
   data-pose={effectivePose}
   data-anim={effectiveAnim}
@@ -2900,7 +2963,7 @@
 
     <!-- Wave 11 Toys, Skit Props, Comic Emotes & Clickable Gifts (back z-index:4, front z-index:6) -->
     <PetSceneOverlay
-      activeToy={petState.activeToy ?? null}
+      activeToy={petState.nativeToyActive ? null : (petState.activeToy ?? null)}
       sceneBadge={petState.sceneBadge ?? null}
       skitProp={petState.skitProp ?? null}
       activeProps={showPropOverlay ? effectiveActiveProps : []}
@@ -3052,6 +3115,7 @@
         type="button"
         class="desktop-actor"
         class:is-dragging={effectiveDragging}
+        class:is-petting={livePetting && !effectiveDragging}
         class:is-perched={isPerchedOnZmemo}
         class:is-drop-target={isDropTarget}
         class:is-anim-land={effectiveAnim === 'land' && species !== 'xiaoman'}
@@ -3095,6 +3159,9 @@
                   walkCycles="infinite"
                   moveSpeed={petState.moveSpeed}
                   dragTiltDeg={effectiveTilt}
+                  petting={livePetting}
+                  petBias={petHandBias}
+                  petLift={petHandLift}
                   typingPace={petState.typingPace ?? 'normal'}
                   sleeping={isSleeping}
                   dormant={docHidden}
@@ -4210,7 +4277,7 @@
     margin: 0;
     border: 0;
     background: transparent;
-    cursor: grab;
+    cursor: var(--pet-cursor-hover, grab);
     touch-action: none;
     outline: none;
     pointer-events: auto;
@@ -4218,12 +4285,16 @@
     transition: transform 150ms cubic-bezier(0.34, 1.56, 0.64, 1);
   }
 
+  .desktop-actor.is-petting {
+    cursor: var(--pet-cursor-stroke, grab);
+  }
+
   .desktop-actor.is-perched:hover {
     transform: translate3d(0, -2px, 0);
   }
 
   .desktop-actor.is-dragging {
-    cursor: grabbing;
+    cursor: var(--pet-cursor-grab, grabbing);
   }
 
   .desktop-actor.is-drop-target {

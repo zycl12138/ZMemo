@@ -2374,6 +2374,7 @@ mod tests {
                 content: Some(secret_body.to_string()),
                 group_id: None,
                 remind_at: None,
+                remind_repeat: None,
             })
             .expect("create note");
 

@@ -1599,6 +1599,7 @@ mod tests {
             content: None,
             group_id: None,
             remind_at,
+            remind_repeat: None,
         })
         .expect("create note")
     }

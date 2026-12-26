@@ -1,14 +1,22 @@
-use tauri::{AppHandle, Emitter, State};
+use std::fs;
+use std::path::PathBuf;
 
+use tauri::{AppHandle, Emitter, Manager, State};
+use ulid::Ulid;
+
+use crate::db::repository::is_valid_attachment_filename;
 use crate::db::{
-    CreateGroupInput, CreateNoteInput, FileExportDto, GroupDto, ListNotesQuery, NoteDto,
-    NotesChangedPayload, UpdateNoteInput,
+    CreateGroupInput, CreateNoteInput, FileExportDto, GroupDto, ListNotesQuery,
+    NoteBackupImportPreviewDto, NoteBackupImportResultDto, NoteDto, NoteRepository,
+    NotesChangedPayload, SavedAttachmentDto, UpdateGroupInput, UpdateNoteInput,
 };
 use crate::platform::tray::refresh_tray_badge;
 use crate::state::AppState;
 
 const EVENT_NOTES_CHANGED: &str = "zmemo://notes-changed";
 const ERR_REMIND_AT_PAST: &str = "提醒时间必须晚于当前时间";
+const MAX_ATTACHMENT_BYTES: usize = 5 * 1024 * 1024;
+const MAX_EXTERNAL_URL_LEN: usize = 2048;
 
 pub(crate) fn validate_create_remind_at(remind_at: Option<i64>, now_ms: i64) -> Result<(), String> {
     if let Some(ts) = remind_at {
@@ -60,6 +68,17 @@ pub fn create_group(
 ) -> Result<GroupDto, String> {
     let group = state.repo.create_group(input)?;
     notify_notes_changed(&app, "group-created");
+    Ok(group)
+}
+
+#[tauri::command]
+pub fn update_group(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: UpdateGroupInput,
+) -> Result<GroupDto, String> {
+    let group = state.repo.update_group(input)?;
+    notify_notes_changed(&app, "group-updated");
     Ok(group)
 }
 
@@ -124,15 +143,16 @@ pub fn toggle_note_done(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<NoteDto, String> {
-    let prev_done_at = state
-        .repo
-        .get_note(&id)
-        .ok()
-        .flatten()
-        .and_then(|n| n.done_at);
+    let prev = state.repo.get_note(&id).ok().flatten();
+    let prev_done_at = prev.as_ref().and_then(|n| n.done_at);
+    let was_undone_recurring = prev
+        .as_ref()
+        .map(|n| !n.is_done && n.remind_at.is_some() && n.remind_repeat.is_some())
+        .unwrap_or(false);
     let note = state.repo.toggle_note_done(&id)?;
-    crate::window::pet_memory::record_note_done_toggle(&app, note.is_done, prev_done_at);
-    if note.is_done {
+    let completed = note.is_done || was_undone_recurring;
+    crate::window::pet_memory::record_note_done_toggle(&app, completed, prev_done_at);
+    if completed {
         crate::window::pet_rpg::record_note_completed(&app);
     }
     notify_notes_changed(&app, "note-toggled");
@@ -184,6 +204,320 @@ pub fn restore_note(
     let note = state.repo.restore_note(&id)?;
     notify_notes_changed(&app, "note-restored");
     Ok(note)
+}
+
+#[tauri::command]
+pub fn list_deleted_notes(state: State<'_, AppState>) -> Result<Vec<NoteDto>, String> {
+    state.repo.list_deleted_notes()
+}
+
+#[tauri::command]
+pub fn purge_note(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<bool, String> {
+    let purged = state.repo.purge_deleted_note(&id)?;
+    if purged {
+        prune_unreferenced_attachments(&app, &state.repo);
+        notify_notes_changed(&app, "note-purged");
+    }
+    Ok(purged)
+}
+
+#[tauri::command]
+pub fn empty_trash(app: AppHandle, state: State<'_, AppState>) -> Result<u64, String> {
+    let count = state.repo.empty_trash()?;
+    if count > 0 {
+        prune_unreferenced_attachments(&app, &state.repo);
+        notify_notes_changed(&app, "trash-emptied");
+    }
+    Ok(count)
+}
+
+#[tauri::command]
+pub fn preview_notes_import(
+    state: State<'_, AppState>,
+    raw_json: String,
+) -> Result<NoteBackupImportPreviewDto, String> {
+    state.repo.preview_notes_import(&raw_json)
+}
+
+#[tauri::command]
+pub fn import_notes_json(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    raw_json: String,
+) -> Result<NoteBackupImportResultDto, String> {
+    let res = state.repo.import_notes_json(&raw_json)?;
+    if res.groups_added + res.groups_updated + res.notes_added + res.notes_updated > 0 {
+        notify_notes_changed(&app, "notes-imported");
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let safe_url = validate_external_url(&url)?;
+    open_url_with_os(&safe_url)
+}
+
+#[tauri::command]
+pub fn save_note_attachment(
+    app: AppHandle,
+    data_base64: String,
+) -> Result<SavedAttachmentDto, String> {
+    let bytes = decode_base64_image(&data_base64)?;
+    if bytes.is_empty() {
+        return Err("图片数据为空".to_string());
+    }
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
+        return Err("单张图片不能超过 5 MB".to_string());
+    }
+    let ext = detect_image_extension(&bytes)
+        .ok_or_else(|| "仅支持 PNG、JPEG 或 WebP 格式图片".to_string())?;
+
+    let dir = attachments_dir(&app)?;
+    fs::create_dir_all(&dir).map_err(|e| format!("failed to create attachments dir: {e}"))?;
+
+    let filename = format!("{}.{ext}", Ulid::new().to_string().to_ascii_lowercase());
+    let path = dir.join(&filename);
+    fs::write(&path, &bytes).map_err(|e| format!("failed to save attachment: {e}"))?;
+
+    Ok(SavedAttachmentDto {
+        url: attachment_protocol_url(&filename),
+        filename,
+        size_bytes: bytes.len(),
+    })
+}
+
+#[tauri::command]
+pub fn delete_note_attachment(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    filename: String,
+) -> Result<bool, String> {
+    let name = filename.trim();
+    if !is_valid_attachment_filename(name) {
+        return Err("无效的附件文件名".to_string());
+    }
+    let referenced = state.repo.collect_referenced_attachments().unwrap_or_default();
+    if referenced.contains(name) {
+        return Ok(false);
+    }
+    let dir = attachments_dir(&app)?;
+    let path = dir.join(name);
+    if path.is_file() {
+        fs::remove_file(&path).map_err(|e| format!("failed to delete attachment: {e}"))?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+pub fn attachments_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .app_data_dir()
+        .map(|d| d.join("attachments"))
+        .map_err(|e| format!("failed to resolve attachments dir: {e}"))
+}
+
+pub fn attachment_protocol_url(filename: &str) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        format!("http://zmemo-att.localhost/{filename}")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        format!("zmemo-att://localhost/{filename}")
+    }
+}
+
+pub fn mime_for_attachment(filename: &str) -> &'static str {
+    match filename
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("webp") => "image/webp",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        _ => "application/octet-stream",
+    }
+}
+
+pub fn prune_unreferenced_attachments(app: &AppHandle, repo: &NoteRepository) {
+    let Ok(dir) = attachments_dir(app) else {
+        return;
+    };
+    if !dir.is_dir() {
+        return;
+    }
+    let Ok(referenced) = repo.collect_referenced_attachments() else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if is_valid_attachment_filename(name) && !referenced.contains(name) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+pub(crate) fn validate_external_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_EXTERNAL_URL_LEN {
+        return Err("无效的链接地址".to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("链接地址包含非法空白或控制字符".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else {
+        return Err("出于安全考虑，仅支持打开 http:// 或 https:// 链接".to_string());
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() || host.starts_with('.') || host.starts_with(':') {
+        return Err("链接地址缺少有效主机名".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn open_url_with_os(url: &str) -> Result<(), String> {
+    std::process::Command::new("open")
+        .arg(url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("无法打开链接: {e}"))
+}
+
+#[cfg(target_os = "windows")]
+fn open_url_with_os(url: &str) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: isize,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    let op: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+    let target: Vec<u16> = OsStr::new(url).encode_wide().chain(Some(0)).collect();
+    let ret = unsafe {
+        ShellExecuteW(
+            0,
+            op.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1, // SW_SHOWNORMAL
+        )
+    };
+    if ret <= 32 {
+        return Err(format!("无法打开链接（错误码 {ret}）"));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn open_url_with_os(url: &str) -> Result<(), String> {
+    std::process::Command::new("xdg-open")
+        .arg(url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("无法打开链接: {e}"))
+}
+
+pub(crate) fn detect_image_extension(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("webp");
+    }
+    if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some("png");
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some("jpg");
+    }
+    None
+}
+
+pub(crate) fn decode_base64_image(raw: &str) -> Result<Vec<u8>, String> {
+    let stripped = match raw.find(',') {
+        Some(idx) if raw[..idx].starts_with("data:") => &raw[idx + 1..],
+        _ => raw,
+    };
+    let clean: Vec<u8> = stripped
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if clean.is_empty() || clean.len() % 4 != 0 {
+        return Err("无效的 Base64 图片数据".to_string());
+    }
+    let max_b64_len = (MAX_ATTACHMENT_BYTES / 3 + 2) * 4;
+    if clean.len() > max_b64_len {
+        return Err("单张图片不能超过 5 MB".to_string());
+    }
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for chunk in clean.chunks_exact(4) {
+        let mut vals = [0u8; 4];
+        let mut pad = 0usize;
+        for (i, &b) in chunk.iter().enumerate() {
+            if b == b'=' {
+                if i < 2 {
+                    return Err("无效的 Base64 填充".to_string());
+                }
+                pad += 1;
+                vals[i] = 0;
+            } else {
+                if pad > 0 {
+                    return Err("无效的 Base64 填充".to_string());
+                }
+                vals[i] = match b {
+                    b'A'..=b'Z' => b - b'A',
+                    b'a'..=b'z' => b - b'a' + 26,
+                    b'0'..=b'9' => b - b'0' + 52,
+                    b'+' => 62,
+                    b'/' => 63,
+                    _ => return Err("无效的 Base64 字符".to_string()),
+                };
+            }
+        }
+        let n = ((vals[0] as u32) << 18)
+            | ((vals[1] as u32) << 12)
+            | ((vals[2] as u32) << 6)
+            | (vals[3] as u32);
+        out.push(((n >> 16) & 0xFF) as u8);
+        if pad < 2 {
+            out.push(((n >> 8) & 0xFF) as u8);
+        }
+        if pad == 0 {
+            out.push((n & 0xFF) as u8);
+        }
+    }
+    Ok(out)
 }
 
 #[tauri::command]
@@ -249,6 +583,7 @@ mod tests {
                 content: Some("旧内容".to_string()),
                 group_id: None,
                 remind_at: Some(overdue_ts),
+                remind_repeat: None,
             })
             .expect("seed overdue note directly in repo");
 
@@ -293,5 +628,30 @@ mod tests {
             now
         )
         .is_ok());
+    }
+
+    #[test]
+    fn external_url_validation_and_attachment_safety_checks() {
+        use crate::db::repository::is_valid_attachment_filename;
+
+        assert!(validate_external_url("https://github.com/zycl12138/ZMemo").is_ok());
+        assert!(validate_external_url("http://localhost:8080/api?a=1&b=2").is_ok());
+        assert!(validate_external_url("javascript:alert(1)").is_err());
+        assert!(validate_external_url("file:///etc/passwd").is_err());
+        assert!(validate_external_url("https://example.com\ncalc").is_err());
+        assert!(validate_external_url("https://").is_err());
+
+        assert!(is_valid_attachment_filename("01jxyz1234567890.webp"));
+        assert!(is_valid_attachment_filename("01jxyz1234567890.png"));
+        assert!(!is_valid_attachment_filename("../secret.png"));
+        assert!(!is_valid_attachment_filename("sub/01jxyz1234567890.png"));
+        assert!(!is_valid_attachment_filename("01jxyz1234567890.svg"));
+        assert!(!is_valid_attachment_filename("01jxyz1234567890.exe"));
+
+        // Minimal valid PNG header
+        let png_b64 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let decoded = decode_base64_image(png_b64).expect("decode png");
+        assert_eq!(detect_image_extension(&decoded), Some("png"));
+        assert_eq!(detect_image_extension(b"not-an-image"), None);
     }
 }

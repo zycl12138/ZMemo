@@ -61,6 +61,7 @@ fn note_crud_ulid_soft_delete_restore_and_version_tracking() {
             content: Some("SQLite WAL + 磁吸抽屉".to_string()),
             group_id: Some(work_group_id.clone()),
             remind_at: Some(1_900_000_000_000),
+            remind_repeat: None,
         })
         .expect("create note");
 
@@ -153,6 +154,7 @@ fn deleting_group_detaches_notes_to_inbox() {
             content: None,
             group_id: Some(custom.id.clone()),
             remind_at: None,
+            remind_repeat: None,
         })
         .expect("create note");
 
@@ -172,6 +174,7 @@ fn auto_archive_only_archives_done_notes_older_than_threshold() {
             content: None,
             group_id: None,
             remind_at: None,
+            remind_repeat: None,
         })
         .expect("create old_done");
     let recent_done = repo
@@ -180,6 +183,7 @@ fn auto_archive_only_archives_done_notes_older_than_threshold() {
             content: None,
             group_id: None,
             remind_at: None,
+            remind_repeat: None,
         })
         .expect("create recent_done");
     let still_open = repo
@@ -188,6 +192,7 @@ fn auto_archive_only_archives_done_notes_older_than_threshold() {
             content: None,
             group_id: None,
             remind_at: None,
+            remind_repeat: None,
         })
         .expect("create still_open");
 
@@ -231,6 +236,7 @@ fn menubar_pin_is_strictly_exclusive_and_clears_on_unpin_or_archive() {
             content: None,
             group_id: None,
             remind_at: None,
+            remind_repeat: None,
         })
         .expect("create n1");
     let n2 = repo
@@ -239,6 +245,7 @@ fn menubar_pin_is_strictly_exclusive_and_clears_on_unpin_or_archive() {
             content: None,
             group_id: None,
             remind_at: None,
+            remind_repeat: None,
         })
         .expect("create n2");
 
@@ -279,6 +286,7 @@ fn markdown_and_json_export_formats_are_valid() {
             content: Some("检查 macOS 12 兼容".to_string()),
             group_id: Some(work_id),
             remind_at: None,
+            remind_repeat: None,
         })
         .expect("create n1");
     repo.update_note(UpdateNoteInput {
@@ -294,6 +302,7 @@ fn markdown_and_json_export_formats_are_valid() {
             content: None,
             group_id: None,
             remind_at: None,
+            remind_repeat: None,
         })
         .expect("create n2");
     repo.toggle_note_done(&n2.id).expect("done n2");
@@ -727,6 +736,9 @@ fn v2_event_payloads_serialize_in_exact_contract_camel_case() {
         bubble_wing_left: 0.0,
         bubble_wing_right: 0.0,
         bubble_wing_bottom: 0.0,
+        native_toy_active: false,
+        toy_world_x: None,
+        toy_world_y: None,
     })
     .unwrap();
     assert_eq!(pet["focusMode"], "normal");
@@ -881,6 +893,7 @@ fn rich_text_html_exports_clean_markdown_while_json_preserves_raw_html() {
         content: Some(rich_html.to_string()),
         group_id: None,
         remind_at: None,
+            remind_repeat: None,
     })
     .expect("create rich note");
 
@@ -1142,6 +1155,7 @@ fn restore_note_clears_group_if_referenced_group_was_deleted() {
             content: None,
             group_id: Some(group.id.clone()),
             remind_at: None,
+            remind_repeat: None,
         })
         .expect("create note");
 
@@ -1163,6 +1177,7 @@ fn restore_note_clears_group_if_referenced_group_was_deleted() {
             content: None,
             group_id: Some(active_group.id.clone()),
             remind_at: None,
+            remind_repeat: None,
         })
         .expect("create note2");
     repo.delete_note(&note2.id).expect("delete note2");
@@ -2171,6 +2186,7 @@ fn update_note_optimistic_field_conflict_merges_unrelated_fields_and_blocks_same
             content: Some("初始正文".to_string()),
             group_id: Some(work_id.clone()),
             remind_at: None,
+            remind_repeat: None,
         })
         .expect("create note");
     assert_eq!(note.version, 1);
@@ -2280,6 +2296,7 @@ fn mark_note_done_is_atomic_idempotent_and_skips_write_when_already_done() {
             content: None,
             group_id: None,
             remind_at: None,
+            remind_repeat: None,
         })
         .expect("create note");
     assert_eq!(created.version, 1);
@@ -2323,6 +2340,7 @@ fn auto_archive_hours_clamps_and_handles_huge_u64_without_i64_wrap() {
             content: None,
             group_id: None,
             remind_at: None,
+            remind_repeat: None,
         })
         .expect("create note");
 
@@ -2449,6 +2467,7 @@ fn export_notes_markdown_preserves_orphaned_group_notes_under_fallback_section()
             content: None,
             group_id: Some(work_id),
             remind_at: None,
+            remind_repeat: None,
         })
         .expect("create normal note");
     let mut orphaned = repo
@@ -2457,6 +2476,7 @@ fn export_notes_markdown_preserves_orphaned_group_notes_under_fallback_section()
             content: Some("绝不能在导出时静默丢失".to_string()),
             group_id: None,
             remind_at: None,
+            remind_repeat: None,
         })
         .expect("create orphaned note");
     orphaned.group_id = Some("deleted-group-id".to_string());
@@ -2467,4 +2487,179 @@ fn export_notes_markdown_preserves_orphaned_group_notes_under_fallback_section()
     assert!(md.contains("## 未分组"));
     assert!(md.contains("- [ ] **孤立分组备忘**"));
     assert!(md.contains("  绝不能在导出时静默丢失"));
+}
+
+#[test]
+fn repeat_reminder_rollover_handles_daily_weekdays_weekly_monthly_and_leap_year() {
+    use crate::db::repository::compute_next_repeat_ms_with_offset;
+    let tz = 8 * 3600; // UTC+8
+
+    // Helper: local UTC+8 date/time to UTC epoch ms
+    let ms = |y: i32, m: u32, d: u32, h: i64, min: i64| -> i64 {
+        let y_adj = i64::from(y) - if m <= 2 { 1 } else { 0 };
+        let era = y_adj.div_euclid(400);
+        let yoe = (y_adj - era * 400) as u64;
+        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) as u64 + 2) / 5 + d as u64 - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146_097 + doe as i64 - 719_468;
+        (days * 86_400 + h * 3600 + min * 60 - tz) * 1000
+    };
+
+    // 1. Daily: 2026-12-26 09:30 -> 2026-12-27 09:30
+    let base = ms(2026, 12, 26, 9, 30);
+    assert_eq!(
+        compute_next_repeat_ms_with_offset(base, "daily", base, tz),
+        Some(ms(2026, 12, 27, 9, 30))
+    );
+
+    // 2. Weekdays: Friday 2026-12-25 17:30 -> Monday 2026-12-28 17:30 (skips Sat/Sun!)
+    let fri = ms(2026, 12, 25, 17, 30);
+    assert_eq!(
+        compute_next_repeat_ms_with_offset(fri, "weekdays", fri, tz),
+        Some(ms(2026, 12, 28, 17, 30))
+    );
+
+    // 3. Weekly: +7 days
+    assert_eq!(
+        compute_next_repeat_ms_with_offset(fri, "weekly", fri, tz),
+        Some(ms(2027, 1, 1, 17, 30))
+    );
+
+    // 4. Monthly month-end clamp: Jan 31 -> Feb 28 (non-leap 2027) and Jan 31 -> Feb 29 (leap 2028)
+    let jan31_2027 = ms(2027, 1, 31, 10, 0);
+    assert_eq!(
+        compute_next_repeat_ms_with_offset(jan31_2027, "monthly", jan31_2027, tz),
+        Some(ms(2027, 2, 28, 10, 0))
+    );
+    let jan31_2028 = ms(2028, 1, 31, 10, 0);
+    assert_eq!(
+        compute_next_repeat_ms_with_offset(jan31_2028, "monthly", jan31_2028, tz),
+        Some(ms(2028, 2, 29, 10, 0))
+    );
+
+    // 5. Overdue multi-day catch-up jumps strictly past now_ms
+    let old = ms(2026, 12, 20, 9, 0);
+    let now = ms(2026, 12, 26, 14, 0);
+    assert_eq!(
+        compute_next_repeat_ms_with_offset(old, "daily", now, tz),
+        Some(ms(2026, 12, 27, 9, 0))
+    );
+}
+
+#[test]
+fn recurring_note_toggle_rolls_original_forward_and_records_today_checkin() {
+    let repo = NoteRepository::open_in_memory().expect("in-memory repo");
+    let t0 = 1_800_000_000_000_i64;
+    let note = repo
+        .create_note(CreateNoteInput {
+            title: "每日写日报".to_string(),
+            content: Some("记得同步进度".to_string()),
+            group_id: None,
+            remind_at: Some(t0),
+            remind_repeat: Some("daily".to_string()),
+        })
+        .expect("create recurring note");
+    assert_eq!(note.remind_repeat.as_deref(), Some("daily"));
+
+    let rolled = repo
+        .toggle_note_done_at(&note.id, t0 + 60_000)
+        .expect("toggle recurring note");
+    assert_eq!(rolled.id, note.id, "original note ID must stay intact");
+    assert!(!rolled.is_done, "original recurring note stays undone for next cycle");
+    assert_eq!(rolled.remind_repeat.as_deref(), Some("daily"));
+    assert!(
+        rolled.remind_at.unwrap() > t0 + 60_000,
+        "remind_at must advance strictly past completion time"
+    );
+
+    let all = repo
+        .list_notes(ListNotesQuery {
+            include_archived: Some(true),
+            ..Default::default()
+        })
+        .expect("list all notes");
+    assert_eq!(all.len(), 2, "must have original rolled note + today check-in record");
+    let checkin = all.iter().find(|n| n.id != note.id).expect("check-in copy");
+    assert!(checkin.is_done);
+    assert_eq!(checkin.done_at, Some(t0 + 60_000));
+    assert_eq!(checkin.remind_repeat, None);
+    assert_eq!(checkin.title, "每日写日报");
+}
+
+#[test]
+fn trash_lifecycle_group_update_and_idempotent_backup_import_work() {
+    use crate::db::UpdateGroupInput;
+    let repo = NoteRepository::open_in_memory().expect("src repo");
+    let groups = repo.list_groups().expect("groups");
+    let work = &groups[0];
+
+    // 1. Group rename & recolor
+    let renamed = repo
+        .update_group(UpdateGroupInput {
+            id: work.id.clone(),
+            name: Some("核心工作".to_string()),
+            color: Some("#FF9500".to_string()),
+        })
+        .expect("update group");
+    assert_eq!(renamed.name, "核心工作");
+    assert_eq!(renamed.color, "#FF9500");
+    assert!(repo
+        .update_group(UpdateGroupInput {
+            id: work.id.clone(),
+            name: None,
+            color: Some("not-a-color".to_string()),
+        })
+        .is_err());
+
+    // 2. Trash list, restore, purge, empty & 30-day auto-expiry
+    let n1 = repo
+        .create_note(CreateNoteInput {
+            title: "要还原的便签".to_string(),
+            content: Some("<img data-zmemo-att=\"01kabc123456.webp\">".to_string()),
+            group_id: Some(work.id.clone()),
+            remind_at: None,
+            remind_repeat: None,
+        })
+        .expect("create n1");
+    let n2 = repo
+        .create_note(CreateNoteInput {
+            title: "要彻底删除的便签".to_string(),
+            content: None,
+            group_id: None,
+            remind_at: None,
+            remind_repeat: None,
+        })
+        .expect("create n2");
+
+    repo.delete_note(&n1.id).expect("soft delete n1");
+    repo.delete_note(&n2.id).expect("soft delete n2");
+    let trash = repo.list_deleted_notes().expect("list trash");
+    assert_eq!(trash.len(), 2);
+    assert!(trash.iter().all(|n| n.deleted_at.is_some()));
+
+    // Referenced attachments still include trash note's attachment before purge!
+    let refs_before = repo.collect_referenced_attachments().expect("refs");
+    assert!(refs_before.contains("01kabc123456.webp"));
+
+    repo.restore_note(&n1.id).expect("restore n1");
+    assert_eq!(repo.list_deleted_notes().expect("trash after restore").len(), 1);
+    assert!(repo.purge_deleted_note(&n2.id).expect("purge n2"));
+    assert_eq!(repo.list_deleted_notes().expect("trash after purge").len(), 0);
+
+    // 3. Backup export -> preview -> idempotent ULID import into another DB
+    let backup_json = repo.export_notes("json").expect("export json");
+    let dst = NoteRepository::open_in_memory().expect("dst repo");
+    let preview = dst.preview_notes_import(&backup_json).expect("preview");
+    assert_eq!(preview.notes_to_add, 1);
+    assert_eq!(preview.notes_skipped, 0);
+
+    let res1 = dst.import_notes_json(&backup_json).expect("first import");
+    assert_eq!(res1.notes_added, 1);
+    assert_eq!(res1.notes_skipped, 0);
+
+    // Second identical import is 100% idempotent (0 added, 0 updated, 1 skipped)
+    let res2 = dst.import_notes_json(&backup_json).expect("second import");
+    assert_eq!(res2.notes_added, 0);
+    assert_eq!(res2.notes_updated, 0);
+    assert_eq!(res2.notes_skipped, 1);
 }

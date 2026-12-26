@@ -1,15 +1,25 @@
 <script lang="ts">
   import { ICONS } from './icons';
   import {
+    detectInitialPlatform,
+    openExternalUrl,
+    resolveAttachmentUrl,
+    saveNoteAttachment
+  } from '../ipc';
+  import {
     RICH_FONT_SIZES,
     RICH_HIGHLIGHT_COLORS,
     RICH_TEXT_COLORS,
-    escapePlainTextToHtml,
+    combineNoteBodyAndAttachments,
+    extractAttachmentsFromHtml,
+    linkifyPlainTextToHtml,
     normalizeNoteHtml,
+    sanitizeExternalHref,
     sanitizeHighlightColor,
     sanitizeRichHtml,
     sanitizeTextColor,
     serializeEditorHtml,
+    stripAttachmentTagsFromHtml,
     type RichFontSize
   } from '../utils/richtext';
 
@@ -35,12 +45,25 @@
 
   const SENTINEL_COLOR_HEX = '#010203';
   const SENTINEL_BG_RGB = 'rgb(1, 2, 4)';
+  const MAX_ATTACHMENT_EDGE_PX = 1600;
+  const MAX_ATTACHMENTS_PER_NOTE = 12;
+  const linkShortcutLabel = detectInitialPlatform() === 'windows' ? 'Ctrl' : '⌘';
 
   let rootEl = $state<HTMLDivElement | null>(null);
   let editorEl = $state<HTMLDivElement | null>(null);
+  let imageInputEl = $state<HTMLInputElement | null>(null);
+  let lightboxEl = $state<HTMLDivElement | null>(null);
   let focused = $state(false);
   let isEmpty = $state(true);
   let openPopover = $state<'none' | 'color' | 'highlight'>('none');
+  let attachments = $state<string[]>([]);
+  let uploadingAttachment = $state(false);
+  let attachmentError = $state<string | null>(null);
+  let isDraggingImage = $state(false);
+  let lightboxAtt = $state<string | null>(null);
+  let lightboxCopyState = $state<'idle' | 'copied' | 'error'>('idle');
+  let activeLinkHref = $state<string | null>(null);
+  let lightboxCopyTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Active formatting states for toolbar button feedback
   let activeBold = $state(false);
@@ -73,14 +96,21 @@
       return;
     }
 
-    const incomingDom = normalizeNoteHtml(incomingRaw);
-    const incomingCanonical = serializeEditorHtml(incomingDom);
+    const incomingAttachments = extractAttachmentsFromHtml(incomingRaw);
+    const incomingBodyRaw = stripAttachmentTagsFromHtml(incomingRaw);
+    const incomingDom = normalizeNoteHtml(incomingBodyRaw);
+    const incomingBodyCanonical = serializeEditorHtml(incomingDom);
+    const incomingCanonical = combineNoteBodyAndAttachments(
+      incomingBodyCanonical,
+      incomingAttachments
+    );
 
     if (!initialized) {
       el.innerHTML = incomingDom;
+      attachments = incomingAttachments;
       lastExternalRaw = incomingRaw;
       lastEmittedValue = incomingCanonical;
-      isEmpty = incomingCanonical === '';
+      isEmpty = incomingBodyCanonical === '';
       initialized = true;
       return;
     }
@@ -90,7 +120,8 @@
       return;
     }
 
-    const currentCanonical = serializeEditorHtml(el.innerHTML);
+    const currentBodyCanonical = serializeEditorHtml(el.innerHTML);
+    const currentCanonical = combineNoteBodyAndAttachments(currentBodyCanonical, attachments);
     if (focused && incomingCanonical === currentCanonical) {
       lastExternalRaw = incomingRaw;
       lastEmittedValue = incomingCanonical;
@@ -98,10 +129,39 @@
     }
 
     el.innerHTML = incomingDom;
+    attachments = incomingAttachments;
     lastExternalRaw = incomingRaw;
     lastEmittedValue = incomingCanonical;
-    isEmpty = incomingCanonical === '';
+    isEmpty = incomingBodyCanonical === '';
   });
+
+  // Esc closes lightbox before anything else
+  $effect(() => {
+    if (!lightboxAtt || typeof window === 'undefined') return;
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+        closeLightbox();
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      window.removeEventListener('keydown', onKey, true);
+    };
+  });
+
+  function portalToBody(node: HTMLElement): { destroy: () => void } {
+    if (typeof document !== 'undefined' && document.body) {
+      document.body.appendChild(node);
+    }
+    return {
+      destroy() {
+        node.remove();
+      }
+    };
+  }
 
   // Track selection changes ONLY while focused (0% idle CPU when unfocused)
   $effect(() => {
@@ -120,6 +180,10 @@
       if (blurRaf !== null) {
         cancelAnimationFrame(blurRaf);
         blurRaf = null;
+      }
+      if (lightboxCopyTimer) {
+        clearTimeout(lightboxCopyTimer);
+        lightboxCopyTimer = null;
       }
     };
   });
@@ -315,12 +379,272 @@
 
   function emitCurrentHtml(): void {
     if (!editorEl) return;
-    const serialized = serializeEditorHtml(editorEl.innerHTML);
-    isEmpty = serialized === '';
-    if (serialized !== lastEmittedValue) {
-      lastEmittedValue = serialized;
-      lastExternalRaw = serialized;
-      onchange(serialized);
+    const bodyCanonical = serializeEditorHtml(editorEl.innerHTML);
+    isEmpty = bodyCanonical === '';
+    const combined = combineNoteBodyAndAttachments(bodyCanonical, attachments);
+    if (combined !== lastEmittedValue) {
+      lastEmittedValue = combined;
+      lastExternalRaw = combined;
+      onchange(combined);
+    }
+  }
+
+  function closeLightbox(): void {
+    lightboxAtt = null;
+    lightboxCopyState = 'idle';
+  }
+
+  async function compressImageFileToDataUrl(file: File): Promise<string> {
+    if (typeof window === 'undefined' || typeof document === 'undefined') {
+      throw new Error('当前环境不支持图片处理');
+    }
+    const objectUrl = URL.createObjectURL(file);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('无法读取该图片文件'));
+        el.src = objectUrl;
+      });
+      const srcW = Math.max(1, img.naturalWidth || img.width);
+      const srcH = Math.max(1, img.naturalHeight || img.height);
+      const scale = Math.min(1, MAX_ATTACHMENT_EDGE_PX / Math.max(srcW, srcH));
+      const dstW = Math.max(1, Math.round(srcW * scale));
+      const dstH = Math.max(1, Math.round(srcH * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = dstW;
+      canvas.height = dstH;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        throw new Error('无法初始化图片画布');
+      }
+      ctx.drawImage(img, 0, 0, dstW, dstH);
+
+      let dataUrl = canvas.toDataURL('image/webp', 0.86);
+      if (!dataUrl.startsWith('data:image/webp')) {
+        // Older WebKit fallback: PNG for small screenshots, JPEG for large photos
+        dataUrl = canvas.toDataURL('image/png');
+        if (dataUrl.length > 4_800_000) {
+          dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+        }
+      } else if (dataUrl.length > 4_800_000) {
+        dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+      }
+      return dataUrl;
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
+  }
+
+  async function ingestImageFiles(files: File[]): Promise<void> {
+    const imageFiles = files.filter((f) => f.type.startsWith('image/'));
+    if (imageFiles.length === 0) return;
+
+    attachmentError = null;
+    uploadingAttachment = true;
+    try {
+      let nextAttachments = [...attachments];
+      for (const file of imageFiles) {
+        if (nextAttachments.length >= MAX_ATTACHMENTS_PER_NOTE) {
+          attachmentError = `单条备忘最多支持 ${MAX_ATTACHMENTS_PER_NOTE} 张截图`;
+          break;
+        }
+        const dataUrl = await compressImageFileToDataUrl(file);
+        const saved = await saveNoteAttachment(dataUrl);
+        if (!nextAttachments.includes(saved.filename)) {
+          nextAttachments = [...nextAttachments, saved.filename];
+        }
+      }
+      attachments = nextAttachments;
+      emitCurrentHtml();
+    } catch (err) {
+      attachmentError =
+        err instanceof Error && err.message.trim()
+          ? err.message.trim()
+          : '保存截图失败，请重试';
+    } finally {
+      uploadingAttachment = false;
+    }
+  }
+
+  function removeAttachment(filename: string): void {
+    attachments = attachments.filter((item) => item !== filename);
+    if (lightboxAtt === filename) {
+      closeLightbox();
+    }
+    attachmentError = null;
+    emitCurrentHtml();
+  }
+
+  async function handleCopyLightboxImage(): Promise<void> {
+    if (!lightboxAtt || typeof window === 'undefined') return;
+    try {
+      const url = resolveAttachmentUrl(lightboxAtt);
+      const res = await fetch(url);
+      if (!res.ok) throw new Error('load failed');
+      const blob = await res.blob();
+      const pngBlob =
+        blob.type === 'image/png'
+          ? blob
+          : await new Promise<Blob>((resolve, reject) => {
+              const objUrl = URL.createObjectURL(blob);
+              const img = new Image();
+              img.onload = () => {
+                URL.revokeObjectURL(objUrl);
+                const canvas = document.createElement('canvas');
+                canvas.width = img.naturalWidth || img.width;
+                canvas.height = img.naturalHeight || img.height;
+                const ctx = canvas.getContext('2d');
+                if (!ctx) {
+                  reject(new Error('canvas unavailable'));
+                  return;
+                }
+                ctx.drawImage(img, 0, 0);
+                canvas.toBlob((out) => {
+                  if (out) resolve(out);
+                  else reject(new Error('toBlob failed'));
+                }, 'image/png');
+              };
+              img.onerror = () => {
+                URL.revokeObjectURL(objUrl);
+                reject(new Error('image decode failed'));
+              };
+              img.src = objUrl;
+            });
+      if (navigator.clipboard && typeof ClipboardItem !== 'undefined') {
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
+        lightboxCopyState = 'copied';
+      } else {
+        throw new Error('clipboard image write unsupported');
+      }
+    } catch {
+      lightboxCopyState = 'error';
+    }
+    if (lightboxCopyTimer) clearTimeout(lightboxCopyTimer);
+    lightboxCopyTimer = setTimeout(() => {
+      lightboxCopyTimer = null;
+      lightboxCopyState = 'idle';
+    }, 1600);
+  }
+
+  function handleImagePickerChange(event: Event): void {
+    const input = event.currentTarget as HTMLInputElement;
+    const files = input.files ? Array.from(input.files) : [];
+    input.value = '';
+    if (files.length > 0) {
+      void ingestImageFiles(files);
+    }
+  }
+
+  function extractClipboardImageFiles(dt: DataTransfer | null): File[] {
+    if (!dt) return [];
+    const files: File[] = [];
+    if (dt.items && dt.items.length > 0) {
+      for (const item of Array.from(dt.items)) {
+        if (item.kind === 'file' && item.type.startsWith('image/')) {
+          const f = item.getAsFile();
+          if (f) files.push(f);
+        }
+      }
+    }
+    if (files.length === 0 && dt.files && dt.files.length > 0) {
+      for (const f of Array.from(dt.files)) {
+        if (f.type.startsWith('image/')) files.push(f);
+      }
+    }
+    return files;
+  }
+
+  function handleEditorDragOver(event: DragEvent): void {
+    const types = event.dataTransfer?.types;
+    if (!types || !types.includes('Files')) return;
+    event.preventDefault();
+    event.stopPropagation();
+    isDraggingImage = true;
+  }
+
+  function handleEditorDragLeave(event: DragEvent): void {
+    if (event.currentTarget === event.target) {
+      isDraggingImage = false;
+    }
+  }
+
+  function handleEditorDrop(event: DragEvent): void {
+    const files = event.dataTransfer?.files ? Array.from(event.dataTransfer.files) : [];
+    const imageFiles = files.filter((f) => f.type.startsWith('image/'));
+    isDraggingImage = false;
+    if (imageFiles.length === 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    void ingestImageFiles(imageFiles);
+  }
+
+  function autoLinkifyWordBeforeCaret(): void {
+    if (!editorEl || typeof window === 'undefined') return;
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0 || !sel.isCollapsed) return;
+    const range = sel.getRangeAt(0);
+    if (range.startContainer.nodeType !== 3) return;
+    if (findClosestTag(range.startContainer, ['a', 'code'])) return;
+
+    const textNode = range.startContainer as Text;
+    const offset = range.startOffset;
+    const before = textNode.data.slice(0, offset);
+    const match = /(https?:\/\/[^\s<>"'\u3000-\u303F\uFF00-\uFFEF\u4E00-\u9FFF]+)$/i.exec(before);
+    if (!match) return;
+
+    const rawUrl = match[1].replace(/[.,;:!?]+$/, '');
+    const safeHref = sanitizeExternalHref(rawUrl);
+    if (!safeHref) return;
+
+    const urlStart = offset - match[1].length;
+    const urlEnd = urlStart + rawUrl.length;
+    const beforeUrl = textNode.data.slice(0, urlStart);
+    const afterUrl = textNode.data.slice(urlEnd);
+
+    const parent = textNode.parentNode;
+    if (!parent) return;
+
+    const anchor = document.createElement('a');
+    anchor.setAttribute('href', safeHref);
+    anchor.setAttribute('target', '_blank');
+    anchor.setAttribute('rel', 'noopener noreferrer');
+    anchor.textContent = rawUrl;
+
+    if (beforeUrl) {
+      parent.insertBefore(document.createTextNode(beforeUrl), textNode);
+    }
+    parent.insertBefore(anchor, textNode);
+    const afterNode = document.createTextNode(afterUrl);
+    parent.insertBefore(afterNode, textNode);
+    parent.removeChild(textNode);
+
+    const nextRange = document.createRange();
+    nextRange.setStart(afterNode, 0);
+    nextRange.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(nextRange);
+  }
+
+  function handleEditorClick(event: MouseEvent): void {
+    const target = event.target as HTMLElement | null;
+    const anchor = target?.closest('a[href]') as HTMLAnchorElement | null;
+    if (!anchor) {
+      activeLinkHref = null;
+      return;
+    }
+    const safeHref = sanitizeExternalHref(anchor.getAttribute('href') ?? '');
+    event.preventDefault();
+    if (!safeHref) {
+      activeLinkHref = null;
+      return;
+    }
+    if (event.metaKey || event.ctrlKey) {
+      event.stopPropagation();
+      activeLinkHref = null;
+      void openExternalUrl(safeHref).catch(() => {});
+    } else {
+      activeLinkHref = safeHref;
     }
   }
 
@@ -795,19 +1119,30 @@
   }
 
   function handlePaste(event: ClipboardEvent): void {
-    event.preventDefault();
     if (!editorEl) return;
     openPopover = 'none';
 
+    const imageFiles = extractClipboardImageFiles(event.clipboardData);
+    if (imageFiles.length > 0) {
+      event.preventDefault();
+      void ingestImageFiles(imageFiles);
+      return;
+    }
+
+    event.preventDefault();
     const htmlData = event.clipboardData?.getData('text/html') ?? '';
     const textData = event.clipboardData?.getData('text/plain') ?? '';
 
     let cleanHtml = '';
-    if (htmlData.trim()) {
+    const trimmedPlain = textData.trim();
+    const plainIsSingleUrl = Boolean(trimmedPlain && sanitizeExternalHref(trimmedPlain));
+    if (htmlData.trim() && !(plainIsSingleUrl && !/<a\b/i.test(htmlData))) {
       cleanHtml = sanitizeRichHtml(htmlData, { fromPaste: true });
     }
     if (!cleanHtml && textData) {
-      cleanHtml = escapePlainTextToHtml(textData);
+      cleanHtml = linkifyPlainTextToHtml(textData);
+    } else if (cleanHtml && !/<a\b/i.test(cleanHtml) && /https?:\/\//i.test(textData) && !/<(?:b|strong|i|em|u|s|del|code|blockquote|ul|ol|li|mark|span)\b/i.test(cleanHtml)) {
+      cleanHtml = linkifyPlainTextToHtml(textData);
     }
     if (!cleanHtml) return;
 
@@ -859,6 +1194,10 @@
   function handleEditorKeydown(event: KeyboardEvent): void {
     if (isComposing || event.isComposing) return;
 
+    if (event.key === ' ' || event.key === 'Enter') {
+      autoLinkifyWordBeforeCaret();
+    }
+
     if (event.key === 'Escape' && openPopover !== 'none') {
       event.preventDefault();
       event.stopPropagation();
@@ -900,17 +1239,20 @@
   }
 
   function handleRootFocusOut(event: FocusEvent): void {
+    if (lightboxAtt) return;
     const next = event.relatedTarget as Node | null;
-    if (next && rootEl?.contains(next)) {
+    if (next && (rootEl?.contains(next) || lightboxEl?.contains(next))) {
       return;
     }
     if (blurRaf !== null) cancelAnimationFrame(blurRaf);
     blurRaf = requestAnimationFrame(() => {
       blurRaf = null;
+      if (lightboxAtt) return;
       const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
-      if (!activeEl || !rootEl?.contains(activeEl)) {
+      if (!activeEl || (!rootEl?.contains(activeEl) && !lightboxEl?.contains(activeEl))) {
         focused = false;
         openPopover = 'none';
+        activeLinkHref = null;
         emitCurrentHtml();
         onfocuschange?.(false);
       }
@@ -1120,6 +1462,20 @@
       <button
         type="button"
         class="rt-btn"
+        title="插入图片（也支持直接粘贴或拖入截图）"
+        aria-label="插入图片"
+        disabled={uploadingAttachment}
+        onmousedown={preventToolbarFocusLoss}
+        onclick={() => imageInputEl?.click()}
+      >
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d={ICONS.image} />
+        </svg>
+      </button>
+
+      <button
+        type="button"
+        class="rt-btn"
         title="清除格式"
         aria-label="清除格式"
         onmousedown={preventToolbarFocusLoss}
@@ -1129,6 +1485,15 @@
           <path d={ICONS.clearFormat} />
         </svg>
       </button>
+
+      <input
+        bind:this={imageInputEl}
+        type="file"
+        accept="image/png,image/jpeg,image/webp"
+        multiple
+        class="rt-hidden-file"
+        onchange={handleImagePickerChange}
+      />
 
       <!-- Floating Text Color Popover -->
       {#if openPopover === 'color'}
@@ -1188,11 +1553,31 @@
     </div>
   </div>
 
+  {#if activeLinkHref}
+    <div class="rt-link-bar" role="status">
+      <span class="rt-link-url" title={activeLinkHref}>{activeLinkHref}</span>
+      <button
+        type="button"
+        class="rt-link-open-btn"
+        onmousedown={preventToolbarFocusLoss}
+        onclick={() => {
+          const targetUrl = activeLinkHref;
+          activeLinkHref = null;
+          if (targetUrl) void openExternalUrl(targetUrl).catch(() => {});
+        }}
+      >
+        打开 ↗
+      </button>
+      <span class="rt-link-hint">({linkShortcutLabel}+点击直达)</span>
+    </div>
+  {/if}
+
   <!-- Native ContentEditable Rich Body -->
   <div
     bind:this={editorEl}
     class="rich-editor-body zm-scroll"
     class:is-empty={isEmpty}
+    class:is-drop-image={isDraggingImage}
     contenteditable="true"
     role="textbox"
     tabindex="0"
@@ -1205,6 +1590,10 @@
         openPopover = 'none';
       }
     }}
+    onclick={handleEditorClick}
+    ondragover={handleEditorDragOver}
+    ondragleave={handleEditorDragLeave}
+    ondrop={handleEditorDrop}
     oncompositionstart={() => {
       isComposing = true;
     }}
@@ -1218,6 +1607,114 @@
     onkeyup={updateToolbarState}
     onmouseup={updateToolbarState}
   ></div>
+
+  {#if uploadingAttachment || attachmentError}
+    <div class="att-status-row" class:is-error={Boolean(attachmentError)}>
+      <span>{attachmentError ?? '正在保存截图…'}</span>
+      {#if attachmentError}
+        <button
+          type="button"
+          class="att-status-close"
+          aria-label="关闭提示"
+          onclick={() => {
+            attachmentError = null;
+          }}
+        >
+          ×
+        </button>
+      {/if}
+    </div>
+  {/if}
+
+  {#if attachments.length > 0}
+    <div class="att-strip" aria-label="已附加的截图">
+      {#each attachments as att (att)}
+        <div class="att-thumb">
+          <button
+            type="button"
+            class="att-thumb-open"
+            title="点击查看大图"
+            onmousedown={preventToolbarFocusLoss}
+            onclick={() => {
+              lightboxAtt = att;
+              lightboxCopyState = 'idle';
+            }}
+          >
+            <img
+              src={resolveAttachmentUrl(att)}
+              alt="便签截图"
+              loading="lazy"
+              draggable="false"
+            />
+          </button>
+          <button
+            type="button"
+            class="att-thumb-remove"
+            title="移除截图"
+            aria-label="移除截图"
+            onmousedown={preventToolbarFocusLoss}
+            onclick={(e) => {
+              e.stopPropagation();
+              removeAttachment(att);
+            }}
+          >
+            ×
+          </button>
+        </div>
+      {/each}
+    </div>
+  {/if}
+
+  {#if lightboxAtt}
+    <div
+      bind:this={lightboxEl}
+      use:portalToBody
+      class="att-lightbox-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="截图大图预览"
+      tabindex="-1"
+      onclick={(e) => {
+        if (e.target === e.currentTarget) {
+          closeLightbox();
+        }
+      }}
+      onkeydown={(e) => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          closeLightbox();
+        }
+      }}
+    >
+      <div class="att-lightbox-bar">
+        <button
+          type="button"
+          class="att-lightbox-btn"
+          onclick={() => void handleCopyLightboxImage()}
+        >
+          {lightboxCopyState === 'copied'
+            ? '已复制 ✓'
+            : lightboxCopyState === 'error'
+              ? '复制失败'
+              : '复制图片'}
+        </button>
+        <button
+          type="button"
+          class="att-lightbox-btn is-close"
+          onclick={closeLightbox}
+        >
+          关闭 (Esc)
+        </button>
+      </div>
+      <img
+        class="att-lightbox-img"
+        src={resolveAttachmentUrl(lightboxAtt)}
+        alt="截图大图"
+        draggable="false"
+      />
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -1575,6 +2072,199 @@
 
   .rich-editor-body :global(p:last-child) {
     margin-bottom: 0;
+  }
+
+  .rich-editor-body :global(a) {
+    color: var(--accent);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    cursor: pointer;
+    word-break: break-all;
+  }
+
+  .rich-editor-body.is-drop-image {
+    outline: 1.5px dashed var(--accent);
+    outline-offset: -2px;
+    border-radius: 6px;
+    background: var(--accent-soft);
+  }
+
+  .rt-hidden-file {
+    display: none;
+  }
+
+  .rt-link-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 7px;
+    margin: 2px 4px 2px;
+    border-radius: 6px;
+    background: var(--bg-chip);
+    border: 1px solid var(--border-subtle);
+    font-size: 10.5px;
+    color: var(--text-secondary);
+  }
+
+  .rt-link-url {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-primary);
+  }
+
+  .rt-link-open-btn {
+    border: 0;
+    border-radius: 5px;
+    background: var(--accent);
+    color: var(--accent-contrast, #ffffff);
+    font-size: 10px;
+    font-weight: 600;
+    padding: 2px 7px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .rt-link-hint {
+    font-size: 9.5px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .att-status-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 3px 8px;
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .att-status-row.is-error {
+    color: var(--danger, #e5484d);
+  }
+
+  .att-status-close {
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font-size: 13px;
+    cursor: pointer;
+    padding: 0 2px;
+  }
+
+  .att-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 6px 4px;
+    border-top: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+  }
+
+  .att-thumb {
+    position: relative;
+    height: 72px;
+    min-width: 54px;
+    max-width: 118px;
+    border-radius: 7px;
+    overflow: hidden;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-chip);
+    flex-shrink: 0;
+  }
+
+  .att-thumb-open {
+    display: block;
+    width: 100%;
+    height: 100%;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    cursor: zoom-in;
+  }
+
+  .att-thumb-open img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+
+  .att-thumb-remove {
+    position: absolute;
+    top: 3px;
+    right: 3px;
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: rgba(15, 23, 42, 0.72);
+    color: #ffffff;
+    font-size: 12px;
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity 120ms ease, background-color 120ms ease;
+  }
+
+  .att-thumb:hover .att-thumb-remove,
+  .att-thumb-remove:focus-visible {
+    opacity: 1;
+  }
+
+  .att-thumb-remove:hover {
+    background: var(--danger, #e5484d);
+  }
+
+  .att-lightbox-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 9999;
+    background: rgba(10, 14, 24, 0.84);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 12px;
+  }
+
+  .att-lightbox-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .att-lightbox-btn {
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.14);
+    color: #ffffff;
+    font-size: 11.5px;
+    padding: 4px 11px;
+    cursor: pointer;
+    transition: background-color 120ms ease;
+  }
+
+  .att-lightbox-btn:hover {
+    background: rgba(255, 255, 255, 0.24);
+  }
+
+  .att-lightbox-img {
+    max-width: calc(100vw - 24px);
+    max-height: calc(100vh - 64px);
+    object-fit: contain;
+    border-radius: 8px;
+    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.45);
   }
 
   @media (prefers-reduced-motion: reduce) {

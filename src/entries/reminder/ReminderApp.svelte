@@ -338,7 +338,7 @@
     busyNoteIds = { ...busyNoteIds, [item.id]: true };
     try {
       const updated = await completeReminderNote(item.id);
-      if (updated?.isDone) {
+      if (updated && (updated.isDone || Boolean(updated.remindRepeat))) {
         if (settings.soundEnabled) {
           playSkinSound(resolvedSkin, 'check');
         }

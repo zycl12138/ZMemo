@@ -323,10 +323,6 @@ impl PetBody {
         if self.sleeping || self.pose != "walk" {
             return 0.0;
         }
-        if self.ball_active {
-            // Ball play is animated in place, inside the logical pet canvas.
-            return self.ball_vx.abs();
-        }
         let speed = if self.chasing_cursor || self.surface == PetSurface::Air {
             self.vx.hypot(self.vy)
         } else {
@@ -380,6 +376,9 @@ impl PetBody {
             bubble_wing_left: 0.0,
             bubble_wing_right: 0.0,
             bubble_wing_bottom: 0.0,
+            native_toy_active: false,
+            toy_world_x: None,
+            toy_world_y: None,
         }
     }
 
@@ -2855,6 +2854,14 @@ pub fn resolve_locomotion_anim(current_anim: &str, speed_logical: f64) -> &'stat
     }
 }
 
+/// Horizontal distance (in monitor coordinate space) from pet center to the front paw / nose
+/// strike point so the pet ALWAYS stops right in front of a ball, toy, or cursor instead of
+/// trampling over it or running while the toy is already at its feet.
+pub fn paw_reach_physical(body: &PetBody, scale: f64) -> f64 {
+    let half_body = (body.sprite_width.max(56.0) * 0.46).max(28.0);
+    (half_body + 16.0) * sanitize_scale(scale)
+}
+
 /// Advance Oneko-style cursor chase across ALL monitor arrangements (horizontal, vertical, L-shaped,
 /// negative coords, uneven heights, mixed DPI) with smooth acceleration/deceleration and zero teleports.
 pub fn step_chase_cursor(
@@ -2863,7 +2870,8 @@ pub fn step_chase_cursor(
     dt: f64,
     monitors: &[MonitorRect],
 ) -> bool {
-    step_chase_cursor_with_stop_dist(body, cursor, dt, monitors, PET_CHASE_STOP_DIST)
+    let stop_dist = (body.sprite_width * 0.5 + 16.0).max(PET_CHASE_STOP_DIST);
+    step_chase_cursor_with_stop_dist(body, cursor, dt, monitors, stop_dist)
 }
 
 /// Advance cursor approach stopping cleanly at `stop_dist` so clicks are never blocked.
@@ -3039,52 +3047,155 @@ pub fn step_chase_cursor_with_stop_dist(
     true
 }
 
-/// Step the mini-ball bounce inside the pet's dynamically-sized logical canvas.
-/// Returns `true` while the ball is still actively bouncing, `false` when finished.
-pub fn step_ball(body: &mut PetBody, dt: f64) -> bool {
+/// Result of stepping an independent desktop wool ball + pet paw-reach chase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorldBallStepResult {
+    pub still_active: bool,
+    pub pet_moved: bool,
+    /// True when the pet has arrived right at paw-reach in front of the ball (not trampling it).
+    pub at_paw_reach: bool,
+    /// True when the pet is waiting in place looking up while the ball bounces high overhead.
+    pub waiting_overhead: bool,
+}
+
+/// Step a completely independent desktop wool-ball (`ball_world_x`, `ball_height` above desktop
+/// floor) across `[min_pet_x..max_pet_x]` with real gravity, floor bounces, rolling spin, and
+/// authentic paw-reach cat chasing:
+/// - The ball flies & bounces freely hundreds of pixels ahead of the pet (ZERO leash/tether!).
+/// - The pet sprints toward `ball_world_x - side * paw_reach` and BRAKES cleanly right in front
+///   of the ball so it NEVER runs forward while the ball is already at its feet.
+/// - If the ball is bouncing high overhead, the pet pauses looking up instead of pacing blindly.
+#[allow(clippy::too_many_arguments)]
+pub fn step_world_ball(
+    body: &mut PetBody,
+    ball_world_x: &mut f64,
+    ball_height: &mut f64,
+    ball_world_vx: &mut f64,
+    ball_height_vy: &mut f64,
+    ball_rot_rad: &mut f64,
+    min_pet_x: f64,
+    max_pet_x: f64,
+    scale: f64,
+    hold_in_place: bool,
+    dt: f64,
+) -> WorldBallStepResult {
     if !body.ball_active {
-        return false;
+        return WorldBallStepResult {
+            still_active: false,
+            pet_moved: false,
+            at_paw_reach: false,
+            waiting_overhead: false,
+        };
     }
-    let dt = dt.clamp(0.001, 0.05);
+    let dt = dt.clamp(0.004, 0.05);
+    let scale = sanitize_scale(scale);
+    body.sync_scale_preserving_feet(scale);
     let stage = body.window_size.max(PET_WINDOW_SIZE);
-    let min_x = 18.0;
-    let max_x = (stage - 22.0).max(min_x + 20.0);
-    let min_y = 22.0;
-    let floor_y = (stage - 16.0).max(min_y + 20.0);
+    let pet_sz = stage * scale;
+    let paw_reach = paw_reach_physical(body, scale);
 
-    body.ball_vy += 980.0 * dt;
-    body.ball_x += body.ball_vx * dt;
-    body.ball_y += body.ball_vy * dt;
+    let ball_min_world_x = min_pet_x + 22.0 * scale;
+    let ball_max_world_x = (max_pet_x + pet_sz - 22.0 * scale).max(ball_min_world_x + 24.0 * scale);
+    let max_height = 240.0_f64;
 
-    if body.ball_x < min_x {
-        body.ball_x = min_x;
-        body.ball_vx = body.ball_vx.abs() * 0.82;
-    } else if body.ball_x > max_x {
-        body.ball_x = max_x;
-        body.ball_vx = -body.ball_vx.abs() * 0.82;
+    // 1. Free 2D ball flight + floor bounce + rolling friction + true rolling spin
+    *ball_height_vy -= 1150.0 * dt;
+    *ball_world_x += *ball_world_vx * scale * dt;
+    *ball_height += *ball_height_vy * dt;
+
+    if *ball_world_x < ball_min_world_x {
+        *ball_world_x = ball_min_world_x;
+        *ball_world_vx = ball_world_vx.abs() * 0.78;
+    } else if *ball_world_x > ball_max_world_x {
+        *ball_world_x = ball_max_world_x;
+        *ball_world_vx = -ball_world_vx.abs() * 0.78;
     }
 
-    if body.ball_y < min_y {
-        body.ball_y = min_y;
-        body.ball_vy = body.ball_vy.abs() * 0.75;
-    } else if body.ball_y >= floor_y {
-        body.ball_y = floor_y;
-        body.ball_vy = -body.ball_vy.abs() * 0.74;
-        body.ball_vx *= 0.88;
-        if body.ball_vy.abs() < 45.0 && body.ball_vx.abs() < 18.0 {
-            body.ball_active = false;
-            body.ball_vx = 0.0;
-            body.ball_vy = 0.0;
-            return false;
+    if *ball_height > max_height {
+        *ball_height = max_height;
+        *ball_height_vy = -ball_height_vy.abs() * 0.45;
+    } else if *ball_height <= 0.0 {
+        *ball_height = 0.0;
+        if ball_height_vy.abs() > 58.0 {
+            *ball_height_vy = ball_height_vy.abs() * 0.64;
+            *ball_world_vx *= 0.86;
+        } else {
+            *ball_height_vy = 0.0;
+            *ball_world_vx *= 0.24_f64.powf(dt);
         }
     }
 
-    body.facing = if body.ball_x < stage * 0.5 {
-        PetFacing::Left
+    *ball_rot_rad = (*ball_rot_rad + (*ball_world_vx * dt) / 10.5) % std::f64::consts::TAU;
+
+    // 2. Smart paw-reach chasing: NEVER run forward while the ball is already at/under paws!
+    let prev_x = body.x;
+    let pet_cx = body.center_x();
+    let dx_center = *ball_world_x - pet_cx;
+    let side = if dx_center.abs() > 2.0 * scale {
+        dx_center.signum()
+    } else if ball_world_vx.abs() > 8.0 {
+        ball_world_vx.signum()
+    } else if body.facing == PetFacing::Left {
+        -1.0
     } else {
-        PetFacing::Right
+        1.0
     };
-    true
+    let paw_gap = dx_center.abs() - paw_reach;
+    let at_paw_reach = paw_gap <= 18.0 * scale;
+    let waiting_overhead = at_paw_reach && *ball_height > 48.0;
+
+    if dx_center.abs() > 4.0 * scale {
+        body.facing = if dx_center < 0.0 {
+            PetFacing::Left
+        } else {
+            PetFacing::Right
+        };
+    }
+
+    if hold_in_place || at_paw_reach {
+        // Brake cleanly right in front of the ball (or during paw strike / reaction beat)
+        body.vx *= 0.65;
+        if body.vx.abs() < 6.0 * scale {
+            body.vx = 0.0;
+        }
+    } else {
+        // Sprint toward the paw-reach intercept point right beside the ball
+        let stop_pet_x = (*ball_world_x - side * paw_reach - pet_sz * 0.5).clamp(min_pet_x, max_pet_x);
+        let run_dx = stop_pet_x - body.x;
+        if run_dx.abs() > 4.0 * scale {
+            let desired_speed = (285.0 * scale).min((run_dx.abs() * 4.5).max(110.0 * scale));
+            let target_vx = run_dx.signum() * desired_speed;
+            let max_dv = PET_CHASE_ACCEL * 1.1 * scale * dt;
+            body.vx += (target_vx - body.vx).clamp(-max_dv, max_dv);
+            body.x = (body.x + body.vx * dt).clamp(min_pet_x, max_pet_x);
+        } else {
+            body.vx = 0.0;
+        }
+    }
+    let pet_moved = (body.x - prev_x).abs() > 0.05;
+
+    // Update fallback local coords for browser mock / diagnostics
+    let floor_local_y = (stage - 16.0).max(36.0);
+    body.ball_x = ((*ball_world_x - body.x) / scale).clamp(16.0, stage - 20.0);
+    body.ball_y = (floor_local_y - *ball_height).clamp(18.0, floor_local_y);
+    body.ball_vx = *ball_world_vx;
+    body.ball_vy = -*ball_height_vy;
+
+    let ball_stopped = *ball_height <= 0.5 && ball_height_vy.abs() < 25.0 && ball_world_vx.abs() < 18.0;
+    let still_active = !(ball_stopped && (at_paw_reach || (body.x - prev_x).abs() < 0.05 && body.vx.abs() < 5.0 * scale));
+    if !still_active {
+        body.ball_active = false;
+        body.ball_vx = 0.0;
+        body.ball_vy = 0.0;
+        body.vx = 0.0;
+    }
+
+    WorldBallStepResult {
+        still_active,
+        pet_moved,
+        at_paw_reach,
+        waiting_overhead,
+    }
 }
 
 // ============================================================================

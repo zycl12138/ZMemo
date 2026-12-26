@@ -28,6 +28,7 @@
     onStickyHover,
     onStickySleep,
     onUpdateDraftProbe,
+    openExternalUrl,
     resizeSticky,
     setStickyAlwaysOnTop,
     setStickyBackdrop,
@@ -43,6 +44,7 @@
     GroupDto,
     InWindowPetHostDto,
     NoteDto,
+    RemindRepeat,
     StickyWindowDto,
     UnlistenFn,
     UpdateNoteInput
@@ -63,6 +65,8 @@
     formatShortDateTime,
     isCrossDayNote
   } from '../../lib/utils/format';
+  import { formatRemindRepeatLabel, parseQuickNoteInput } from '../../lib/utils/quickParse';
+  import { splitTextWithLinks } from '../../lib/utils/richtext';
   import {
     buildNoteUpdatePatch,
     createNoteEditSnapshot,
@@ -136,6 +140,8 @@
   let skinPickerOpen = $state(false);
   let celebrating = $state(false);
   let quickAdd = $state('');
+  let quickParseBypassed = $state(false);
+  let quickParseNow = $state(Date.now());
   let isComposing = $state(false);
 
   // List & Compose specific states
@@ -251,6 +257,10 @@
   const hideSkinMascot = $derived(settings.petId !== 'none' || isComposeMode);
 
   const groupMap = $derived(new Map(groups.map((g) => [g.id, g])));
+  const quickParsed = $derived.by(() => parseQuickNoteInput(quickAdd, groups, quickParseNow));
+  const showQuickParseBar = $derived(
+    !quickParseBypassed && quickParsed.hasParsedMeta && quickAdd.trim().length > 0
+  );
   const listQuickGroupId = $derived.by(() => {
     if (!listQuickGroupOverride || listQuickGroupOverride.forTab !== selectedGroupFilterId) {
       return selectedGroupFilterId;
@@ -1146,6 +1156,12 @@
     event.preventDefault();
   }
 
+  function handleReadonlyLinkClick(event: MouseEvent, href: string): void {
+    event.preventDefault();
+    event.stopPropagation();
+    void openExternalUrl(href).catch(() => {});
+  }
+
   function isRemindOverdue(note: NoteDto): boolean {
     return note.remindAt !== null && !note.isDone && note.remindAt < nowTick;
   }
@@ -1154,8 +1170,14 @@
     remindEditingId = remindEditingId === noteId ? null : noteId;
   }
 
-  async function handleSetRemind(note: NoteDto, next: number | null): Promise<void> {
-    if (next === note.remindAt) {
+  async function handleSetRemind(
+    note: NoteDto,
+    next: number | null,
+    nextRepeat: RemindRepeat | null = null
+  ): Promise<void> {
+    const normalizedRepeat = next === null ? null : (nextRepeat ?? null);
+    const currentRepeat = note.remindRepeat ?? null;
+    if (next === note.remindAt && normalizedRepeat === currentRepeat) {
       remindEditingId = null;
       return;
     }
@@ -1170,13 +1192,24 @@
       : null;
     const submittedDraft = isCurrentSingle ? buildSingleDraft() : null;
     const payload: UpdateNoteInput =
-      next === null ? { id: note.id, clearRemind: true } : { id: note.id, remindAt: next };
+      next === null
+        ? { id: note.id, clearRemind: true }
+        : {
+            id: note.id,
+            remindAt: next,
+            ...(normalizedRepeat === null
+              ? { clearRemindRepeat: true }
+              : { remindRepeat: normalizedRepeat })
+          };
     try {
       const updated = await updateNote(payload);
       remindEditingId = null;
       dismissStickyActionError();
       if (noteItem && noteItem.id === updated.id && submittedDraft && submittedSnapshot) {
-        reconcileSingleNoteMetadataSave(updated, submittedDraft, submittedSnapshot, ['remindAt']);
+        reconcileSingleNoteMetadataSave(updated, submittedDraft, submittedSnapshot, [
+          'remindAt',
+          'remindRepeat'
+        ]);
       }
       nowTick = Date.now();
       await refreshContent();
@@ -1219,14 +1252,20 @@
     try {
       const updated = await toggleNoteDone(note.id);
       dismissStickyActionError();
-      if (updated.isDone) {
+      const rolledRecurring =
+        !note.isDone &&
+        Boolean(note.remindRepeat) &&
+        !updated.isDone &&
+        updated.remindAt !== note.remindAt;
+      const isCompletedAction = updated.isDone || rolledRecurring;
+      if (isCompletedAction) {
         triggerCelebration();
         if (settings.soundEnabled) playSkinSound(resolvedSkin, 'check');
       } else if (settings.soundEnabled) {
         playSkinSound(resolvedSkin, 'uncheck');
       }
       await refreshContent();
-      if (updated.isDone) {
+      if (isCompletedAction) {
         const remaining = isListMode
           ? activeListNotes.length
           : isGroupMode
@@ -1248,13 +1287,21 @@
     }
   }
 
-  async function handleQuickAddNote(): Promise<void> {
+  function handleQuickAddInput(): void {
+    quickParseNow = Date.now();
+    if (!quickAdd.trim()) {
+      quickParseBypassed = false;
+    }
+    notifyTyping();
+  }
+
+  async function handleQuickAddNote(forceRaw = false): Promise<void> {
     if (!sticky || addingQuickNote) return;
-    const title = quickAdd.trim();
-    if (!title) return;
+    const rawText = quickAdd.trim();
+    if (!rawText) return;
     addingQuickNote = true;
 
-    const targetGroupId =
+    const defaultGroupId =
       sticky.targetType === 'group'
         ? sticky.targetId
         : sticky.targetType === 'list'
@@ -1263,13 +1310,23 @@
             ? composeGroupId
             : null;
 
+    const parsed = parseQuickNoteInput(rawText, groups, Date.now());
+    const useParsed = !forceRaw && !quickParseBypassed && parsed.hasParsedMeta;
+    const finalTitle = useParsed ? parsed.title : rawText;
+    const targetGroupId = useParsed && parsed.groupId ? parsed.groupId : defaultGroupId;
+    const remindAt = useParsed ? parsed.remindAt : null;
+    const remindRepeat = useParsed ? parsed.remindRepeat : null;
+
     try {
       await createNote({
-        title,
-        groupId: targetGroupId
+        title: finalTitle,
+        groupId: targetGroupId,
+        remindAt,
+        remindRepeat
       });
       dismissStickyActionError();
       quickAdd = '';
+      quickParseBypassed = false;
       if (settings.soundEnabled) playSkinSound(resolvedSkin, 'create');
       emitPet({ type: 'note-added' });
       void emitPetSignal('note-added').catch(() => {});
@@ -1406,6 +1463,45 @@
   }
 </script>
 
+{#snippet quickParsePreview(isCompose: boolean)}
+  {#if showQuickParseBar}
+    <div class="sticky-quick-parse-bar" class:is-compose-parse={isCompose} aria-live="polite">
+      <span class="sticky-parse-label">识别</span>
+      {#if quickParsed.remindAt !== null}
+        <span class="sticky-parse-chip is-accent">
+          {formatShortDateTime(quickParsed.remindAt, quickParseNow)}
+        </span>
+      {/if}
+      {#if quickParsed.remindRepeat}
+        <span class="sticky-parse-chip is-accent">
+          ↻ {formatRemindRepeatLabel(quickParsed.remindRepeat)}
+        </span>
+      {/if}
+      {#if quickParsed.groupName}
+        <span class="sticky-parse-chip">
+          <span
+            class="group-dot"
+            style={`background:${quickParsed.groupColor ?? 'var(--accent)'}`}
+          ></span>
+          {quickParsed.groupName}
+        </span>
+      {/if}
+      <button
+        type="button"
+        class="sticky-parse-raw-btn"
+        title="按原文保存（也可按 Shift+Enter）"
+        onclick={() => {
+          quickParseBypassed = true;
+          if (isCompose) composeInputEl?.focus();
+          else listQuickInputEl?.focus();
+        }}
+      >
+        × 按原文
+      </button>
+    </div>
+  {/if}
+{/snippet}
+
 {#snippet rowRemindTrigger(item: NoteDto)}
   {#if item.remindAt}
     <button
@@ -1414,13 +1510,18 @@
       class:is-overdue={isRemindOverdue(item)}
       class:is-done={item.isDone}
       data-remind-trigger
-      title="点击修改或清除提醒时间"
+      title={item.remindRepeat
+        ? `点击修改或清除提醒（${formatRemindRepeatLabel(item.remindRepeat)}重复）`
+        : '点击修改或清除提醒时间'}
       onclick={() => toggleRemindEditor(item.id)}
     >
       <svg viewBox="0 0 16 16" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d={ICONS.clock} />
       </svg>
       <span>{formatShortDateTime(item.remindAt, nowTick)}</span>
+      {#if item.remindRepeat}
+        <span class="remind-repeat-tag">↻{formatRemindRepeatLabel(item.remindRepeat)}</span>
+      {/if}
     </button>
   {:else if !item.isDone}
     <button
@@ -1732,11 +1833,11 @@
               isComposing = false;
               compositionEndedAt = Date.now();
             }}
-            oninput={notifyTyping}
+            oninput={handleQuickAddInput}
             onkeydown={(e) => {
               if (isQuickAddEnter(e)) {
                 e.preventDefault();
-                void handleQuickAddNote();
+                void handleQuickAddNote(e.shiftKey);
               } else if (e.key === 'Escape') {
                 skinPickerOpen = false;
               }
@@ -1759,6 +1860,7 @@
             </button>
           {/if}
         </div>
+        {@render quickParsePreview(true)}
         {#if stickyActionError}
           <div class="sticky-action-error is-compose-error" role="alert">
             <span>{stickyActionError}</span>
@@ -2010,7 +2112,9 @@
                       <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                         <path d={ICONS.clock} />
                       </svg>
-                      <span>提醒：{formatShortDateTime(noteItem.remindAt, nowTick)}</span>
+                      <span>
+                        提醒：{formatShortDateTime(noteItem.remindAt, nowTick)}{#if noteItem.remindRepeat} · ↻{formatRemindRepeatLabel(noteItem.remindRepeat)}{/if}
+                      </span>
                     </button>
                   {:else if !noteItem.isDone}
                     <button
@@ -2034,8 +2138,9 @@
               {#if remindEditingId === noteItem.id}
                 <RemindEditor
                   value={noteItem.remindAt}
-                  onsave={(next) => {
-                    if (noteItem) void handleSetRemind(noteItem, next);
+                  repeat={noteItem.remindRepeat ?? null}
+                  onsave={(next, nextRepeat) => {
+                    if (noteItem) void handleSetRemind(noteItem, next, nextRepeat);
                   }}
                   oncancel={() => {
                     remindEditingId = null;
@@ -2186,15 +2291,16 @@
                   isComposing = false;
                   compositionEndedAt = Date.now();
                 }}
-                oninput={notifyTyping}
+                oninput={handleQuickAddInput}
                 onkeydown={(e) => {
                   if (isQuickAddEnter(e)) {
                     e.preventDefault();
-                    void handleQuickAddNote();
+                    void handleQuickAddNote(e.shiftKey);
                   }
                 }}
               />
             </div>
+            {@render quickParsePreview(false)}
 
             {#if activeListNotes.length === 0 && doneListNotes.length === 0}
               <div class="sticky-empty">当前列表暂无条目</div>
@@ -2208,7 +2314,20 @@
                       ontoggle={() => void handleToggle(item)}
                     />
                     <div class="list-row-content">
-                      <span class="todo-title-text group-row-text">{item.title}</span>
+                      <span class="todo-title-text group-row-text">
+                        {#each splitTextWithLinks(item.title) as seg, idx (idx)}
+                          {#if seg.href}
+                            <a
+                              class="sticky-inline-link"
+                              href={seg.href}
+                              title={`点击打开 ${seg.href}`}
+                              onclick={(e) => handleReadonlyLinkClick(e, seg.href!)}
+                            >{seg.text}</a>
+                          {:else}
+                            {seg.text}
+                          {/if}
+                        {/each}
+                      </span>
                       <span class="row-meta">
                         {#if isCrossDayNote(item.createdAt, nowTick)}
                           <span class="row-recorded-chip" title="录入时间">
@@ -2230,7 +2349,8 @@
                     <div class="row-remind-editor">
                       <RemindEditor
                         value={item.remindAt}
-                        onsave={(next) => void handleSetRemind(item, next)}
+                        repeat={item.remindRepeat ?? null}
+                        onsave={(next, nextRepeat) => void handleSetRemind(item, next, nextRepeat)}
                         oncancel={() => {
                           remindEditingId = null;
                         }}
@@ -2299,14 +2419,15 @@
                 isComposing = false;
                 compositionEndedAt = Date.now();
               }}
-              oninput={notifyTyping}
+              oninput={handleQuickAddInput}
               onkeydown={(e) => {
                 if (isQuickAddEnter(e)) {
                   e.preventDefault();
-                  void handleQuickAddNote();
+                  void handleQuickAddNote(e.shiftKey);
                 }
               }}
             />
+            {@render quickParsePreview(false)}
 
             {#if sortedGroupNotes.length === 0}
               <div class="sticky-empty">此分组暂无条目</div>
@@ -2321,7 +2442,18 @@
                     />
                     <div class="list-row-content">
                       <span class="todo-title-text group-row-text" class:is-done={item.isDone}>
-                        {item.title}
+                        {#each splitTextWithLinks(item.title) as seg, idx (idx)}
+                          {#if seg.href}
+                            <a
+                              class="sticky-inline-link"
+                              href={seg.href}
+                              title={`点击打开 ${seg.href}`}
+                              onclick={(e) => handleReadonlyLinkClick(e, seg.href!)}
+                            >{seg.text}</a>
+                          {:else}
+                            {seg.text}
+                          {/if}
+                        {/each}
                       </span>
                       <span class="row-meta">
                         {#if isCrossDayNote(item.createdAt, nowTick)}
@@ -2337,7 +2469,8 @@
                     <div class="row-remind-editor">
                       <RemindEditor
                         value={item.remindAt}
-                        onsave={(next) => void handleSetRemind(item, next)}
+                        repeat={item.remindRepeat ?? null}
+                        onsave={(next, nextRepeat) => void handleSetRemind(item, next, nextRepeat)}
                         oncancel={() => {
                           remindEditingId = null;
                         }}
@@ -3233,6 +3366,70 @@
     padding: 2px 0 6px 4px;
   }
 
+  .remind-repeat-tag {
+    font-size: 9.5px;
+    font-weight: 600;
+    opacity: 0.92;
+  }
+
+  .sticky-quick-parse-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 7px;
+    border-radius: 7px;
+    background: var(--bg-chip);
+    border: 1px solid var(--border-subtle);
+    font-size: 10.5px;
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .sticky-quick-parse-bar.is-compose-parse {
+    margin: 4px 6px 2px;
+  }
+
+  .sticky-parse-label {
+    color: var(--text-muted);
+    font-size: 10px;
+  }
+
+  .sticky-parse-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+    line-height: 1.38;
+  }
+
+  .sticky-parse-chip.is-accent {
+    background: var(--accent-soft);
+    border-color: transparent;
+    color: var(--accent);
+    font-weight: 500;
+  }
+
+  .sticky-parse-raw-btn {
+    margin-left: auto;
+    border: 0;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 10px;
+    cursor: pointer;
+    padding: 1px 4px;
+    border-radius: 4px;
+  }
+
+  .sticky-parse-raw-btn:hover {
+    color: var(--text-primary);
+    background: var(--bg-card);
+  }
+
   /* Group & Independent List Checklist Mode */
   .group-sticky-wrap {
     flex: 1;
@@ -3452,6 +3649,17 @@
     font-size: var(--zm-font-title, 13px);
     line-height: 1.4;
     color: var(--text-primary);
+  }
+
+  .sticky-inline-link {
+    color: var(--accent);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    cursor: pointer;
+  }
+
+  .sticky-inline-link:hover {
+    opacity: 0.85;
   }
 
   @media (prefers-reduced-motion: reduce) {

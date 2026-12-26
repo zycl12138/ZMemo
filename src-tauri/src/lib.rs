@@ -28,6 +28,35 @@ pub fn flush_state_before_exit(app: &AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .register_uri_scheme_protocol("zmemo-att", |ctx, request| {
+            let build_err = |status: u16, msg: &str| {
+                tauri::http::Response::builder()
+                    .status(status)
+                    .header("Content-Type", "text/plain; charset=utf-8")
+                    .header("Access-Control-Allow-Origin", "*")
+                    .body(msg.as_bytes().to_vec())
+                    .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
+            };
+            let raw_path = request.uri().path().trim_start_matches('/');
+            if !crate::db::repository::is_valid_attachment_filename(raw_path) {
+                return build_err(400, "invalid attachment filename");
+            }
+            let Ok(dir) = commands::notes::attachments_dir(ctx.app_handle()) else {
+                return build_err(500, "attachments dir unavailable");
+            };
+            let full_path = dir.join(raw_path);
+            let Ok(bytes) = std::fs::read(&full_path) else {
+                return build_err(404, "attachment not found");
+            };
+            let mime = commands::notes::mime_for_attachment(raw_path);
+            tauri::http::Response::builder()
+                .status(200)
+                .header("Content-Type", mime)
+                .header("Cache-Control", "public, max-age=31536000, immutable")
+                .header("Access-Control-Allow-Origin", "*")
+                .body(bytes)
+                .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
+        })
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             if args.iter().any(|a| a == "--autostart") {
                 diagnostics::record_log(
@@ -76,8 +105,11 @@ pub fn run() {
             let repo = NoteRepository::open(&db_path)?;
             let settings = repo.get_settings()?;
 
-            // Silently archive done items past configured threshold on launch
+            // Silently archive done items past configured threshold and prune >30d trash on launch
             let _ = repo.run_auto_archive();
+            if repo.purge_expired_trash(30).unwrap_or(0) > 0 {
+                commands::notes::prune_unreferenced_attachments(app.handle(), &repo);
+            }
 
             let started_by_autostart = std::env::args().any(|arg| arg == "--autostart");
             let start_collapsed = started_by_autostart
@@ -181,6 +213,7 @@ pub fn run() {
             // Groups & Notes CRUD
             commands::notes::list_groups,
             commands::notes::create_group,
+            commands::notes::update_group,
             commands::notes::delete_group,
             commands::notes::list_notes,
             commands::notes::create_note,
@@ -190,9 +223,17 @@ pub fn run() {
             commands::notes::pin_note_to_menubar,
             commands::notes::delete_note,
             commands::notes::restore_note,
+            commands::notes::list_deleted_notes,
+            commands::notes::purge_note,
+            commands::notes::empty_trash,
             commands::notes::run_auto_archive,
             commands::notes::export_notes,
             commands::notes::export_notes_to_file,
+            commands::notes::preview_notes_import,
+            commands::notes::import_notes_json,
+            commands::notes::open_external_url,
+            commands::notes::save_note_attachment,
+            commands::notes::delete_note_attachment,
             // Drawer docking & control
             commands::drawer::get_drawer_state,
             commands::drawer::drawer_expand,

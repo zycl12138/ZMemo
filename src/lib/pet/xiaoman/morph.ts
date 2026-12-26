@@ -29,7 +29,15 @@ export interface TransitionPlan {
 }
 
 const URGENT_CLIPS = new Set<ClipId>(['dangle', 'climb', 'peek', 'airborne']);
-const SIT_ANCHOR_CLIPS = new Set<ClipId>(['groom', 'yawn', 'bat_paw', 'scratch', 'eat', 'alert']);
+const SIT_ANCHOR_CLIPS = new Set<ClipId>([
+  'groom',
+  'yawn',
+  'bat_paw',
+  'scratch',
+  'eat',
+  'alert',
+  'pet_purr'
+]);
 const STAND_ANCHOR_CLIPS = new Set<ClipId>(['stretch', 'pounce', 'hop', 'knead', 'walk', 'trot']);
 const LOAF_ANCHOR_CLIPS = new Set<ClipId>(['belly_roll', 'pout']);
 

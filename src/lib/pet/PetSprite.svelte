@@ -34,6 +34,12 @@
     moveSpeed?: number;
     /** Drag swing tilt angle (deg) forwarded to Xiaoman dangle cadence. */
     dragTiltDeg?: number;
+    /** Active real-time mouse stroking state forwarded to Xiaoman live petting engine. */
+    petting?: boolean;
+    /** Normalized local horizontal cursor bias [-1, 1] while petting. */
+    petBias?: number;
+    /** Normalized local vertical cursor bias [-1, 1] while petting. */
+    petLift?: number;
     /** Optional callback reporting the currently displayed pose so bubbles/hearts track visual height smoothly. */
     onvisualpose?: (visualPose: PetPose) => void;
     /** Optional callback reporting Xiaoman's active clip so desktop silhouette hit-testing stays tight. */
@@ -56,6 +62,9 @@
     peek = false,
     moveSpeed,
     dragTiltDeg = 0,
+    petting = false,
+    petBias = 0,
+    petLift = 0,
     onvisualpose,
     onxiaomanclip
   }: Props = $props();
@@ -676,6 +685,9 @@
       {peek}
       {moveSpeed}
       {dragTiltDeg}
+      {petting}
+      {petBias}
+      {petLift}
       onclipchange={onxiaomanclip}
     />
   </span>

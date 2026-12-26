@@ -281,11 +281,55 @@ pub struct NoteDto {
     pub is_archived: bool,
     pub sort_order: f64,
     pub remind_at: Option<i64>,
+    #[serde(default)]
+    pub remind_repeat: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<i64>,
     pub version: i64,
     pub device_id: String,
     pub sync_status: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateGroupInput {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteBackupImportPreviewDto {
+    pub groups_to_add: usize,
+    pub groups_to_update: usize,
+    pub notes_to_add: usize,
+    pub notes_to_update: usize,
+    pub notes_skipped: usize,
+    pub total_groups: usize,
+    pub total_notes: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteBackupImportResultDto {
+    pub groups_added: usize,
+    pub groups_updated: usize,
+    pub notes_added: usize,
+    pub notes_updated: usize,
+    pub notes_skipped: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedAttachmentDto {
+    pub filename: String,
+    pub url: String,
+    pub size_bytes: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -710,6 +754,8 @@ pub struct CreateNoteInput {
     pub group_id: Option<String>,
     #[serde(default)]
     pub remind_at: Option<i64>,
+    #[serde(default)]
+    pub remind_repeat: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -731,6 +777,10 @@ pub struct UpdateNoteInput {
     #[serde(default)]
     pub clear_remind: Option<bool>,
     #[serde(default)]
+    pub remind_repeat: Option<String>,
+    #[serde(default)]
+    pub clear_remind_repeat: Option<bool>,
+    #[serde(default)]
     pub expected_version: Option<i64>,
     #[serde(default)]
     pub base_title: Option<String>,
@@ -740,6 +790,8 @@ pub struct UpdateNoteInput {
     pub base_group_id: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub base_remind_at: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub base_remind_repeat: Option<Option<String>>,
     #[serde(default)]
     pub base_is_pinned: Option<bool>,
 }
@@ -1023,6 +1075,15 @@ pub struct DesktopPetStateDto {
     /// Temporary transparent logical wing height added below the stage for bottom fallback bubbles.
     #[serde(default)]
     pub bubble_wing_bottom: f64,
+    /// True when the toy/ball is currently rendered by the independent zero-WebView native toy window.
+    #[serde(default)]
+    pub native_toy_active: bool,
+    /// Independent desktop world X of the active toy/ball (logical pts on macOS; physical px on Windows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toy_world_x: Option<f64>,
+    /// Independent desktop world Y of the active toy/ball (logical pts on macOS; physical px on Windows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toy_world_y: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

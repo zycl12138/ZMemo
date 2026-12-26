@@ -63,6 +63,7 @@ pub fn init_schema(conn: &mut Connection) -> Result<(), String> {
             is_archived INTEGER NOT NULL DEFAULT 0,
             sort_order REAL NOT NULL,
             remind_at INTEGER,
+            remind_repeat TEXT,
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL,
             deleted_at INTEGER,
@@ -173,6 +174,24 @@ pub fn init_schema(conn: &mut Connection) -> Result<(), String> {
             [],
         )
         .map_err(|e| format!("failed to add sticky_windows.click_through column: {e}"))?;
+    }
+
+    // Idempotent column migration: add `remind_repeat` on pre-existing notes tables.
+    let has_remind_repeat: bool = {
+        let mut stmt = tx
+            .prepare("PRAGMA table_info(notes)")
+            .map_err(|e| format!("failed to inspect notes columns: {e}"))?;
+        let cols: Result<Vec<String>, _> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| format!("failed to query notes columns: {e}"))?
+            .collect();
+        cols.map_err(|e| format!("failed to read notes columns: {e}"))?
+            .iter()
+            .any(|name| name == "remind_repeat")
+    };
+    if !has_remind_repeat {
+        tx.execute("ALTER TABLE notes ADD COLUMN remind_repeat TEXT", [])
+            .map_err(|e| format!("failed to add notes.remind_repeat column: {e}"))?;
     }
 
     // Ensure stable ULID device_id in sync_meta

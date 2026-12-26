@@ -64,6 +64,7 @@
     setStickyClickThrough,
     toggleNoteDone,
     transferInWindowPet,
+    updateGroup,
     updateNote,
     updateSettings
   } from '../../lib/ipc';
@@ -96,7 +97,8 @@
     resolveSkinId
   } from '../../lib/skins';
   import { createLocalDayWatcher } from '../../lib/utils/dayClock';
-  import { groupNotesByCreatedDay } from '../../lib/utils/format';
+  import { formatShortDateTime, groupNotesByCreatedDay } from '../../lib/utils/format';
+  import { formatRemindRepeatLabel, parseQuickNoteInput } from '../../lib/utils/quickParse';
   import {
     getDirtyNoteFields,
     isNoteConflictError,
@@ -124,7 +126,8 @@
     '#34C759',
     '#AF82FF',
     '#FF9F43',
-    '#2DD4BF'
+    '#2DD4BF',
+    '#94A3B8'
   ] as const;
 
   const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'] as const;
@@ -303,7 +306,9 @@
   let quickGroupOverride = $state<{ forTab: string | null; groupId: string | null } | null>(null);
   let quickGroupPickerOpen = $state(false);
   let viewMode = $state<'list' | 'archive'>('list');
-  let activePopover = $state<'none' | 'more' | 'floating' | 'skins' | 'settings' | 'new-group'>(
+  let activePopover = $state<
+    'none' | 'more' | 'floating' | 'skins' | 'settings' | 'new-group' | 'edit-group'
+  >(
     !isTauriRuntime() &&
       typeof window !== 'undefined' &&
       new URLSearchParams(window.location.search).get('openSettings') === '1'
@@ -332,7 +337,8 @@
           remindAt: resolveDraftRemindAt(
             inlineEditSession.draftRemind,
             inlineEditSession.snapshot.remindAt
-          )
+          ),
+          remindRepeat: inlineEditSession.draftRemindRepeat ?? null
         },
         inlineEditSession.snapshot
       ).length > 0
@@ -351,9 +357,16 @@
   }
   let doneCollapsed = $state(false);
   let quickInput = $state('');
+  let quickParseBypassed = $state(false);
+  let quickParseNow = $state(Date.now());
   let isComposingInput = $state(false);
   let newGroupName = $state('');
   let newGroupColor = $state<string>(GROUP_COLOR_PRESETS[0]);
+  let editingGroupId = $state<string | null>(null);
+  let editGroupName = $state('');
+  let editGroupColor = $state<string>(GROUP_COLOR_PRESETS[0]);
+  let editGroupInputEl = $state<HTMLInputElement | null>(null);
+  let editGroupDeleteArmed = $state(false);
   let celebrating = $state(false);
   let quoteIndex = $state(0);
   let heroDateText = $state(formatHeroDate(new Date()));
@@ -2712,7 +2725,16 @@
     });
   }
 
+  const quickParsed = $derived.by(() => parseQuickNoteInput(quickInput, groups, quickParseNow));
+  const showQuickParseBar = $derived(
+    !quickParseBypassed && quickParsed.hasParsedMeta && quickInput.trim().length > 0
+  );
+
   function handleQuickInput(): void {
+    quickParseNow = Date.now();
+    if (!quickInput.trim()) {
+      quickParseBypassed = false;
+    }
     if (onboardingExampleFilledText !== null && quickInput !== onboardingExampleFilledText) {
       onboardingExampleFilledText = null;
     }
@@ -2724,7 +2746,7 @@
   }
 
   // Quick note creation
-  async function submitQuickNote(): Promise<void> {
+  async function submitQuickNote(forceRaw = false): Promise<void> {
     if (submittingQuickNote) return;
     const text = quickInput.trim();
     if (!text) return;
@@ -2735,13 +2757,29 @@
         onboardingStep === 1 &&
         onboardingExampleFilledText !== null &&
         text === onboardingExampleFilledText;
-      const targetGroupId = quickGroupId;
+      const submitNow = Date.now();
+      const parsed = parseQuickNoteInput(text, groups, submitNow);
+      const useParsed = !forceRaw && !quickParseBypassed && parsed.hasParsedMeta;
+      const finalTitle = useParsed ? parsed.title : text;
+      const targetGroupId = useParsed && parsed.groupId ? parsed.groupId : quickGroupId;
+      const remindAt = useParsed ? parsed.remindAt : null;
+      const remindRepeat = useParsed ? parsed.remindRepeat : null;
       const created = await createNote({
-        title: text,
-        groupId: targetGroupId
+        title: finalTitle,
+        groupId: targetGroupId,
+        remindAt,
+        remindRepeat
       });
       quickInput = '';
-      if (selectedGroupId !== null && targetGroupId !== selectedGroupId) {
+      quickParseBypassed = false;
+      if (useParsed && remindAt !== null) {
+        const repeatText = remindRepeat ? ` · ${formatRemindRepeatLabel(remindRepeat)}` : '';
+        const targetName =
+          selectedGroupId !== null && targetGroupId !== selectedGroupId && targetGroupId
+            ? ` · 分组「${groupMap.get(targetGroupId)?.name ?? ''}」`
+            : '';
+        showToast(`已设提醒 ${formatShortDateTime(remindAt, submitNow)}${repeatText}${targetName}`);
+      } else if (selectedGroupId !== null && targetGroupId !== selectedGroupId) {
         const targetName = targetGroupId ? groupMap.get(targetGroupId)?.name : null;
         showToast(targetName ? `已记到「${targetName}」` : '已记到默认收件箱');
       }
@@ -2782,7 +2820,7 @@
       !recentlyComposed
     ) {
       event.preventDefault();
-      void submitQuickNote();
+      void submitQuickNote(event.shiftKey);
     }
   }
 
@@ -2893,12 +2931,27 @@
         expandedNoteId = null;
         inlineEditSession = null;
       }
+      const rolledRecurring =
+        !note.isDone &&
+        Boolean(note.remindRepeat) &&
+        !updated.isDone &&
+        updated.remindAt !== note.remindAt;
+      const isCompletedAction = updated.isDone || rolledRecurring;
       const isOnboardingCompleteStep =
         onboardingActive &&
         onboardingStep === 2 &&
         onboardingSessionNoteId === note.id &&
-        updated.isDone;
-      if (updated.isDone) {
+        isCompletedAction;
+      if (rolledRecurring) {
+        triggerCelebration();
+        if (settings.soundEnabled) playSkinSound(resolvedSkin, 'check');
+        if (!isOnboardingCompleteStep) {
+          const nextTimeText = updated.remindAt
+            ? formatShortDateTime(updated.remindAt, Date.now())
+            : '下个周期';
+          showToast(`已完成今日打卡，已顺延至 ${nextTimeText}`);
+        }
+      } else if (updated.isDone) {
         triggerCelebration();
         if (settings.soundEnabled) playSkinSound(resolvedSkin, 'check');
         if (!isOnboardingCompleteStep) {
@@ -2914,7 +2967,7 @@
         playSkinSound(resolvedSkin, 'uncheck');
       }
       await refreshData();
-      if (updated.isDone) {
+      if (isCompletedAction) {
         const remaining = notes.filter((n) => !n.isArchived && !n.isDone).length;
         emitPet({ type: 'note-completed', remaining });
         void emitPetSignal('note-completed', remaining).catch(() => {});
@@ -3090,10 +3143,47 @@
     }
   }
 
+  function openEditGroupPopover(group: GroupDto): void {
+    editingGroupId = group.id;
+    editGroupName = group.name;
+    editGroupColor = group.color;
+    editGroupDeleteArmed = false;
+    activePopover = 'edit-group';
+    queueMicrotask(() => {
+      editGroupInputEl?.focus();
+      editGroupInputEl?.select();
+    });
+  }
+
+  async function handleSaveEditGroup(): Promise<void> {
+    if (!editingGroupId) return;
+    const name = editGroupName.trim();
+    if (!name) return;
+    try {
+      await updateGroup({
+        id: editingGroupId,
+        name,
+        color: editGroupColor
+      });
+      activePopover = 'none';
+      editingGroupId = null;
+      editGroupDeleteArmed = false;
+      await refreshData();
+      showToast(`已更新分组「${name}」`);
+    } catch (err) {
+      showToast(formatErrorMessage(err, '更新分组失败'));
+    }
+  }
+
   async function handleDeleteGroup(group: GroupDto): Promise<void> {
     try {
       await deleteGroup(group.id);
       if (selectedGroupId === group.id) selectedGroupId = null;
+      if (editingGroupId === group.id) {
+        editingGroupId = null;
+        editGroupDeleteArmed = false;
+        if (activePopover === 'edit-group') activePopover = 'none';
+      }
       await refreshData();
       showToast(`已移除分组「${group.name}」`);
     } catch (err) {
@@ -3467,6 +3557,8 @@
           {nowTick}
           onrestore={handleRestoreFromArchive}
           ondelete={handleDeleteNote}
+          onchanged={refreshData}
+          onnotify={(msg) => showToast(msg)}
           onclose={() => {
             viewMode = 'list';
           }}
@@ -3488,9 +3580,16 @@
           </button>
 
           {#each groups as group (group.id)}
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
             <div
               class="group-chip-wrap"
               class:is-active={selectedGroupId === group.id}
+              title={`点击筛选「${group.name}」 · 右键编辑名称与颜色`}
+              oncontextmenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                openEditGroupPopover(group);
+              }}
             >
               <button
                 type="button"
@@ -3602,6 +3701,78 @@
               添加
             </button>
           </div>
+        {:else if activePopover === 'edit-group' && editingGroupId}
+          {@const targetEditingGroup = groupMap.get(editingGroupId)}
+          {#if targetEditingGroup}
+            <div class="new-group-bar is-edit-group" transition:slide={{ duration: motionDuration(160), easing: cubicOut }}>
+              <input
+                bind:this={editGroupInputEl}
+                type="text"
+                class="new-group-input"
+                maxlength="12"
+                placeholder="分组名称…"
+                bind:value={editGroupName}
+                onkeydown={(e) => {
+                  if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+                    e.preventDefault();
+                    void handleSaveEditGroup();
+                  } else if (e.key === 'Escape') {
+                    activePopover = 'none';
+                    editingGroupId = null;
+                    editGroupDeleteArmed = false;
+                  }
+                }}
+              />
+              <div class="color-dot-picker">
+                {#each GROUP_COLOR_PRESETS as color (color)}
+                  <button
+                    type="button"
+                    class="color-dot-opt"
+                    class:is-picked={editGroupColor === color}
+                    style={`background:${color}`}
+                    aria-label={`选择颜色 ${color}`}
+                    onclick={() => {
+                      editGroupColor = color;
+                    }}
+                  ></button>
+                {/each}
+              </div>
+              <div class="edit-group-actions">
+                <button
+                  type="button"
+                  class="new-group-confirm"
+                  onclick={() => void handleSaveEditGroup()}
+                >
+                  保存
+                </button>
+                <button
+                  type="button"
+                  class="edit-group-delete-btn"
+                  class:is-armed={editGroupDeleteArmed}
+                  onclick={() => {
+                    if (!editGroupDeleteArmed) {
+                      editGroupDeleteArmed = true;
+                      return;
+                    }
+                    void handleDeleteGroup(targetEditingGroup);
+                  }}
+                >
+                  {editGroupDeleteArmed ? '确认删除' : '删除'}
+                </button>
+                <button
+                  type="button"
+                  class="edit-group-cancel-btn"
+                  onclick={() => {
+                    activePopover = 'none';
+                    editingGroupId = null;
+                    editGroupDeleteArmed = false;
+                  }}
+                >
+                  取消
+                </button>
+              </div>
+            </div>
+          {/if}
         {/if}
 
         <!-- Quiet Zero-Friction Quick Input -->
@@ -3665,6 +3836,42 @@
             </svg>
           </button>
         </div>
+
+        {#if showQuickParseBar}
+          <div class="quick-parse-bar" aria-live="polite">
+            <span class="quick-parse-label">识别</span>
+            {#if quickParsed.remindAt !== null}
+              <span class="quick-parse-chip is-accent">
+                {formatShortDateTime(quickParsed.remindAt, quickParseNow)}
+              </span>
+            {/if}
+            {#if quickParsed.remindRepeat}
+              <span class="quick-parse-chip is-accent">
+                ↻ {formatRemindRepeatLabel(quickParsed.remindRepeat)}
+              </span>
+            {/if}
+            {#if quickParsed.groupName}
+              <span class="quick-parse-chip">
+                <span
+                  class="dot"
+                  style={`background:${quickParsed.groupColor ?? 'var(--accent)'}`}
+                ></span>
+                {quickParsed.groupName}
+              </span>
+            {/if}
+            <button
+              type="button"
+              class="quick-parse-raw-btn"
+              title="按原文本保存，不提取时间/分组（也可按 Shift+Enter）"
+              onclick={() => {
+                quickParseBypassed = true;
+                quickInputEl?.focus();
+              }}
+            >
+              × 按原文
+            </button>
+          </div>
+        {/if}
 
         {#snippet renderTodoItem(note: NoteDto, showArchive: boolean)}
           <TodoItem
@@ -5436,6 +5643,105 @@
 
   .new-group-confirm:hover {
     opacity: 0.9;
+  }
+
+  .edit-group-actions {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    margin-left: auto;
+  }
+
+  .edit-group-delete-btn,
+  .edit-group-cancel-btn {
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11px;
+    padding: 3.5px 8px;
+    cursor: pointer;
+    transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
+  }
+
+  .edit-group-delete-btn:hover {
+    border-color: var(--danger);
+    color: var(--danger);
+  }
+
+  .edit-group-delete-btn.is-armed {
+    border-color: var(--danger);
+    background: var(--danger);
+    color: #ffffff;
+    font-weight: 600;
+  }
+
+  .edit-group-cancel-btn:hover {
+    color: var(--text-primary);
+  }
+
+  .quick-parse-bar {
+    position: relative;
+    z-index: 2;
+    margin: -2px 12px 6px;
+    padding: 3px 8px;
+    border-radius: 7px;
+    background: var(--bg-chip);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+    font-size: 10.5px;
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .quick-parse-label {
+    color: var(--text-muted);
+    font-size: 10px;
+  }
+
+  .quick-parse-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+    line-height: 1.4;
+  }
+
+  .quick-parse-chip.is-accent {
+    background: var(--accent-soft);
+    border-color: transparent;
+    color: var(--accent);
+    font-weight: 500;
+  }
+
+  .quick-parse-chip .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  .quick-parse-raw-btn {
+    margin-left: auto;
+    border: 0;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 10px;
+    cursor: pointer;
+    padding: 1px 4px;
+    border-radius: 4px;
+  }
+
+  .quick-parse-raw-btn:hover {
+    color: var(--text-primary);
+    background: var(--bg-card);
   }
 
   /* Quiet Quick Input */

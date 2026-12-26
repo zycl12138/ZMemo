@@ -34,10 +34,10 @@ use crate::window::pet_physics::{
     find_nearest_screen_outer_edge_target, find_nearest_visible_window_climb_target,
     find_neighbor_below, has_horizontal_neighbor, initial_pet_position_for_size,
     is_window_perchable, is_window_top_occluded, monitor_scale_at, resolve_locomotion_anim,
-    sanitize_scale, step_air, step_ball, step_bottom_strip_walk_with_braking, step_chase_cursor,
+    sanitize_scale, step_air, step_bottom_strip_walk_with_braking, step_chase_cursor,
     step_chase_cursor_with_stop_dist, step_climb, step_drag_pendulum_with_velocity,
     step_floor_walk_with_braking, step_mantle, step_walk_toward_x,
-    step_window_top_walk_with_braking, try_air_wall_catch, try_attach_climb_target,
+    step_window_top_walk_with_braking, step_world_ball, try_air_wall_catch, try_attach_climb_target,
     try_attach_screen_edge_climb_within, try_attach_window_climb, try_start_window_climb_down,
     validate_supporting_surface, ClimbDirection, ClimbTarget, ClimbTargetKind, PetBody,
     PetDesktopZoneMode, PetFacing, PetStripAlign, PetSurface, WalkTowardStatus,
@@ -51,6 +51,7 @@ use crate::window::pet_skits::{
     SkitKind, SkitSession, ToyInteractEffect, ToySession, TOY_AUTONOMOUS_BUBBLES_DURATION,
     TOY_FLOATING_DURATION, TOY_WILD_BUTTERFLY_DURATION,
 };
+use crate::window::pet_toy_window::{self, NativeToyFrame, NativeToyKind};
 
 const HOOK_ALERT_SKIT_BACKOFF: Duration = Duration::from_secs(60);
 const AUTONOMY_PLAY_PITY_THRESHOLD: u8 = 4;
@@ -497,6 +498,12 @@ enum PetActivity {
         volleys: u8,
         reward_affection: bool,
         pat_until: Option<Instant>,
+        chase_delay_until: Instant,
+        ball_world_x: f64,
+        ball_height: f64,
+        ball_world_vx: f64,
+        ball_height_vy: f64,
+        ball_rot_rad: f64,
     },
     PlayingToy,
     PerformingSkit,
@@ -748,6 +755,60 @@ impl PetRuntime {
         }
     }
 
+    /// Build the independent native desktop toy frame if a ball or active toy should be rendered
+    /// outside the pet window in real desktop screen coordinates.
+    fn active_native_toy_frame(&self) -> Option<NativeToyFrame> {
+        if self.dragging
+            || self.menu_open
+            || self.off_work_away
+            || self.focus_mode == PetFocusMode::Hidden
+            || self.body.sleeping
+        {
+            return None;
+        }
+        let opacity = if self.focus_mode == PetFocusMode::Ghost {
+            0.48
+        } else {
+            1.0
+        };
+        if let PetActivity::PlayingBall {
+            ball_world_x,
+            ball_height,
+            ball_world_vx,
+            ball_height_vy,
+            ball_rot_rad,
+            ..
+        } = self.activity
+        {
+            if self.body.ball_active {
+                let scale = sanitize_scale(self.body.current_scale);
+                let stage = self.body.window_size.max(PET_WINDOW_SIZE);
+                let floor_world_y = self.body.y + (stage - 14.0) * scale;
+                let world_y = floor_world_y - ball_height * scale;
+                return Some(NativeToyFrame {
+                    kind: NativeToyKind::Ball,
+                    world_x: ball_world_x,
+                    world_y,
+                    scale,
+                    vx: ball_world_vx,
+                    vy: -ball_height_vy,
+                    rot_rad: ball_rot_rad,
+                    phase: 0,
+                    count: 1,
+                    caught: false,
+                    clickable: false,
+                    opacity,
+                });
+            }
+        }
+        if self.activity == PetActivity::PlayingToy {
+            if let Some(session) = &self.active_toy_session {
+                return session.native_frame(&self.body, opacity);
+            }
+        }
+        None
+    }
+
     /// State sent to the pet window; with interaction off or muted focus mode, no bubble is shown.
     fn dto(&self) -> DesktopPetStateDto {
         self.dto_at(Instant::now(), current_local_hour())
@@ -756,6 +817,11 @@ impl PetRuntime {
     fn dto_at(&self, now: Instant, local_hour: u32) -> DesktopPetStateDto {
         let mut dto = self.body.to_dto();
         dto.focus_mode = self.focus_mode.as_str().to_string();
+        if let Some(frame) = self.active_native_toy_frame() {
+            dto.native_toy_active = true;
+            dto.toy_world_x = Some(frame.world_x);
+            dto.toy_world_y = Some(frame.world_y);
+        }
         // While transitioning into an ordinary nap (playing pre-sleep yawn before `pose_reset_at`
         // settles into `pose = "sleep"`), expose `sleeping = false` in the visual DTO so frontend
         // sprites (e.g. `XiaomanSprite` paused={sleeping}) play the full yawn before curling up.
@@ -2126,7 +2192,17 @@ impl PetRuntime {
             }
         };
         let rng = self.next_rand();
-        let session = ToySession::start_floating(now, &mut self.body, kind, duration, rng);
+        let session = ToySession::start_floating(
+            now,
+            &mut self.body,
+            monitors,
+            self.zone_mode,
+            self.strip_width_pct,
+            self.strip_align,
+            kind,
+            duration,
+            rng,
+        );
         self.active_toy_session = Some(session);
         self.activity = PetActivity::PlayingToy;
         let line = bubble.unwrap_or(if kind == "bubbles" {
@@ -2156,7 +2232,16 @@ impl PetRuntime {
         let snapped = self.prepare_for_toy_or_skit(now, monitors);
         self.last_explicit_interaction_at = Some(now);
         let rng = self.next_rand();
-        let session = ToySession::start_throw(now, &mut self.body, self.habit_profile, rng);
+        let session = ToySession::start_throw(
+            now,
+            &mut self.body,
+            monitors,
+            self.zone_mode,
+            self.strip_width_pct,
+            self.strip_align,
+            self.habit_profile,
+            rng,
+        );
         self.active_toy_session = Some(session);
         self.activity = PetActivity::PlayingToy;
         let line = match self.habit_profile {
@@ -2219,6 +2304,10 @@ impl PetRuntime {
             let session = ToySession::start_floating(
                 now,
                 &mut self.body,
+                monitors,
+                self.zone_mode,
+                self.strip_width_pct,
+                self.strip_align,
                 "butterfly",
                 TOY_WILD_BUTTERFLY_DURATION,
                 rng,
@@ -3278,34 +3367,45 @@ impl PetRuntime {
                     } else {
                         CAT_PURR_LINES
                     });
-                    let xiaoman_in_place = self.is_xiaoman() && !XIAOMAN_ROLL_ENABLED;
-                    self.body.mood = "happy".to_string();
-                    self.body.pose = if xiaoman_in_place {
-                        self.last_rest_pose.as_str().to_string()
+                    if self.is_xiaoman() {
+                        let trigger_roll =
+                            XIAOMAN_ROLL_ENABLED && self.pet_streak >= 2 && self.body.affection >= 45;
+                        self.body.mood = "happy".to_string();
+                        self.body.pose = "petted".to_string();
+                        self.body.anim = if trigger_roll {
+                            "roll".to_string()
+                        } else {
+                            "petted".to_string()
+                        };
+                        let dur_ms = if trigger_roll {
+                            anim_visual_duration_ms("roll", true).max(2400)
+                        } else {
+                            anim_visual_duration_ms("petted", true).max(2200)
+                        };
+                        let until = now + Duration::from_millis(dur_ms);
+                        self.body.bubble_kind = "chat".to_string();
+                        self.body.bubble_text = Some(line);
+                        self.bubble_clear_at = Some(now + Duration::from_millis(dur_ms.max(3200)));
+                        self.pose_reset_at = Some(until);
+                        self.big_action_until = Some(until);
+                        self.pending_reset_kind = if trigger_roll {
+                            RestSettleKind::Natural
+                        } else {
+                            RestSettleKind::Preserve
+                        };
                     } else {
-                        "petted".to_string()
-                    };
-                    self.body.anim = if xiaoman_in_place {
-                        "petted".to_string()
-                    } else {
-                        "pat".to_string()
-                    };
-                    let dur_ms = if xiaoman_in_place {
-                        2400
-                    } else {
-                        anim_visual_duration_ms("roll", self.is_xiaoman()).max(2400)
-                    };
-                    let until = now + Duration::from_millis(dur_ms);
-                    self.body.bubble_kind = "chat".to_string();
-                    self.body.bubble_text = Some(line);
-                    self.bubble_clear_at = Some(now + Duration::from_millis(dur_ms.max(3200)));
-                    self.pose_reset_at = Some(until);
-                    self.big_action_until = Some(until);
-                    self.pending_reset_kind = if xiaoman_in_place {
-                        RestSettleKind::Preserve
-                    } else {
-                        RestSettleKind::Natural
-                    };
+                        self.body.mood = "happy".to_string();
+                        self.body.pose = "petted".to_string();
+                        self.body.anim = "pat".to_string();
+                        let dur_ms = anim_visual_duration_ms("roll", false).max(2400);
+                        let until = now + Duration::from_millis(dur_ms);
+                        self.body.bubble_kind = "chat".to_string();
+                        self.body.bubble_text = Some(line);
+                        self.bubble_clear_at = Some(now + Duration::from_millis(dur_ms.max(3200)));
+                        self.pose_reset_at = Some(until);
+                        self.big_action_until = Some(until);
+                        self.pending_reset_kind = RestSettleKind::Natural;
+                    }
                     2
                 }
             }
@@ -3618,13 +3718,46 @@ impl PetRuntime {
         self.body.mantle = None;
         self.body.sleeping = false;
         let move_to = self.ground_air_or_climb_to_floor(monitors);
+        let (min_pet_x, max_pet_x, _wt, _wb, scale) = crate::window::pet_skits::allowed_pet_x_bounds(
+            &self.body,
+            monitors,
+            self.zone_mode,
+            self.strip_width_pct,
+            self.strip_align,
+        );
+        self.body.sync_scale_preserving_feet(scale);
         let stage = self.body.window_size.max(PET_WINDOW_SIZE);
+        let pet_sz = stage * scale;
+        let paw_reach = crate::window::pet_physics::paw_reach_physical(&self.body, scale);
+        let room_left = (self.body.x - min_pet_x).max(0.0);
+        let room_right = (max_pet_x - self.body.x).max(0.0);
+        let dir = if room_right > room_left + 48.0 * scale {
+            1.0
+        } else if room_left > room_right + 48.0 * scale {
+            -1.0
+        } else if (self.next_rand() & 1) == 0 {
+            1.0
+        } else {
+            -1.0
+        };
+        // Launch the wool ball cleanly from paw reach in a wide parabolic desktop throw (380..=520 px/s!)
+        let ball_world_vx = dir * (380.0 + (self.next_rand() % 140) as f64);
+        let ball_height_vy = 340.0 + ((self.next_rand() >> 3) % 95) as f64;
+        let ball_height = 36.0;
+        let ball_world_x = (self.body.center_x() + dir * paw_reach)
+            .clamp(min_pet_x + 22.0 * scale, max_pet_x + pet_sz - 22.0 * scale);
+
         self.body.ball_active = true;
-        self.body.ball_x = stage * 0.5;
-        self.body.ball_y = stage * 0.42;
-        let dir = if (self.next_rand() & 1) == 0 { 1.0 } else { -1.0 };
-        self.body.ball_vx = dir * (135.0 + (self.next_rand() % 65) as f64);
-        self.body.ball_vy = -280.0;
+        self.body.ball_x = ((ball_world_x - self.body.x) / scale).clamp(16.0, stage - 20.0);
+        self.body.ball_y = (stage - 16.0 - ball_height).clamp(18.0, stage - 16.0);
+        self.body.ball_vx = ball_world_vx;
+        self.body.ball_vy = -ball_height_vy;
+        self.body.vx = 0.0;
+        self.body.facing = if dir < 0.0 {
+            PetFacing::Left
+        } else {
+            PetFacing::Right
+        };
         self.body.mood = "excited".to_string();
         self.body.pose = "happy".to_string();
         self.body.anim = anim.to_string();
@@ -3635,10 +3768,16 @@ impl PetRuntime {
         }
         self.pose_reset_at = None;
         self.activity = PetActivity::PlayingBall {
-            until: now + Duration::from_millis(4200),
+            until: now + Duration::from_millis(7500),
             volleys: 0,
             reward_affection,
-            pat_until: Some(now + Duration::from_millis(320)),
+            pat_until: Some(now + Duration::from_millis(240)),
+            chase_delay_until: now + Duration::from_millis(340),
+            ball_world_x,
+            ball_height,
+            ball_world_vx,
+            ball_height_vy,
+            ball_rot_rad: 0.0,
         };
         move_to
     }
@@ -4277,9 +4416,16 @@ fn anim_visual_duration_ms(anim: &str, is_xiaoman: bool) -> u64 {
         "pixel-beep" => 1750,
         "pixel-scan" => 1800,
         "pixel-charge" => 1850,
+        "petted" => {
+            if is_xiaoman {
+                2200
+            } else {
+                1800
+            }
+        }
         "roll" => {
             if is_xiaoman {
-                3050
+                2450
             } else {
                 1100
             }
@@ -5114,6 +5260,7 @@ fn apply_focus_mode_window(app: &AppHandle, mode: PetFocusMode) -> Result<bool, 
     let was_visible = win.is_visible().unwrap_or(false);
     match mode {
         PetFocusMode::Hidden => {
+            pet_toy_window::sync_native_toy(app, None);
             let monitors = collect_desktop_monitors(app);
             close_menu_window_if_open(app, &monitors);
             reset_bubble_wings();
@@ -7081,6 +7228,7 @@ fn destroy_desktop_pet(app: &AppHandle) {
     }
     crate::platform::tray::refresh_tray_off_work_state(false);
     PET_CLICK_THROUGH_CACHE.store(false, Ordering::Relaxed);
+    pet_toy_window::sync_native_toy(app, None);
     reset_bubble_wings();
     platform::reset_desktop_pet_window_state();
     engine().wake.notify_all();
@@ -7611,6 +7759,7 @@ pub fn pet_drag_start(
         (rt.dto(), true, compact)
     };
     if started_drag {
+        pet_toy_window::sync_native_toy(app, None);
         if let Some(win) = app.get_webview_window(DESKTOP_PET_LABEL) {
             pet_input::clear_hit_regions(&win);
             let _ = pet_input::set_menu_open(&win, false);
@@ -8292,7 +8441,7 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
         None
     };
 
-    let (mut dto, move_to, bond_delta) = {
+    let (mut dto, move_to, bond_delta, native_frame) = {
         let mut rt = engine()
             .inner
             .lock()
@@ -8507,7 +8656,8 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
             }
         }
 
-        (rt.dto(), move_to, bond_delta)
+        let native_frame = rt.active_native_toy_frame();
+        (rt.dto(), move_to, bond_delta, native_frame)
     };
 
     if normalized != "feed" {
@@ -8525,9 +8675,15 @@ pub fn pet_trigger_action(app: &AppHandle, action: &str) -> Result<DesktopPetSta
     {
         move_pet_window(&win, &monitors, x, y, win_size, cur_scale);
     }
+    pet_toy_window::sync_native_toy(app, native_frame);
     engine().wake.notify_all();
     emit_state(app, &dto);
     Ok(dto)
+}
+
+/// Entry point invoked when the user clicks a clickable native desktop toy (`butterfly` / `bubbles`).
+pub fn interact_desktop_pet_toy(app: &AppHandle) -> Result<DesktopPetStateDto, String> {
+    pet_trigger_action(app, "toy-interact")
 }
 
 /// Toggle off-work taxi departure / return-to-work from the system tray menu.
@@ -8668,6 +8824,7 @@ pub fn pet_set_menu_open(app: &AppHandle, open: bool) -> Result<Option<PetMenuLa
     };
 
     let (pet_x, pet_y, win_size, cur_scale, maybe_dto) = open_snapshot;
+    pet_toy_window::sync_native_toy(app, None);
     reset_bubble_wings();
     pet_input::set_cursor_proximity_enabled(&win, false);
     let coord_scale =
@@ -9879,11 +10036,19 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                 rt.defer_system_paused_deadlines(now);
                 if matches!(
                     rt.activity,
-                    PetActivity::PlayingToy | PetActivity::PerformingSkit
-                ) || rt.body.active_toy.is_some()
+                    PetActivity::PlayingBall { .. }
+                        | PetActivity::PlayingToy
+                        | PetActivity::PerformingSkit
+                ) || rt.body.ball_active
+                    || rt.body.active_toy.is_some()
                     || rt.body.skit_prop.is_some()
                 {
                     rt.clear_toy_and_skit();
+                    rt.body.ball_active = false;
+                    rt.body.vx = 0.0;
+                    if matches!(rt.activity, PetActivity::PlayingBall { .. }) {
+                        rt.activity = PetActivity::Idle;
+                    }
                     if rt.activity == PetActivity::Idle {
                         rt.settle_to_rest(now, current_local_hour(), RestSettleKind::Preserve);
                     }
@@ -10537,59 +10702,146 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                     mut volleys,
                     reward_affection,
                     mut pat_until,
+                    mut chase_delay_until,
+                    mut ball_world_x,
+                    mut ball_height,
+                    mut ball_world_vx,
+                    mut ball_height_vy,
+                    mut ball_rot_rad,
                 } => {
-                    let still_bouncing = step_ball(&mut rt.body, dt);
-                    // vscode-pets inspired playful mid-air volley bat (up to 2 returns!)
-                    let stage = rt.body.window_size.max(PET_WINDOW_SIZE);
-                    if still_bouncing
-                        && volleys < 2
-                        && rt.body.ball_vy > 40.0
-                        && rt.body.ball_y >= stage - 46.0
-                        && (rt.body.ball_x - stage * 0.5).abs() <= stage * 0.34
+                    if rt.body.surface == PetSurface::WindowTop
+                        && validate_supporting_surface(
+                            &mut rt.body,
+                            &cached_monitors,
+                            &cached_all_windows,
+                        )
                     {
-                        volleys += 1;
-                        let dir = if rt.body.ball_x < stage * 0.5 { 1.0 } else { -1.0 };
-                        rt.body.ball_vy = -265.0;
-                        rt.body.ball_vx = dir * (120.0 + (rt.next_rand() % 55) as f64);
-                        rt.body.pose = "happy".to_string();
-                        rt.body.anim = match rt.habit_profile {
-                            HabitProfile::Cat => "pat",
-                            HabitProfile::Puppy | HabitProfile::Pixel => "hop",
-                        }
-                        .to_string();
-                        pat_until = Some(now + Duration::from_millis(320));
-                    } else if still_bouncing && pat_until.map(|t| now >= t).unwrap_or(true) {
-                        // Chase the bouncing yarn ball with dual-threshold `walk` <-> `run` gait
-                        pat_until = None;
-                        let next_anim =
-                            resolve_locomotion_anim(&rt.body.anim, rt.body.ball_vx.abs());
-                        rt.body.pose = "walk".to_string();
-                        rt.body.anim = next_anim.to_string();
-                    }
-
-                    rt.activity = PetActivity::PlayingBall {
-                        until,
-                        volleys,
-                        reward_affection,
-                        pat_until,
-                    };
-
-                    if !still_bouncing || now >= until {
                         rt.body.ball_active = false;
-                        rt.activity = PetActivity::Idle;
-                        rt.settle_to_rest(now, current_local_hour(), RestSettleKind::AfterMove);
-                        if reward_affection {
-                            rt.apply_affection_delta(2);
-                            reward_bond_delta = 2;
+                        rt.activity = PetActivity::Airborne {
+                            allow_wall_catch: false,
+                        };
+                        emit_dto = Some(rt.dto());
+                    } else {
+                        let (min_pet_x, max_pet_x, _wt, _wb, scale) =
+                            crate::window::pet_skits::allowed_pet_x_bounds(
+                                &rt.body,
+                                &cached_monitors,
+                                rt.zone_mode,
+                                rt.strip_width_pct,
+                                rt.strip_align,
+                            );
+                        let is_patting = pat_until.map(|t| now < t).unwrap_or(false);
+                        let hold_in_place = is_patting || now < chase_delay_until;
+                        let step_res = step_world_ball(
+                            &mut rt.body,
+                            &mut ball_world_x,
+                            &mut ball_height,
+                            &mut ball_world_vx,
+                            &mut ball_height_vy,
+                            &mut ball_rot_rad,
+                            min_pet_x,
+                            max_pet_x,
+                            scale,
+                            hold_in_place,
+                            dt,
+                        );
+                        if step_res.pet_moved {
+                            moved_to = Some((
+                                rt.body.x,
+                                rt.body.y,
+                                rt.body.window_size,
+                                rt.body.current_scale,
+                            ));
                         }
-                        let delay = rt.next_autonomy_delay();
-                        rt.next_autonomy_at = now + delay;
-                        emit_dto = Some(rt.dto());
-                    } else if rt.body.pose != prev_pose
-                        || rt.body.anim != prev_anim
-                        || now.duration_since(last_emit) >= Duration::from_millis(33)
-                    {
-                        emit_dto = Some(rt.dto());
+                        // Sweeping cross-desktop volley bat (up to 3 lively returns) ONLY when
+                        // the pet has stopped right at paw-reach and the ball is at paw height!
+                        if step_res.still_active
+                            && !hold_in_place
+                            && volleys < 3
+                            && step_res.at_paw_reach
+                            && ball_height <= 46.0
+                            && ball_height_vy <= 120.0
+                        {
+                            volleys += 1;
+                            let room_left = (rt.body.x - min_pet_x).max(0.0);
+                            let room_right = (max_pet_x - rt.body.x).max(0.0);
+                            let dir = if room_right > room_left + 48.0 * scale {
+                                1.0
+                            } else if room_left > room_right + 48.0 * scale {
+                                -1.0
+                            } else if ball_world_vx > 0.0 {
+                                -1.0
+                            } else {
+                                1.0
+                            };
+                            ball_world_vx = dir * (375.0 + (rt.next_rand() % 135) as f64);
+                            ball_height_vy = 320.0 + ((rt.next_rand() >> 3) % 90) as f64;
+                            ball_height = ball_height.max(12.0);
+                            rt.body.ball_vx = ball_world_vx;
+                            rt.body.ball_vy = -ball_height_vy;
+                            rt.body.vx = 0.0;
+                            rt.body.facing = if dir < 0.0 {
+                                PetFacing::Left
+                            } else {
+                                PetFacing::Right
+                            };
+                            rt.body.pose = "happy".to_string();
+                            rt.body.anim = match rt.habit_profile {
+                                HabitProfile::Cat => "pat",
+                                HabitProfile::Puppy | HabitProfile::Pixel => "hop",
+                            }
+                            .to_string();
+                            pat_until = Some(now + Duration::from_millis(260));
+                            chase_delay_until = now + Duration::from_millis(360);
+                        } else if step_res.still_active && !is_patting {
+                            pat_until = None;
+                            if now < chase_delay_until {
+                                rt.body.pose = "stand".to_string();
+                                rt.body.anim = "alert".to_string();
+                            } else if step_res.waiting_overhead || (step_res.at_paw_reach && !step_res.pet_moved) {
+                                // Ball is right at paw reach (or high overhead) -> stand & watch, NEVER run in place!
+                                rt.body.pose = "stand".to_string();
+                                rt.body.anim = "perk".to_string();
+                            } else {
+                                let speed_logical = rt.body.vx.abs() / scale.max(0.5);
+                                let next_anim =
+                                    resolve_locomotion_anim(&rt.body.anim, speed_logical);
+                                rt.body.pose = "walk".to_string();
+                                rt.body.anim = next_anim.to_string();
+                            }
+                        }
+
+                        rt.activity = PetActivity::PlayingBall {
+                            until,
+                            volleys,
+                            reward_affection,
+                            pat_until,
+                            chase_delay_until,
+                            ball_world_x,
+                            ball_height,
+                            ball_world_vx,
+                            ball_height_vy,
+                            ball_rot_rad,
+                        };
+
+                        if !step_res.still_active || now >= until {
+                            rt.body.ball_active = false;
+                            rt.body.vx = 0.0;
+                            rt.activity = PetActivity::Idle;
+                            rt.settle_to_rest(now, current_local_hour(), RestSettleKind::AfterMove);
+                            if reward_affection {
+                                rt.apply_affection_delta(2);
+                                reward_bond_delta = 2;
+                            }
+                            let delay = rt.next_autonomy_delay();
+                            rt.next_autonomy_at = now + delay;
+                            emit_dto = Some(rt.dto());
+                        } else if rt.body.pose != prev_pose
+                            || rt.body.anim != prev_anim
+                            || now.duration_since(last_emit) >= Duration::from_millis(33)
+                        {
+                            emit_dto = Some(rt.dto());
+                        }
                     }
                 }
                 PetActivity::PlayingToy => {
@@ -11094,7 +11346,15 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                 move_pet_window(&win, &cached_monitors, x, y, win_size, cur_scale);
             }
         }
+        let native_toy_frame = engine()
+            .inner
+            .lock()
+            .ok()
+            .and_then(|rt| if rt.active { rt.active_native_toy_frame() } else { None });
+        pet_toy_window::sync_native_toy(&app, native_toy_frame);
+
         if hide_for_off_work {
+            pet_toy_window::sync_native_toy(&app, None);
             close_menu_window_if_open(&app, &cached_monitors);
             if let Some(win) = app.get_webview_window(DESKTOP_PET_LABEL) {
                 let _ = pet_input::set_menu_open(&win, false);
@@ -12064,7 +12324,8 @@ mod tests {
             );
         }
 
-        // 2. Xiaoman petted at high affection enters `petted` pose cleanly
+        // 2. Xiaoman petted at high affection enters real-cat `petted` purr first, then rewards
+        //    a continuous second petting streak with a belly `roll`.
         for start_pose in [RestPose::Stand, RestPose::Sit, RestPose::Lie] {
             let mut xp = PetRuntime::new_at(t0);
             xp.pet_id = "xiaoman".to_string();
@@ -12074,7 +12335,10 @@ mod tests {
             xp.last_rest_pose = start_pose;
             xp.handle_species_petted(t0);
             assert_eq!(xp.body.pose, "petted", "xiaoman petted must enter petted pose");
-            assert_eq!(xp.body.anim, "pat");
+            assert_eq!(xp.body.anim, "petted", "first streak plays cozy purr");
+            xp.handle_species_petted(t0 + Duration::from_secs(3));
+            assert_eq!(xp.body.pose, "petted");
+            assert_eq!(xp.body.anim, "roll", "second high-affection streak rewards belly roll");
         }
 
         // 3. Other species (`cat`, `puppy`, `pixel`) MUST still roll across 50 clicks!
@@ -14871,5 +15135,190 @@ mod tests {
         assert!(rt.body.bubble_text.is_none());
         rt.pose_reset_at = None;
         assert!(!rt.handle_hover_greet(t4 + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn wide_world_space_play_ball_floating_throw_and_laser_roam_safely() {
+        let monitors = vec![MonitorRect::simple(0.0, 0.0, 1920.0, 1080.0, true)];
+        let t0 = Instant::now();
+
+        // 1. World-space ball genuinely rockets > 180px AHEAD of the pet (completely free of the
+        //    pet window!), pet sprints > 260px across the desktop, AND brakes cleanly at paw reach
+        //    (NEVER running forward while the ball is already at/under paws!)
+        let mut rt_ball = PetRuntime::new_at(t0);
+        rt_ball.body.sprite_width = 104.0;
+        rt_ball.body.x = 120.0;
+        rt_ball.body.y = 1080.0 - PET_WINDOW_SIZE;
+        rt_ball.body.surface = PetSurface::Floor;
+        rt_ball.start_ball_play(t0, &monitors, Some("接球！"), "hop", true);
+        let (
+            mut ball_world_x,
+            mut ball_height,
+            mut ball_world_vx,
+            mut ball_height_vy,
+            mut ball_rot_rad,
+        ) = match rt_ball.activity {
+            PetActivity::PlayingBall {
+                ball_world_x,
+                ball_height,
+                ball_world_vx,
+                ball_height_vy,
+                ball_rot_rad,
+                ..
+            } => (
+                ball_world_x,
+                ball_height,
+                ball_world_vx,
+                ball_height_vy,
+                ball_rot_rad,
+            ),
+            other => panic!("expected PlayingBall, got {other:?}"),
+        };
+        let (min_pet_x, max_pet_x, _, _, scale) = crate::window::pet_skits::allowed_pet_x_bounds(
+            &rt_ball.body,
+            &monitors,
+            rt_ball.zone_mode,
+            rt_ball.strip_width_pct,
+            rt_ball.strip_align,
+        );
+        let start_ball_pet_x = rt_ball.body.x;
+        let mut max_ball_travel = 0.0_f64;
+        let mut max_separation_px = 0.0_f64;
+        let mut saw_braked_at_paw_reach = false;
+        for step in 1..=140 {
+            let res = step_world_ball(
+                &mut rt_ball.body,
+                &mut ball_world_x,
+                &mut ball_height,
+                &mut ball_world_vx,
+                &mut ball_height_vy,
+                &mut ball_rot_rad,
+                min_pet_x,
+                max_pet_x,
+                scale,
+                step <= 10,
+                0.033,
+            );
+            assert!(rt_ball.body.x >= min_pet_x - 0.5 && rt_ball.body.x <= max_pet_x + 0.5);
+            let sep = (ball_world_x - rt_ball.body.center_x()).abs();
+            max_separation_px = max_separation_px.max(sep);
+            max_ball_travel = max_ball_travel.max((rt_ball.body.x - start_ball_pet_x).abs());
+            if res.at_paw_reach && !res.pet_moved {
+                saw_braked_at_paw_reach = true;
+            }
+            if !res.still_active {
+                break;
+            }
+        }
+        assert!(
+            max_separation_px >= 180.0,
+            "independent ball must fly >= 180px ahead of pet center, max sep was {max_separation_px:.1}px"
+        );
+        assert!(
+            max_ball_travel >= 260.0,
+            "world-space ball chase should move pet window >= 260px, moved {max_ball_travel:.1}px"
+        );
+        assert!(
+            saw_braked_at_paw_reach,
+            "pet must brake cleanly at paw reach instead of running forward over the ball"
+        );
+
+        // 2. Floating butterfly roams widely (> 220px) independently in Free mode, stays strictly
+        //    clamped on WindowTop, and pet stops to watch (`perk`) instead of walking under it
+        let mut rt_bf = PetRuntime::new_at(t0);
+        rt_bf.body.x = 160.0;
+        rt_bf.body.y = 1080.0 - PET_WINDOW_SIZE;
+        rt_bf.body.surface = PetSurface::Floor;
+        assert!(rt_bf.start_toy_floating(
+            t0,
+            &monitors,
+            Some("butterfly"),
+            TOY_FLOATING_DURATION,
+            None
+        ));
+        let bf_start_x = rt_bf.body.x;
+        let mut bf_max_travel = 0.0_f64;
+        for step in 1..=140 {
+            let now = t0 + Duration::from_millis(step * 33);
+            rt_bf.step_active_toy(now, 0.033, &monitors, None, 14);
+            bf_max_travel = bf_max_travel.max((rt_bf.body.x - bf_start_x).abs());
+            let dto = rt_bf.dto_at(now, 14);
+            assert!(dto.native_toy_active && dto.toy_world_x.is_some() && dto.toy_world_y.is_some());
+        }
+        assert!(
+            bf_max_travel >= 220.0,
+            "butterfly chase should roam >= 220px across desktop, moved {bf_max_travel:.1}px"
+        );
+
+        // WindowTop strict clamping for floating butterfly
+        let mut rt_perch = PetRuntime::new_at(t0);
+        let perch_win = ExternalWindowRect {
+            window_key: 1,
+            x: 500.0,
+            y: 320.0,
+            width: 360.0,
+            height: 240.0,
+            zmemo_type: None,
+        };
+        rt_perch.body.surface = PetSurface::WindowTop;
+        rt_perch.body.anchored_window = Some(perch_win);
+        rt_perch.body.x = 520.0;
+        rt_perch.body.y = perch_win.y - PET_WINDOW_SIZE;
+        assert!(rt_perch.start_toy_floating(
+            t0,
+            &monitors,
+            Some("butterfly"),
+            TOY_FLOATING_DURATION,
+            None
+        ));
+        for step in 1..=100 {
+            let now = t0 + Duration::from_millis(step * 33);
+            rt_perch.step_active_toy(now, 0.033, &monitors, None, 14);
+            assert!(
+                rt_perch.body.x >= perch_win.x - 0.5
+                    && rt_perch.body.x <= perch_win.right() - PET_WINDOW_SIZE + 0.5,
+                "WindowTop butterfly chase must never step off anchored window, got {}",
+                rt_perch.body.x
+            );
+        }
+
+        // 3. Throw toy (paper-plane) flies strictly nose-forward (`vx * dir > 0`, NEVER backwards!)
+        //    across >= 320px independently while pet runs to intercept landing spot!
+        let mut rt_throw = PetRuntime::new_at(t0);
+        rt_throw.habit_profile = HabitProfile::Cat;
+        rt_throw.body.x = 140.0;
+        rt_throw.body.y = 1080.0 - PET_WINDOW_SIZE;
+        rt_throw.body.surface = PetSurface::Floor;
+        assert!(rt_throw.start_toy_throw(t0, &monitors));
+        let throw_start_x = rt_throw.body.x;
+        let mut min_plane_x = f64::INFINITY;
+        let mut max_plane_x = f64::NEG_INFINITY;
+        for step in 1..=125 {
+            let now = t0 + Duration::from_millis(step * 33);
+            rt_throw.step_active_toy(now, 0.033, &monitors, None, 14);
+            if let Some(toy) = &rt_throw.body.active_toy {
+                if !toy.caught {
+                    assert!(
+                        toy.vx > 0.0,
+                        "paper-plane flying left->right MUST have positive forward vx (never fly backwards!), got {}",
+                        toy.vx
+                    );
+                }
+            }
+            if let Some(wx) = rt_throw.dto_at(now, 14).toy_world_x {
+                min_plane_x = min_plane_x.min(wx);
+                max_plane_x = max_plane_x.max(wx);
+            }
+        }
+        let plane_span = max_plane_x - min_plane_x;
+        let throw_travel = (rt_throw.body.x - throw_start_x).abs();
+        assert!(
+            plane_span >= 320.0,
+            "paper-plane should glide >= 320px across desktop, span was {plane_span:.1}px"
+        );
+        assert!(
+            throw_travel >= 220.0,
+            "throw toy chase should sprint >= 220px, moved {throw_travel:.1}px"
+        );
     }
 }

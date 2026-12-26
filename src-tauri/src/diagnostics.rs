@@ -1999,6 +1999,9 @@ mod tests {
             bubble_wing_left: 0.0,
             bubble_wing_right: 0.0,
             bubble_wing_bottom: 0.0,
+            native_toy_active: false,
+            toy_world_x: None,
+            toy_world_y: None,
         };
         let snap_in_window = DiagnosticsSnapshot {
             app_version: "0.2.2".to_string(),

@@ -303,6 +303,7 @@ pub fn pet_quick_note_from_drop(
         content,
         group_id: None,
         remind_at: None,
+        remind_repeat: None,
     })?;
     pet_memory::record_reliable_activity(&app);
     pet_rpg::record_note_created(&app);

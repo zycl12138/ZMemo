@@ -2577,6 +2577,7 @@ mod tests {
                 content: Some("CONFIDENTIAL_NOTE_BODY_12345".to_string()),
                 group_id: Some(secret_group.id.clone()),
                 remind_at: None,
+                remind_repeat: None,
             })
             .expect("create note");
         src_repo
@@ -2678,6 +2679,7 @@ mod tests {
                 content: Some("DO_NOT_TOUCH".to_string()),
                 group_id: Some(dst_group.id.clone()),
                 remind_at: None,
+                remind_repeat: None,
             })
             .expect("dst note");
         let _dst_sticky = dst_repo

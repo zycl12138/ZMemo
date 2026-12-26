@@ -38,6 +38,7 @@
   import type { ConcreteSkinId } from '../skins/types';
   import PetSprite from './PetSprite.svelte';
   import PetBowl from './PetBowl.svelte';
+  import { PET_CURSOR_VARS_STYLE } from './cursors';
   import {
     ANNIVERSARY_ADOPTION_LINES,
     ANNIVERSARY_BIRTHDAY_LINES,
@@ -157,7 +158,9 @@
   const AUTONOMOUS_SHUTTLE_RANGE_MS = 22_000;
   const EYE_TRACK_RADIUS = 92;
   const TEASE_COOLDOWN_MS = 2000;
+  const STROKE_LIVE_PX = 8;
   const STROKE_TRIGGER_PX = 22;
+  const LIVE_PETTING_HOLD_MS = 520;
   const GRAVITY_PX_S2 = 1520;
   const HEART_SLOTS = [1, 2, 3, 4, 5] as const;
 
@@ -180,6 +183,53 @@
   let companionDays = $state(1);
   let bowlState = $state<PetBowlState>('none');
   let typingPace = $state<'normal' | 'fast'>('normal');
+  let livePetting = $state(false);
+  let petHandBias = $state(0);
+  let petHandLift = $state(0);
+  let livePettingTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearLivePetting(): void {
+    if (livePettingTimer !== null) {
+      livePettingTimer = cancelTimer(livePettingTimer);
+    }
+    livePetting = false;
+    petHandBias = 0;
+    petHandLift = 0;
+  }
+
+  function engageLivePetting(clientX: number, clientY: number): void {
+    if (
+      !interactive ||
+      effectiveSleeping ||
+      petAsleep ||
+      isDragging ||
+      isAirborne ||
+      menuOpen ||
+      isGhostFocus ||
+      isHiddenFocus
+    ) {
+      return;
+    }
+    if (actorEl) {
+      const rect = actorEl.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        const nx = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+        const ny = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+        const rawBias = (nx - 0.5) * 2;
+        const localBias = facing === 'left' ? -rawBias : rawBias;
+        petHandBias = Math.max(-1, Math.min(1, Number(localBias.toFixed(2))));
+        petHandLift = Math.max(-1, Math.min(1, Number(((ny - 0.42) * 2).toFixed(2))));
+      }
+    }
+    livePetting = true;
+    livePettingTimer = cancelTimer(livePettingTimer);
+    livePettingTimer = scheduleTimer(() => {
+      livePettingTimer = null;
+      livePetting = false;
+      petHandBias = 0;
+      petHandLift = 0;
+    }, LIVE_PETTING_HOLD_MS);
+  }
 
   function normalizeDoubleClickAction(raw: unknown): PetDoubleClickAction {
     if (raw === 'hub' || raw === 'pomodoro' || raw === 'ghost') return raw;
@@ -519,6 +569,10 @@
     mischiefTimer = null;
     typingTimer = null;
     pettedTimer = null;
+    livePettingTimer = null;
+    livePetting = false;
+    petHandBias = 0;
+    petHandLift = 0;
     dblClickBallTimer = null;
     lifeCheckTimer = null;
     mealExpireTimer = null;
@@ -1602,6 +1656,7 @@
     mischiefActive = false;
     isDragging = false;
     isBeingPetted = false;
+    clearLivePetting();
     menuOpen = false;
 
     petAsleep = true;
@@ -2334,12 +2389,12 @@
     const minBallX = 12;
     const maxBallX = Math.max(minBallX + 40, width - 26);
 
-    // Throw away from current pet corner so pet gets a lively chase
+    // Throw away from current pet corner so pet gets a lively full-width chase
     const throwRight = petX < width * 0.48;
     let bx = Math.max(minBallX, Math.min(maxBallX, petX + (throwRight ? petWidth - 4 : 4)));
     let by = floorBottom + 16;
-    let bvx = (throwRight ? 1 : -1) * (175 + Math.random() * 85);
-    let bvy = 235 + Math.random() * 75;
+    let bvx = (throwRight ? 1 : -1) * (225 + Math.random() * 90);
+    let bvy = 250 + Math.random() * 75;
     let bRot = 0;
 
     ballActive = true;
@@ -2348,7 +2403,8 @@
     ballRot = 0;
 
     let petPosX = petX;
-    let battedOnce = false;
+    let batCount = 0;
+    const maxBats = 2;
     let ballPatting = false;
     let smoothedSpeed = 0;
     let settledFrames = 0;
@@ -2377,20 +2433,20 @@
 
       if (bx < minBallX) {
         bx = minBallX;
-        bvx = Math.abs(bvx) * 0.72;
+        bvx = Math.abs(bvx) * 0.78;
       } else if (bx > maxBallX) {
         bx = maxBallX;
-        bvx = -Math.abs(bvx) * 0.72;
+        bvx = -Math.abs(bvx) * 0.78;
       }
 
       if (by <= floorBottom + 2) {
         by = floorBottom + 2;
         if (Math.abs(bvy) > 55) {
-          bvy = Math.abs(bvy) * 0.56;
-          bvx *= 0.88;
+          bvy = Math.abs(bvy) * 0.62;
+          bvx *= 0.9;
         } else {
           bvy = 0;
-          bvx *= Math.pow(0.24, dt);
+          bvx *= Math.pow(0.28, dt);
         }
       }
 
@@ -2399,25 +2455,37 @@
       ballBottom = Math.round(by);
       ballRot = Math.round(bRot);
 
-      // Pet chases ball smoothly along promenade (dual-threshold walk <-> run hysteresis)
+      // Pet chases ball to paw-reach (NEVER stepping on the ball or running when ball is at feet!)
       const petCenterX = petPosX + petWidth * 0.5;
-      const dx = bx + 7 - petCenterX;
+      const ballCenterX = bx + 7;
+      const dx = ballCenterX - petCenterX;
       const dist = Math.abs(dx);
+      const pawReach = Math.round(petWidth * 0.44);
+      const pawGap = dist - pawReach;
       const prevPosX = petPosX;
-      if (dist > 14) {
+      if (dist > 4) {
         facing = dx >= 0 ? 'right' : 'left';
-        const step = Math.sign(dx) * Math.min(dist, 148 * dt);
-        petPosX = clampPromenadeX(petPosX + step, width);
-        petX = Math.round(petPosX);
-        petBottom = floorBottom;
-      } else if (!battedOnce && by <= floorBottom + 20) {
-        // Playful bat once!
-        battedOnce = true;
+      }
+      if (!ballPatting && pawGap > 10) {
+        const stopX = clampPromenadeX(
+          ballCenterX - Math.sign(dx) * pawReach - petWidth * 0.5,
+          width
+        );
+        const runDx = stopX - petPosX;
+        if (Math.abs(runDx) > 2) {
+          const step = Math.sign(runDx) * Math.min(Math.abs(runDx), 188 * dt);
+          petPosX = clampPromenadeX(petPosX + step, width);
+          petX = Math.round(petPosX);
+          petBottom = floorBottom;
+        }
+      } else if (batCount < maxBats && !ballPatting && pawGap <= 14 && by <= floorBottom + 24) {
+        // Playful bat back across the promenade!
+        batCount += 1;
         ballPatting = true;
         smoothedSpeed = 0;
         const batDir = bx > width * 0.5 ? -1 : 1;
-        bvx = batDir * 155;
-        bvy = 160;
+        bvx = batDir * (195 + Math.random() * 55);
+        bvy = 185;
         facing = batDir > 0 ? 'right' : 'left';
         pose = 'stand';
         anim = 'pat';
@@ -2428,22 +2496,28 @@
           showPatPuff = false;
           ballPatting = false;
           if (ballActive) {
-            pose = 'walk';
-            anim = 'walk';
+            pose = 'stand';
+            anim = 'perk';
           }
-        }, 320);
+        }, 300);
       }
 
       const instantSpeed = Math.abs(petPosX - prevPosX) / dt;
       smoothedSpeed = smoothedSpeed * 0.72 + instantSpeed * 0.28;
       moveSpeedPx = ballPatting ? 0 : Math.round(smoothedSpeed);
       if (!ballPatting && ballActive) {
-        const nextLocomotion = resolveLocomotionAnim(anim, smoothedSpeed);
-        if (pose !== 'walk') pose = 'walk';
-        if (anim !== nextLocomotion) anim = nextLocomotion;
+        if (instantSpeed < 10 && pawGap <= 14) {
+          // Ball is at paw reach (or bouncing high overhead) -> stand & watch, NEVER run in place!
+          if (pose !== 'stand') pose = 'stand';
+          if (anim !== 'perk') anim = 'perk';
+        } else {
+          const nextLocomotion = resolveLocomotionAnim(anim, smoothedSpeed);
+          if (pose !== 'walk') pose = 'walk';
+          if (anim !== nextLocomotion) anim = nextLocomotion;
+        }
       }
 
-      if (battedOnce && Math.abs(bvx) < 16 && by <= floorBottom + 3 && dist <= 26) {
+      if (batCount >= maxBats && Math.abs(bvx) < 18 && by <= floorBottom + 3 && pawGap <= 20) {
         settledFrames += 1;
       } else {
         settledFrames = 0;
@@ -2566,6 +2640,7 @@
 
     pointerDownActive = true;
     pointerIdActive = event.pointerId;
+    clearLivePetting();
     didDragThisPointer = false;
     dragStartClientX = event.clientX;
     dragStartClientY = event.clientY;
@@ -2676,6 +2751,10 @@
       strokeSegDist += Math.abs(delta);
       strokeTotalDist += Math.abs(delta);
 
+      if (strokeTotalDist >= STROKE_LIVE_PX && !petAsleep && !menuOpen) {
+        engageLivePetting(event.clientX, event.clientY);
+      }
+
       if ((strokeReversals >= 1 && strokeTotalDist >= STROKE_TRIGGER_PX) || isBeingPetted) {
         activateHeadStrokePetting();
       }
@@ -2698,8 +2777,7 @@
       lastRestPose = pose;
     }
     const xiaomanInPlacePet = species === 'xiaoman' && !isRollAllowedForSpecies(species);
-    pose = xiaomanInPlacePet ? (context === 'compose' ? 'sit' : lastRestPose) : 'petted';
-    anim = 'petted';
+    let triggerXiaomanRoll = false;
 
     if (!wasAlreadyPetted) {
       const now = Date.now();
@@ -2717,6 +2795,14 @@
         addAffection(1);
         showSpeechBubble('勉强让你摸一下下好了…再摸两下才呼噜哦', 2600);
       } else {
+        triggerXiaomanRoll =
+          species === 'xiaoman' &&
+          context !== 'compose' &&
+          isRollAllowedForSpecies(species) &&
+          pettedStreak >= 2 &&
+          affection >= 45;
+        pose = xiaomanInPlacePet ? (context === 'compose' ? 'sit' : lastRestPose) : 'petted';
+        anim = triggerXiaomanRoll ? 'roll' : 'petted';
         addAffection(2);
         triggerHearts();
         if (now - lastPettedQuoteAt > 3600) {
@@ -2739,6 +2825,9 @@
           }
         }
       }
+    } else if (anim !== 'snub' && anim !== 'roll' && anim !== 'pixel-charge') {
+      pose = xiaomanInPlacePet ? (context === 'compose' ? 'sit' : lastRestPose) : 'petted';
+      anim = 'petted';
     }
 
     pettedTimer = cancelTimer(pettedTimer);
@@ -2748,10 +2837,10 @@
       strokeLastX = null;
       strokeTotalDist = 0;
       strokeReversals = 0;
-      if (pose === 'petted' || anim === 'petted' || anim === 'snub') {
-        settleToRestPose(anim === 'snub' || xiaomanInPlacePet ? 'preserve' : 'natural');
+      if (pose === 'petted' || anim === 'petted' || anim === 'roll' || anim === 'snub') {
+        settleToRestPose(anim === 'roll' ? 'natural' : 'preserve');
       }
-    }, anim === 'snub' ? 1750 : xiaomanInPlacePet ? 1400 : species === 'xiaoman' ? 2150 : 680);
+    }, anim === 'snub' ? 1750 : triggerXiaomanRoll ? 2250 : xiaomanInPlacePet ? 1400 : species === 'xiaoman' ? 2100 : 680);
   }
 
   function handleActorPointerLeave(): void {
@@ -2760,6 +2849,7 @@
     strokeSegDist = 0;
     strokeTotalDist = 0;
     strokeReversals = 0;
+    clearLivePetting();
   }
 
   function launchThrowPhysics(vxInit: number, vyInit: number): void {
@@ -3909,7 +3999,8 @@
           bind:this={actorEl}
           type="button"
           class="pet-actor is-compose-actor"
-          style={`width:${petWidth}px;height:${petHeight}px;`}
+          style={`width:${petWidth}px;height:${petHeight}px;${PET_CURSOR_VARS_STYLE}`}
+          class:is-petting={livePetting}
           class:is-noninteractive={!interactive || isGhostFocus}
           class:is-drop-target={isDropTarget}
           class:is-departing={isShuttleDeparting}
@@ -3931,6 +4022,9 @@
             size={petWidth}
             {typingPace}
             compact={true}
+            petting={livePetting}
+            petBias={petHandBias}
+            petLift={petHandLift}
             sleeping={effectiveSleeping || petAsleep}
             dormant={effectiveSleeping}
             peek={true}
@@ -4280,10 +4374,11 @@
           bind:this={actorEl}
           type="button"
           class="pet-actor"
-          style={`width:${petWidth}px;height:${petHeight}px;`}
+          style={`width:${petWidth}px;height:${petHeight}px;${PET_CURSOR_VARS_STYLE}`}
           class:is-sticky-actor={context === 'sticky'}
           class:is-noninteractive={!interactive || isGhostFocus}
           class:is-dragging={isDragging}
+          class:is-petting={livePetting && !isDragging}
           class:is-drop-target={isDropTarget}
           class:is-departing={isShuttleDeparting}
           class:is-arriving={isShuttleArriving}
@@ -4319,6 +4414,9 @@
                   {eyeY}
                   {walkCycles}
                   moveSpeed={moveSpeedPx}
+                  petting={livePetting}
+                  petBias={petHandBias}
+                  petLift={petHandLift}
                   sleeping={effectiveSleeping || petAsleep}
                   dormant={effectiveSleeping}
                   onvisualpose={(p) => {
@@ -4445,7 +4543,7 @@
     margin: 0;
     border: 0;
     background: transparent;
-    cursor: grab;
+    cursor: var(--pet-cursor-hover, grab);
     pointer-events: auto;
     touch-action: none;
     outline: none;
@@ -4466,8 +4564,12 @@
     animation: zm-pet-arrive-in 360ms cubic-bezier(0.22, 1, 0.36, 1) 1;
   }
 
+  .pet-actor.is-petting {
+    cursor: var(--pet-cursor-stroke, grab);
+  }
+
   .pet-actor.is-dragging {
-    cursor: grabbing;
+    cursor: var(--pet-cursor-grab, grabbing);
   }
 
   .pet-actor.is-drop-target {
