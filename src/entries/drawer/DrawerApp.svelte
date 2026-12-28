@@ -97,7 +97,7 @@
     resolveSkinId
   } from '../../lib/skins';
   import { createLocalDayWatcher } from '../../lib/utils/dayClock';
-  import { formatShortDateTime, groupNotesByCreatedDay } from '../../lib/utils/format';
+  import { formatShortDateTime, groupNotesByCreatedDay, toLocalDayKey } from '../../lib/utils/format';
   import { formatRemindRepeatLabel, parseQuickNoteInput } from '../../lib/utils/quickParse';
   import {
     getDirtyNoteFields,
@@ -597,10 +597,77 @@
       .sort((a, b) => (b.doneAt ?? b.updatedAt) - (a.doneAt ?? a.updatedAt))
   );
 
+  const ACTIVE_PAGE_SIZE = 30;
+  const DONE_PAGE_SIZE = 15;
+  let activeRenderLimit = $state(ACTIVE_PAGE_SIZE);
+  let doneRenderLimit = $state(DONE_PAGE_SIZE);
+
   const pinnedActiveNotes = $derived(activeNotes.filter((n) => n.isPinned));
   const unpinnedActiveNotes = $derived(activeNotes.filter((n) => !n.isPinned));
-  const activeDayGroups = $derived(groupNotesByCreatedDay(unpinnedActiveNotes, nowTick));
-  const doneDayGroups = $derived(groupNotesByCreatedDay(doneNotes, nowTick));
+  const activeDayTotalCounts = $derived.by(() => {
+    const counts = new Map<string, number>();
+    for (const note of unpinnedActiveNotes) {
+      const k = toLocalDayKey(note.createdAt);
+      counts.set(k, (counts.get(k) ?? 0) + 1);
+    }
+    return counts;
+  });
+  const visibleUnpinnedActiveNotes = $derived(
+    unpinnedActiveNotes.length <= activeRenderLimit
+      ? unpinnedActiveNotes
+      : unpinnedActiveNotes.slice(0, activeRenderLimit)
+  );
+  const remainingActiveCount = $derived(
+    Math.max(0, unpinnedActiveNotes.length - visibleUnpinnedActiveNotes.length)
+  );
+  const activeDayGroups = $derived(groupNotesByCreatedDay(visibleUnpinnedActiveNotes, nowTick));
+
+  const doneDayTotalCounts = $derived.by(() => {
+    const counts = new Map<string, number>();
+    for (const note of doneNotes) {
+      const k = toLocalDayKey(note.createdAt);
+      counts.set(k, (counts.get(k) ?? 0) + 1);
+    }
+    return counts;
+  });
+  const visibleDoneNotes = $derived(
+    doneNotes.length <= doneRenderLimit ? doneNotes : doneNotes.slice(0, doneRenderLimit)
+  );
+  const remainingDoneCount = $derived(Math.max(0, doneNotes.length - visibleDoneNotes.length));
+  const doneDayGroups = $derived(groupNotesByCreatedDay(visibleDoneNotes, nowTick));
+
+  $effect(() => {
+    void selectedGroupId;
+    activeRenderLimit = ACTIVE_PAGE_SIZE;
+    doneRenderLimit = DONE_PAGE_SIZE;
+  });
+
+  // Programmatic note expansion (e.g. from reminder card) auto-extends slice so target is always mounted
+  $effect(() => {
+    const targetId = expandedNoteId;
+    if (!targetId) return;
+    const activeIdx = unpinnedActiveNotes.findIndex((n) => n.id === targetId);
+    if (activeIdx >= activeRenderLimit) {
+      activeRenderLimit = activeIdx + 10;
+      return;
+    }
+    const doneIdx = doneNotes.findIndex((n) => n.id === targetId);
+    if (doneIdx >= doneRenderLimit) {
+      doneRenderLimit = doneIdx + 10;
+    }
+  });
+
+  function maybeLoadMoreTodoList(): void {
+    if (!todoListEl) return;
+    const nearBottom =
+      todoListEl.scrollTop + todoListEl.clientHeight >= todoListEl.scrollHeight - 140;
+    if (!nearBottom) return;
+    if (remainingActiveCount > 0) {
+      activeRenderLimit += ACTIVE_PAGE_SIZE;
+    } else if (!doneCollapsed && remainingDoneCount > 0) {
+      doneRenderLimit += DONE_PAGE_SIZE;
+    }
+  }
   const clickThroughStickies = $derived(openStickies.filter((s) => s.clickThrough));
   const isDesktopPetGhost = $derived(
     settings.petMode === 'desktop' &&
@@ -3922,6 +3989,7 @@
           bind:this={todoListEl}
           class="todo-list zm-scroll"
           onscroll={() => {
+            maybeLoadMoreTodoList();
             if (onboardingActive) scheduleOnboardingMeasure(false);
           }}
         >
@@ -3970,7 +4038,7 @@
                     <span class="day-group-secondary">{dayGroup.secondary}</span>
                   {/if}
                   <span class="day-group-line" aria-hidden="true"></span>
-                  <span class="day-group-count">{dayGroup.items.length}</span>
+                  <span class="day-group-count">{activeDayTotalCounts.get(dayGroup.dayKey) ?? dayGroup.items.length}</span>
                 </div>
                 {#each dayGroup.items as note, idx (note.id)}
                   <div
@@ -3993,6 +4061,18 @@
                 {/each}
               </section>
             {/each}
+
+            {#if remainingActiveCount > 0}
+              <button
+                type="button"
+                class="list-load-more-btn"
+                onclick={() => {
+                  activeRenderLimit += ACTIVE_PAGE_SIZE;
+                }}
+              >
+                加载更多待办（剩余 {remainingActiveCount} 条）
+              </button>
+            {/if}
 
             {#if doneNotes.length > 0}
               <section
@@ -4030,7 +4110,7 @@
                               <span class="day-group-secondary">{dayGroup.secondary}</span>
                             {/if}
                             <span class="day-group-line" aria-hidden="true"></span>
-                            <span class="day-group-count">{dayGroup.items.length}</span>
+                            <span class="day-group-count">{doneDayTotalCounts.get(dayGroup.dayKey) ?? dayGroup.items.length}</span>
                           </div>
                         {/if}
                         {#each dayGroup.items as note, idx (note.id)}
@@ -4056,6 +4136,17 @@
                         {/each}
                       </section>
                     {/each}
+                    {#if remainingDoneCount > 0}
+                      <button
+                        type="button"
+                        class="list-load-more-btn"
+                        onclick={() => {
+                          doneRenderLimit += DONE_PAGE_SIZE;
+                        }}
+                      >
+                        加载更多已完成（剩余 {remainingDoneCount} 条）
+                      </button>
+                    {/if}
                   </div>
                 {/if}
               </section>
@@ -5726,6 +5817,29 @@
     height: 6px;
     border-radius: 50%;
     flex-shrink: 0;
+  }
+
+  .list-load-more-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    margin: 6px 0 4px;
+    padding: 6px 10px;
+    border-radius: 8px;
+    border: 1px dashed var(--border-subtle);
+    background: var(--bg-chip);
+    color: var(--text-secondary);
+    font-size: 11px;
+    line-height: 16px;
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+  }
+
+  .list-load-more-btn:hover {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent);
   }
 
   .quick-parse-raw-btn {

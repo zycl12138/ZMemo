@@ -504,12 +504,13 @@ mod mac {
 
     use crate::window::pet::DESKTOP_PET_LABEL;
 
-    const PROXIMITY_EMIT_THROTTLE: Duration = Duration::from_millis(33);
-    const FAR_MOVE_THROTTLE: Duration = Duration::from_millis(20);
+    const PROXIMITY_EMIT_THROTTLE: Duration = Duration::from_millis(55);
+    const FAR_MOVE_THROTTLE: Duration = Duration::from_millis(120);
 
     struct MacPetInputEntry {
         app: AppHandle,
         window: Retained<NSWindow>,
+        cached_frame: (f64, f64, f64, f64),
         cached_regions: Vec<PetHitRegion>,
         gate: PassthroughGate,
         proximity_enabled: bool,
@@ -571,6 +572,29 @@ mod mac {
     }
 
     fn evaluate_entry(entry: &mut MacPetInputEntry, force: bool) {
+        let mouse = NSEvent::mouseLocation();
+        let now = Instant::now();
+        let fast_pad = PET_CURSOR_LEAVE_RADIUS_PX + 48.0;
+
+        // Pure Rust cached-frame short-circuit BEFORE any AppKit `isVisible()` / `frame()` call:
+        // keeps far 120-240Hz macOS mouse sweeps near 0% CPU while waking immediately on approach.
+        if !force && !entry.was_near {
+            let (fx, fy, fw, fh) = entry.cached_frame;
+            if fw > 0.0 && fh > 0.0 {
+                let near_cached = mouse.x >= fx - fast_pad
+                    && mouse.x <= fx + fw + fast_pad
+                    && mouse.y >= fy - fast_pad
+                    && mouse.y <= fy + fh + fast_pad;
+                if !near_cached {
+                    if let Some(prev) = entry.last_far_refresh {
+                        if now.saturating_duration_since(prev) < FAR_MOVE_THROTTLE {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
         if !entry.window.isVisible() {
             if entry.was_near {
                 entry.was_near = false;
@@ -588,8 +612,13 @@ mod mac {
             return;
         }
 
-        let mouse = NSEvent::mouseLocation();
         let frame = entry.window.frame();
+        entry.cached_frame = (
+            frame.origin.x,
+            frame.origin.y,
+            frame.size.width,
+            frame.size.height,
+        );
         let local_x = mouse.x - frame.origin.x;
         let local_y = frame.size.height - (mouse.y - frame.origin.y);
         let pad = PET_CURSOR_LEAVE_RADIUS_PX + 16.0;
@@ -598,7 +627,6 @@ mod mac {
             && local_y >= -pad
             && local_y <= frame.size.height + pad;
 
-        let now = Instant::now();
         if !force && !near_window && !entry.was_near {
             if let Some(prev) = entry.last_far_refresh {
                 if now.saturating_duration_since(prev) < FAR_MOVE_THROTTLE {
@@ -685,11 +713,13 @@ mod mac {
             if !st.entries.contains_key(&key) {
                 // SAFETY: called on macOS main thread with a live NSWindow managed by Tauri.
                 let ns_win = unsafe { Retained::retain(raw.cast::<NSWindow>()) }?;
+                let f = ns_win.frame();
                 st.entries.insert(
                     key,
                     MacPetInputEntry {
                         app,
                         window: ns_win,
+                        cached_frame: (f.origin.x, f.origin.y, f.size.width, f.size.height),
                         cached_regions: Vec::new(),
                         gate: PassthroughGate::default(),
                         proximity_enabled: true,

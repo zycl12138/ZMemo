@@ -16,7 +16,7 @@ use crate::window::pet;
 
 pub const REMINDER_LABEL: &str = "reminder-card";
 pub const EVENT_REMINDER_STATE: &str = "zmemo://reminder-state";
-pub const MAX_SLEEP_SECS: u64 = 60;
+pub const MAX_SLEEP_SECS: u64 = 120;
 pub const MAX_SLEEP_DURATION: Duration = Duration::from_secs(MAX_SLEEP_SECS);
 const RETRY_BACKOFF_DURATION: Duration = Duration::from_secs(5);
 const PRE_REMIND_DEFER_DURATION: Duration = Duration::from_secs(10);
@@ -385,8 +385,8 @@ pub fn ensure_watermark_initialized(repo: &NoteRepository, now_ms: i64) -> Resul
     )
 }
 
-/// Compute the bounded sleep duration until `next_remind_at`, capped at `MAX_SLEEP_DURATION` (60s)
-/// so wall-clock jumps across OS sleep/hibernate are caught within 60 seconds without busy-waiting.
+/// Compute the bounded sleep duration until `next_remind_at`, capped at `MAX_SLEEP_DURATION` (120s)
+/// so idle wakeup frequency stays strictly < 1/min while still catching wall-clock jumps cleanly.
 pub fn compute_next_sleep_duration(next_remind_at: Option<i64>, now_ms: i64) -> Option<Duration> {
     let next_at = next_remind_at?;
     let delta_ms = next_at.saturating_sub(now_ms);
@@ -1775,7 +1775,7 @@ mod tests {
             .unwrap();
         assert_eq!(res.watermark_ms, t_rolled_back);
         assert_eq!(repo.get_reminder_watermark().unwrap(), Some(t_rolled_back));
-        assert_eq!(res.next_wait, Some(MAX_SLEEP_DURATION));
+        assert_eq!(res.next_wait, Some(Duration::from_secs(60)));
 
         // 60 seconds later, upcoming fires normally while old_note stays skipped
         let mut fired = Vec::new();

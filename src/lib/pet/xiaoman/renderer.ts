@@ -3,6 +3,8 @@ import type { BridgeStyle } from './morph';
 import {
   drawPartDeformedBlend as drawPartDeformedBlendCore,
   drawPartDeformedFrame as drawPartDeformedFrameCore,
+  evictPartMeshTileCacheForAtlas,
+  getPartMeshCacheBytes,
   isNeutralPartDeform,
   releasePartMeshScratch,
   type PartDeformParams,
@@ -12,13 +14,35 @@ import {
 /**
  * Pure 2D `<canvas>` multi-frame sprite renderer & lazy LRU atlas cache.
  * - ZERO WebGL contexts, ZERO shaders, ZERO GPU context limits!
- * - Lazy-loads 256x256 RGBA WebP atlases on demand and evicts unused non-core atlases cleanly.
+ * - Lazy-loads 256x256 RGBA WebP atlases on demand with a hard LRU cap (`MAX_CACHED_ATLASES = 5`,
+ *   <= 10 MB decoded atlases + <= 2.25 MB pixel-warp cache = <= 12.25 MB < 20 MB redline).
  * - Opaque-overlap 2D optical bridge keeps the overlapping body 95%-100% solid opaque (zero ghosting).
  */
+
+export const MAX_CACHED_ATLASES = 5;
 
 const atlasImages = new Map<AtlasId, HTMLImageElement>();
 const atlasPending = new Map<AtlasId, Promise<HTMLImageElement>>();
 const atlasLastUsed = new Map<AtlasId, number>();
+
+function enforceAtlasCacheLimit(protectedId?: AtlasId): void {
+  while (atlasImages.size > MAX_CACHED_ATLASES) {
+    let oldestId: AtlasId | null = null;
+    let oldestTs = Infinity;
+    for (const id of atlasImages.keys()) {
+      if (CORE_ATLASES.has(id) || id === protectedId) continue;
+      const ts = atlasLastUsed.get(id) ?? 0;
+      if (ts < oldestTs) {
+        oldestTs = ts;
+        oldestId = id;
+      }
+    }
+    if (!oldestId) break;
+    atlasImages.delete(oldestId);
+    atlasLastUsed.delete(oldestId);
+    evictPartMeshTileCacheForAtlas(oldestId);
+  }
+}
 
 export function getCachedAtlas(id: AtlasId): HTMLImageElement | null {
   const img = atlasImages.get(id) ?? null;
@@ -47,6 +71,7 @@ export async function loadAtlas(id: AtlasId): Promise<HTMLImageElement> {
           atlasPending.delete(id);
           atlasImages.set(id, img);
           atlasLastUsed.set(id, Date.now());
+          enforceAtlasCacheLimit(id);
           resolve(img);
         };
         if (typeof img.decode === 'function') {
@@ -87,6 +112,7 @@ export function evictUnusedAtlases(
     if (minIdleMs > 0 && now - lastUsed < minIdleMs) continue;
     atlasImages.delete(id);
     atlasLastUsed.delete(id);
+    evictPartMeshTileCacheForAtlas(id);
     evicted += 1;
   }
   return evicted;
@@ -106,13 +132,13 @@ export interface AtlasCacheStats {
   loadedCount: number;
   loadedAtlases: AtlasId[];
   pendingCount: number;
-  /** Approximate decoded RGBA bitmap memory in MB (1024x512=2.0MB, 512x512=1.0MB). */
+  /** Approximate decoded RGBA bitmap + warp tile pixel cache memory in MB (< 12.5 MB ceiling). */
   estimatedMemoryMb: number;
 }
 
 export function getAtlasCacheStats(): AtlasCacheStats {
   const loaded = Array.from(atlasImages.keys());
-  let bytes = 0;
+  let bytes = getPartMeshCacheBytes();
   for (const id of loaded) {
     const def = ATLASES[id];
     bytes += def.cols * def.tileSize * (def.rows * def.tileSize) * 4;

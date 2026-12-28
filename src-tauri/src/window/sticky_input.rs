@@ -13,9 +13,11 @@ use tauri::{Emitter, Manager};
 pub const EVENT_STICKY_HOVER: &str = "zmemo://sticky-hover";
 
 #[cfg(any(target_os = "macos", test))]
-const PASSTHROUGH_MOVE_THROTTLE: Duration = Duration::from_millis(33);
+const PASSTHROUGH_MOVE_THROTTLE: Duration = Duration::from_millis(120);
 #[cfg(any(target_os = "macos", test))]
-const PASSTHROUGH_MIN_CURSOR_DELTA: f64 = 3.0;
+const PASSTHROUGH_MIN_CURSOR_DELTA: f64 = 6.0;
+#[cfg(any(target_os = "macos", test))]
+const PASSTHROUGH_NEAR_MARGIN_PX: f64 = 28.0;
 #[cfg(any(target_os = "macos", test))]
 const OCCLUSION_RECHECK_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -194,10 +196,13 @@ fn resolve_scale_change_factor(event_scale_factor: f64, fallback_scale: f64) -> 
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn point_in_frame(cursor: (f64, f64), frame: (f64, f64, f64, f64)) -> bool {
+fn point_in_expanded_frame(cursor: (f64, f64), frame: (f64, f64, f64, f64), margin: f64) -> bool {
     let (cx, cy) = cursor;
     let (fx, fy, fw, fh) = frame;
-    cx >= fx && cx < fx + fw && cy >= fy && cy < fy + fh
+    if fw <= 0.0 || fh <= 0.0 {
+        return true;
+    }
+    cx >= fx - margin && cx < fx + fw + margin && cy >= fy - margin && cy < fy + fh + margin
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -348,8 +353,10 @@ mod mac {
         app: AppHandle,
         window: Retained<NSWindow>,
         regions: Vec<Region>,
+        cached_frame: Cell<(f64, f64, f64, f64)>,
         hovered: Cell<bool>,
         in_hit_surface: Cell<bool>,
+        ignoring_transparent_pad: Cell<bool>,
         last_occluded: Cell<bool>,
         last_occlusion_check_at: Cell<Option<Instant>>,
     }
@@ -363,6 +370,12 @@ mod mac {
             force_occlusion_check: bool,
         ) {
             let frame = self.window.frame();
+            self.cached_frame.set((
+                frame.origin.x,
+                frame.origin.y,
+                frame.size.width,
+                frame.size.height,
+            ));
             let px = mouse_loc.x - frame.origin.x;
             let py_bottom = mouse_loc.y - frame.origin.y;
             let y = frame.size.height - py_bottom;
@@ -370,6 +383,7 @@ mod mac {
                 px >= 0.0 && px < frame.size.width && y >= 0.0 && y < frame.size.height;
             let hit_surface = in_bounds && self.regions.iter().any(|r| r.contains(px, y));
             let ignore = in_bounds && !hit_surface;
+            self.ignoring_transparent_pad.set(ignore);
             let was_ignoring = self.window.ignoresMouseEvents();
             if was_ignoring != ignore {
                 self.window.setIgnoresMouseEvents(ignore);
@@ -492,15 +506,17 @@ mod mac {
                 if st.passthrough.is_empty() {
                     return;
                 }
+                // Pure Rust cached-frame gate: ZERO AppKit `window.frame()` / `ignoresMouseEvents()`
+                // calls on far 120-240Hz mouse moves outside any passthrough sticky!
                 let bypass = st.passthrough.values().any(|surface| {
-                    if surface.hovered.get()
+                    surface.hovered.get()
                         || surface.in_hit_surface.get()
-                        || surface.window.ignoresMouseEvents()
-                    {
-                        return true;
-                    }
-                    let f = surface.window.frame();
-                    point_in_frame(cursor, (f.origin.x, f.origin.y, f.size.width, f.size.height))
+                        || surface.ignoring_transparent_pad.get()
+                        || point_in_expanded_frame(
+                            cursor,
+                            surface.cached_frame.get(),
+                            PASSTHROUGH_NEAR_MARGIN_PX,
+                        )
                 });
                 if is_mouse_move
                     && should_skip_passthrough_move(
@@ -629,8 +645,15 @@ mod mac {
                 app,
                 window,
                 regions,
+                cached_frame: Cell::new((
+                    frame.origin.x,
+                    frame.origin.y,
+                    frame.size.width,
+                    frame.size.height,
+                )),
                 hovered: Cell::new(prev_hovered),
                 in_hit_surface: Cell::new(false),
+                ignoring_transparent_pad: Cell::new(false),
                 last_occluded: Cell::new(false),
                 last_occlusion_check_at: Cell::new(None),
             };
@@ -1454,32 +1477,32 @@ mod tests {
             None,
             false
         ));
-        // Too soon (< 33ms) outside any active surface -> skipped even if moved far
+        // Too soon (< 120ms) outside any active surface -> skipped even if moved far
         assert!(should_skip_passthrough_move(
-            t0 + Duration::from_millis(16),
+            t0 + Duration::from_millis(60),
             Some(t0),
             (150.0, 100.0),
             Some((100.0, 100.0)),
             false
         ));
-        // Past 33ms but moved < 3.0pt outside any active surface -> skipped
+        // Past 120ms but moved < 6.0pt outside any active surface -> skipped
         assert!(should_skip_passthrough_move(
-            t0 + Duration::from_millis(40),
+            t0 + Duration::from_millis(140),
             Some(t0),
-            (102.0, 100.5),
+            (104.0, 101.0),
             Some((100.0, 100.0)),
             false
         ));
-        // Past 33ms and moved >= 3.0pt -> allowed
+        // Past 120ms and moved >= 6.0pt -> allowed
         assert!(!should_skip_passthrough_move(
-            t0 + Duration::from_millis(33),
+            t0 + Duration::from_millis(120),
             Some(t0),
-            (104.0, 100.0),
+            (108.0, 100.0),
             Some((100.0, 100.0)),
             false
         ));
 
-        // Bypass active when cursor is inside a passthrough window frame or surface is
+        // Bypass active when cursor is near/inside a passthrough window frame or surface is
         // hovered/ignoring: NEVER drops the final cursor-rest or rapid flick-out event!
         assert!(!should_skip_passthrough_move(
             t0 + Duration::from_millis(5),
@@ -1488,9 +1511,19 @@ mod tests {
             Some((100.0, 100.0)),
             true
         ));
-        assert!(point_in_frame((200.0, 150.0), (100.0, 100.0, 336.0, 128.0)));
-        assert!(!point_in_frame((99.9, 150.0), (100.0, 100.0, 336.0, 128.0)));
-        assert!(!point_in_frame((436.0, 150.0), (100.0, 100.0, 336.0, 128.0)));
+        assert!(point_in_expanded_frame((200.0, 150.0), (100.0, 100.0, 336.0, 128.0), 0.0));
+        assert!(!point_in_expanded_frame((99.9, 150.0), (100.0, 100.0, 336.0, 128.0), 0.0));
+        assert!(!point_in_expanded_frame((436.0, 150.0), (100.0, 100.0, 336.0, 128.0), 0.0));
+        assert!(point_in_expanded_frame(
+            (80.0, 150.0),
+            (100.0, 100.0, 336.0, 128.0),
+            PASSTHROUGH_NEAR_MARGIN_PX
+        ));
+        assert!(!point_in_expanded_frame(
+            (50.0, 150.0),
+            (100.0, 100.0, 336.0, 128.0),
+            PASSTHROUGH_NEAR_MARGIN_PX
+        ));
 
         // Occlusion RPC runs immediately on entering hit surface (!was_in_hit_surface),
         // throttles < 250ms while staying inside the hit surface even when occluded (hovered=false),

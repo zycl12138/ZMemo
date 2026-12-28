@@ -8,7 +8,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "check": "svelte-check --tsconfig ./tsconfig.json && node scripts/check-perf-redlines.mjs",
+    "check": "svelte-check --tsconfig ./tsconfig.json && node scripts/check-perf-redlines.mjs && node scripts/test-xiaoman-partmesh.mjs",
     "tauri": "tauri"
   },
   "dependencies": {

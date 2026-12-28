@@ -5,9 +5,11 @@
 
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
+  import toyYarnBallUrl from '../props/assets/toy_yarn_ball.webp';
   import type { PetAnim, PetPose } from '../species';
   import {
     CLIPS,
+    IDLE_PART_STEP_MS,
     LOAF_BLINK_FRAMES,
     MICRO_STEP_MS,
     PEEK_BLINK_DURATIONS,
@@ -109,12 +111,12 @@
     onclipchange
   }: Props = $props();
 
-  const IDLE_SIGN_MIN_MS = 4_500;
-  const IDLE_SIGN_RANGE_MS = 4_000;
-  const PET_STEP_MS = 45;
-  const LOOK_STEP_MS = 40;
-  const EVICT_IDLE_MS = 45_000;
-  const EVICT_DORMANT_MS = 15_000;
+  const IDLE_SIGN_MIN_MS = 16_000;
+  const IDLE_SIGN_RANGE_MS = 12_000;
+  const PET_STEP_MS = 55;
+  const LOOK_STEP_MS = 55;
+  const EVICT_IDLE_MS = 20_000;
+  const EVICT_DORMANT_MS = 5_000;
 
   let canvas: HTMLCanvasElement | null = $state(null);
   let displayedClip = $state<ClipId>('stand');
@@ -944,8 +946,8 @@
       }
     }
     drawPartMotion(def.atlas, def.settleFrame, rig, { deform });
-    idleSignElapsedMs += MICRO_STEP_MS;
-    stepTimer = setTimeout(stepIdleSign, MICRO_STEP_MS);
+    idleSignElapsedMs += IDLE_PART_STEP_MS;
+    stepTimer = setTimeout(stepIdleSign, IDLE_PART_STEP_MS);
   }
 
   function startMicroReaction(animKind: PetAnim): void {
@@ -981,7 +983,7 @@
     }
     const def = CLIPS[curClip];
     const dur = microAnimDurationMs(microAnim);
-    if (microAnim !== 'type' && microElapsedMs >= dur) {
+    if (microElapsedMs >= dur) {
       settleNow();
       return;
     }
@@ -1418,7 +1420,7 @@
         return;
       }
 
-      if (mode === 'micro' && microAnim !== 'type') {
+      if (mode === 'micro') {
         if (scenesEqual(nextScene, curScene)) {
           return;
         }
@@ -1719,16 +1721,15 @@
     style={`width:${canvasCssSize}px;height:${canvasCssSize}px;left:${canvasLeftPx}px;bottom:${-groundPadPx}px;`}
   ></canvas>
   {#if showBall}
-    <svg class="yarn" viewBox="0 0 20 20" width={width * 0.17} height={width * 0.17}>
-      <circle cx="10" cy="10" r="9" fill="#d9788a" />
-      <path
-        d="M2.5 7 C7 4 13 4 17.5 7 M1.6 11 C7 7.5 13 7.5 18.4 11 M3.5 15 C8 11.5 12 11.5 16.5 15 M6 2.2 C4 8 5 14 9 18.6 M13 1.8 C16 7 15.5 13 12 18.6"
-        fill="none"
-        stroke="#f3b9c3"
-        stroke-width="1.1"
-        stroke-linecap="round"
-      />
-    </svg>
+    <img
+      class="yarn"
+      src={toyYarnBallUrl}
+      width={Math.round(width * 0.2)}
+      height={Math.round(width * 0.2)}
+      alt=""
+      draggable="false"
+      decoding="async"
+    />
   {/if}
 </span>
 

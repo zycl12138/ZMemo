@@ -174,7 +174,54 @@
       .sort((a, b) => b.createdAt - a.createdAt);
   });
 
+  const ARCHIVE_PAGE_SIZE = 30;
+  const TRASH_PAGE_SIZE = 30;
+  let archiveRenderLimit = $state(ARCHIVE_PAGE_SIZE);
+  let trashRenderLimit = $state(TRASH_PAGE_SIZE);
+  let archiveListEl = $state<HTMLDivElement | null>(null);
+
   const dayGroups = $derived(groupNotesByCreatedDay(visibleItems, nowAnchor));
+  const dayGroupStatsByKey = $derived.by(() => {
+    const map = new Map<string, { total: number; done: number }>();
+    for (const g of dayGroups) {
+      let done = 0;
+      for (const n of g.items) {
+        if (n.isDone || n.isArchived) done += 1;
+      }
+      map.set(g.dayKey, { total: g.items.length, done });
+    }
+    return map;
+  });
+  const renderedArchiveItems = $derived(
+    visibleItems.length <= archiveRenderLimit
+      ? visibleItems
+      : visibleItems.slice(0, archiveRenderLimit)
+  );
+  const remainingArchiveCount = $derived(
+    Math.max(0, visibleItems.length - renderedArchiveItems.length)
+  );
+  const renderedDayGroups = $derived(groupNotesByCreatedDay(renderedArchiveItems, nowAnchor));
+
+  $effect(() => {
+    void search;
+    void rangeKind;
+    void statusFilter;
+    void activeTab;
+    archiveRenderLimit = ARCHIVE_PAGE_SIZE;
+    trashRenderLimit = TRASH_PAGE_SIZE;
+  });
+
+  function maybeLoadMoreArchive(): void {
+    if (!archiveListEl) return;
+    const nearBottom =
+      archiveListEl.scrollTop + archiveListEl.clientHeight >= archiveListEl.scrollHeight - 140;
+    if (!nearBottom) return;
+    if (activeTab === 'trash') {
+      if (remainingTrashCount > 0) trashRenderLimit += TRASH_PAGE_SIZE;
+    } else if (remainingArchiveCount > 0) {
+      archiveRenderLimit += ARCHIVE_PAGE_SIZE;
+    }
+  }
 
   const summaryStats = $derived.by(() => {
     let done = 0;
@@ -261,6 +308,15 @@
         richHtmlToPlainText(item.content).toLowerCase().includes(q)
     );
   });
+
+  const renderedTrashItems = $derived(
+    filteredTrashItems.length <= trashRenderLimit
+      ? filteredTrashItems
+      : filteredTrashItems.slice(0, trashRenderLimit)
+  );
+  const remainingTrashCount = $derived(
+    Math.max(0, filteredTrashItems.length - renderedTrashItems.length)
+  );
 
   async function handleCopySummary(): Promise<void> {
     if (dayGroups.length === 0) return;
@@ -413,7 +469,11 @@
     {/if}
   </div>
 
-  <div class="archive-list zm-scroll">
+  <div
+    bind:this={archiveListEl}
+    class="archive-list zm-scroll"
+    onscroll={maybeLoadMoreArchive}
+  >
     {#if activeTab === 'trash'}
       {#if trashLoading && trashItems.length === 0}
         <div class="empty-tip">加载回收站…</div>
@@ -423,7 +483,7 @@
         </div>
       {:else}
         <div class="archive-day-items">
-          {#each filteredTrashItems as note (note.id)}
+          {#each renderedTrashItems as note (note.id)}
             {@const grp = note.groupId ? groupMap.get(note.groupId) : undefined}
             {@const plainContent = richHtmlToPlainText(note.content)}
             <div class="archive-card is-trash-card">
@@ -473,6 +533,17 @@
               </div>
             </div>
           {/each}
+          {#if remainingTrashCount > 0}
+            <button
+              type="button"
+              class="archive-load-more-btn"
+              onclick={() => {
+                trashRenderLimit += TRASH_PAGE_SIZE;
+              }}
+            >
+              加载更多回收站（剩余 {remainingTrashCount} 条）
+            </button>
+          {/if}
         </div>
       {/if}
     {:else if loading && visibleItems.length === 0}
@@ -486,9 +557,12 @@
             : '该时间范围内暂无记录'}
       </div>
     {:else}
-      {#each dayGroups as dayGroup (dayGroup.dayKey)}
+      {#each renderedDayGroups as dayGroup (dayGroup.dayKey)}
         {@const isCollapsed = Boolean(collapsedDays[dayGroup.dayKey])}
-        {@const doneInDay = dayGroup.items.filter((n) => n.isDone || n.isArchived).length}
+        {@const dayStat = dayGroupStatsByKey.get(dayGroup.dayKey)}
+        {@const totalInDay = dayStat?.total ?? dayGroup.items.length}
+        {@const doneInDay =
+          dayStat?.done ?? dayGroup.items.filter((n) => n.isDone || n.isArchived).length}
         <section class="archive-day-group">
           <button
             type="button"
@@ -512,7 +586,7 @@
             </svg>
             <span class="day-primary" class:is-today={dayGroup.isToday}>{dayGroup.primary}</span>
             <span class="day-secondary">{dayGroup.secondary}</span>
-            <span class="day-stat">完成 {doneInDay}/{dayGroup.items.length}</span>
+            <span class="day-stat">完成 {doneInDay}/{totalInDay}</span>
           </button>
 
           {#if !isCollapsed}
@@ -608,6 +682,17 @@
           {/if}
         </section>
       {/each}
+      {#if remainingArchiveCount > 0}
+        <button
+          type="button"
+          class="archive-load-more-btn"
+          onclick={() => {
+            archiveRenderLimit += ARCHIVE_PAGE_SIZE;
+          }}
+        >
+          加载更多历史记录（剩余 {remainingArchiveCount} 条）
+        </button>
+      {/if}
     {/if}
   </div>
 </div>
@@ -1016,5 +1101,27 @@
   .arch-btn.is-danger:hover {
     background: rgba(229, 72, 77, 0.14);
     color: var(--danger);
+  }
+
+  .archive-load-more-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    margin: 4px 0 2px;
+    padding: 6px 10px;
+    border-radius: 8px;
+    border: 1px dashed var(--border-subtle);
+    background: var(--bg-chip);
+    color: var(--text-secondary);
+    font-size: 11px;
+    line-height: 16px;
+    cursor: pointer;
+  }
+
+  .archive-load-more-btn:hover {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent);
   }
 </style>

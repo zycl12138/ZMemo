@@ -2,6 +2,8 @@
   import type { PetBowlState } from '../ipc/types';
   import type { PetSpecies } from './species';
   import { computeBowlGeometry } from './routine';
+  import bowlXiaomanEmptyUrl from './props/assets/bowl_xiaoman_empty.webp';
+  import bowlXiaomanEatingUrl from './props/assets/bowl_xiaoman_eating.webp';
 
   interface Props {
     species: PetSpecies;
@@ -35,114 +37,37 @@
     aria-hidden="true"
   >
     {#if species === 'xiaoman'}
-      <!-- Warm matte glazed ceramic bowl tailored to real-photo golden longhair cat Xiaoman -->
-      <svg
-        class="pet-bowl-svg"
-        viewBox="0 0 48 30"
-        width={geom.width}
-        height={geom.height}
-        fill="none"
-        xmlns="http://www.w3.org/2000/svg"
-      >
-        <defs>
-          <radialGradient id="xmBowlShadow" cx="50%" cy="50%" r="50%">
-            <stop offset="0%" stop-color="#3A281A" stop-opacity="0.32" />
-            <stop offset="72%" stop-color="#3A281A" stop-opacity="0.14" />
-            <stop offset="100%" stop-color="#3A281A" stop-opacity="0" />
-          </radialGradient>
-          <linearGradient id="xmBowlBody" x1="0%" y1="0%" x2="100%" y2="85%">
-            <stop offset="0%" stop-color="#FFF9EE" />
-            <stop offset="48%" stop-color="#F2E4CE" />
-            <stop offset="100%" stop-color="#D7BE9D" />
-          </linearGradient>
-          <linearGradient id="xmBowlRim" x1="0%" y1="0%" x2="0%" y2="100%">
-            <stop offset="0%" stop-color="#FFFDF8" />
-            <stop offset="100%" stop-color="#E7D3B7" />
-          </linearGradient>
-          <radialGradient id="xmBowlInner" cx="50%" cy="40%" r="58%">
-            <stop offset="0%" stop-color="#E5D1B6" />
-            <stop offset="100%" stop-color="#C6A987" />
-          </radialGradient>
-          <linearGradient id="xmGoldTrim" x1="0%" y1="0%" x2="100%" y2="0%">
-            <stop offset="0%" stop-color="#D7AA61" />
-            <stop offset="50%" stop-color="#F1D08D" />
-            <stop offset="100%" stop-color="#C9964B" />
-          </linearGradient>
-        </defs>
-
-        <!-- Soft realistic ground contact shadow -->
-        <ellipse cx="24" cy="27.2" rx="19.5" ry="2.7" fill="url(#xmBowlShadow)" />
-
-        <!-- Glazed ceramic bowl exterior -->
-        <path
-          d="M7.5 13.6 C8.2 21.8 13.6 26.8 24 26.8 C34.4 26.8 39.8 21.8 40.5 13.6 Z"
-          fill="url(#xmBowlBody)"
-          stroke="#C2A37E"
-          stroke-width="0.9"
+      <!-- Real studio-photographed cream-glazed stoneware ceramic bowl with real cat kibble -->
+      <div class="pet-bowl-photo-wrap" style={`width:${geom.width}px;height:${geom.height}px;`}>
+        <img
+          class="pet-bowl-photo"
+          src={isEating ? bowlXiaomanEatingUrl : bowlXiaomanEmptyUrl}
+          width={geom.width}
+          height={geom.height}
+          alt=""
+          draggable="false"
+          decoding="async"
         />
-        <!-- Subtle ceramic lower sheen & base rim -->
-        <path
-          d="M12.5 23.6 C16 25.4 32 25.4 35.5 23.6"
-          stroke="#B5926A"
-          stroke-width="0.85"
-          stroke-linecap="round"
-          opacity="0.5"
-        />
-        <!-- Warm specular glaze highlight on left curve -->
-        <path
-          d="M11 16.4 C11.7 19.8 13.5 22.1 16 23.2"
-          stroke="#FFFFFF"
-          stroke-width="1.35"
-          stroke-linecap="round"
-          opacity="0.62"
-        />
-        <!-- Embossed tiny golden paw emblem -->
-        <g fill="#C99A5A" opacity="0.68">
-          <ellipse cx="24" cy="22.1" rx="2.1" ry="1.45" />
-          <circle cx="21.5" cy="20.1" r="0.8" />
-          <circle cx="24" cy="19.5" r="0.85" />
-          <circle cx="26.5" cy="20.1" r="0.8" />
-        </g>
-
-        <!-- Outer ceramic lip + thin gold trim -->
-        <ellipse
-          cx="24"
-          cy="13.4"
-          rx="16.8"
-          ry="4.4"
-          fill="url(#xmBowlRim)"
-          stroke="url(#xmGoldTrim)"
-          stroke-width="1.15"
-        />
-        <!-- Recessed interior -->
-        <ellipse cx="24" cy="13.7" rx="13.8" ry="3.1" fill="url(#xmBowlInner)" />
-
         {#if isEating}
-          <!-- Appetizing golden-brown kibble & savory bits (finite pop-in) -->
-          <g class="pet-bowl-food">
-            <ellipse cx="24" cy="13.3" rx="11.2" ry="2.5" fill="#B87A43" />
-            <circle cx="17.2" cy="12.7" r="2.2" fill="#C98A4E" />
-            <circle cx="20.8" cy="11.7" r="2.4" fill="#D59A5D" />
-            <circle cx="24.5" cy="11.5" r="2.5" fill="#C48247" />
-            <circle cx="28.1" cy="12.0" r="2.3" fill="#D99F61" />
-            <circle cx="31.2" cy="12.9" r="2.0" fill="#B6763E" />
-            <circle cx="22.7" cy="13.1" r="2.1" fill="#E0A96D" />
-            <circle cx="26.4" cy="13.2" r="2.0" fill="#CC8B4F" />
-            <!-- Soft savory gloss dots -->
-            <circle cx="20.3" cy="11.0" r="0.65" fill="#FBE5C2" opacity="0.8" />
-            <circle cx="27.6" cy="11.3" r="0.65" fill="#FBE5C2" opacity="0.78" />
-            <!-- Gentle finite aroma curls -->
+          <svg
+            class="pet-bowl-aroma-overlay"
+            viewBox="0 0 48 16"
+            width={geom.width}
+            height={Math.max(10, Math.round(geom.height * 0.42))}
+            fill="none"
+            aria-hidden="true"
+          >
             <path
               class="pet-bowl-aroma"
-              d="M19.5 7.5 Q18.5 5.4 20.1 3.6 M24.2 6.8 Q25.3 4.7 23.8 2.8 M28.8 7.6 Q29.7 5.6 28.4 3.9"
+              d="M17.5 13 Q16.5 9.2 18.4 6 M24 12 Q25.4 8.2 23.6 4.6 M30.5 13 Q31.6 9.5 29.8 6.4"
               stroke="#E2B275"
-              stroke-width="1.1"
+              stroke-width="1.15"
               stroke-linecap="round"
-              opacity="0.75"
+              opacity="0.72"
             />
-          </g>
+          </svg>
         {/if}
-      </svg>
+      </div>
     {:else if species === 'pixel'}
       <!-- 8-bit retro handheld charging dock for Pixel Robot -->
       <svg
@@ -307,6 +232,31 @@
 
   .pet-bowl-svg {
     display: block;
+    overflow: visible;
+  }
+
+  .pet-bowl-photo-wrap {
+    position: relative;
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+  }
+
+  .pet-bowl-photo {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    object-position: center bottom;
+    user-select: none;
+    -webkit-user-drag: none;
+  }
+
+  .pet-bowl-aroma-overlay {
+    position: absolute;
+    left: 0;
+    top: -4px;
+    pointer-events: none;
     overflow: visible;
   }
 

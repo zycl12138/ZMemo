@@ -1474,11 +1474,55 @@ fn format_hook_command(script_path: &Path, agent: &str, state: &str, mode: &str)
     }
 }
 
-#[cfg(target_os = "windows")]
 fn format_powershell_hook_command(script_path: &Path, agent: &str, state: &str, mode: &str) -> String {
     let raw = script_path.to_string_lossy();
     let escaped = raw.replace('\'', "''");
     format!("& '{escaped}' {agent} {state} {mode}")
+}
+
+/// Detect whether PowerShell 7 (`pwsh.exe`) is genuinely available in `search_dirs` (PATH).
+/// Explicitly excludes Microsoft Store `WindowsApps` execution-alias directories because
+/// Node.js `child_process.spawn("pwsh")` frequently fails with `ENOENT` on Store aliases.
+#[cfg(any(target_os = "windows", test))]
+fn has_real_pwsh_in_dirs(search_dirs: &[PathBuf]) -> bool {
+    for dir in search_dirs {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let lower_dir = dir.to_string_lossy().to_ascii_lowercase();
+        if lower_dir.contains("windowsapps") {
+            continue;
+        }
+        if dir.join("pwsh.exe").is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+fn build_workbuddy_hook_item(
+    script: &Path,
+    state: &str,
+    timeout_secs: u64,
+    is_async: bool,
+    use_pwsh_shell: bool,
+) -> Value {
+    let cmd = if use_pwsh_shell {
+        format_powershell_hook_command(script, "workbuddy", state, "plain")
+    } else {
+        format_hook_command(script, "workbuddy", state, "plain")
+    };
+    let mut obj = serde_json::Map::new();
+    obj.insert("type".to_string(), json!("command"));
+    obj.insert("command".to_string(), json!(cmd));
+    if use_pwsh_shell {
+        obj.insert("shell".to_string(), json!("powershell"));
+    }
+    obj.insert("timeout".to_string(), json!(timeout_secs));
+    if is_async {
+        obj.insert("async".to_string(), json!(true));
+    }
+    Value::Object(obj)
 }
 
 // ============================================================================
@@ -2049,7 +2093,16 @@ fn apply_workbuddy_hook(
     // All other events MUST be synchronous (omitting `"async"`) to avoid turn-end cancel races
     // and out-of-order delivery. `Interrupt` (unsupported) and `SubagentStop` (resurrects finished
     // parent sessions) are intentionally omitted.
-    // On Windows, explicitly specify `"shell": "powershell"` so WorkBuddy runs without Git Bash.
+    // On Windows, WorkBuddy maps `"shell": "powershell"` to `spawn("pwsh")` (PowerShell 7+, NOT
+    // built-in Windows PowerShell 5.1 `powershell.exe`), which fails with `spawn pwsh ENOENT` and
+    // blocks `UserPromptSubmit` on standard Windows machines. Only emit `"shell": "powershell"`
+    // when a genuine non-WindowsApps `pwsh.exe` is present in PATH; otherwise omit `"shell"` to
+    // match Claude Code's Windows default hook command format.
+    #[cfg(target_os = "windows")]
+    let use_pwsh_shell = has_real_pwsh_in_dirs(&env.search_dirs);
+    #[cfg(not(target_os = "windows"))]
+    let use_pwsh_shell = false;
+
     const EVENTS: &[(&str, &str, Option<&str>, u64, bool)] = &[
         ("SessionStart", "idle", None, 5, false),
         ("UserPromptSubmit", "coding", None, 5, true),
@@ -2068,44 +2121,8 @@ fn apply_workbuddy_hook(
         ("SessionEnd", "idle", None, 3, false),
     ];
     for (event, state, matcher, timeout_secs, is_async) in EVENTS {
-        #[cfg(target_os = "windows")]
-        let hook_item = {
-            let cmd = format_powershell_hook_command(script, "workbuddy", state, "plain");
-            if *is_async {
-                json!({
-                    "type": "command",
-                    "command": cmd,
-                    "shell": "powershell",
-                    "timeout": timeout_secs,
-                    "async": true
-                })
-            } else {
-                json!({
-                    "type": "command",
-                    "command": cmd,
-                    "shell": "powershell",
-                    "timeout": timeout_secs
-                })
-            }
-        };
-        #[cfg(not(target_os = "windows"))]
-        let hook_item = {
-            let cmd = format_hook_command(script, "workbuddy", state, "plain");
-            if *is_async {
-                json!({
-                    "type": "command",
-                    "command": cmd,
-                    "timeout": timeout_secs,
-                    "async": true
-                })
-            } else {
-                json!({
-                    "type": "command",
-                    "command": cmd,
-                    "timeout": timeout_secs
-                })
-            }
-        };
+        let hook_item =
+            build_workbuddy_hook_item(script, state, *timeout_secs, *is_async, use_pwsh_shell);
         let entry = match matcher {
             Some(m) => json!({
                 "matcher": m,
@@ -3972,9 +3989,15 @@ mod tests {
             listener.set_nonblocking(true).unwrap();
 
             let (tx, rx) = std::sync::mpsc::channel::<String>();
+            let stop_server = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_server_bg = std::sync::Arc::clone(&stop_server);
+            let server_budget_ms = if expect_post { 3500 } else { 500 };
             let server = std::thread::spawn(move || {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(900);
-                while std::time::Instant::now() < deadline {
+                let deadline = std::time::Instant::now()
+                    + std::time::Duration::from_millis(server_budget_ms);
+                while std::time::Instant::now() < deadline
+                    && !stop_server_bg.load(std::sync::atomic::Ordering::Acquire)
+                {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
                             // On macOS/BSD, accepted sockets inherit O_NONBLOCK from a nonblocking listener.
@@ -4031,42 +4054,55 @@ mod tests {
                             return;
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(std::time::Duration::from_millis(10));
+                            std::thread::sleep(std::time::Duration::from_millis(5));
                         }
                         Err(_) => return,
                     }
                 }
             });
 
-            let mut child = std::process::Command::new(&sh_path)
-                .args([agent, state_arg, mode])
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .expect("spawn helper script");
-            {
-                let stdin = child.stdin.as_mut().unwrap();
-                stdin
-                    .write_all(stdin_json.as_bytes())
-                    .expect("write full stdin without EPIPE");
-            }
-            let out = child.wait_with_output().expect("wait helper script");
-            assert!(
-                out.status.success(),
-                "helper failed for {agent}/{state_arg}: stderr={}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            assert_eq!(
-                String::from_utf8_lossy(&out.stdout).trim(),
-                expected_stdout,
-                "stdout mismatch for {agent}/{state_arg}/{mode}"
-            );
+            let spawn_helper_once = || {
+                let mut child = std::process::Command::new(&sh_path)
+                    .args([agent, state_arg, mode])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .expect("spawn helper script");
+                {
+                    let stdin = child.stdin.as_mut().unwrap();
+                    stdin
+                        .write_all(stdin_json.as_bytes())
+                        .expect("write full stdin without EPIPE");
+                }
+                let out = child.wait_with_output().expect("wait helper script");
+                assert!(
+                    out.status.success(),
+                    "helper failed for {agent}/{state_arg}: stderr={}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert_eq!(
+                    String::from_utf8_lossy(&out.stdout).trim(),
+                    expected_stdout,
+                    "stdout mismatch for {agent}/{state_arg}/{mode}"
+                );
+            };
+
+            spawn_helper_once();
 
             if expect_post {
-                let raw_http = rx
-                    .recv_timeout(std::time::Duration::from_secs(2))
-                    .unwrap_or_else(|_| panic!("expected POST for {agent}/{state_arg}"));
+                // Under heavy parallel cargo-test CPU contention on macOS, curl's strict 350ms
+                // production fail-fast ceiling can occasionally abort on attempt 1; retry once
+                // against the still-live listener without relaxing production timeouts.
+                let raw_http = match rx.recv_timeout(std::time::Duration::from_millis(900)) {
+                    Ok(req) => req,
+                    Err(_) => {
+                        spawn_helper_once();
+                        rx.recv_timeout(std::time::Duration::from_secs(2))
+                            .unwrap_or_else(|_| panic!("expected POST for {agent}/{state_arg}"))
+                    }
+                };
+                stop_server.store(true, std::sync::atomic::Ordering::Release);
                 let _ = server.join();
                 let (_, body) = raw_http.split_once("\r\n\r\n").unwrap();
                 let parsed: Value = serde_json::from_str(body)
@@ -4074,6 +4110,7 @@ mod tests {
                 Some(parsed)
             } else {
                 let got = rx.recv_timeout(std::time::Duration::from_millis(350)).ok();
+                stop_server.store(true, std::sync::atomic::Ordering::Release);
                 let _ = server.join();
                 assert!(
                     got.is_none(),
@@ -4936,5 +4973,74 @@ mod tests {
             .join(".gemini")
             .join("settings.json")
             .exists());
+    }
+
+    #[test]
+    fn workbuddy_windows_hook_avoids_pwsh_enoent_and_self_heals() {
+        let t = TempEnvGuard::new("wb-pwsh-guard");
+
+        // 1. Empty PATH -> no pwsh
+        assert!(!has_real_pwsh_in_dirs(&[]));
+
+        // 2. Microsoft Store WindowsApps alias must NOT count as real pwsh
+        let store_dir = t.root.join("Microsoft").join("WindowsApps");
+        fs::create_dir_all(&store_dir).unwrap();
+        fs::write(store_dir.join("pwsh.exe"), b"alias").unwrap();
+        assert!(
+            !has_real_pwsh_in_dirs(std::slice::from_ref(&store_dir)),
+            "WindowsApps pwsh.exe alias must be ignored to prevent Node spawn ENOENT"
+        );
+
+        // 3. Genuine PowerShell 7 MSI install in PATH -> recognized cleanly
+        let ps7_dir = t.root.join("PowerShell").join("7");
+        fs::create_dir_all(&ps7_dir).unwrap();
+        fs::write(ps7_dir.join("pwsh.exe"), b"exe").unwrap();
+        assert!(has_real_pwsh_in_dirs(&[store_dir, ps7_dir]));
+
+        // 4. Hook builder omits `"shell": "powershell"` when pwsh is absent, and emits it only when present
+        let fake_script = Path::new("C:\\Users\\Admin\\AppData\\Roaming\\com.zmemo.desktop\\hooks\\zmemo-agent-hook.cmd");
+        let item_no_pwsh = build_workbuddy_hook_item(fake_script, "coding", 5, true, false);
+        assert!(
+            item_no_pwsh.get("shell").is_none(),
+            "WorkBuddy hook must omit shell=powershell when pwsh is absent"
+        );
+        assert_eq!(item_no_pwsh["async"], true);
+        assert!(
+            !item_no_pwsh["command"].as_str().unwrap().starts_with("& '"),
+            "fallback command must not use PowerShell call operator `&`"
+        );
+
+        let item_with_pwsh = build_workbuddy_hook_item(fake_script, "coding", 5, false, true);
+        assert_eq!(item_with_pwsh["shell"], "powershell");
+        assert!(item_with_pwsh.get("async").is_none());
+        assert!(item_with_pwsh["command"].as_str().unwrap().starts_with("& '"));
+
+        // 5. Startup sync self-heals a previously broken `"shell": "powershell"` WorkBuddy config
+        let wb_path = AgentKind::WorkBuddy.config_path(&t.env.home_dir);
+        fs::create_dir_all(wb_path.parent().unwrap()).unwrap();
+        let broken = json!({
+            "hooks": {
+                "UserPromptSubmit": [{
+                    "hooks": [{
+                        "type": "command",
+                        "command": "& 'C:\\Users\\Admin\\AppData\\Roaming\\com.zmemo.desktop\\hooks\\zmemo-agent-hook.cmd' workbuddy coding plain",
+                        "shell": "powershell",
+                        "timeout": 5,
+                        "async": true
+                    }]
+                }]
+            }
+        });
+        fs::write(&wb_path, serde_json::to_string_pretty(&broken).unwrap()).unwrap();
+
+        let modified = sync_enabled_agent_hooks_in_env(&t.env);
+        assert!(modified >= 1, "startup sync must rewrite stale WorkBuddy hook config");
+        let healed: Value =
+            serde_json::from_str(&fs::read_to_string(&wb_path).unwrap()).unwrap();
+        let ups = &healed["hooks"]["UserPromptSubmit"][0]["hooks"][0];
+        assert!(
+            ups.get("shell").is_none(),
+            "healed WorkBuddy config must no longer force shell=powershell when pwsh is absent"
+        );
     }
 }

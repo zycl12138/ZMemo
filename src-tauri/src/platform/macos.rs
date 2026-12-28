@@ -31,7 +31,7 @@ use objc2_foundation::{
 };
 use objc2_quartz_core::{kCAMediaTimingFunctionEaseOut, CAMediaTimingFunction};
 use tauri::{AppHandle, Emitter, WebviewWindow};
-use window_vibrancy::{apply_vibrancy, clear_vibrancy, NSVisualEffectMaterial};
+use window_vibrancy::{apply_vibrancy, clear_vibrancy, NSVisualEffectMaterial, NSVisualEffectState};
 
 use crate::db::NativeHoverPayload;
 use crate::platform::{
@@ -1174,7 +1174,7 @@ pub fn apply_vibrancy_for_skin(window: &WebviewWindow, skin_id: Option<&str>) {
             if let Err(err) = apply_vibrancy(
                 &win,
                 NSVisualEffectMaterial::HudWindow,
-                None,
+                Some(NSVisualEffectState::FollowsWindowActiveState),
                 Some(corner_radius),
             ) {
                 eprintln!("[ZMemo][macOS] apply_vibrancy skipped: {err}");
@@ -1280,7 +1280,7 @@ pub fn apply_window_effects_optional_vibrancy(
             if let Err(err) = apply_vibrancy(
                 &win,
                 NSVisualEffectMaterial::HudWindow,
-                None,
+                Some(NSVisualEffectState::FollowsWindowActiveState),
                 Some(corner_radius),
             ) {
                 eprintln!("[ZMemo][macOS] apply_vibrancy skipped: {err}");
@@ -1373,7 +1373,7 @@ pub fn configure_reminder_window(window: &WebviewWindow, skin_id: &str) {
             if let Err(err) = apply_vibrancy(
                 &win,
                 NSVisualEffectMaterial::HudWindow,
-                None,
+                Some(NSVisualEffectState::FollowsWindowActiveState),
                 Some(corner_radius),
             ) {
                 eprintln!("[ZMemo][macOS] reminder apply_vibrancy skipped: {err}");

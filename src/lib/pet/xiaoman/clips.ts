@@ -564,7 +564,8 @@ export interface PartMotionPose {
   frameOverride?: number;
 }
 
-export const MICRO_STEP_MS = 25; // ~40fps smooth finite discrete setTimeout steps (0% idle CPU)
+export const MICRO_STEP_MS = 50; // 20fps smooth finite interactive micro-motion (strictly <= 30fps redline)
+export const IDLE_PART_STEP_MS = 200; // 5fps calm autonomous idle sign (strictly <= 5fps idle redline)
 
 export function microAnimDurationMs(anim: PetAnim): number {
   switch (anim) {
@@ -581,7 +582,7 @@ export function microAnimDurationMs(anim: PetAnim): number {
     case 'pat':
       return 860;
     case 'type':
-      return 560;
+      return 1200;
     default:
       return 640;
   }

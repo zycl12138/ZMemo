@@ -8,6 +8,8 @@ const __dirname = path.dirname(__filename);
 const scanRoot = process.argv[2]
   ? path.resolve(process.cwd(), process.argv[2])
   : path.resolve(__dirname, '../src');
+const repoRoot = path.resolve(__dirname, '..');
+const rustSrcRoot = path.resolve(repoRoot, 'src-tauri/src');
 
 const ALLOWED_EXTS = new Set(['.css', '.svelte', '.ts', '.js']);
 const INFINITE_ANIM_RE = /\banimation(?:-iteration-count)?\s*:[^;{}]*\binfinite\b/gi;
@@ -18,6 +20,8 @@ const SAFARI15_FORBIDDEN_RE = /\bcolor-mix\s*\(|:has\s*\(|@property\b/g;
 const WILL_CHANGE_DECL_RE = /\bwill-change\s*:\s*([^;{}]+)/gi;
 const FORBIDDEN_WILL_CHANGE_TARGET_RE = /(?:\.desktop-ball|\.pet-wool-ball|\.pet-svg|\.desktop-actor)\b/;
 const TRANSIENT_STATE_CLASS_RE = /\.is-(?:morphing|moving|dragging|swinging)\b/;
+const PARTMESH_CLIP_RE = /\bctx\.clip\s*\(/g;
+const UNBOUNDED_TYPE_MICRO_RE = /microAnim\s*!==\s*['"]type['"]/g;
 
 /**
  * Strip CSS block comments while keeping exact newline counts so line numbers stay accurate.
@@ -234,6 +238,189 @@ for (const filePath of files) {
       violations
     );
   }
+
+  // 7. ZERO Canvas2D ctx.clip() loops in xiaoman/partMesh.ts (prevents WebKit Metal stencil GPU storm)
+  if (relFromScan === 'lib/pet/xiaoman/partMesh.ts') {
+    const commentFreeSource = stripAllComments(source);
+    scanRegex(
+      PARTMESH_CLIP_RE,
+      commentFreeSource,
+      1,
+      'no-canvas2d-clip-mesh-loop',
+      relDisplay,
+      'Forbidden ctx.clip() in partMesh (must use zero-clip ImageData warp)',
+      violations
+    );
+  }
+
+  // 8. ZERO unbounded `type` micro-motion loop & enforce idle/interactive FPS ceilings in Xiaoman
+  if (relFromScan === 'lib/pet/xiaoman/XiaomanSprite.svelte') {
+    const commentFreeSource = stripAllComments(source);
+    scanRegex(
+      UNBOUNDED_TYPE_MICRO_RE,
+      commentFreeSource,
+      1,
+      'no-unbounded-type-micro-loop',
+      relDisplay,
+      'Forbidden unbounded type micro-animation loop exemption',
+      violations
+    );
+    for (const [name, minMs] of [
+      ['PET_STEP_MS', 33],
+      ['LOOK_STEP_MS', 33]
+    ]) {
+      const m = new RegExp(`const\\s+${name}\\s*=\\s*(\\d+)`).exec(commentFreeSource);
+      if (m && Number(m[1]) < minMs) {
+        violations.push({
+          rule: 'no-high-fps-pet-step',
+          file: relDisplay,
+          line: lineNumberAt(commentFreeSource, m.index),
+          detail: `${name}=${m[1]}ms violates interactive <=30fps redline (must be >= ${minMs}ms)`
+        });
+      }
+    }
+  }
+
+  if (relFromScan === 'lib/pet/xiaoman/clips.ts') {
+    const commentFreeSource = stripAllComments(source);
+    for (const [name, minMs, desc] of [
+      ['MICRO_STEP_MS', 33, 'interactive <=30fps'],
+      ['TWEEN_SUBSTEP_MS', 33, 'interactive <=30fps'],
+      ['IDLE_PART_STEP_MS', 200, 'idle <=5fps']
+    ]) {
+      const m = new RegExp(`export\\s+const\\s+${name}\\s*=\\s*(\\d+)`).exec(commentFreeSource);
+      if (!m || Number(m[1]) < minMs) {
+        violations.push({
+          rule: 'no-high-fps-pet-step',
+          file: relDisplay,
+          line: m ? lineNumberAt(commentFreeSource, m.index) : 1,
+          detail: `${name}=${m ? m[1] + 'ms' : 'missing'} violates ${desc} redline (must be >= ${minMs}ms)`
+        });
+      }
+    }
+  }
+
+  if (relFromScan === 'lib/pet/xiaoman/renderer.ts') {
+    const commentFreeSource = stripAllComments(source);
+    const m = /export\s+const\s+MAX_CACHED_ATLASES\s*=\s*(\d+)/.exec(commentFreeSource);
+    if (!m || Number(m[1]) > 6) {
+      violations.push({
+        rule: 'atlas-cache-lru-cap',
+        file: relDisplay,
+        line: m ? lineNumberAt(commentFreeSource, m.index) : 1,
+        detail: `MAX_CACHED_ATLASES=${m ? m[1] : 'missing'} violates <20MB decoded atlas cache redline (must be <= 6)`
+      });
+    }
+  }
+}
+
+// 9. Rust backend hard performance redlines (scanned whenever default repo check runs)
+let rustFilesChecked = 0;
+if (!process.argv[2] && fs.existsSync(rustSrcRoot)) {
+  const checkRustFile = (relRustPath, fn) => {
+    const full = path.join(rustSrcRoot, relRustPath);
+    if (!fs.existsSync(full)) return;
+    rustFilesChecked += 1;
+    const raw = fs.readFileSync(full, 'utf8');
+    const stripped = stripAllComments(raw);
+    const relDisplay = path.relative(process.cwd(), full).split(path.sep).join('/');
+    fn(stripped, relDisplay);
+  };
+
+  // 9a. macos.rs: forbid always-active vibrancy (state = None) on floating stickies/windows
+  checkRustFile('platform/macos.rs', (src, rel) => {
+    const re = /apply_vibrancy\s*\(\s*&win\s*,\s*NSVisualEffectMaterial::\w+\s*,\s*None\s*,/g;
+    scanRegex(
+      re,
+      src,
+      1,
+      'no-always-active-vibrancy',
+      rel,
+      'apply_vibrancy must pass Some(NSVisualEffectState::FollowsWindowActiveState), not None',
+      violations
+    );
+  });
+
+  // 9b. pet.rs: forbid < 33ms (> 30fps) frame pacing in motion_frame_interval
+  checkRustFile('window/pet.rs', (src, rel) => {
+    const fnStart = src.indexOf('fn motion_frame_interval(');
+    if (fnStart !== -1) {
+      const fnEnd = src.indexOf('\n}\n', fnStart);
+      const body = fnEnd !== -1 ? src.slice(fnStart, fnEnd + 2) : src.slice(fnStart, fnStart + 1800);
+      const baseLine = lineNumberAt(src, fnStart);
+      const re = /Duration::from_millis\(\s*(\d+)\s*\)/g;
+      let m;
+      while ((m = re.exec(body)) !== null) {
+        if (Number(m[1]) < 33) {
+          violations.push({
+            rule: 'no-60fps-pet-motion',
+            file: rel,
+            line: baseLine + lineNumberAt(body, m.index) - 1,
+            detail: `motion_frame_interval uses ${m[1]}ms (< 33ms violates <=30fps redline)`
+          });
+        }
+      }
+    }
+  });
+
+  // 9c. sticky_input.rs: forbid unthrottled ignoresMouseEvents bypass & require >=100ms far throttle
+  checkRustFile('window/sticky_input.rs', (src, rel) => {
+    const fnStart = src.indexOf('fn refresh_passthrough(');
+    if (fnStart !== -1) {
+      const fnEnd = src.indexOf('\n    pub fn apply(', fnStart);
+      const body = fnEnd !== -1 ? src.slice(fnStart, fnEnd) : src.slice(fnStart, fnStart + 2000);
+      const baseLine = lineNumberAt(src, fnStart);
+      scanRegex(
+        /surface\.window\.ignoresMouseEvents\s*\(\s*\)/g,
+        body,
+        baseLine,
+        'no-unthrottled-sticky-ignores-bypass',
+        rel,
+        'refresh_passthrough must not bypass throttle via AppKit ignoresMouseEvents()',
+        violations
+      );
+    }
+    const m = /const\s+PASSTHROUGH_MOVE_THROTTLE\s*:\s*Duration\s*=\s*Duration::from_millis\(\s*(\d+)\s*\)/.exec(src);
+    if (!m || Number(m[1]) < 100) {
+      violations.push({
+        rule: 'sticky-far-move-throttle',
+        file: rel,
+        line: m ? lineNumberAt(src, m.index) : 1,
+        detail: `PASSTHROUGH_MOVE_THROTTLE=${m ? m[1] + 'ms' : 'missing'} must be >= 100ms`
+      });
+    }
+  });
+
+  // 9d. pet_input.rs: require FAR_MOVE_THROTTLE >= 100ms and PROXIMITY_EMIT_THROTTLE >= 45ms
+  checkRustFile('window/pet_input.rs', (src, rel) => {
+    for (const [name, minMs] of [
+      ['FAR_MOVE_THROTTLE', 100],
+      ['PROXIMITY_EMIT_THROTTLE', 45]
+    ]) {
+      const m = new RegExp(`const\\s+${name}\\s*:\\s*Duration\\s*=\\s*Duration::from_millis\\(\\s*(\\d+)\\s*\\)`).exec(src);
+      if (!m || Number(m[1]) < minMs) {
+        violations.push({
+          rule: 'pet-input-throttle-redline',
+          file: rel,
+          line: m ? lineNumberAt(src, m.index) : 1,
+          detail: `${name}=${m ? m[1] + 'ms' : 'missing'} must be >= ${minMs}ms`
+        });
+      }
+    }
+  });
+
+  // 9e. reminder.rs: require MAX_SLEEP_SECS > 60 (< 1 wakeup/min idle redline)
+  checkRustFile('reminder.rs', (src, rel) => {
+    const m = /pub\s+const\s+MAX_SLEEP_SECS\s*:\s*u64\s*=\s*(\d+)/.exec(src);
+    if (!m || Number(m[1]) <= 60) {
+      violations.push({
+        rule: 'reminder-idle-wakeup-redline',
+        file: rel,
+        line: m ? lineNumberAt(src, m.index) : 1,
+        detail: `MAX_SLEEP_SECS=${m ? m[1] + 's' : 'missing'} must be > 60s (< 1 wakeup/min redline)`
+      });
+    }
+  });
 }
 
 if (violations.length > 0) {
@@ -245,4 +432,6 @@ if (violations.length > 0) {
   process.exit(1);
 }
 
-console.log(`[perf-redlines] PASS (${files.length} files scanned under ${path.relative(process.cwd(), scanRoot) || '.'})`);
+console.log(
+  `[perf-redlines] PASS (${files.length} frontend files + ${rustFilesChecked} Rust guard files scanned)`
+);

@@ -58,6 +58,7 @@
   import PetBowl from '../../lib/pet/PetBowl.svelte';
   import PetPropOverlay from '../../lib/pet/PetPropOverlay.svelte';
   import PetSceneOverlay from '../../lib/pet/PetSceneOverlay.svelte';
+  import toyYarnBallUrl from '../../lib/pet/props/assets/toy_yarn_ball.webp';
   import { formatCompanionDaysLabel } from '../../lib/pet/memory';
   import { normalizeBowlState } from '../../lib/pet/routine';
   import {
@@ -562,12 +563,13 @@
   const isTaxiActive = $derived(isTaxiInCar || petState.skitProp === 'taxi-hail');
   const taxiRiderStyle = $derived.by((): string | undefined => {
     if (!isTaxiInCar) return undefined;
-    const taxiW = Math.round(Math.max(108, Math.min(spriteWidth * 1.48, stageSize - 8)));
-    const taxiH = Math.round(taxiW * 0.54);
+    const taxiW = Math.round(Math.max(118, Math.min(spriteWidth * 1.62, stageSize - 4)));
+    const taxiH = Math.round(taxiW * 0.5375);
+    const shiftX = Math.round(taxiW * 0.047 * (facingLeft ? -1 : 1));
     const liftPx =
-      species === 'xiaoman' ? Math.round(taxiH * 0.37) : Math.round(taxiH * 0.30);
-    const scale = species === 'xiaoman' ? 0.44 : 0.52;
-    return `--taxi-lift:${liftPx}px;--taxi-scale:${scale};`;
+      species === 'xiaoman' ? Math.round(taxiH * 0.35) : Math.round(taxiH * 0.31);
+    const scale = species === 'xiaoman' ? 0.25 : 0.34;
+    return `--taxi-shift-x:${shiftX}px;--taxi-lift:${liftPx}px;--taxi-scale:${scale};`;
   });
   const showPropOverlay = $derived(
     rpgEnabled &&
@@ -2769,34 +2771,15 @@
         style={`transform:translate3d(${ballLeaving ? lastBallX : clampedBallX}px, ${ballLeaving ? lastBallY : clampedBallY}px, 0);`}
         aria-hidden="true"
       >
-        <svg class="desktop-ball-svg" viewBox="0 0 16 16" width="15" height="15" fill="none">
-          <circle
-            cx="8"
-            cy="8"
-            r="6.5"
-            fill="var(--accent, #ee8a9b)"
-            stroke="rgba(0,0,0,0.24)"
-            stroke-width="1"
-          />
-          <path
-            d="M3.2 5.4 Q8 3.6 12.8 6.4"
-            stroke="rgba(255,255,255,0.72)"
-            stroke-width="1.2"
-            stroke-linecap="round"
-          />
-          <path
-            d="M2.8 9.2 Q8 7.5 13 10.2"
-            stroke="rgba(255,255,255,0.58)"
-            stroke-width="1.1"
-            stroke-linecap="round"
-          />
-          <path
-            d="M5.5 2.5 Q8.8 7.5 5.2 13.4"
-            stroke="rgba(255,255,255,0.5)"
-            stroke-width="1.1"
-            stroke-linecap="round"
-          />
-        </svg>
+        <img
+          class="desktop-ball-svg"
+          src={toyYarnBallUrl}
+          width="18"
+          height="18"
+          alt=""
+          draggable="false"
+          decoding="async"
+        />
       </div>
     {/if}
 
@@ -3611,14 +3594,19 @@
     position: absolute;
     left: 0;
     top: 0;
-    width: 15px;
-    height: 15px;
+    width: 18px;
+    height: 18px;
     pointer-events: none;
     z-index: 6;
   }
 
   .desktop-ball-svg {
     display: block;
+    width: 18px;
+    height: 18px;
+    object-fit: contain;
+    user-select: none;
+    -webkit-user-drag: none;
     animation: zm-dp-ball-in 160ms cubic-bezier(0.34, 1.45, 0.64, 1) 1;
   }
 
@@ -4252,34 +4240,34 @@
     transform: translate3d(10px, 0, 0) rotate(6deg);
   }
 
-  /* Off-work yellow taxi rider framing: lift pet strictly above the undercarriage gap and clip
-     lower legs inside the opaque yellow door so zero paws/tail leak beneath the moving taxi */
+  /* Off-work yellow taxi rider framing: center pet horizontally inside the open front passenger
+     window, keep head/ears cleanly beneath the yellow roofline, and clip lower legs inside the door */
   .desktop-pet-anchor.is-taxi-rider .desktop-actor {
-    transform: translate3d(0, calc(-1 * var(--taxi-lift, 26px)), 0)
-      scale(var(--taxi-scale, 0.54));
+    transform: translate3d(var(--taxi-shift-x, 0px), calc(-1 * var(--taxi-lift, 26px)), 0)
+      scale(var(--taxi-scale, 0.46));
     transform-origin: center bottom;
-    -webkit-clip-path: inset(-8px 8% 24% 8%);
-    clip-path: inset(-8px 8% 24% 8%);
+    -webkit-clip-path: inset(-6px 8% 24% 8%);
+    clip-path: inset(-6px 8% 24% 8%);
     transition: none;
   }
 
   .desktop-pet-anchor.is-taxi-rider.is-taxi-bounce .desktop-actor {
-    transform: translate3d(0, calc(-1 * var(--taxi-lift, 26px) - 1.5px), 0)
-      scale(var(--taxi-scale, 0.54));
+    transform: translate3d(var(--taxi-shift-x, 0px), calc(-1 * var(--taxi-lift, 26px) - 1.5px), 0)
+      scale(var(--taxi-scale, 0.46));
   }
 
   .desktop-pet-anchor.is-xiaoman.is-taxi-rider .desktop-actor {
-    transform: translate3d(0, calc(-1 * var(--taxi-lift, 40px)), 0)
-      scale(var(--taxi-scale, 0.44));
+    transform: translate3d(var(--taxi-shift-x, 0px), calc(-1 * var(--taxi-lift, 33px)), 0)
+      scale(var(--taxi-scale, 0.25));
     transform-origin: center bottom;
-    -webkit-clip-path: inset(-16px 8% 12% 8%);
-    clip-path: inset(-16px 8% 12% 8%);
+    -webkit-clip-path: inset(0% 4% 12% 4%);
+    clip-path: inset(0% 4% 12% 4%);
     transition: none;
   }
 
   .desktop-pet-anchor.is-xiaoman.is-taxi-rider.is-taxi-bounce .desktop-actor {
-    transform: translate3d(0, calc(-1 * var(--taxi-lift, 40px) - 1.5px), 0)
-      scale(var(--taxi-scale, 0.44));
+    transform: translate3d(var(--taxi-shift-x, 0px), calc(-1 * var(--taxi-lift, 33px) - 1.5px), 0)
+      scale(var(--taxi-scale, 0.25));
   }
 
   .desktop-actor {

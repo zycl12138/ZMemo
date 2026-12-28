@@ -249,19 +249,39 @@ for (const rigId of ['stand', 'sit', 'loaf']) {
   );
 }
 
-// 9. Neutral fast-path vs deformed triangle mesh draw verification with mock Canvas2D context
+// 9. Neutral fast-path vs zero-clip offscreen pixel-warp verification with real pixel mock
 {
-  function createMockCanvas() {
-    const calls = { clearRect: 0, drawImage: 0, clip: 0, transform: 0 };
+  function createMockCanvas(width = 256, height = 256) {
+    const calls = { clearRect: 0, drawImage: 0, clip: 0, transform: 0, putImageData: 0 };
+    let buffer = new Uint8ClampedArray(width * height * 4);
     const ctx = {
       globalAlpha: 1,
       imageSmoothingEnabled: false,
       imageSmoothingQuality: 'low',
       clearRect() {
         calls.clearRect += 1;
+        buffer.fill(0);
       },
-      drawImage() {
+      createImageData(w, h) {
+        return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) };
+      },
+      getImageData() {
+        return { width, height, data: new Uint8ClampedArray(buffer) };
+      },
+      putImageData(imgData) {
+        calls.putImageData += 1;
+        buffer.set(imgData.data.subarray(0, buffer.length));
+      },
+      drawImage(src, sx, sy) {
         calls.drawImage += 1;
+        // Support synthetic source images (`{ __tilePixels: Map<"sx:sy", Uint8ClampedArray> }`)
+        if (src && src.__tilePixels) {
+          const key = `${sx}:${sy}`;
+          const tile = src.__tilePixels.get(key);
+          if (tile) buffer.set(tile);
+        } else if (src && src.__buffer) {
+          buffer.set(src.__buffer);
+        }
       },
       save() {},
       restore() {},
@@ -278,8 +298,9 @@ for (const rigId of ['stand', 'sit', 'loaf']) {
       }
     };
     const canvas = {
-      width: 256,
-      height: 256,
+      width,
+      height,
+      __buffer: buffer,
       getContext(type) {
         return type === '2d' ? ctx : null;
       }
@@ -287,12 +308,50 @@ for (const rigId of ['stand', 'sit', 'loaf']) {
     return { canvas, calls };
   }
 
+  // Build synthetic 256x256 stand tile with distinct RGB signatures on head vs floor-pinned paws
+  function makeSyntheticTile(headR, pawB) {
+    const buf = new Uint8ClampedArray(256 * 256 * 4);
+    for (let y = 0; y < 256; y += 1) {
+      for (let x = 0; x < 256; x += 1) {
+        const u = x / 256;
+        const v = y / 256;
+        const off = (y * 256 + x) * 4;
+        // Head circle near stand headCenter (0.72, 0.45)
+        if (Math.hypot(u - 0.72, v - 0.45) < 0.14) {
+          buf[off] = headR;
+          buf[off + 1] = 120 + (x & 63);
+          buf[off + 2] = 60 + (y & 63);
+          buf[off + 3] = 255;
+        }
+        // Floor-pinned paw pad near (0.60, 0.88)
+        if (u >= 0.45 && u <= 0.75 && v >= 0.82 && v <= 0.94) {
+          buf[off] = 40;
+          buf[off + 1] = 200;
+          buf[off + 2] = pawB;
+          buf[off + 3] = 255;
+        }
+      }
+    }
+    return buf;
+  }
+
+  const tile0 = makeSyntheticTile(220, 180);
+  const tile5 = makeSyntheticTile(180, 180);
+  const tile6 = makeSyntheticTile(100, 180);
+  const mockImg = {
+    __tilePixels: new Map([
+      ['0:0', tile0],
+      ['256:256', tile5],
+      ['512:256', tile6]
+    ])
+  };
+
   // Neutral params -> single drawImage fast-path, ZERO clip/transform calls!
   const neutralMock = createMockCanvas();
   const okNeutral = drawPartDeformedFrame(
     neutralMock.canvas,
     'stand_idle',
-    {},
+    mockImg,
     0,
     'stand',
     NEUTRAL_PART_DEFORM
@@ -302,49 +361,67 @@ for (const rigId of ['stand', 'sit', 'loaf']) {
   assert.equal(neutralMock.calls.clip, 0);
   assert.equal(neutralMock.calls.transform, 0);
 
-  // Deformed params -> skips transparent cells & undeformed quads use unclipped blit while deformed cells clip!
-  const deformMock = createMockCanvas();
-  const okDeform = drawPartDeformedFrame(
-    deformMock.canvas,
-    'stand_idle',
-    {},
-    0,
-    'stand',
-    { ...NEUTRAL_PART_DEFORM, headTiltDeg: 6 }
-  );
-  assert.equal(okDeform, true);
-  assert.ok(deformMock.calls.clip > 10, 'Deformed head cells should emit clipped affine triangles');
-  // Static undeformed quads (floor-pinned paws/torso) render in ONE unified clipped full-tile drawImage
-  // pass (1 clip + 1 drawImage), plus 1 clip + 1 transform + 1 drawImage per deformed triangle!
-  assert.equal(deformMock.calls.clip, deformMock.calls.transform + 1);
-  assert.equal(deformMock.calls.drawImage, deformMock.calls.transform + 1);
-  // 119 active quads max => at most 238 triangles; undeformed body/paw cells use single blit
-  assert.ok(
-    deformMock.calls.drawImage < 240,
-    `Active cell skipping keeps draw calls bounded (got ${deformMock.calls.drawImage})`
-  );
-
-  // Two-frame deformed blend: verify scratch canvas renders each deformed frame at globalAlpha === 1
+  // Deformed params -> ZERO ctx.clip(), ZERO ctx.transform(), SINGLE drawImage,
+  // bit-for-bit identical floor-pinned paw pixels, and visibly shifted head pixels!
   const prevDoc = globalThis.document;
-  const alphasDuringClip = [];
   globalThis.document = {
     createElement() {
-      const scratch = createMockCanvas();
-      const sCtx = scratch.canvas.getContext('2d');
-      const origClip = sCtx.clip.bind(sCtx);
-      sCtx.clip = () => {
-        alphasDuringClip.push(sCtx.globalAlpha);
-        origClip();
-      };
-      return scratch.canvas;
+      return createMockCanvas(256, 256).canvas;
     }
   };
   try {
+    const deformMock = createMockCanvas();
+    const okDeform = drawPartDeformedFrame(
+      deformMock.canvas,
+      'stand_idle',
+      mockImg,
+      0,
+      'stand',
+      { ...NEUTRAL_PART_DEFORM, headTiltDeg: 6, headDy: -0.015 }
+    );
+    assert.equal(okDeform, true);
+    assert.equal(deformMock.calls.clip, 0, 'Zero Canvas2D ctx.clip() stencil flushes allowed');
+    assert.equal(deformMock.calls.transform, 0, 'Zero Canvas2D affine transforms allowed');
+    assert.equal(deformMock.calls.drawImage, 1, 'Exactly ONE target drawImage per deformed frame');
+
+    // Floor-pinned paw region must be bit-for-bit identical to source tile
+    let pawMismatches = 0;
+    for (let y = 216; y < 238; y += 1) {
+      for (let x = 128; x < 180; x += 1) {
+        const off = (y * 256 + x) * 4;
+        if (
+          deformMock.canvas.__buffer[off] !== tile0[off] ||
+          deformMock.canvas.__buffer[off + 1] !== tile0[off + 1] ||
+          deformMock.canvas.__buffer[off + 2] !== tile0[off + 2] ||
+          deformMock.canvas.__buffer[off + 3] !== tile0[off + 3]
+        ) {
+          pawMismatches += 1;
+        }
+      }
+    }
+    assert.equal(pawMismatches, 0, 'Floor-pinned paws must remain 100% bit-for-bit identical');
+
+    // Head region must genuinely warp (differs from static source tile)
+    let headDiffPixels = 0;
+    for (let y = 76; y < 146; y += 1) {
+      for (let x = 148; x < 224; x += 1) {
+        const off = (y * 256 + x) * 4;
+        if (
+          Math.abs(deformMock.canvas.__buffer[off] - tile0[off]) > 4 ||
+          Math.abs(deformMock.canvas.__buffer[off + 3] - tile0[off + 3]) > 4
+        ) {
+          headDiffPixels += 1;
+        }
+      }
+    }
+    assert.ok(headDiffPixels > 80, `Deformed head should move pixels (got ${headDiffPixels})`);
+
+    // Two-frame deformed blend: ZERO ctx.clip(), SINGLE drawImage, opaque blended output
     const blendMock = createMockCanvas();
     const okBlend = drawPartDeformedBlend(
       blendMock.canvas,
       'blink_purr',
-      {},
+      mockImg,
       5,
       6,
       0.7,
@@ -352,16 +429,25 @@ for (const rigId of ['stand', 'sit', 'loaf']) {
       { ...NEUTRAL_PART_DEFORM, headTiltDeg: -4.5, breathe: 0.6 }
     );
     assert.equal(okBlend, true);
-    assert.ok(alphasDuringClip.length > 0, 'Scratch canvas rendered deformed blend triangles');
-    assert.ok(
-      alphasDuringClip.every((a) => a === 1),
-      'All deformed blend triangles must draw at opaque globalAlpha=1 to prevent hairline grid seams'
-    );
+    assert.equal(blendMock.calls.clip, 0, 'Blended warp must also emit 0 ctx.clip() calls');
+    assert.equal(blendMock.calls.drawImage, 1, 'Blended warp must emit 1 single drawImage');
     assert.equal(blendMock.canvas.getContext('2d').globalAlpha, 1);
+
+    // Performance sanity: 20 warped frames must finish well under 80ms (< 4ms/frame in Node)
+    const t0 = performance.now();
+    for (let k = 0; k < 20; k += 1) {
+      drawPartDeformedFrame(deformMock.canvas, 'stand_idle', mockImg, 0, 'stand', {
+        ...NEUTRAL_PART_DEFORM,
+        headTiltDeg: (k % 5) - 2,
+        breathe: 0.5
+      });
+    }
+    const avgMs = (performance.now() - t0) / 20;
+    assert.ok(avgMs < 8, `Per-frame inverse warp must be fast (got ${avgMs.toFixed(2)}ms)`);
   } finally {
     releasePartMeshScratch();
     globalThis.document = prevDoc;
   }
 }
 
-console.log('[test-xiaoman-partmesh] PASS: all 4 rigs, floor pins, anatomical isolation & fast-path verified.');
+console.log('[test-xiaoman-partmesh] PASS: all 4 rigs, floor pins, anatomical isolation & zero-clip pixel warp verified.');

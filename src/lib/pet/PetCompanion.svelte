@@ -38,6 +38,7 @@
   import type { ConcreteSkinId } from '../skins/types';
   import PetSprite from './PetSprite.svelte';
   import PetBowl from './PetBowl.svelte';
+  import toyYarnBallUrl from './props/assets/toy_yarn_ball.webp';
   import { PET_CURSOR_VARS_STYLE } from './cursors';
   import {
     ANNIVERSARY_ADOPTION_LINES,
@@ -4066,12 +4067,15 @@
           style={`transform:translate3d(${ballX}px, ${-ballBottom}px, 0) rotate(${ballRot}deg);opacity:${petVisualOpacity};`}
           aria-hidden="true"
         >
-          <svg class="pet-wool-ball-svg" viewBox="0 0 16 16" width="14" height="14" fill="none">
-            <circle cx="8" cy="8" r="6.5" fill="var(--accent, #ee8a9b)" stroke="rgba(0,0,0,0.22)" stroke-width="1" />
-            <path d="M3.2 5.4 Q8 3.6 12.8 6.4" stroke="rgba(255,255,255,0.68)" stroke-width="1.2" stroke-linecap="round" />
-            <path d="M2.8 9.2 Q8 7.5 13 10.2" stroke="rgba(255,255,255,0.55)" stroke-width="1.1" stroke-linecap="round" />
-            <path d="M5.5 2.5 Q8.8 7.5 5.2 13.4" stroke="rgba(255,255,255,0.48)" stroke-width="1.1" stroke-linecap="round" />
-          </svg>
+          <img
+            class="pet-wool-ball-svg"
+            src={toyYarnBallUrl}
+            width="16"
+            height="16"
+            alt=""
+            draggable="false"
+            decoding="async"
+          />
         </div>
       {/if}
 

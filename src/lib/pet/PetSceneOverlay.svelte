@@ -4,6 +4,24 @@
     PetSkitPropKind,
     PetToyStateDto
   } from '../ipc/types';
+  import boxBackUrl from './props/assets/box_back.webp';
+  import boxFrontUrl from './props/assets/box_front.webp';
+  import taxiBackUrl from './props/assets/taxi_back.webp';
+  import taxiFrontAUrl from './props/assets/taxi_front_a.webp';
+  import taxiFrontBUrl from './props/assets/taxi_front_b.webp';
+  import propCoffeeMugUrl from './props/assets/prop_coffee_mug.webp';
+  import propMiniPlantUrl from './props/assets/prop_mini_plant.webp';
+  import propNightLampUrl from './props/assets/prop_night_lamp.webp';
+  import propStoryBookUrl from './props/assets/prop_story_book.webp';
+  import propLaptopUrl from './props/assets/prop_laptop.webp';
+  import toyButterflyUrl from './props/assets/toy_butterfly.webp';
+  import toyPaperPlaneUrl from './props/assets/toy_paper_plane.webp';
+  import toyFrisbeeUrl from './props/assets/toy_frisbee.webp';
+  import toyUfoUrl from './props/assets/toy_ufo.webp';
+  import giftFishUrl from './props/assets/gift_fish.webp';
+  import giftCloverUrl from './props/assets/gift_clover.webp';
+  import giftCraneUrl from './props/assets/gift_crane.webp';
+  import giftStarUrl from './props/assets/gift_star.webp';
 
   interface Props {
     activeToy?: PetToyStateDto | null;
@@ -46,18 +64,25 @@
     'steam'
   ]);
 
-  const GIFT_BADGE_KINDS: ReadonlySet<PetSceneBadgeKind> = new Set([
-    'gift-star',
-    'gift-fish',
-    'gift-clover',
-    'gift-crane'
-  ]);
+  const GIFT_BADGE_IMAGES: Readonly<Partial<Record<PetSceneBadgeKind, string>>> = {
+    'gift-star': giftStarUrl,
+    'gift-fish': giftFishUrl,
+    'gift-clover': giftCloverUrl,
+    'gift-crane': giftCraneUrl
+  };
 
   const SKIT_TO_EQUIPPED_PROP: Readonly<Partial<Record<PetSkitPropKind, string>>> = {
     'coffee-sniff': 'prop-coffee-mug',
     'plant-poke': 'prop-mini-plant',
     'lamp-cozy': 'prop-night-lamp',
     'book-read': 'prop-story-book'
+  };
+
+  const TEMP_SKIT_PROP_IMAGES: Readonly<Partial<Record<PetSkitPropKind, string>>> = {
+    'coffee-sniff': propCoffeeMugUrl,
+    'plant-poke': propMiniPlantUrl,
+    'lamp-cozy': propNightLampUrl,
+    'book-read': propStoryBookUrl
   };
 
   function clamp(value: number, min: number, max: number): number {
@@ -73,25 +98,25 @@
   const petSpriteHeight = $derived(Math.round((spriteWidth * 52) / 60));
   const petHeadTop = $derived(Math.max(12, stageSize - petSpriteHeight - 5));
 
-  // Active Toy derived geometry (100% Rust-driven, ZERO timers)
+  // Active Toy derived geometry (100% Rust-driven, ZERO timers; fallback when native overlay is off)
   const showActiveToy = $derived(
     Boolean(activeToy && activeToy.visible) && !menuOpen && !isSleeping
   );
   const toySize = $derived.by(() => {
-    if (!activeToy) return { w: 28, h: 28 };
+    if (!activeToy) return { w: 32, h: 32 };
     switch (activeToy.kind) {
       case 'laser':
-        return { w: 18, h: 18 };
+        return { w: 22, h: 22 };
       case 'butterfly':
-        return { w: 34, h: 30 };
+        return { w: 42, h: 38 };
       case 'bubbles':
-        return { w: 44, h: 44 };
+        return { w: 48, h: 48 };
       case 'paper-plane':
-        return { w: 30, h: 24 };
+        return { w: 38, h: 28 };
       case 'frisbee':
-        return { w: 30, h: 18 };
+        return { w: 36, h: 22 };
       case 'ufo':
-        return { w: 34, h: 34 };
+        return { w: 40, h: 40 };
     }
   });
   const toyPos = $derived.by(() => {
@@ -118,6 +143,12 @@
     }
     return Math.round(clamp(deg, -38, 38));
   });
+  const butterflyFlapScaleX = $derived(
+    toyPhaseMod3 === 0 ? 1 : toyPhaseMod3 === 1 ? 0.66 : 0.36
+  );
+  const butterflyPitchDeg = $derived(
+    (toyFacingLeft ? -34 : 34) + Math.round(clamp(toyTiltDeg * 0.45, -16, 16))
+  );
   const bubbleCount = $derived(
     activeToy ? clamp(Math.round(activeToy.count || 1), 1, 3) : 1
   );
@@ -159,15 +190,12 @@
   );
   const confettiTop = $derived(Math.round(clamp(petHeadTop - 26, 6, stageSize - 56)));
 
+  const giftBadgeImg = $derived(sceneBadge ? (GIFT_BADGE_IMAGES[sceneBadge] ?? null) : null);
   const showGiftBadge = $derived(
-    Boolean(sceneBadge && GIFT_BADGE_KINDS.has(sceneBadge)) &&
-      !menuOpen &&
-      !isSleeping &&
-      !isDragging &&
-      !isClimbing
+    Boolean(giftBadgeImg) && !menuOpen && !isSleeping && !isDragging && !isClimbing
   );
   const giftOnLeft = $derived(!facingLeft);
-  const giftBottomPx = $derived(activeProps.length > 0 ? 34 : 6);
+  const giftBottomPx = $derived(activeProps.length > 0 ? 38 : 6);
 
   // Interactive skit prop logic (no duplicate if already equipped in activeProps!)
   const skitGroundActive = $derived(
@@ -175,9 +203,12 @@
   );
   const showSkitBoxHide = $derived(skitGroundActive && skitProp === 'box-hide');
   const showSkitBoxPop = $derived(skitGroundActive && skitProp === 'box-pop');
+  const showSkitBoxAny = $derived(showSkitBoxHide || showSkitBoxPop);
+  // Real two-layer corrugated box (256x152 shared frame): front lip covers ~42% pet height while
+  // upright back flap rises behind Xiaoman's ears so she genuinely sits INSIDE the cardboard box!
   const skitBoxDims = $derived.by(() => {
-    const width = Math.round(clamp(spriteWidth * 0.88, 54, stageSize - 16));
-    const height = Math.round(clamp(petSpriteHeight * 0.42, 24, 58));
+    const width = Math.round(clamp(spriteWidth * 1.12, 74, stageSize - 8));
+    const height = Math.round(width * (152 / 256));
     return { width, height };
   });
 
@@ -188,6 +219,9 @@
     if (activeProps.includes(mapped)) return null;
     return skitProp;
   });
+  const tempSkitPropImg = $derived(
+    tempSkitPropKind ? (TEMP_SKIT_PROP_IMAGES[tempSkitPropKind] ?? null) : null
+  );
 
   const tempSkitPropSide = $derived.by((): 'left' | 'right' => {
     // PetPropOverlay puts index 0 on left and index 1 on right; place temp prop on free side.
@@ -204,7 +238,7 @@
     return tempSkitPropSide === 'left';
   });
 
-  // Off-work / return-to-work yellow TAXI commute overlay (Rust-driven phase a/b, 0 timers!)
+  // Off-work / return-to-work realistic yellow TAXI commute overlay (Rust-driven phase a/b, 0 timers!)
   const showTaxiHail = $derived(skitGroundActive && skitProp === 'taxi-hail');
   const showTaxiBoard = $derived(skitGroundActive && skitProp === 'taxi-board');
   const showTaxiRide = $derived(
@@ -213,15 +247,33 @@
   const showTaxiCar = $derived(showTaxiBoard || showTaxiRide);
   const taxiPhaseB = $derived(skitProp === 'taxi-ride-b');
   const taxiDims = $derived.by(() => {
-    const width = Math.round(clamp(spriteWidth * 1.48, 108, stageSize - 8));
-    const height = Math.round(width * 0.54);
+    const width = Math.round(clamp(spriteWidth * 1.62, 118, stageSize - 4));
+    const height = Math.round(width * 0.5375);
     return { width, height };
   });
 </script>
 
 <!-- Back Layer (z-index: 4, strictly behind .desktop-pet-anchor z-index: 5) -->
-{#if tempSkitPropKind || showLampCone || showWorkLaptop || showTaxiCar}
+{#if tempSkitPropImg || showLampCone || showWorkLaptop || showTaxiCar || showSkitBoxAny}
   <div class="pet-scene-back" aria-hidden="true">
+    {#if showSkitBoxAny}
+      <div
+        class="desktop-skit-box-back"
+        class:is-pop={showSkitBoxPop}
+        style={`width:${skitBoxDims.width}px;height:${skitBoxDims.height}px;`}
+      >
+        <img
+          class="skit-box-img"
+          src={boxBackUrl}
+          width={skitBoxDims.width}
+          height={skitBoxDims.height}
+          alt=""
+          draggable="false"
+          decoding="async"
+        />
+      </div>
+    {/if}
+
     {#if showTaxiCar}
       <div
         class="desktop-taxi-back"
@@ -230,29 +282,18 @@
         class:is-bounce={showTaxiRide && taxiPhaseB}
         style={`width:${taxiDims.width}px;height:${taxiDims.height}px;`}
       >
-        <svg
-          class="taxi-svg"
-          viewBox="0 0 128 70"
+        <img
+          class="taxi-img"
+          src={taxiBackUrl}
           width={taxiDims.width}
           height={taxiDims.height}
-          fill="none"
-        >
-          <!-- Soft ground shadow -->
-          <ellipse cx="64" cy="65.5" rx="52" ry="3.6" fill="rgba(15, 23, 42, 0.24)" />
-          <!-- Cabin interior dark backdrop behind pet sitting inside window -->
-          <path
-            d="M32 34 L42 15 H84 L96 34 Z"
-            fill="#1E293B"
-            opacity="0.88"
-          />
-          <!-- Rear seat silhouette inside cabin -->
-          <path
-            d="M37 34 L43 22 H55 L52 34 Z"
-            fill="#334155"
-          />
-        </svg>
+          alt=""
+          draggable="false"
+          decoding="async"
+        />
       </div>
     {/if}
+
     {#if showLampCone}
       <svg
         class="scene-lamp-cone"
@@ -281,165 +322,46 @@
         class:is-right={!facingLeft}
         class:is-inset={activeProps.length >= 2}
       >
-        <svg viewBox="0 0 34 28" width="32" height="26" fill="none">
-          <ellipse cx="17" cy="25.5" rx="13" ry="1.8" fill="rgba(20, 26, 38, 0.2)" />
-          <!-- Screen lid -->
-          <rect
-            x="6.5"
-            y="4"
-            width="21"
-            height="14.5"
-            rx="2"
-            fill="#334155"
-            stroke="#1E293B"
-            stroke-width="1.2"
-          />
-          <rect x="8.3" y="5.8" width="17.4" height="10.8" rx="1" fill="#0F172A" />
-          <!-- Static glowing code lines -->
-          <path d="M10.4 8.5 H16.4" stroke="#38BDF8" stroke-width="1.3" stroke-linecap="round" />
-          <path d="M10.4 11.2 H21.6" stroke="#A78BFA" stroke-width="1.3" stroke-linecap="round" />
-          <path d="M10.4 13.8 H18.2" stroke="#34D399" stroke-width="1.3" stroke-linecap="round" />
-          <!-- Base deck -->
-          <path
-            d="M3.2 19.2 H30.8 L32.4 23.6 C32.6 24.2 32.1 24.8 31.4 24.8 H2.6 C1.9 24.8 1.4 24.2 1.6 23.6 Z"
-            fill="#CBD5E1"
-            stroke="#64748B"
-            stroke-width="1.15"
-            stroke-linejoin="round"
-          />
-          <rect x="13.5" y="21.5" width="7" height="1.4" rx="0.7" fill="#94A3B8" />
-        </svg>
+        <img
+          class="scene-prop-img is-laptop-img"
+          src={propLaptopUrl}
+          width="40"
+          height="36"
+          alt=""
+          draggable="false"
+          decoding="async"
+        />
       </div>
     {/if}
 
-    {#if tempSkitPropKind}
+    {#if tempSkitPropImg}
       <div
         class="scene-ground-prop is-temp-skit"
         class:is-left={tempSkitPropSide === 'left'}
         class:is-right={tempSkitPropSide === 'right'}
         class:is-inset={tempSkitPropInset}
       >
-        {#if tempSkitPropKind === 'coffee-sniff'}
-          <svg viewBox="0 0 32 32" width="28" height="28" fill="none">
-            <ellipse cx="15" cy="28.6" rx="10.5" ry="2" fill="rgba(30, 24, 20, 0.2)" />
-            <path
-              d="M11.5 9.2 Q10.6 7.1 12 5.4 M15.6 8.4 Q16.6 6.4 15.2 4.6 M19.2 9.4 Q19.9 7.6 18.8 6.1"
-              stroke="#C9A882"
-              stroke-width="1.25"
-              stroke-linecap="round"
-              opacity="0.78"
-            />
-            <path
-              d="M21.8 14.5 C25.8 14.5 26.2 22.2 21.6 22.4"
-              stroke="#B8936C"
-              stroke-width="2.4"
-              stroke-linecap="round"
-            />
-            <path
-              d="M7.6 12.2 H22.4 V23.6 C22.4 26.4 20.1 28.2 15 28.2 C9.9 28.2 7.6 26.4 7.6 23.6 Z"
-              fill="#FFF8EE"
-              stroke="#B8936C"
-              stroke-width="1.4"
-              stroke-linejoin="round"
-            />
-            <ellipse cx="15" cy="12.2" rx="7.4" ry="2.2" fill="#F3E4CE" stroke="#B8936C" stroke-width="1.3" />
-            <ellipse cx="15" cy="12.4" rx="5.5" ry="1.4" fill="#6F472B" />
-          </svg>
-        {:else if tempSkitPropKind === 'plant-poke'}
-          <svg viewBox="0 0 32 32" width="28" height="28" fill="none">
-            <ellipse cx="16" cy="28.6" rx="10" ry="2" fill="rgba(30, 24, 20, 0.2)" />
-            <path
-              d="M15.8 17.8 C15.2 11.4 10.6 8.2 6.8 9.2 C7.8 13.4 11 16.8 15.8 17.8 Z"
-              fill="#4CAF6A"
-              stroke="#2D7544"
-              stroke-width="1.15"
-              stroke-linejoin="round"
-            />
-            <path
-              d="M16.2 17.8 C17 11.2 21.8 8 25.4 9.2 C24.4 13.6 21 16.8 16.2 17.8 Z"
-              fill="#5DC47C"
-              stroke="#2D7544"
-              stroke-width="1.15"
-              stroke-linejoin="round"
-            />
-            <path
-              d="M16 17.6 C13.8 11.2 14.6 5.8 16.2 4.2 C18.2 6.2 18.6 11.4 16 17.6 Z"
-              fill="#6ED38B"
-              stroke="#2D7544"
-              stroke-width="1.15"
-              stroke-linejoin="round"
-            />
-            <path
-              d="M9.6 18.4 H22.4 L20.6 27.6 C20.4 28.2 19.6 28.5 16 28.5 C12.4 28.5 11.6 28.2 11.4 27.6 Z"
-              fill="#D97B54"
-              stroke="#994B2D"
-              stroke-width="1.3"
-              stroke-linejoin="round"
-            />
-            <rect
-              x="8.2"
-              y="16.4"
-              width="15.6"
-              height="3.2"
-              rx="1.4"
-              fill="#E58D67"
-              stroke="#994B2D"
-              stroke-width="1.3"
-            />
-          </svg>
-        {:else if tempSkitPropKind === 'lamp-cozy'}
-          <svg viewBox="0 0 32 32" width="28" height="28" fill="none">
+        {#if tempSkitPropKind === 'lamp-cozy'}
+          <svg class="scene-temp-lamp-glow" viewBox="0 0 38 38" width="38" height="38" fill="none">
             <defs>
-              <radialGradient id="zmSceneTempLampGlow" cx="50%" cy="46%" r="50%">
+              <radialGradient id="zmSceneTempLampGlow" cx="50%" cy="44%" r="50%">
                 <stop offset="0%" stop-color="#FFE58F" stop-opacity="0.82" />
-                <stop offset="65%" stop-color="#FFD066" stop-opacity="0.3" />
+                <stop offset="65%" stop-color="#FFD066" stop-opacity="0.28" />
                 <stop offset="100%" stop-color="#FFD066" stop-opacity="0" />
               </radialGradient>
             </defs>
-            <circle cx="16" cy="14" r="14.5" fill="url(#zmSceneTempLampGlow)" />
-            <ellipse cx="16" cy="28.6" rx="9.2" ry="1.9" fill="rgba(30, 24, 20, 0.2)" />
-            <rect x="14.2" y="17.5" width="3.6" height="8.5" rx="1.2" fill="#B8875B" stroke="#7E5734" stroke-width="1.2" />
-            <path
-              d="M9.8 27.6 C9.8 25.8 12.2 25 16 25 C19.8 25 22.2 25.8 22.2 27.6 C22.2 28.2 21.6 28.4 16 28.4 C10.4 28.4 9.8 28.2 9.8 27.6 Z"
-              fill="#C79667"
-              stroke="#7E5734"
-              stroke-width="1.25"
-            />
-            <path
-              d="M6.8 17.8 C7.4 10.6 11 7.6 16 7.6 C21 7.6 24.6 10.6 25.2 17.8 Z"
-              fill="#FFF2C2"
-              stroke="#C98F36"
-              stroke-width="1.35"
-              stroke-linejoin="round"
-            />
-          </svg>
-        {:else if tempSkitPropKind === 'book-read'}
-          <svg viewBox="0 0 32 32" width="28" height="28" fill="none">
-            <ellipse cx="16" cy="28.4" rx="13" ry="2" fill="rgba(30, 24, 20, 0.2)" />
-            <path
-              d="M3.6 25.2 L16 27.2 L28.4 25.2 L27.6 15.8 L16 17.6 L4.4 15.8 Z"
-              fill="#6C8EB8"
-              stroke="#405B7E"
-              stroke-width="1.3"
-              stroke-linejoin="round"
-            />
-            <path
-              d="M5.4 14.4 C9.6 13.2 13.2 14.2 16 16.4 V25.8 C13 24.2 9.4 23.6 5.4 24.2 Z"
-              fill="#FFFBF0"
-              stroke="#8C7A64"
-              stroke-width="1.2"
-              stroke-linejoin="round"
-            />
-            <path
-              d="M26.6 14.4 C22.4 13.2 18.8 14.2 16 16.4 V25.8 C19 24.2 22.6 23.6 26.6 24.2 Z"
-              fill="#FFF6E5"
-              stroke="#8C7A64"
-              stroke-width="1.2"
-              stroke-linejoin="round"
-            />
-            <path d="M20.2 14.6 V21.4 L21.7 20.1 L23.2 21.4 V14.2 Z" fill="#F06B84" />
+            <circle cx="19" cy="15" r="16" fill="url(#zmSceneTempLampGlow)" />
           </svg>
         {/if}
+        <img
+          class="scene-prop-img"
+          src={tempSkitPropImg}
+          width="34"
+          height="34"
+          alt=""
+          draggable="false"
+          decoding="async"
+        />
       </div>
     {/if}
   </div>
@@ -448,7 +370,7 @@
 <!-- Front Layer (z-index: 6, above pet ground base, cleanly below .pet-mini-menu z-index: 25) -->
 {#if showActiveToy || showComicEmote || showNightMoon || showConfetti || showGiftBadge || showSkitBoxHide || showSkitBoxPop || showTaxiHail || showTaxiCar}
   <div class="pet-scene-front" class:is-ghost={isGhostFocus}>
-    <!-- 0. Off-work Yellow Taxi Commute Foreground (open window cutout frames the real pet inside!) -->
+    <!-- 0. Off-work Yellow Taxi Commute Foreground (real miniature yellow cab with open passenger window!) -->
     {#if showTaxiHail}
       <div
         class="desktop-taxi-sign"
@@ -468,117 +390,46 @@
         style={`width:${taxiDims.width}px;height:${taxiDims.height}px;`}
         aria-hidden="true"
       >
-        <svg
-          class="taxi-svg"
-          viewBox="0 0 128 70"
-          width={taxiDims.width}
-          height={taxiDims.height}
-          fill="none"
-        >
-          <!-- Animated exhaust clouds trailing behind rear bumper while driving -->
+        <div class="taxi-layer">
           {#if showTaxiRide}
-            {#if taxiPhaseB}
-              <circle cx="8" cy="54" r="4.6" fill="#E2E8F0" opacity="0.86" />
-              <circle cx="14.5" cy="51.5" r="3.4" fill="#F1F5F9" opacity="0.82" />
-              <circle cx="3.2" cy="49.5" r="2.5" fill="#CBD5E1" opacity="0.65" />
-            {:else}
-              <circle cx="11" cy="55" r="3.8" fill="#E2E8F0" opacity="0.84" />
-              <circle cx="5.5" cy="52" r="2.8" fill="#F1F5F9" opacity="0.72" />
-            {/if}
+            <!-- Subtle warm headlight cone + soft exhaust puffs -->
+            <svg
+              class="taxi-fx-svg"
+              viewBox="0 0 320 172"
+              width={taxiDims.width}
+              height={taxiDims.height}
+              fill="none"
+            >
+              <defs>
+                <linearGradient id="zmTaxiHeadlight" x1="0" y1="0.5" x2="1" y2="0.5">
+                  <stop offset="0%" stop-color="#FEF08A" stop-opacity="0.46" />
+                  <stop offset="100%" stop-color="#FEF08A" stop-opacity="0" />
+                </linearGradient>
+              </defs>
+              <polygon points="300,104 320,90 320,136 300,122" fill="url(#zmTaxiHeadlight)" />
+              {#if taxiPhaseB}
+                <circle cx="14" cy="138" r="8" fill="#E2E8F0" opacity="0.55" />
+                <circle cx="26" cy="133" r="5.5" fill="#F1F5F9" opacity="0.5" />
+              {:else}
+                <circle cx="19" cy="139" r="6.5" fill="#E2E8F0" opacity="0.52" />
+                <circle cx="8" cy="134" r="4.5" fill="#F1F5F9" opacity="0.42" />
+              {/if}
+            </svg>
           {/if}
-          <!-- Warm headlight cone ahead of bumper -->
-          <polygon
-            points="115,43 127,37 127,54 115,49"
-            fill="#FEF08A"
-            opacity={showTaxiRide ? '0.52' : '0.32'}
+          <img
+            class="taxi-img"
+            src={taxiPhaseB ? taxiFrontBUrl : taxiFrontAUrl}
+            width={taxiDims.width}
+            height={taxiDims.height}
+            alt=""
+            draggable="false"
+            decoding="async"
           />
-          <!-- Glowing TAXI roof lamp -->
-          <rect
-            x="53"
-            y="6"
-            width="20"
-            height="7.5"
-            rx="2.6"
-            fill="#FEF08A"
-            stroke="#92400E"
-            stroke-width="1.4"
-          />
-          <path d="M57 9.8 H69" stroke="#78350F" stroke-width="1.5" stroke-linecap="round" />
-          <!-- Roof top & A/C pillars with OPEN transparent side window cutout so pet peeks out! -->
-          <path
-            d="M30 34 L41 14.5 C42 13.5 43.4 13 44.8 13 H82.5 C84 13 85.4 13.7 86.3 14.9 L98.5 34 H92.5 L82.6 18.2 H45.2 L36.4 34 Z"
-            fill="#FBBF24"
-            stroke="#78350F"
-            stroke-width="1.8"
-            stroke-linejoin="round"
-          />
-          <!-- Rear quarter glass tint (keeps main passenger window wide open for pet) -->
-          <polygon
-            points="37.5,33 45.4,19 52.5,19 48.5,33"
-            fill="#BAE6FD"
-            opacity="0.45"
-          />
-          <!-- Main yellow lower taxi body (front hood + door + trunk) -->
-          <path
-            d="M17 51 V40.5 C17 36.8 20 34 23.8 34 H103.5 C110 34 115.5 38.2 116.5 44.4 L117.2 51 C117.4 53.4 115.6 55.4 113.2 55.4 H21.2 C18.9 55.4 17 53.5 17 51 Z"
-            fill="#FACC15"
-            stroke="#78350F"
-            stroke-width="1.9"
-            stroke-linejoin="round"
-          />
-          <!-- Gloss highlight along hood/door shoulder -->
-          <path
-            d="M24 37.5 H103"
-            stroke="#FEF9C3"
-            stroke-width="2"
-            stroke-linecap="round"
-            opacity="0.85"
-          />
-          <!-- Classic black & white checkered TAXI stripe -->
-          <g>
-            <rect x="34" y="42.5" width="6" height="3.2" fill="#1E293B" />
-            <rect x="40" y="42.5" width="6" height="3.2" fill="#FFFFFF" />
-            <rect x="46" y="42.5" width="6" height="3.2" fill="#1E293B" />
-            <rect x="52" y="42.5" width="6" height="3.2" fill="#FFFFFF" />
-            <rect x="58" y="42.5" width="6" height="3.2" fill="#1E293B" />
-            <rect x="64" y="42.5" width="6" height="3.2" fill="#FFFFFF" />
-            <rect x="70" y="42.5" width="6" height="3.2" fill="#1E293B" />
-            <rect x="76" y="42.5" width="6" height="3.2" fill="#FFFFFF" />
-            <rect x="82" y="42.5" width="6" height="3.2" fill="#1E293B" />
-            <rect x="88" y="42.5" width="6" height="3.2" fill="#FFFFFF" />
-          </g>
-          <!-- Door handle -->
-          <rect x="61" y="39" width="7" height="2" rx="1" fill="#92400E" />
-          <!-- Front headlight & rear taillight -->
-          <rect x="111.5" y="41.5" width="5" height="5.5" rx="1.6" fill="#FEF08A" stroke="#92400E" stroke-width="1.1" />
-          <rect x="17" y="41.5" width="4.4" height="5.5" rx="1.4" fill="#F43F5E" stroke="#881337" stroke-width="1.1" />
-          <!-- Bumpers -->
-          <rect x="14.5" y="51" width="7.5" height="4.2" rx="1.8" fill="#64748B" stroke="#334155" stroke-width="1.2" />
-          <rect x="111.5" y="51" width="7.5" height="4.2" rx="1.8" fill="#64748B" stroke="#334155" stroke-width="1.2" />
-          <!-- Rear wheel (phase a/b alternating spoke cross) -->
-          <g transform="translate(38 56)">
-            <circle cx="0" cy="0" r="9.2" fill="#1E293B" stroke="#0F172A" stroke-width="1.6" />
-            <circle cx="0" cy="0" r="4.6" fill="#E2E8F0" stroke="#475569" stroke-width="1.2" />
-            {#if taxiPhaseB}
-              <path d="M-2.6 -2.6 L2.6 2.6 M-2.6 2.6 L2.6 -2.6" stroke="#475569" stroke-width="1.2" stroke-linecap="round" />
-            {:else}
-              <path d="M-3.4 0 H3.4 M0 -3.4 V3.4" stroke="#475569" stroke-width="1.2" stroke-linecap="round" />
-            {/if}
-          </g>
-          <!-- Front wheel -->
-          <g transform="translate(94 56)">
-            <circle cx="0" cy="0" r="9.2" fill="#1E293B" stroke="#0F172A" stroke-width="1.6" />
-            <circle cx="0" cy="0" r="4.6" fill="#E2E8F0" stroke="#475569" stroke-width="1.2" />
-            {#if taxiPhaseB}
-              <path d="M-2.6 -2.6 L2.6 2.6 M-2.6 2.6 L2.6 -2.6" stroke="#475569" stroke-width="1.2" stroke-linecap="round" />
-            {:else}
-              <path d="M-3.4 0 H3.4 M0 -3.4 V3.4" stroke="#475569" stroke-width="1.2" stroke-linecap="round" />
-            {/if}
-          </g>
-        </svg>
+        </div>
       </div>
     {/if}
-    <!-- 1. Interactive Cardboard Box Skit Front Flap (~42% sprite height: head/eyes stay 100% visible!) -->
+
+    <!-- 1. Interactive Real Corrugated Cardboard Box Front Wall (Xiaoman sits between box_back & box_front!) -->
     {#if showSkitBoxHide}
       <button
         type="button"
@@ -588,110 +439,43 @@
         aria-label="神秘纸箱，点击看看箱子里是谁"
         onclick={handleInteractClick}
       >
-        <svg
-          class="skit-box-svg"
-          viewBox="0 0 80 38"
+        <img
+          class="skit-box-img"
+          src={boxFrontUrl}
           width={skitBoxDims.width}
           height={skitBoxDims.height}
-          preserveAspectRatio="none"
-          fill="none"
-          aria-hidden="true"
-        >
-          <!-- Open left & right flaps -->
-          <polygon
-            points="9,8 2,14 10,16 15,8"
-            fill="#E7C291"
-            stroke="#946639"
-            stroke-width="1.4"
-            stroke-linejoin="round"
-          />
-          <polygon
-            points="71,8 78,14 70,16 65,8"
-            fill="#DFB680"
-            stroke="#946639"
-            stroke-width="1.4"
-            stroke-linejoin="round"
-          />
-          <!-- Box front wall -->
-          <rect
-            x="9"
-            y="8"
-            width="62"
-            height="28.5"
-            rx="2.6"
-            fill="#D8A972"
-            stroke="#8F6135"
-            stroke-width="1.5"
-          />
-          <!-- Top rim inner shadow line -->
-          <path d="M10.5 11.2 H69.5" stroke="#B6834D" stroke-width="1.2" opacity="0.7" />
-          <!-- Kraft tape strip -->
-          <rect x="34.5" y="8" width="11" height="9.5" fill="#F4DBB4" opacity="0.92" />
-          <!-- Cute paw mark on box front -->
-          <g fill="#8F6135" opacity="0.68">
-            <ellipse cx="40" cy="28.5" rx="4.2" ry="2.6" />
-            <circle cx="35.6" cy="24.5" r="1.5" />
-            <circle cx="40" cy="23.4" r="1.6" />
-            <circle cx="44.4" cy="24.5" r="1.5" />
-          </g>
-          <!-- Subtle shipping barcode detail -->
-          <rect x="55" y="25" width="10" height="6.5" rx="1" fill="#F7E8CF" opacity="0.86" />
-          <path d="M57 27 H63 M57 29.4 H61.5" stroke="#9C7146" stroke-width="1.1" stroke-linecap="round" />
-        </svg>
+          alt=""
+          draggable="false"
+          decoding="async"
+        />
       </button>
     {:else if showSkitBoxPop}
       <div
         class="desktop-skit-box-pop"
-        style={`width:${skitBoxDims.width}px;height:${skitBoxDims.height + 10}px;`}
+        style={`width:${skitBoxDims.width}px;height:${skitBoxDims.height}px;`}
         aria-hidden="true"
       >
-        <svg
-          class="skit-box-svg"
-          viewBox="0 0 88 48"
-          width={skitBoxDims.width}
-          height={skitBoxDims.height + 10}
-          preserveAspectRatio="none"
-          fill="none"
-        >
-          <!-- Comic surprise burst lines above box -->
+        <svg class="skit-box-burst" viewBox="0 0 88 22" width={skitBoxDims.width} height="18" fill="none">
           <path
-            d="M14 9 L8 3 M44 6 V1 M74 9 L80 3"
+            d="M16 14 L9 5 M44 10 V2 M72 14 L79 5"
             stroke="#F59E0B"
-            stroke-width="2"
+            stroke-width="2.1"
             stroke-linecap="round"
           />
-          <!-- Splayed open flaps -->
-          <polygon
-            points="13,18 2,11 7,24 14,24"
-            fill="#ECC999"
-            stroke="#946639"
-            stroke-width="1.4"
-            stroke-linejoin="round"
-          />
-          <polygon
-            points="75,18 86,11 81,24 74,24"
-            fill="#E2B882"
-            stroke="#946639"
-            stroke-width="1.4"
-            stroke-linejoin="round"
-          />
-          <!-- Front wall -->
-          <rect
-            x="13"
-            y="18"
-            width="62"
-            height="28.5"
-            rx="2.6"
-            fill="#D8A972"
-            stroke="#8F6135"
-            stroke-width="1.5"
-          />
-          <rect x="38.5" y="18" width="11" height="8.5" fill="#F4DBB4" opacity="0.92" />
         </svg>
+        <img
+          class="skit-box-img"
+          src={boxFrontUrl}
+          width={skitBoxDims.width}
+          height={skitBoxDims.height}
+          alt=""
+          draggable="false"
+          decoding="async"
+        />
       </div>
     {/if}
 
-    <!-- 2. Active Toy Layer (laser / butterfly / bubbles / paper-plane / frisbee / ufo) -->
+    <!-- 2. Active Toy Fallback Layer (laser / butterfly / bubbles / paper-plane / frisbee / ufo) -->
     {#if showActiveToy && activeToy}
       {#if activeToy.kind === 'laser'}
         <div
@@ -699,11 +483,16 @@
           style={`width:${toySize.w}px;height:${toySize.h}px;transform:translate3d(${toyPos.x}px, ${toyPos.y}px, 0);`}
           aria-hidden="true"
         >
-          <svg viewBox="0 0 18 18" width="18" height="18" fill="none">
-            <circle cx="9" cy="9" r="8.2" fill="#FF3B5C" opacity="0.22" />
-            <circle cx="9" cy="9" r="5.4" fill="#FF2447" opacity="0.48" />
-            <circle cx="9" cy="9" r="3" fill="#FF1744" />
-            <circle cx="8" cy="7.9" r="1.1" fill="#FFFFFF" opacity="0.92" />
+          <svg viewBox="0 0 22 22" width="22" height="22" fill="none">
+            <defs>
+              <radialGradient id="zmFallbackLaser" cx="50%" cy="50%" r="50%">
+                <stop offset="0%" stop-color="#FFF5F7" stop-opacity="1" />
+                <stop offset="18%" stop-color="#FF2E54" stop-opacity="0.96" />
+                <stop offset="48%" stop-color="#FF1744" stop-opacity="0.45" />
+                <stop offset="100%" stop-color="#FF1744" stop-opacity="0" />
+              </radialGradient>
+            </defs>
+            <circle cx="11" cy="11" r="10.5" fill="url(#zmFallbackLaser)" />
           </svg>
         </div>
       {:else if activeToy.kind === 'butterfly'}
@@ -716,98 +505,19 @@
             aria-label="飞舞的蝴蝶，点击捕捉"
             onclick={handleInteractClick}
           >
-            <span class="toy-orient" class:is-flipped={toyFacingLeft}>
-              <svg viewBox="0 0 34 30" width="34" height="30" fill="none" aria-hidden="true">
-                {#if toyPhaseMod3 === 0}
-                  <!-- Wings wide open -->
-                  <path
-                    d="M17 15 C12 7 4 6 3.5 13 C3.2 17 9 18.5 15.5 16.5 Z"
-                    fill="#FF8FAB"
-                    stroke="#C94B6D"
-                    stroke-width="1.15"
-                  />
-                  <path
-                    d="M17 15 C22 7 30 6 30.5 13 C30.8 17 25 18.5 18.5 16.5 Z"
-                    fill="#FF8FAB"
-                    stroke="#C94B6D"
-                    stroke-width="1.15"
-                  />
-                  <path
-                    d="M16 17 C11 18.5 6.5 23 10 25.5 C13 27 16 23.5 16.8 19 Z"
-                    fill="#FFD166"
-                    stroke="#C97B2B"
-                    stroke-width="1.1"
-                  />
-                  <path
-                    d="M18 17 C23 18.5 27.5 23 24 25.5 C21 27 18 23.5 17.2 19 Z"
-                    fill="#FFD166"
-                    stroke="#C97B2B"
-                    stroke-width="1.1"
-                  />
-                  <circle cx="9.2" cy="12.5" r="2" fill="#FFF0F5" opacity="0.8" />
-                  <circle cx="24.8" cy="12.5" r="2" fill="#FFF0F5" opacity="0.8" />
-                {:else if toyPhaseMod3 === 1}
-                  <!-- Wings mid-flap -->
-                  <path
-                    d="M17 15 C13 8.5 7.5 8 7.8 13.5 C8 16.8 12.2 17.8 16 16.5 Z"
-                    fill="#FF8FAB"
-                    stroke="#C94B6D"
-                    stroke-width="1.15"
-                  />
-                  <path
-                    d="M17 15 C21 8.5 26.5 8 26.2 13.5 C26 16.8 21.8 17.8 18 16.5 Z"
-                    fill="#FF8FAB"
-                    stroke="#C94B6D"
-                    stroke-width="1.15"
-                  />
-                  <path
-                    d="M16.2 17 C12.5 18.5 10.5 22 12.8 23.8 C14.8 25 16.2 22 16.8 19 Z"
-                    fill="#FFD166"
-                    stroke="#C97B2B"
-                    stroke-width="1.1"
-                  />
-                  <path
-                    d="M17.8 17 C21.5 18.5 23.5 22 21.2 23.8 C19.2 25 17.8 22 17.2 19 Z"
-                    fill="#FFD166"
-                    stroke="#C97B2B"
-                    stroke-width="1.1"
-                  />
-                {:else}
-                  <!-- Wings closed up-stroke -->
-                  <path
-                    d="M17 15 C14.5 7 12 6.5 13 12.8 C13.5 15.8 15.2 16.8 16.6 16.2 Z"
-                    fill="#FF8FAB"
-                    stroke="#C94B6D"
-                    stroke-width="1.15"
-                  />
-                  <path
-                    d="M17 15 C19.5 7 22 6.5 21 12.8 C20.5 15.8 18.8 16.8 17.4 16.2 Z"
-                    fill="#FFB3C6"
-                    stroke="#C94B6D"
-                    stroke-width="1.15"
-                  />
-                  <path
-                    d="M16.6 17 C14.6 18.8 14 22 15.4 23 C16.3 23.5 16.8 21.2 17 19 Z"
-                    fill="#FFD166"
-                    stroke="#C97B2B"
-                    stroke-width="1"
-                  />
-                  <path
-                    d="M17.4 17 C19.4 18.8 20 22 18.6 23 C17.7 23.5 17.2 21.2 17 19 Z"
-                    fill="#FFE08A"
-                    stroke="#C97B2B"
-                    stroke-width="1"
-                  />
-                {/if}
-                <!-- Body & antennae -->
-                <rect x="15.8" y="11" width="2.4" height="10.5" rx="1.2" fill="#4A3548" />
-                <path
-                  d="M16.5 11 C15.2 8.2 13.6 7.4 12.8 7.8 M17.5 11 C18.8 8.2 20.4 7.4 21.2 7.8"
-                  stroke="#4A3548"
-                  stroke-width="1"
-                  stroke-linecap="round"
-                />
-              </svg>
+            <span
+              class="toy-orient"
+              style={`transform:rotate(${butterflyPitchDeg}deg) scaleX(${butterflyFlapScaleX});`}
+            >
+              <img
+                class="toy-photo-img"
+                src={toyButterflyUrl}
+                width={toySize.w}
+                height={toySize.h}
+                alt=""
+                draggable="false"
+                decoding="async"
+              />
             </span>
           </button>
         {:else}
@@ -826,22 +536,19 @@
                 <circle cx="9" cy="22" r="1.7" fill="#34D399" />
               </svg>
             {:else}
-              <span class="toy-orient" class:is-flipped={toyFacingLeft}>
-                <svg viewBox="0 0 34 30" width="34" height="30" fill="none">
-                  <path
-                    d="M17 15 C12 7 4 6 3.5 13 C3.2 17 9 18.5 15.5 16.5 Z"
-                    fill="#FF8FAB"
-                    stroke="#C94B6D"
-                    stroke-width="1.15"
-                  />
-                  <path
-                    d="M17 15 C22 7 30 6 30.5 13 C30.8 17 25 18.5 18.5 16.5 Z"
-                    fill="#FF8FAB"
-                    stroke="#C94B6D"
-                    stroke-width="1.15"
-                  />
-                  <rect x="15.8" y="11" width="2.4" height="10.5" rx="1.2" fill="#4A3548" />
-                </svg>
+              <span
+                class="toy-orient"
+                style={`transform:rotate(${butterflyPitchDeg}deg) scaleX(${butterflyFlapScaleX});`}
+              >
+                <img
+                  class="toy-photo-img"
+                  src={toyButterflyUrl}
+                  width={toySize.w}
+                  height={toySize.h}
+                  alt=""
+                  draggable="false"
+                  decoding="async"
+                />
               </span>
             {/if}
           </div>
@@ -856,60 +563,50 @@
             aria-label={`飘浮的泡泡（剩余 ${bubbleCount} 个），点击戳破`}
             onclick={handleInteractClick}
           >
-            <svg viewBox="0 0 44 44" width="44" height="44" fill="none" aria-hidden="true">
-              <!-- Primary bubble -->
+            <svg viewBox="0 0 48 48" width="48" height="48" fill="none" aria-hidden="true">
+              <defs>
+                <radialGradient id="zmSoapBub1" cx="44%" cy="42%" r="56%">
+                  <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.04" />
+                  <stop offset="68%" stop-color="#A5F3FC" stop-opacity="0.16" />
+                  <stop offset="88%" stop-color="#F9A8D4" stop-opacity="0.52" />
+                  <stop offset="96%" stop-color="#67E8F9" stop-opacity="0.78" />
+                  <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.88" />
+                </radialGradient>
+                <radialGradient id="zmSoapBub2" cx="44%" cy="42%" r="56%">
+                  <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.04" />
+                  <stop offset="70%" stop-color="#E9D5FF" stop-opacity="0.18" />
+                  <stop offset="90%" stop-color="#67E8F9" stop-opacity="0.56" />
+                  <stop offset="100%" stop-color="#F9A8D4" stop-opacity="0.82" />
+                </radialGradient>
+              </defs>
               <g transform={`translate(${bubbleDrift.dx.toFixed(1)}, ${bubbleDrift.dy.toFixed(1)})`}>
-                <circle
-                  cx="20"
-                  cy="23"
-                  r="10.5"
-                  fill="rgba(186, 230, 253, 0.34)"
-                  stroke="#7DD3FC"
-                  stroke-width="1.35"
-                />
-                <circle cx="20" cy="23" r="9.2" stroke="#F9A8D4" stroke-width="0.9" opacity="0.65" />
+                <circle cx="21" cy="25" r="11.5" fill="url(#zmSoapBub1)" />
                 <path
-                  d="M14.2 19 C15 16.5 17 15.2 19.6 15"
+                  d="M14.4 20.6 C15.4 17.5 17.8 16 20.8 15.8"
                   stroke="#FFFFFF"
-                  stroke-width="1.7"
+                  stroke-width="1.8"
                   stroke-linecap="round"
                   opacity="0.92"
                 />
-                <circle cx="24.5" cy="27.2" r="1.4" fill="#FFFFFF" opacity="0.72" />
+                <circle cx="25.8" cy="29.5" r="1.4" fill="#FDE7F3" opacity="0.78" />
               </g>
               {#if bubbleCount >= 2}
-                <!-- Second bubble -->
                 <g transform={`translate(${(-bubbleDrift.dx * 0.8).toFixed(1)}, ${(bubbleDrift.dy * 0.9).toFixed(1)})`}>
-                  <circle
-                    cx="33"
-                    cy="15"
-                    r="7"
-                    fill="rgba(245, 208, 254, 0.34)"
-                    stroke="#C084FC"
-                    stroke-width="1.25"
-                  />
+                  <circle cx="35" cy="16" r="7.4" fill="url(#zmSoapBub2)" />
                   <path
-                    d="M29.4 12.6 C30 11 31.3 10.2 33 10.1"
+                    d="M31.1 13.4 C31.8 11.7 33.2 10.8 35 10.7"
                     stroke="#FFFFFF"
-                    stroke-width="1.4"
+                    stroke-width="1.45"
                     stroke-linecap="round"
                     opacity="0.9"
                   />
                 </g>
               {/if}
               {#if bubbleCount >= 3}
-                <!-- Third mini bubble -->
                 <g transform={`translate(${(bubbleDrift.dx * 0.7).toFixed(1)}, ${(-bubbleDrift.dy * 0.8).toFixed(1)})`}>
-                  <circle
-                    cx="32"
-                    cy="32"
-                    r="5.2"
-                    fill="rgba(167, 243, 208, 0.36)"
-                    stroke="#5EEAD4"
-                    stroke-width="1.2"
-                  />
+                  <circle cx="34" cy="35" r="5.6" fill="url(#zmSoapBub1)" />
                   <path
-                    d="M29.6 30.2 C30.1 29.1 31 28.6 32.1 28.5"
+                    d="M31.4 33 C31.9 31.8 32.9 31.2 34.1 31.1"
                     stroke="#FFFFFF"
                     stroke-width="1.25"
                     stroke-linecap="round"
@@ -927,11 +624,11 @@
             aria-hidden="true"
           >
             <svg class="toy-catch-burst" viewBox="0 0 44 44" width="44" height="44" fill="none">
-              <circle cx="22" cy="22" r="12" stroke="#7DD3FC" stroke-width="1.6" stroke-dasharray="3 4" />
+              <circle cx="22" cy="22" r="12" stroke="#7DD3FC" stroke-width="1.3" stroke-dasharray="3 4" />
               <circle cx="11" cy="14" r="2" fill="#7DD3FC" />
-              <circle cx="33" cy="13" r="1.8" fill="#F9A8D4" />
-              <circle cx="31" cy="32" r="2" fill="#5EEAD4" />
-              <circle cx="13" cy="31" r="1.6" fill="#C4B5FD" />
+              <circle cx="33" cy="13" r="1.8" fill="#BAE6FD" />
+              <circle cx="31" cy="32" r="2" fill="#7DD3FC" />
+              <circle cx="13" cy="31" r="1.6" fill="#E0F2FE" />
             </svg>
           </div>
         {/if}
@@ -945,32 +642,15 @@
             class="toy-orient"
             style={`transform:${toyFacingLeft ? 'scaleX(-1) ' : ''}rotate(${toyTiltDeg}deg);`}
           >
-            <svg viewBox="0 0 30 24" width="30" height="24" fill="none">
-              <!-- Upper wing -->
-              <polygon
-                points="28,11 3,3 9.5,12.2"
-                fill="#FFFFFF"
-                stroke="#64748B"
-                stroke-width="1.15"
-                stroke-linejoin="round"
-              />
-              <!-- Inner shaded fold -->
-              <polygon
-                points="28,11 9.5,12.2 12.2,18.8"
-                fill="#CBD5E1"
-                stroke="#64748B"
-                stroke-width="1.1"
-                stroke-linejoin="round"
-              />
-              <!-- Lower wing -->
-              <polygon
-                points="28,11 12.2,18.8 16.5,14.8"
-                fill="#F1F5F9"
-                stroke="#64748B"
-                stroke-width="1.05"
-                stroke-linejoin="round"
-              />
-            </svg>
+            <img
+              class="toy-photo-img"
+              src={toyPaperPlaneUrl}
+              width={toySize.w}
+              height={toySize.h}
+              alt=""
+              draggable="false"
+              decoding="async"
+            />
           </span>
         </div>
       {:else if activeToy.kind === 'frisbee'}
@@ -983,34 +663,15 @@
             class="toy-orient"
             style={`transform:rotate(${toyFacingLeft ? -toyTiltDeg : toyTiltDeg}deg);`}
           >
-            <svg viewBox="0 0 30 18" width="30" height="18" fill="none">
-              <ellipse
-                cx="15"
-                cy="10"
-                rx="13.2"
-                ry="5.5"
-                fill="#F97316"
-                stroke="#C2410C"
-                stroke-width="1.2"
-              />
-              <ellipse cx="15" cy="8.8" rx="11.2" ry="4.1" fill="#FB923C" />
-              <ellipse
-                cx="15"
-                cy="8.6"
-                rx="7.4"
-                ry="2.5"
-                fill="#FDE047"
-                stroke="#EA580C"
-                stroke-width="0.9"
-              />
-              <path
-                d="M7.5 7.4 C10.2 5.9 14.2 5.5 18.2 6"
-                stroke="#FFFFFF"
-                stroke-width="1.3"
-                stroke-linecap="round"
-                opacity="0.82"
-              />
-            </svg>
+            <img
+              class="toy-photo-img"
+              src={toyFrisbeeUrl}
+              width={toySize.w}
+              height={toySize.h}
+              alt=""
+              draggable="false"
+              decoding="async"
+            />
           </span>
         </div>
       {:else if activeToy.kind === 'ufo'}
@@ -1019,29 +680,28 @@
           style={`width:${toySize.w}px;height:${toySize.h}px;transform:translate3d(${toyPos.x}px, ${toyPos.y}px, 0);`}
           aria-hidden="true"
         >
-          <svg viewBox="0 0 34 34" width="34" height="34" fill="none">
+          <div class="toy-ufo-wrap">
             {#if activeToy.caught}
-              <defs>
-                <linearGradient id="zmUfoBeam" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stop-color="#2DD4BF" stop-opacity="0.52" />
-                  <stop offset="100%" stop-color="#2DD4BF" stop-opacity="0.02" />
-                </linearGradient>
-              </defs>
-              <polygon points="11,17 23,17 30,33 4,33" fill="url(#zmUfoBeam)" />
+              <svg class="toy-ufo-beam" viewBox="0 0 40 40" width="40" height="40" fill="none">
+                <defs>
+                  <linearGradient id="zmUfoBeam" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="#2DD4BF" stop-opacity="0.52" />
+                    <stop offset="100%" stop-color="#2DD4BF" stop-opacity="0.02" />
+                  </linearGradient>
+                </defs>
+                <polygon points="13,20 27,20 35,39 5,39" fill="url(#zmUfoBeam)" />
+              </svg>
             {/if}
-            <!-- Retro pixel glass dome -->
-            <rect x="12" y="5" width="10" height="3" fill="#67E8F9" />
-            <rect x="10" y="8" width="14" height="3" fill="#22D3EE" />
-            <rect x="12" y="6" width="3" height="2" fill="#ECFEFF" />
-            <!-- Pixel saucer hull -->
-            <rect x="6" y="11" width="22" height="3" fill="#94A3B8" />
-            <rect x="4" y="14" width="26" height="3" fill="#64748B" />
-            <rect x="9" y="17" width="16" height="2" fill="#475569" />
-            <!-- Pixel rim lights shifted by phase -->
-            <rect x="8" y="14" width="3" height="2" fill={toyPhaseMod3 === 0 ? '#FDE047' : '#38BDF8'} />
-            <rect x="15.5" y="14" width="3" height="2" fill={toyPhaseMod3 === 1 ? '#F472B6' : '#FDE047'} />
-            <rect x="23" y="14" width="3" height="2" fill={toyPhaseMod3 === 2 ? '#34D399' : '#F472B6'} />
-          </svg>
+            <img
+              class="toy-photo-img"
+              src={toyUfoUrl}
+              width={toySize.w}
+              height={toySize.h}
+              alt=""
+              draggable="false"
+              decoding="async"
+            />
+          </div>
         </div>
       {/if}
     {/if}
@@ -1188,8 +848,8 @@
       </div>
     {/if}
 
-    <!-- 6. Clickable Treasure Gift Badge (tucked cleanly beside pet, NEVER obscuring Xiaoman's face) -->
-    {#if showGiftBadge && sceneBadge}
+    <!-- 6. Clickable Treasure Gift Badge (real miniature studio photo icons!) -->
+    {#if showGiftBadge && giftBadgeImg && sceneBadge}
       {#key sceneBadge}
         <button
           type="button"
@@ -1201,61 +861,15 @@
           aria-label="桌面小礼物，点击收下"
           onclick={handleInteractClick}
         >
-          {#if sceneBadge === 'gift-star'}
-            <svg viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
-              <path
-                d="M10 2.2 L12.3 7.1 L17.6 7.8 L13.7 11.4 L14.7 16.7 L10 14.1 L5.3 16.7 L6.3 11.4 L2.4 7.8 L7.7 7.1 Z"
-                fill="#FDE047"
-                stroke="#D97706"
-                stroke-width="1.3"
-                stroke-linejoin="round"
-              />
-            </svg>
-          {:else if sceneBadge === 'gift-fish'}
-            <svg viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
-              <path
-                d="M3 10 C5.5 6.4 10.6 5.8 14.2 9 L17.4 6.6 V13.4 L14.2 11 C10.6 14.2 5.5 13.6 3 10 Z"
-                fill="#FDBA74"
-                stroke="#C2410C"
-                stroke-width="1.25"
-                stroke-linejoin="round"
-              />
-              <circle cx="7" cy="9.4" r="1" fill="#7C2D12" />
-            </svg>
-          {:else if sceneBadge === 'gift-clover'}
-            <svg viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
-              <circle cx="7.4" cy="7.4" r="3.1" fill="#4ADE80" stroke="#15803D" stroke-width="1.1" />
-              <circle cx="12.6" cy="7.4" r="3.1" fill="#4ADE80" stroke="#15803D" stroke-width="1.1" />
-              <circle cx="7.4" cy="12.2" r="3.1" fill="#22C55E" stroke="#15803D" stroke-width="1.1" />
-              <circle cx="12.6" cy="12.2" r="3.1" fill="#22C55E" stroke="#15803D" stroke-width="1.1" />
-              <path d="M10 13.5 C10 15.8 11.2 17.2 12.8 18" stroke="#15803D" stroke-width="1.4" stroke-linecap="round" />
-            </svg>
-          {:else if sceneBadge === 'gift-crane'}
-            <svg viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
-              <polygon
-                points="2.5,11.5 10,8.5 13.5,13 7,14.5"
-                fill="#FBCFE8"
-                stroke="#DB2777"
-                stroke-width="1.15"
-                stroke-linejoin="round"
-              />
-              <polygon
-                points="10,8.5 14.8,3.2 13.5,13"
-                fill="#F9A8D4"
-                stroke="#DB2777"
-                stroke-width="1.15"
-                stroke-linejoin="round"
-              />
-              <polygon
-                points="10,8.5 5.2,4.4 8.2,11.6"
-                fill="#FCE7F3"
-                stroke="#DB2777"
-                stroke-width="1.15"
-                stroke-linejoin="round"
-              />
-              <path d="M14.8 3.2 L17.6 4.6" stroke="#DB2777" stroke-width="1.2" stroke-linecap="round" />
-            </svg>
-          {/if}
+          <img
+            class="gift-badge-img"
+            src={giftBadgeImg}
+            width="18"
+            height="18"
+            alt=""
+            draggable="false"
+            decoding="async"
+          />
           <span class="gift-badge-label">收礼</span>
         </button>
       {/key}
@@ -1309,7 +923,7 @@
 
   .scene-ground-prop {
     position: absolute;
-    bottom: 2px;
+    bottom: 1px;
     display: flex;
     align-items: flex-end;
     justify-content: center;
@@ -1318,24 +932,48 @@
   }
 
   .scene-ground-prop.is-left {
-    left: 4px;
+    left: 3px;
   }
 
   .scene-ground-prop.is-right {
-    right: 4px;
+    right: 3px;
   }
 
   .scene-ground-prop.is-left.is-inset {
-    left: 34px;
+    left: 36px;
   }
 
   .scene-ground-prop.is-right.is-inset {
-    right: 34px;
+    right: 36px;
+  }
+
+  .scene-temp-lamp-glow {
+    position: absolute;
+    left: -2px;
+    bottom: 0;
+    pointer-events: none;
+  }
+
+  .scene-prop-img {
+    position: relative;
+    display: block;
+    width: 34px;
+    height: 34px;
+    object-fit: contain;
+    object-position: center bottom;
+    user-select: none;
+    -webkit-user-drag: none;
+  }
+
+  .scene-prop-img.is-laptop-img {
+    width: 40px;
+    height: 36px;
   }
 
   /* Yellow TAXI off-work commute vehicle (zero infinite animations, Safari 15 safe).
-     IMPORTANT: never apply transform-animating keyframes directly on .desktop-taxi-back/.desktop-taxi
-     because they own translateX(-50%) / scaleX(-1); animate the inner .taxi-svg only on boarding. */
+     Center vehicle horizontally inside the stage (translateX(-50%)) so neither bumper ever clips;
+     DesktopPetApp aligns the rider with --taxi-shift-x (+4.7% right / -4.7% flipped) dead-center
+     inside the open passenger window (54.7% of car width). */
   .desktop-taxi-back,
   .desktop-taxi {
     position: absolute;
@@ -1345,8 +983,8 @@
     pointer-events: none;
   }
 
-  .desktop-taxi-back.is-boarding .taxi-svg,
-  .desktop-taxi.is-boarding .taxi-svg {
+  .desktop-taxi-back.is-boarding .taxi-img,
+  .desktop-taxi.is-boarding .taxi-layer {
     animation: zm-scene-pop-in 200ms cubic-bezier(0.22, 1, 0.36, 1) 1 backwards;
   }
 
@@ -1365,10 +1003,28 @@
     transform: translateX(-50%) translateY(-1.5px) scaleX(-1);
   }
 
-  .taxi-svg {
+  .taxi-layer {
+    position: relative;
+    width: 100%;
+    height: 100%;
+  }
+
+  .taxi-fx-svg {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+  }
+
+  .taxi-img {
     display: block;
     width: 100%;
     height: 100%;
+    object-fit: contain;
+    object-position: center bottom;
+    user-select: none;
+    -webkit-user-drag: none;
   }
 
   .desktop-taxi-sign {
@@ -1406,7 +1062,20 @@
     background: #f59e0b;
   }
 
-  /* Cardboard Box Skit Front Flap */
+  /* Real Two-Layer Cardboard Box Skit (back flap behind pet, front wall in front of pet) */
+  .desktop-skit-box-back {
+    position: absolute;
+    left: 50%;
+    bottom: 0;
+    transform: translateX(-50%);
+    pointer-events: none;
+    animation: zm-scene-box-in 220ms cubic-bezier(0.22, 1, 0.36, 1) 1 backwards;
+  }
+
+  .desktop-skit-box-back.is-pop {
+    animation: zm-scene-box-pop 350ms cubic-bezier(0.34, 1.48, 0.64, 1) 1 forwards;
+  }
+
   .desktop-skit-box {
     position: absolute;
     left: 50%;
@@ -1441,10 +1110,21 @@
     animation: zm-scene-box-pop 350ms cubic-bezier(0.34, 1.48, 0.64, 1) 1 forwards;
   }
 
-  .skit-box-svg {
+  .skit-box-burst {
+    position: absolute;
+    left: 0;
+    top: -12px;
+    pointer-events: none;
+  }
+
+  .skit-box-img {
     display: block;
     width: 100%;
     height: 100%;
+    object-fit: contain;
+    object-position: center bottom;
+    user-select: none;
+    -webkit-user-drag: none;
   }
 
   /* Toys: passive & clickable targets */
@@ -1483,8 +1163,26 @@
     transform-origin: center center;
   }
 
-  .toy-orient.is-flipped {
-    transform: scaleX(-1);
+  .toy-photo-img {
+    display: block;
+    object-fit: contain;
+    user-select: none;
+    -webkit-user-drag: none;
+  }
+
+  .toy-ufo-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    height: 100%;
+  }
+
+  .toy-ufo-beam {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
   }
 
   .toy-catch-burst {
@@ -1527,7 +1225,7 @@
     display: inline-flex;
     align-items: center;
     gap: 3px;
-    padding: 3px 7px 3px 5px;
+    padding: 3px 7px 3px 4px;
     margin: 0;
     border-radius: 999px;
     border: 1px solid var(--box-border, rgba(217, 119, 6, 0.45));
@@ -1560,6 +1258,15 @@
 
   .desktop-gift-badge:active {
     transform: scale(0.94);
+  }
+
+  .gift-badge-img {
+    display: block;
+    width: 18px;
+    height: 18px;
+    object-fit: contain;
+    user-select: none;
+    -webkit-user-drag: none;
   }
 
   .gift-badge-label {
@@ -1655,6 +1362,7 @@
   @media (prefers-reduced-motion: reduce) {
     .scene-lamp-cone,
     .scene-ground-prop,
+    .desktop-skit-box-back,
     .desktop-skit-box,
     .desktop-skit-box-pop,
     .toy-catch-burst,

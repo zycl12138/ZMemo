@@ -743,6 +743,8 @@ impl ToySession {
                 vx: 0.0,
                 vy: 0.0,
                 rot_rad: 0.0,
+                anim_t: (st.orbit_angle as f32) * 0.3125,
+                height_above_floor: 0.0,
                 phase: st.phase,
                 count: 1,
                 caught: false,
@@ -757,6 +759,8 @@ impl ToySession {
                 vx: st.vx,
                 vy: st.vy,
                 rot_rad: 0.0,
+                anim_t: st.elapsed as f32,
+                height_above_floor: st.height as f32,
                 phase: st.phase,
                 count: st.count,
                 caught: st.caught,
@@ -771,6 +775,10 @@ impl ToySession {
                 vx: st.vx,
                 vy: st.vy,
                 rot_rad: 0.0,
+                anim_t: st.started_at.elapsed().as_secs_f32(),
+                height_above_floor: ((st.floor_world_y - st.world_y)
+                    / resolve_scale(st.world_x, st.world_y).max(0.5))
+                .max(0.0) as f32,
                 phase: st.phase,
                 count: 1,
                 caught: st.caught,
@@ -1149,6 +1157,7 @@ fn step_floating_toy(
     let floor_world_y = body.y + (stage - 14.0) * scale;
 
     if st.caught {
+        st.elapsed += dt;
         body.vx = 0.0;
         if st.caught_until.map(|t| now >= t).unwrap_or(true) {
             body.active_toy = None;

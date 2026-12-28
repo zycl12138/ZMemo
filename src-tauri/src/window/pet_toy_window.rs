@@ -19,7 +19,9 @@ use std::sync::{Mutex, OnceLock};
 use tauri::AppHandle;
 
 /// Logical square window size (in points on macOS, scaled by `scale` on Windows).
-pub const NATIVE_TOY_WINDOW_LOGICAL_SIZE: f64 = 56.0;
+/// 64pt gives the photorealistic Monarch butterfly wingspan, soap bubbles, and paper plane
+/// generous natural breathing room with zero edge clipping.
+pub const NATIVE_TOY_WINDOW_LOGICAL_SIZE: f64 = 64.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeToyKind {
@@ -62,6 +64,12 @@ pub struct NativeToyFrame {
     pub vy: f64,
     /// Rotation angle in radians (used for rolling yarn ball).
     pub rot_rad: f64,
+    /// Continuous animation clock in seconds (60fps smooth wing flapping, bubble iridescence,
+    /// laser speckle, and UFO rim glow while active).
+    pub anim_t: f32,
+    /// Height above the pet's desktop floor line in logical px (used to soften/shrink the yarn
+    /// ball's ground contact shadow dynamically as it bounces).
+    pub height_above_floor: f32,
     /// Discrete sprite phase (`0..=2`).
     pub phase: u8,
     /// Item count (`1..=3` for bubbles).
@@ -169,14 +177,112 @@ fn apply_native_toy_on_main(_app: &AppHandle, frame: Option<NativeToyFrame>) {
 fn apply_native_toy_on_main(_app: &AppHandle, _frame: Option<NativeToyFrame>) {}
 
 // ============================================================================
-// Pure-Rust Anti-Aliased Software Sprite Rasterizer (RGBA or BGRA premultiplied)
+// Embedded Photorealistic Toy Sprites (Lazy-Decoded Once via Tauri `image-png`)
+// ============================================================================
+
+struct SpriteTex {
+    w: usize,
+    h: usize,
+    /// Premultiplied linear-ready float RGBA `[r*a, g*a, b*a, a]` so bilinear sampling along
+    /// transparent edges NEVER bleeds dark grey halos.
+    data: Vec<[f32; 4]>,
+}
+
+impl SpriteTex {
+    fn from_png_bytes(bytes: &'static [u8]) -> Option<Self> {
+        let img = tauri::image::Image::from_bytes(bytes).ok()?;
+        let w = img.width() as usize;
+        let h = img.height() as usize;
+        let raw = img.rgba();
+        if w == 0 || h == 0 || raw.len() != w * h * 4 {
+            return None;
+        }
+        let mut data = Vec::with_capacity(w * h);
+        for px in raw.chunks_exact(4) {
+            let a = (px[3] as f32) / 255.0;
+            let r = (px[0] as f32) / 255.0 * a;
+            let g = (px[1] as f32) / 255.0 * a;
+            let b = (px[2] as f32) / 255.0 * a;
+            data.push([r, g, b, a]);
+        }
+        Some(Self { w, h, data })
+    }
+
+    #[inline]
+    fn sample_bilinear(&self, u: f32, v: f32) -> [f32; 4] {
+        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+            return [0.0; 4];
+        }
+        let fx = (u * (self.w as f32) - 0.5).clamp(0.0, (self.w - 1) as f32);
+        let fy = (v * (self.h as f32) - 0.5).clamp(0.0, (self.h - 1) as f32);
+        let x0 = fx.floor() as usize;
+        let y0 = fy.floor() as usize;
+        let x1 = (x0 + 1).min(self.w - 1);
+        let y1 = (y0 + 1).min(self.h - 1);
+        let tx = fx - (x0 as f32);
+        let ty = fy - (y0 as f32);
+        let c00 = self.data[y0 * self.w + x0];
+        let c10 = self.data[y0 * self.w + x1];
+        let c01 = self.data[y1 * self.w + x0];
+        let c11 = self.data[y1 * self.w + x1];
+        let w00 = (1.0 - tx) * (1.0 - ty);
+        let w10 = tx * (1.0 - ty);
+        let w01 = (1.0 - tx) * ty;
+        let w11 = tx * ty;
+        [
+            c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11,
+            c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11,
+            c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11,
+            c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11,
+        ]
+    }
+}
+
+fn sprite_butterfly() -> Option<&'static SpriteTex> {
+    static TEX: OnceLock<Option<SpriteTex>> = OnceLock::new();
+    TEX.get_or_init(|| {
+        SpriteTex::from_png_bytes(include_bytes!("../../assets/toys/butterfly.png"))
+    })
+    .as_ref()
+}
+
+fn sprite_yarn_ball() -> Option<&'static SpriteTex> {
+    static TEX: OnceLock<Option<SpriteTex>> = OnceLock::new();
+    TEX.get_or_init(|| {
+        SpriteTex::from_png_bytes(include_bytes!("../../assets/toys/yarn_ball.png"))
+    })
+    .as_ref()
+}
+
+fn sprite_paper_plane() -> Option<&'static SpriteTex> {
+    static TEX: OnceLock<Option<SpriteTex>> = OnceLock::new();
+    TEX.get_or_init(|| {
+        SpriteTex::from_png_bytes(include_bytes!("../../assets/toys/paper_plane.png"))
+    })
+    .as_ref()
+}
+
+fn sprite_frisbee() -> Option<&'static SpriteTex> {
+    static TEX: OnceLock<Option<SpriteTex>> = OnceLock::new();
+    TEX.get_or_init(|| SpriteTex::from_png_bytes(include_bytes!("../../assets/toys/frisbee.png")))
+        .as_ref()
+}
+
+fn sprite_ufo() -> Option<&'static SpriteTex> {
+    static TEX: OnceLock<Option<SpriteTex>> = OnceLock::new();
+    TEX.get_or_init(|| SpriteTex::from_png_bytes(include_bytes!("../../assets/toys/ufo.png")))
+        .as_ref()
+}
+
+// ============================================================================
+// Pure-Rust Anti-Aliased Software Sprite & Optical Shader Rasterizer
 // ============================================================================
 
 struct SoftCanvas {
     size: usize,
     /// Premultiplied RGBA float channels (`0.0..=1.0`) for crisp compositing.
     buf: Vec<[f32; 4]>,
-    /// Logical coordinate scale: maps `[-28..+28]` into `[0..size]`.
+    /// Logical coordinate scale: maps `[-32..+32]` into `[0..size]`.
     px_per_unit: f32,
     half: f32,
 }
@@ -202,9 +308,10 @@ impl SoftCanvas {
 
     #[inline]
     fn aa_width(&self) -> f32 {
-        (1.15 / self.px_per_unit).max(0.45)
+        (1.15 / self.px_per_unit).max(0.42)
     }
 
+    /// Porter-Duff source-over blend for straight RGB + alpha.
     #[inline]
     fn blend_pixel(&mut self, idx: usize, r: f32, g: f32, b: f32, a: f32) {
         if a <= 0.001 {
@@ -214,10 +321,27 @@ impl SoftCanvas {
         let dst = self.buf[idx];
         let inv = 1.0 - sa;
         self.buf[idx] = [
-            r * sa + dst[0] * inv,
-            g * sa + dst[1] * inv,
-            b * sa + dst[2] * inv,
-            sa + dst[3] * inv,
+            (r * sa + dst[0] * inv).clamp(0.0, 1.0),
+            (g * sa + dst[1] * inv).clamp(0.0, 1.0),
+            (b * sa + dst[2] * inv).clamp(0.0, 1.0),
+            (sa + dst[3] * inv).clamp(0.0, 1.0),
+        ];
+    }
+
+    /// Porter-Duff source-over blend for already-premultiplied `[pr, pg, pb, a]`.
+    #[inline]
+    fn blend_premul(&mut self, idx: usize, src: [f32; 4]) {
+        let sa = src[3].clamp(0.0, 1.0);
+        if sa <= 0.001 {
+            return;
+        }
+        let dst = self.buf[idx];
+        let inv = 1.0 - sa;
+        self.buf[idx] = [
+            (src[0].clamp(0.0, sa) + dst[0] * inv).clamp(0.0, 1.0),
+            (src[1].clamp(0.0, sa) + dst[1] * inv).clamp(0.0, 1.0),
+            (src[2].clamp(0.0, sa) + dst[2] * inv).clamp(0.0, 1.0),
+            (sa + dst[3] * inv).clamp(0.0, 1.0),
         ];
     }
 
@@ -272,35 +396,23 @@ impl SoftCanvas {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn fill_ellipse_rot(
-        &mut self,
-        cx: f32,
-        cy: f32,
-        rx: f32,
-        ry: f32,
-        angle_rad: f32,
-        color: [f32; 4],
-    ) {
-        let aa = self.aa_width();
-        let cos_a = angle_rad.cos();
-        let sin_a = angle_rad.sin();
+    fn fill_ellipse_shadow(&mut self, cx: f32, cy: f32, rx: f32, ry: f32, color: [f32; 4]) {
+        let sz = self.size;
         let inv_rx = 1.0 / rx.max(0.1);
         let inv_ry = 1.0 / ry.max(0.1);
-        let scale_r = rx.min(ry).max(0.5);
-        let sz = self.size;
         for py in 0..sz {
             for px in 0..sz {
                 let (lx, ly) = self.to_logical(px, py);
-                let dx = lx - cx;
-                let dy = ly - cy;
-                let rx_p = dx * cos_a + dy * sin_a;
-                let ry_p = -dx * sin_a + dy * cos_a;
-                let norm = (rx_p * inv_rx).hypot(ry_p * inv_ry);
-                let d = (norm - 1.0) * scale_r;
-                if d < aa {
-                    let cov = ((aa - d) / (2.0 * aa)).clamp(0.0, 1.0);
-                    self.blend_pixel(py * sz + px, color[0], color[1], color[2], color[3] * cov);
+                let r = ((lx - cx) * inv_rx).hypot((ly - cy) * inv_ry);
+                if r < 1.0 {
+                    let falloff = (1.0 - r * r).powf(1.6);
+                    self.blend_pixel(
+                        py * sz + px,
+                        color[0],
+                        color[1],
+                        color[2],
+                        color[3] * falloff,
+                    );
                 }
             }
         }
@@ -331,67 +443,14 @@ impl SoftCanvas {
         }
     }
 
-    fn fill_triangle(&mut self, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), color: [f32; 4]) {
-        let aa = self.aa_width();
-        let sz = self.size;
-        // Signed area orientation
-        let area = (p1.0 - p0.0) * (p2.1 - p0.1) - (p2.0 - p0.0) * (p1.1 - p0.1);
-        if area.abs() < 1e-4 {
-            return;
-        }
-        let sign = area.signum();
-        let edges = [(p0, p1), (p1, p2), (p2, p0)];
-        let edge_lens: [f32; 3] = [
-            (p1.0 - p0.0).hypot(p1.1 - p0.1).max(1e-4),
-            (p2.0 - p1.0).hypot(p2.1 - p1.1).max(1e-4),
-            (p0.0 - p2.0).hypot(p0.1 - p2.1).max(1e-4),
-        ];
-        for py in 0..sz {
-            for px in 0..sz {
-                let (lx, ly) = self.to_logical(px, py);
-                let mut max_out = f32::NEG_INFINITY;
-                for (i, &(a, b)) in edges.iter().enumerate() {
-                    let cross = (b.0 - a.0) * (ly - a.1) - (b.1 - a.1) * (lx - a.0);
-                    let dist_outside = -(cross * sign) / edge_lens[i];
-                    if dist_outside > max_out {
-                        max_out = dist_outside;
-                    }
-                }
-                if max_out < aa {
-                    let cov = ((aa - max_out) / (2.0 * aa)).clamp(0.0, 1.0);
-                    self.blend_pixel(py * sz + px, color[0], color[1], color[2], color[3] * cov);
-                }
-            }
-        }
-    }
-
-    fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
-        let aa = self.aa_width();
-        let sz = self.size;
-        let x1 = x + w;
-        let y1 = y + h;
-        for py in 0..sz {
-            for px in 0..sz {
-                let (lx, ly) = self.to_logical(px, py);
-                let dx = (x - lx).max(lx - x1);
-                let dy = (y - ly).max(ly - y1);
-                let d = dx.max(dy);
-                if d < aa {
-                    let cov = ((aa - d) / (2.0 * aa)).clamp(0.0, 1.0);
-                    self.blend_pixel(py * sz + px, color[0], color[1], color[2], color[3] * cov);
-                }
-            }
-        }
-    }
-
     fn export_bytes(&self, bgra: bool, opacity: f32) -> Vec<u8> {
         let op = opacity.clamp(0.05, 1.0);
         let mut out = Vec::with_capacity(self.buf.len() * 4);
         for px in &self.buf {
-            let r = (px[0] * op * 255.0).round().clamp(0.0, 255.0) as u8;
-            let g = (px[1] * op * 255.0).round().clamp(0.0, 255.0) as u8;
-            let b = (px[2] * op * 255.0).round().clamp(0.0, 255.0) as u8;
             let a = (px[3] * op * 255.0).round().clamp(0.0, 255.0) as u8;
+            let r = (px[0] * op * 255.0).round().clamp(0.0, a as f32) as u8;
+            let g = (px[1] * op * 255.0).round().clamp(0.0, a as f32) as u8;
+            let b = (px[2] * op * 255.0).round().clamp(0.0, a as f32) as u8;
             if bgra {
                 out.push(b);
                 out.push(g);
@@ -415,208 +474,492 @@ fn rot_pt(pt: (f32, f32), angle: f32) -> (f32, f32) {
     (pt.0 * c - pt.1 * s, pt.0 * s + pt.1 * c)
 }
 
-fn draw_sparkle_burst(c: &mut SoftCanvas, primary: [f32; 4], secondary: [f32; 4]) {
-    c.stroke_circle(0.0, 0.0, 12.5, 1.8, [primary[0], primary[1], primary[2], 0.85]);
-    for i in 0..6 {
-        let ang = (i as f32) * std::f32::consts::TAU / 6.0;
-        let p0 = (ang.cos() * 6.0, ang.sin() * 6.0);
-        let p1 = (ang.cos() * 18.0, ang.sin() * 18.0);
-        c.fill_capsule(p0.0, p0.1, p1.0, p1.1, 1.35, primary);
-        let dot_ang = ang + std::f32::consts::FRAC_PI_6;
-        c.fill_circle(dot_ang.cos() * 16.5, dot_ang.sin() * 16.5, 2.0, secondary);
+/// Delicate sunlit stardust burst for caught butterfly/throw celebration.
+fn draw_sparkle_burst(c: &mut SoftCanvas, t: f32, primary: [f32; 4], secondary: [f32; 4]) {
+    let pulse = 0.88 + 0.16 * (t * 10.0).sin();
+    c.fill_radial_glow(0.0, 0.0, 19.0 * pulse, [primary[0], primary[1], primary[2], 0.34]);
+    c.stroke_circle(
+        0.0,
+        0.0,
+        13.5 * pulse,
+        1.1,
+        [primary[0], primary[1], primary[2], 0.65],
+    );
+    for i in 0..8 {
+        let ang = (i as f32) * std::f32::consts::TAU / 8.0 + t * 0.6;
+        let inner = 6.5 * pulse;
+        let outer = if i % 2 == 0 { 18.5 } else { 13.8 } * pulse;
+        let p0 = (ang.cos() * inner, ang.sin() * inner);
+        let p1 = (ang.cos() * outer, ang.sin() * outer);
+        c.fill_capsule(p0.0, p0.1, p1.0, p1.1, 0.85, primary);
+        let dot_ang = ang + std::f32::consts::FRAC_PI_8;
+        c.fill_circle(
+            dot_ang.cos() * 17.0 * pulse,
+            dot_ang.sin() * 17.0 * pulse,
+            1.45,
+            secondary,
+        );
+    }
+}
+
+/// Delicate watery droplet pop ring when the user clicks a soap bubble.
+fn draw_water_pop(c: &mut SoftCanvas, t: f32) {
+    let spread = 1.0 + 0.22 * (t * 7.5).sin().abs();
+    c.stroke_circle(0.0, 0.0, 14.5 * spread, 1.1, [0.36, 0.72, 0.94, 0.68]);
+    for i in 0..10 {
+        let ang = (i as f32) * std::f32::consts::TAU / 10.0 + 0.2;
+        let dist = (13.0 + ((i * 5) % 4) as f32 * 2.2) * spread;
+        let r = if i % 3 == 0 { 1.9 } else { 1.25 };
+        let dx = ang.cos() * dist;
+        let dy = ang.sin() * dist;
+        c.fill_circle(dx, dy, r, [0.34, 0.74, 0.96, 0.88]);
+        c.fill_circle(dx - r * 0.28, dy - r * 0.28, r * 0.45, [1.0, 1.0, 1.0, 0.94]);
+    }
+}
+
+/// Render a photorealistic Monarch butterfly with continuous 60fps 3D hinged wing-flapping,
+/// flexible wingtip lag, perspective foreshortening, aerodynamic lift bob, and natural sunlit
+/// scale sheen.
+fn render_realistic_butterfly(c: &mut SoftCanvas, tex: &SpriteTex, frame: &NativeToyFrame) {
+    let t = frame.anim_t;
+    let tau = std::f32::consts::TAU;
+
+    // Natural Monarch wingbeat (~4.8 Hz) with organic glide-envelope modulation & brisk downstroke
+    let omega = t * 4.8 * tau;
+    let glide_env = 0.78 + 0.22 * (t * 1.25).sin();
+    let stroke = omega.sin() + 0.22 * (2.0 * omega - 0.72).sin();
+    // Sweep smoothly from -24° (full downstroke below horizontal) to +74° (steep upward clap)
+    let theta = (0.34 + 0.82 * glide_env * stroke).clamp(-0.42, 1.29);
+    let flap_vel = omega.cos();
+
+    // Aerodynamic lift bob: body rises gently on every power downstroke
+    let bob_y = -2.1 * (-theta.sin()).clamp(-1.0, 1.0);
+
+    // 3/4 natural flight heading: head leads gracefully toward velocity (never pinned flat at 12:00)
+    let facing = if frame.vx < -1.0 { -1.0_f32 } else { 1.0_f32 };
+    let vy_pitch = (frame.vy as f32 / 240.0).clamp(-0.28, 0.28);
+    let flight_angle = facing * 0.64 + facing * vy_pitch;
+    let cos_f = (-flight_angle).cos();
+    let sin_f = (-flight_angle).sin();
+
+    // Sprite physical wingspan in logical units (within 64pt window, leaving safe margin for bob/tilt)
+    let span: f32 = 49.0;
+    let half_span = span * 0.5;
+    let hinge_x: f32 = 2.55; // half-width of solid thorax/abdomen along symmetry axis
+    let max_wing = (half_span - hinge_x).max(1.0);
+    let cos_base = theta.cos().max(0.24);
+
+    let sz = c.size;
+    for py in 0..sz {
+        for px in 0..sz {
+            let (lx, ly) = c.to_logical(px, py);
+            let dy_b = ly - bob_y;
+            // Inverse-rotate into butterfly dorsal space (head at -Y, wings along ±X)
+            let bx = lx * cos_f - dy_b * sin_f;
+            let by = lx * sin_f + dy_b * cos_f;
+
+            // Subtle 3/4 pitch foreshortening along body axis
+            let by_pitched = by / 0.94;
+            if by_pitched.abs() > half_span + 3.0 {
+                continue;
+            }
+
+            let (src_x, src_y, light_mul) = if bx.abs() <= hinge_x {
+                // Solid body / head / antennae: zero wing-fold distortion
+                (bx, by_pitched, 1.0_f32)
+            } else {
+                let side = bx.signum();
+                let dx_out = bx.abs() - hinge_x;
+                // Estimate normalized wing span fraction for flexible wingtip lag & 3D perspective
+                let f = (dx_out / (max_wing * cos_base)).clamp(0.0, 1.15);
+                if f > 1.08 {
+                    continue;
+                }
+                let f_clamped = f.min(1.0);
+                let local_theta = (theta - 0.24 * f_clamped * flap_vel).clamp(-0.48, 1.34);
+                let cos_t = local_theta.cos().max(0.20);
+                let sin_t = local_theta.sin();
+                // 3D perspective: wings folding up toward viewer loom gently larger & sweep slightly aft
+                let persp = 1.0 + 0.13 * f_clamped * sin_t;
+                let u_wing = dx_out / (cos_t * persp);
+                if u_wing > max_wing + 1.5 {
+                    continue;
+                }
+                let sy = (by_pitched / persp) + 1.9 * f_clamped * sin_t;
+                // Dynamic sunlit wing-scale shimmer as angle to overhead light changes
+                let side_bias = if side < 0.0 { 1.0 } else { 0.84 };
+                let sheen = 1.0 + 0.12 * sin_t * (0.35 + 0.65 * f_clamped) * side_bias;
+                (side * (hinge_x + u_wing), sy, sheen)
+            };
+
+            let u = src_x / span + 0.5;
+            let v = src_y / span + 0.5;
+            let mut sample = tex.sample_bilinear(u, v);
+            if sample[3] <= 0.002 {
+                continue;
+            }
+            if (light_mul - 1.0).abs() > 0.002 {
+                let a = sample[3];
+                sample[0] = (sample[0] * light_mul).clamp(0.0, a);
+                sample[1] = (sample[1] * light_mul).clamp(0.0, a);
+                sample[2] = (sample[2] * light_mul).clamp(0.0, a);
+            }
+            c.blend_premul(py * sz + px, sample);
+        }
+    }
+}
+
+/// Render a photorealistic knit yarn ball rotating smoothly by `rot_rad` under fixed top-left
+/// 3D studio lighting, with a soft dynamic contact shadow when rolling near the floor.
+fn render_realistic_yarn_ball(c: &mut SoftCanvas, tex: &SpriteTex, frame: &NativeToyFrame) {
+    let radius: f32 = 12.6;
+    let span = radius * 2.0;
+    // Soft ground contact shadow fades & widens subtly as the ball bounces upward
+    let h_norm = (frame.height_above_floor / 42.0).clamp(0.0, 1.0);
+    let shadow_alpha = 0.26 * (1.0 - h_norm * 0.72);
+    if shadow_alpha > 0.02 {
+        let shadow_rx = radius * (0.90 + h_norm * 0.20);
+        let shadow_ry = 3.0 * (1.0 - h_norm * 0.25);
+        c.fill_ellipse_shadow(
+            0.0,
+            radius - 0.6 + h_norm * 3.5,
+            shadow_rx,
+            shadow_ry,
+            [0.08, 0.06, 0.05, shadow_alpha],
+        );
+    }
+
+    let cos_r = (-frame.rot_rad as f32).cos();
+    let sin_r = (-frame.rot_rad as f32).sin();
+    let sz = c.size;
+    for py in 0..sz {
+        for px in 0..sz {
+            let (lx, ly) = c.to_logical(px, py);
+            if lx.abs() > radius + 1.5 || ly.abs() > radius + 1.5 {
+                continue;
+            }
+            let rx = lx * cos_r - ly * sin_r;
+            let ry = lx * sin_r + ly * cos_r;
+            let u = rx / span + 0.5;
+            let v = ry / span + 0.5;
+            let mut sample = tex.sample_bilinear(u, v);
+            let a = sample[3];
+            if a <= 0.002 {
+                continue;
+            }
+            // World-space fixed 3D spherical light (top-left studio key light, bottom-right bounce)
+            let nx = (lx / radius).clamp(-1.0, 1.0);
+            let ny = (ly / radius).clamp(-1.0, 1.0);
+            let r2 = nx * nx + ny * ny;
+            let nz = (1.0 - r2.min(1.0)).sqrt();
+            let ndotl = (nx * -0.45 + ny * -0.55 + nz * 0.70).clamp(-0.4, 1.0);
+            let shade = 0.84 + 0.22 * ndotl;
+            sample[0] = (sample[0] * shade).clamp(0.0, a);
+            sample[1] = (sample[1] * shade).clamp(0.0, a);
+            sample[2] = (sample[2] * shade).clamp(0.0, a);
+            c.blend_premul(py * sz + px, sample);
+        }
+    }
+}
+
+/// Render a single optical thin-film iridescent soap bubble with Fresnel transparency,
+/// swirling rainbow interference, curved sky/window reflection, and organic surface wobble.
+fn draw_optical_soap_bubble(
+    c: &mut SoftCanvas,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    t: f32,
+    seed: f32,
+) {
+    let aa = c.aa_width();
+    // Subtle living soap-film elasticity (gentle area-preserving squash/stretch wobble)
+    let wobble = 1.0 + 0.032 * (t * 3.1 + seed).sin();
+    let rx = radius * wobble;
+    let ry = radius / wobble;
+    let inv_rx = 1.0 / rx.max(0.5);
+    let inv_ry = 1.0 / ry.max(0.5);
+    let sz = c.size;
+
+    for py in 0..sz {
+        for px in 0..sz {
+            let (lx, ly) = c.to_logical(px, py);
+            let nx = (lx - cx) * inv_rx;
+            let ny = (ly - cy) * inv_ry;
+            let r = nx.hypot(ny);
+            let edge_d = (r - 1.0) * radius;
+            if edge_d >= aa {
+                continue;
+            }
+            let edge_cov = ((aa - edge_d) / (2.0 * aa)).clamp(0.0, 1.0);
+            let r_clamped = r.min(0.999);
+            let nz = (1.0 - r_clamped * r_clamped).sqrt();
+            let fresnel = (1.0 - nz).powf(2.1);
+
+            // Real thin-film soap interference (swirling film thickness -> RGB spectral waves)
+            let swirl = 0.55 * (nx * 2.8 + t * 1.45 + seed).sin()
+                + 0.45 * (ny * 2.4 - t * 1.15 + seed * 1.7).cos();
+            let film_d = 2.4 + 2.1 * nz + swirl;
+            let ir_r = 0.55 + 0.45 * (film_d * 2.10 + 0.0).cos();
+            let ir_g = 0.55 + 0.45 * (film_d * 2.58 + 1.9).cos();
+            let ir_b = 0.58 + 0.42 * (film_d * 3.16 + 3.8).cos();
+
+            // Rim iridescence blends softly into delicate luminous edge (crisp on both dark & light!)
+            let rim_band = (-(r_clamped - 0.94).powi(2) / (2.0 * 0.055 * 0.055)).exp();
+            let base_alpha = (0.05 + 0.60 * fresnel + 0.30 * rim_band).clamp(0.0, 0.92);
+            let mix_white = 0.22 + 0.28 * rim_band;
+            let mut col_r = ir_r * (1.0 - mix_white) + mix_white * 0.94;
+            let mut col_g = ir_g * (1.0 - mix_white) + mix_white * 0.98;
+            let mut col_b = ir_b * (1.0 - mix_white) + mix_white;
+            let mut alpha = base_alpha;
+
+            // Curved upper-left window-pane specular highlight (iconic real bubble reflection!)
+            let hx = nx + 0.38;
+            let hy = ny + 0.38;
+            let h_rad = ((nx * nx + ny * ny).sqrt() - 0.62).abs();
+            let h_ang = (ny.atan2(nx) - (-2.35)).abs();
+            let window_arc =
+                (-(h_rad * h_rad) / (2.0 * 0.085 * 0.085) - (h_ang * h_ang) / (2.0 * 0.34 * 0.34))
+                    .exp();
+            let dot_glint = (-((hx - 0.14).powi(2) + (hy + 0.16).powi(2)) / (2.0 * 0.075 * 0.075)).exp();
+            let spec = (window_arc * 0.92 + dot_glint * 0.55).clamp(0.0, 1.0);
+            if spec > 0.01 {
+                col_r = col_r * (1.0 - spec) + spec;
+                col_g = col_g * (1.0 - spec) + spec;
+                col_b = col_b * (1.0 - spec) + spec;
+                alpha = alpha.max(spec * 0.94);
+            }
+
+            // Soft warm-pastel internal caustic bounce at lower-right
+            let bx = nx - 0.36;
+            let by = ny - 0.40;
+            let bounce = (-(bx * bx + by * by) / (2.0 * 0.24 * 0.24)).exp() * 0.42;
+            if bounce > 0.01 {
+                col_r = (col_r + bounce * 0.32).min(1.0);
+                col_g = (col_g + bounce * 0.26).min(1.0);
+                col_b = (col_b + bounce * 0.36).min(1.0);
+                alpha = (alpha + bounce * 0.35).min(0.95);
+            }
+
+            c.blend_pixel(py * sz + px, col_r, col_g, col_b, alpha * edge_cov);
+        }
+    }
+}
+
+/// Render a rotated photorealistic sprite centered at `(ox, oy)` with optional vertical flip
+/// (used so paper plane's upper sunlit wing always faces UP when gliding left).
+#[allow(clippy::too_many_arguments)]
+fn draw_transformed_sprite(
+    c: &mut SoftCanvas,
+    tex: &SpriteTex,
+    ox: f32,
+    oy: f32,
+    span: f32,
+    angle_rad: f32,
+    flip_y: f32,
+) {
+    let cos_a = (-angle_rad).cos();
+    let sin_a = (-angle_rad).sin();
+    let half = span * 0.5 + 2.0;
+    let sz = c.size;
+    for py in 0..sz {
+        for px in 0..sz {
+            let (lx, ly) = c.to_logical(px, py);
+            let dx = lx - ox;
+            let dy = ly - oy;
+            if dx.abs() > half || dy.abs() > half {
+                continue;
+            }
+            let rx = dx * cos_a - dy * sin_a;
+            let ry = (dx * sin_a + dy * cos_a) * flip_y;
+            let u = rx / span + 0.5;
+            let v = ry / span + 0.5;
+            let sample = tex.sample_bilinear(u, v);
+            if sample[3] > 0.002 {
+                c.blend_premul(py * sz + px, sample);
+            }
+        }
     }
 }
 
 /// Render a premultiplied sprite buffer (`px_size * px_size * 4` bytes) for `frame`.
 pub fn render_toy_pixels(frame: &NativeToyFrame, px_size: usize, bgra: bool) -> Vec<u8> {
     let mut c = SoftCanvas::new(px_size);
-    let phase = frame.phase % 3;
+    let t = frame.anim_t;
 
     match frame.kind {
         NativeToyKind::Ball => {
-            // Soft contact aura
-            c.fill_radial_glow(0.0, 1.5, 13.5, [0.06, 0.14, 0.28, 0.26]);
-            // Vibrant coral-sky yarn ball with 3D depth shading
-            c.fill_circle(0.0, 0.0, 10.6, [0.16, 0.56, 0.94, 1.0]);
-            c.fill_circle(-1.4, -1.6, 8.6, [0.35, 0.76, 0.99, 0.85]);
-            c.stroke_circle(0.0, 0.0, 10.2, 1.1, [0.09, 0.36, 0.72, 0.9]);
-            // Rotating yarn strands so spin is unmistakable across the desktop
-            let r = frame.rot_rad as f32;
-            let stripe = [0.95, 0.98, 1.0, 0.86];
-            for k in 0..3 {
-                let a = r + (k as f32) * (std::f32::consts::TAU / 3.0);
-                let p0 = rot_pt((-7.2, -3.4), a);
-                let p1 = rot_pt((7.2, 2.6), a);
-                c.fill_capsule(p0.0, p0.1, p1.0, p1.1, 0.95, stripe);
+            if let Some(tex) = sprite_yarn_ball() {
+                render_realistic_yarn_ball(&mut c, tex, frame);
+            } else {
+                c.fill_circle(0.0, 0.0, 11.5, [0.86, 0.48, 0.44, 1.0]);
             }
-            // Crisp specular dot
-            c.fill_circle(-3.8, -4.0, 2.2, [1.0, 1.0, 1.0, 0.75]);
         }
         NativeToyKind::Laser => {
-            let pulse = match phase {
-                0 => 1.0_f32,
-                1 => 1.14,
-                _ => 0.92,
-            };
-            c.fill_radial_glow(0.0, 0.0, 15.0 * pulse, [1.0, 0.14, 0.20, 0.58]);
-            c.fill_circle(0.0, 0.0, 5.4 * pulse, [1.0, 0.16, 0.24, 0.96]);
-            c.fill_circle(0.0, 0.0, 2.6, [1.0, 0.90, 0.92, 1.0]);
+            // Real optical laser pointer dot: Gaussian crimson bloom + vivid scarlet ring +
+            // overexposed white-pink specular core + delicate laser speckle shimmer.
+            let speckle = 1.0 + 0.045 * (t * 29.0).sin() + 0.025 * (t * 47.0).cos();
+            let sz = c.size;
+            for py in 0..sz {
+                for px in 0..sz {
+                    let (lx, ly) = c.to_logical(px, py);
+                    let r2 = lx * lx + ly * ly;
+                    if r2 > 22.0 * 22.0 {
+                        continue;
+                    }
+                    // Subtle optical floor projection slight ellipticity
+                    let re2 = lx * lx + (ly * 1.12) * (ly * 1.12);
+                    let bloom = (-re2 / (2.0 * 6.8 * 6.8 * speckle)).exp() * 0.34;
+                    let mid = (-re2 / (2.0 * 2.65 * 2.65 * speckle)).exp() * 0.90;
+                    let core = (-r2 / (2.0 * 1.12 * 1.12)).exp();
+                    let a = (bloom + mid * (1.0 - bloom) + core * 0.5).clamp(0.0, 1.0);
+                    if a <= 0.004 {
+                        continue;
+                    }
+                    let r = (0.98 + 0.02 * core).min(1.0);
+                    let g = (0.06 * bloom + 0.14 * mid + 0.88 * core).clamp(0.0, 1.0);
+                    let b = (0.10 * bloom + 0.22 * mid + 0.90 * core).clamp(0.0, 1.0);
+                    c.blend_pixel(py * sz + px, r, g, b, a);
+                }
+            }
         }
         NativeToyKind::Butterfly => {
             if frame.caught {
-                draw_sparkle_burst(&mut c, [1.0, 0.82, 0.24, 1.0], [1.0, 0.45, 0.65, 0.95]);
+                draw_sparkle_burst(&mut c, t, [1.0, 0.84, 0.32, 1.0], [1.0, 0.56, 0.34, 0.92]);
+            } else if let Some(tex) = sprite_butterfly() {
+                render_realistic_butterfly(&mut c, tex, frame);
             } else {
-                let flap = match phase {
-                    0 => 1.0_f32,
-                    1 => 0.62,
-                    _ => 0.32,
-                };
-                let facing = if frame.vx < -1.0 { -1.0_f32 } else { 1.0_f32 };
-                let tilt = (frame.vy as f32 / frame.vx.abs().max(24.0) as f32)
-                    .atan()
-                    .clamp(-0.42, 0.42)
-                    * facing;
-                // Soft glow for visibility on dark & light wallpapers
-                c.fill_radial_glow(0.0, 0.0, 18.0, [1.0, 0.74, 0.38, 0.22]);
-                // Upper & lower wings (symmetrical, flapping via horizontal/vertical scale)
-                let wing_rx = 8.4 * flap + 2.2;
-                let wing_ry = 6.2;
-                let upper_l = rot_pt((-6.2 * flap - 1.8, -3.2), tilt);
-                let upper_r = rot_pt((6.2 * flap + 1.8, -3.2), tilt);
-                let lower_l = rot_pt((-4.8 * flap - 1.4, 4.2), tilt);
-                let lower_r = rot_pt((4.8 * flap + 1.4, 4.2), tilt);
-
-                let coral = [1.0, 0.48, 0.42, 0.98];
-                let amber = [1.0, 0.76, 0.26, 0.96];
-                let spot = [0.24, 0.12, 0.14, 0.82];
-                let body_col = [0.22, 0.16, 0.18, 1.0];
-
-                c.fill_ellipse_rot(upper_l.0, upper_l.1, wing_rx, wing_ry, tilt - 0.35, coral);
-                c.fill_ellipse_rot(upper_r.0, upper_r.1, wing_rx, wing_ry, tilt + 0.35, coral);
-                c.fill_ellipse_rot(
-                    lower_l.0,
-                    lower_l.1,
-                    wing_rx * 0.76,
-                    wing_ry * 0.74,
-                    tilt + 0.25,
-                    amber,
-                );
-                c.fill_ellipse_rot(
-                    lower_r.0,
-                    lower_r.1,
-                    wing_rx * 0.76,
-                    wing_ry * 0.74,
-                    tilt - 0.25,
-                    amber,
-                );
-                c.fill_circle(upper_l.0, upper_l.1, 1.9 * flap + 0.6, spot);
-                c.fill_circle(upper_r.0, upper_r.1, 1.9 * flap + 0.6, spot);
-
-                // Body + tiny antennae
-                let b0 = rot_pt((0.0, -5.8), tilt);
-                let b1 = rot_pt((0.0, 6.2), tilt);
-                c.fill_capsule(b0.0, b0.1, b1.0, b1.1, 1.75, body_col);
-                let a_l = rot_pt((-3.8, -11.0), tilt);
-                let a_r = rot_pt((3.8, -11.0), tilt);
-                c.fill_capsule(b0.0, b0.1, a_l.0, a_l.1, 0.65, body_col);
-                c.fill_capsule(b0.0, b0.1, a_r.0, a_r.1, 0.65, body_col);
+                c.fill_circle(0.0, 0.0, 10.0, [0.96, 0.55, 0.18, 1.0]);
             }
         }
         NativeToyKind::Bubbles => {
             if frame.caught {
-                draw_sparkle_burst(&mut c, [0.49, 0.83, 0.99, 1.0], [0.98, 0.66, 0.83, 0.95]);
+                draw_water_pop(&mut c, t);
             } else {
                 let count = frame.count.clamp(1, 3);
-                let bob = match phase {
-                    0 => -1.2_f32,
-                    1 => 0.0,
-                    _ => 1.2,
-                };
-                let specs: [(f32, f32, f32, [f32; 4]); 3] = [
-                    (-1.0, 1.0 + bob, 9.6, [0.49, 0.83, 0.99, 0.92]),
-                    (9.5, -7.5 - bob * 0.7, 6.6, [0.98, 0.66, 0.83, 0.90]),
-                    (-10.0, -6.5 + bob * 0.5, 5.4, [0.37, 0.92, 0.83, 0.88]),
+                let specs: [(f32, f32, f32, f32); 3] = [
+                    (
+                        -2.2 + (t * 1.6).sin() * 1.6,
+                        2.0 + (t * 2.1).cos() * 1.8,
+                        12.4,
+                        0.0,
+                    ),
+                    (
+                        12.6 + (t * 1.9 + 1.4).cos() * 1.5,
+                        -9.8 + (t * 1.7 + 0.7).sin() * 1.7,
+                        8.4,
+                        2.1,
+                    ),
+                    (
+                        -12.5 + (t * 2.2 + 2.8).sin() * 1.4,
+                        -8.8 + (t * 1.5 + 2.0).cos() * 1.6,
+                        6.8,
+                        4.3,
+                    ),
                 ];
-                for &(bx, by, br, rim) in specs.iter().take(count as usize) {
-                    c.fill_circle(bx, by, br, [rim[0], rim[1], rim[2], 0.24]);
-                    c.stroke_circle(bx, by, br, 1.35, rim);
-                    c.fill_circle(bx - br * 0.34, by - br * 0.34, (br * 0.24).max(1.2), [1.0, 1.0, 1.0, 0.85]);
+                for &(bx, by, br, seed) in specs.iter().take(count as usize) {
+                    draw_optical_soap_bubble(&mut c, bx, by, br, t, seed);
                 }
             }
         }
         NativeToyKind::PaperPlane => {
             if frame.caught {
-                draw_sparkle_burst(&mut c, [0.38, 0.75, 1.0, 1.0], [1.0, 0.88, 0.38, 0.95]);
+                draw_sparkle_burst(&mut c, t, [0.46, 0.78, 1.0, 1.0], [1.0, 0.90, 0.44, 0.92]);
             } else {
                 // Exact true flight direction: nose ALWAYS points along `(vx, vy)`!
-                let angle = if frame.vx.hypot(frame.vy) > 1.0 {
+                let base_angle = if frame.vx.hypot(frame.vy) > 1.0 {
                     (frame.vy as f32).atan2(frame.vx as f32)
                 } else {
                     0.0
                 };
+                // Subtle natural gliding bank oscillation
+                let angle = base_angle + 0.035 * (t * 4.5).sin();
                 let flip_y = if angle.cos() < 0.0 { -1.0_f32 } else { 1.0_f32 };
-                let p = |x: f32, y: f32| rot_pt((x, y * flip_y), angle);
-                let nose = p(16.0, 0.0);
-                let wing_top = p(-12.0, -9.8);
-                let fold_mid = p(-5.5, 0.8);
-                let keel = p(-3.5, 8.0);
-                let wing_bot = p(1.8, 3.2);
 
-                // Subtle contrail dots behind tail
-                for (i, d) in [(-16.5_f32, 0.45_f32), (-21.0, 0.25)].iter().enumerate() {
-                    let tp = p(d.0, 0.6);
-                    c.fill_circle(tp.0, tp.1, 1.8 - (i as f32) * 0.4, [1.0, 1.0, 1.0, d.1]);
+                // Delicate faint slipstream wisps trailing behind tail
+                for (i, &(dist, alpha)) in
+                    [(-18.0_f32, 0.34_f32), (-23.0, 0.20), (-27.0, 0.11)].iter().enumerate()
+                {
+                    let tp = rot_pt((dist, 1.0 * flip_y), angle);
+                    c.fill_circle(
+                        tp.0,
+                        tp.1,
+                        1.55 - (i as f32) * 0.28,
+                        [0.95, 0.97, 1.0, alpha],
+                    );
                 }
-                // Crisp outline shadow
-                c.fill_triangle(nose, wing_top, keel, [0.18, 0.28, 0.44, 0.32]);
-                // Upper bright wing
-                c.fill_triangle(nose, wing_top, fold_mid, [0.98, 0.99, 1.0, 1.0]);
-                // Shaded inner fold
-                c.fill_triangle(nose, fold_mid, keel, [0.74, 0.82, 0.91, 1.0]);
-                // Lower sunlit wing
-                c.fill_triangle(nose, keel, wing_bot, [0.89, 0.94, 0.98, 1.0]);
-                // Crisp leading-edge stroke for light wallpapers
-                c.fill_capsule(nose.0, nose.1, wing_top.0, wing_top.1, 0.7, [0.35, 0.46, 0.60, 0.9]);
-                c.fill_capsule(nose.0, nose.1, fold_mid.0, fold_mid.1, 0.6, [0.35, 0.46, 0.60, 0.75]);
+
+                if let Some(tex) = sprite_paper_plane() {
+                    draw_transformed_sprite(&mut c, tex, 0.0, 0.0, 44.0, angle, flip_y);
+                } else {
+                    c.fill_circle(0.0, 0.0, 9.0, [0.96, 0.96, 0.94, 1.0]);
+                }
             }
         }
         NativeToyKind::Frisbee => {
             if frame.caught {
-                draw_sparkle_burst(&mut c, [0.98, 0.56, 0.16, 1.0], [0.99, 0.88, 0.28, 0.95]);
+                draw_sparkle_burst(&mut c, t, [0.98, 0.56, 0.18, 1.0], [1.0, 0.88, 0.32, 0.92]);
             } else {
                 let tilt = (frame.vy as f32 / frame.vx.abs().max(40.0) as f32)
                     .atan()
-                    .clamp(-0.4, 0.4)
+                    .clamp(-0.38, 0.38)
                     * if frame.vx < 0.0 { -1.0 } else { 1.0 };
-                c.fill_ellipse_rot(0.0, 1.2, 14.2, 5.8, tilt, [0.76, 0.26, 0.05, 0.95]);
-                c.fill_ellipse_rot(0.0, 0.0, 13.4, 5.0, tilt, [0.98, 0.48, 0.14, 1.0]);
-                c.fill_ellipse_rot(0.0, -0.4, 8.4, 2.8, tilt, [0.99, 0.86, 0.26, 0.98]);
-                let g0 = rot_pt((-7.5, -1.6), tilt);
-                let g1 = rot_pt((4.5, -2.2), tilt);
-                c.fill_capsule(g0.0, g0.1, g1.0, g1.1, 0.85, [1.0, 1.0, 1.0, 0.82]);
+                let hover_bob = (t * 5.2).sin() * 0.9;
+                if let Some(tex) = sprite_frisbee() {
+                    draw_transformed_sprite(&mut c, tex, 0.0, hover_bob, 40.0, tilt, 1.0);
+                    // Live spinning specular gleam sweeping across upper rim
+                    let sweep = ((t * 5.5).sin()) * 9.5;
+                    let g = rot_pt((sweep, -3.2 + hover_bob), tilt);
+                    c.fill_radial_glow(g.0, g.1, 5.2, [1.0, 0.96, 0.88, 0.42]);
+                } else {
+                    c.fill_circle(0.0, 0.0, 10.0, [0.98, 0.48, 0.16, 1.0]);
+                }
             }
         }
         NativeToyKind::Ufo => {
+            let hover_y = (t * 3.8).sin() * 1.6 - 2.0;
+            let bank = (frame.vx as f32 / 320.0).clamp(-0.14, 0.14);
             if frame.caught {
-                // Glowing teal tractor beam cone underneath
-                c.fill_triangle((-6.0, 2.0), (6.0, 2.0), (15.0, 22.0), [0.18, 0.84, 0.75, 0.34]);
-                c.fill_triangle((-6.0, 2.0), (-15.0, 22.0), (15.0, 22.0), [0.18, 0.84, 0.75, 0.28]);
+                // Soft volumetric cyan tractor beam cone beneath saucer
+                let sz = c.size;
+                for py in 0..sz {
+                    for px in 0..sz {
+                        let (lx, ly) = c.to_logical(px, py);
+                        let dy = ly - (hover_y + 4.0);
+                        if dy > 0.0 && dy < 24.0 {
+                            let half_w = 5.5 + dy * 0.58;
+                            let x_norm = (lx.abs() / half_w).min(1.5);
+                            if x_norm < 1.0 {
+                                let edge = (1.0 - x_norm * x_norm).powf(1.4);
+                                let fade = (1.0 - dy / 24.0).powf(1.25);
+                                let shimmer = 0.86 + 0.14 * (dy * 0.6 - t * 9.0).sin();
+                                c.blend_pixel(
+                                    py * sz + px,
+                                    0.24,
+                                    0.90,
+                                    0.88,
+                                    0.46 * edge * fade * shimmer,
+                                );
+                            }
+                        }
+                    }
+                }
             }
-            // Retro pixel glass dome
-            c.fill_rect(-5.5, -11.5, 11.0, 3.5, [0.40, 0.91, 0.98, 0.95]);
-            c.fill_rect(-8.0, -8.0, 16.0, 3.5, [0.13, 0.82, 0.93, 0.98]);
-            c.fill_rect(-5.0, -10.5, 3.5, 2.2, [0.93, 1.0, 1.0, 0.95]);
-            // Metallic saucer hull
-            c.fill_rect(-12.5, -4.5, 25.0, 3.8, [0.58, 0.64, 0.72, 1.0]);
-            c.fill_rect(-15.0, -0.8, 30.0, 4.0, [0.39, 0.45, 0.55, 1.0]);
-            c.fill_rect(-9.0, 3.2, 18.0, 2.5, [0.28, 0.33, 0.41, 1.0]);
-            // Rim lights shifted by phase
-            let c0 = if phase == 0 { [0.99, 0.88, 0.28, 1.0] } else { [0.22, 0.74, 0.97, 1.0] };
-            let c1 = if phase == 1 { [0.96, 0.45, 0.71, 1.0] } else { [0.99, 0.88, 0.28, 1.0] };
-            let c2 = if phase == 2 { [0.20, 0.83, 0.60, 1.0] } else { [0.96, 0.45, 0.71, 1.0] };
-            c.fill_rect(-10.5, -0.2, 3.6, 2.4, c0);
-            c.fill_rect(-1.8, -0.2, 3.6, 2.4, c1);
-            c.fill_rect(6.9, -0.2, 3.6, 2.4, c2);
+            if let Some(tex) = sprite_ufo() {
+                draw_transformed_sprite(&mut c, tex, 0.0, hover_y, 46.0, bank, 1.0);
+                // Chasing jewel LED micro-glow pulses along metallic saucer rim
+                let active_idx = ((t * 5.5) as usize) % 3;
+                let lights: [(f32, f32, [f32; 4]); 3] = [
+                    (-11.8, hover_y + 2.8, [0.30, 0.95, 0.96, 0.72]),
+                    (0.0, hover_y + 3.6, [1.0, 0.76, 0.24, 0.78]),
+                    (11.8, hover_y + 2.8, [1.0, 0.42, 0.78, 0.72]),
+                ];
+                let (lx, ly, col) = lights[active_idx];
+                let p = rot_pt((lx, ly - hover_y), bank);
+                c.fill_radial_glow(p.0, p.1 + hover_y, 4.4, col);
+            } else {
+                c.fill_circle(0.0, hover_y, 10.0, [0.58, 0.64, 0.72, 1.0]);
+            }
         }
     }
 
@@ -636,7 +979,7 @@ mod macos_impl {
     use objc2::runtime::AnyObject;
     use objc2::{class, define_class, msg_send, MainThreadOnly};
     use objc2_app_kit::{
-        NSBackingStoreType, NSEvent, NSScreen, NSStatusWindowLevel, NSView, NSWindow,
+        NSBackingStoreType, NSEvent, NSPanel, NSScreen, NSStatusWindowLevel, NSView,
         NSWindowCollectionBehavior, NSWindowStyleMask,
     };
     use objc2_core_graphics::{CGDisplayBounds, CGMainDisplayID};
@@ -710,7 +1053,7 @@ mod macos_impl {
     }
 
     struct MacToyHolder {
-        window: Retained<NSWindow>,
+        window: Retained<NSPanel>,
         view: Retained<ZMemoNativeToyView>,
         visible: bool,
         last_clickable: bool,
@@ -742,17 +1085,20 @@ mod macos_impl {
             NSSize::new(NATIVE_TOY_WINDOW_LOGICAL_SIZE, NATIVE_TOY_WINDOW_LOGICAL_SIZE),
         );
         // SAFETY: Executed on AppKit main thread (`MainThreadMarker`).
-        let window = unsafe {
-            NSWindow::initWithContentRect_styleMask_backing_defer(
-                mtm.alloc(),
-                init_rect,
-                NSWindowStyleMask::Borderless,
-                NSBackingStoreType::Buffered,
-                false,
-            )
-        };
+        // `NSPanel` with `NonactivatingPanel` + `becomesKeyOnlyIfNeeded(true)` guarantees
+        // clicking interactive toys (butterfly/bubbles) triggers `mouseDown:` WITHOUT activating
+        // ZMemo or stealing macOS focus from the user's active app!
+        let window = NSPanel::initWithContentRect_styleMask_backing_defer(
+            mtm.alloc(),
+            init_rect,
+            NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
+            NSBackingStoreType::Buffered,
+            false,
+        );
         let view = ZMemoNativeToyView::new(mtm, init_rect);
         unsafe {
+            window.setFloatingPanel(true);
+            window.setBecomesKeyOnlyIfNeeded(true);
             let clear_color: *mut AnyObject = msg_send![class!(NSColor), clearColor];
             let _: () = msg_send![&*window, setBackgroundColor: clear_color];
             window.setOpaque(false);
@@ -980,8 +1326,8 @@ mod windows_impl {
                 WS_POPUP,
                 0,
                 0,
-                56,
-                56,
+                64,
+                64,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 hinst,
@@ -1024,7 +1370,7 @@ mod windows_impl {
             let scale = frame.scale.clamp(0.5, 4.0);
             let px_size = (NATIVE_TOY_WINDOW_LOGICAL_SIZE * scale)
                 .round()
-                .clamp(32.0, 224.0) as usize;
+                .clamp(32.0, 256.0) as usize;
             let pixels = render_toy_pixels(&frame, px_size, true);
 
             CLICKABLE_STATE.store(frame.clickable, Ordering::Release);
@@ -1159,6 +1505,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn embedded_realistic_toy_sprites_decode_to_valid_premultiplied_textures() {
+        for (name, tex) in [
+            ("butterfly", sprite_butterfly()),
+            ("yarn_ball", sprite_yarn_ball()),
+            ("paper_plane", sprite_paper_plane()),
+            ("frisbee", sprite_frisbee()),
+            ("ufo", sprite_ufo()),
+        ] {
+            let tex = tex.unwrap_or_else(|| panic!("embedded PNG sprite `{name}` failed to decode"));
+            assert_eq!((tex.w, tex.h), (128, 128), "unexpected sprite size for {name}");
+            let opaque = tex.data.iter().filter(|p| p[3] > 0.5).count();
+            assert!(opaque >= 600, "sprite `{name}` appears empty ({opaque} opaque px)");
+            for p in &tex.data {
+                assert!(
+                    p[0] <= p[3] + 1e-4 && p[1] <= p[3] + 1e-4 && p[2] <= p[3] + 1e-4,
+                    "premultiplied invariant violated in `{name}`"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn native_toy_rasterizer_renders_visible_nonempty_premultiplied_sprites_for_all_kinds() {
         let kinds = [
             NativeToyKind::Ball,
@@ -1179,17 +1547,19 @@ mod tests {
                     vx: 180.0,
                     vy: 20.0,
                     rot_rad: 1.2,
+                    anim_t: 0.35,
+                    height_above_floor: 4.0,
                     phase: 1,
                     count: 3,
                     caught,
                     clickable: matches!(kind, NativeToyKind::Butterfly | NativeToyKind::Bubbles),
                     opacity: 1.0,
                 };
-                let bytes = render_toy_pixels(&frame, 64, false);
-                assert_eq!(bytes.len(), 64 * 64 * 4);
+                let bytes = render_toy_pixels(&frame, 96, false);
+                assert_eq!(bytes.len(), 96 * 96 * 4);
                 let opaque_pixels = bytes.chunks_exact(4).filter(|px| px[3] > 20).count();
                 assert!(
-                    opaque_pixels >= 20,
+                    opaque_pixels >= 40,
                     "expected visible pixels for {kind:?} (caught={caught}), got {opaque_pixels}"
                 );
                 // Verify premultiplied invariant: r,g,b <= a
@@ -1198,5 +1568,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn realistic_butterfly_flaps_continuously_and_soap_bubbles_have_transparent_interiors() {
+        let base = NativeToyFrame {
+            kind: NativeToyKind::Butterfly,
+            world_x: 500.0,
+            world_y: 400.0,
+            scale: 2.0,
+            vx: 165.0,
+            vy: -18.0,
+            rot_rad: 0.0,
+            anim_t: 0.0,
+            height_above_floor: 80.0,
+            phase: 0,
+            count: 1,
+            caught: false,
+            clickable: true,
+            opacity: 1.0,
+        };
+        let f0 = render_toy_pixels(&NativeToyFrame { anim_t: 0.02, ..base }, 96, false);
+        let f1 = render_toy_pixels(&NativeToyFrame { anim_t: 0.07, ..base }, 96, false);
+        let f2 = render_toy_pixels(&NativeToyFrame { anim_t: 0.13, ..base }, 96, false);
+        let diff01 = f0.iter().zip(&f1).filter(|(a, b)| a.abs_diff(**b) > 8).count();
+        let diff12 = f1.iter().zip(&f2).filter(|(a, b)| a.abs_diff(**b) > 8).count();
+        assert!(diff01 > 200 && diff12 > 200, "butterfly must flap smoothly across continuous anim_t");
+
+        // Optical soap bubble: near-transparent center + luminous iridescent rim
+        let b_frame = NativeToyFrame {
+            kind: NativeToyKind::Bubbles,
+            count: 1,
+            anim_t: 0.4,
+            ..base
+        };
+        let b_px = render_toy_pixels(&b_frame, 128, false);
+        // Primary bubble center sits near (-2.2, +2.0) -> roughly (60, 68) in 128x128
+        let center_a = b_px[(68 * 128 + 60) * 4 + 3];
+        let max_a = b_px.chunks_exact(4).map(|p| p[3]).max().unwrap_or(0);
+        assert!(
+            center_a < 70 && max_a > 140,
+            "soap bubble should have clear interior (center_a={center_a}) and crisp rim/highlight (max_a={max_a})"
+        );
     }
 }

@@ -800,6 +800,8 @@ impl PetRuntime {
                     vx: ball_world_vx,
                     vy: -ball_height_vy,
                     rot_rad: ball_rot_rad,
+                    anim_t: (ball_rot_rad.abs() * 0.25) as f32,
+                    height_above_floor: ball_height.max(0.0) as f32,
                     phase: 0,
                     count: 1,
                     caught: false,
@@ -9350,18 +9352,19 @@ fn motion_frame_interval(
     dragging: bool,
     sleeping: bool,
 ) -> Option<Duration> {
+    // Hard performance redline: interactive motion strictly <= 30fps (33ms); zero 60fps loops!
     if dragging {
-        return Some(Duration::from_millis(16));
+        return Some(Duration::from_millis(33));
     }
     match activity {
         PetActivity::Airborne { .. } | PetActivity::PlayingBall { .. } => {
-            Some(Duration::from_millis(16))
+            Some(Duration::from_millis(33))
         }
         PetActivity::Chasing { .. } => {
             if sleeping {
                 Some(CHASING_SLEEP_POLL_INTERVAL)
             } else {
-                Some(Duration::from_millis(16))
+                Some(Duration::from_millis(33))
             }
         }
         PetActivity::Strolling { .. }
@@ -10029,7 +10032,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
         if display_change_due
             || (!chasing_asleep
                 && (cached_monitors.is_empty()
-                    || now.duration_since(monitors_refreshed_at) >= Duration::from_millis(450)))
+                    || now.duration_since(monitors_refreshed_at) >= Duration::from_millis(2500)))
         {
             let fresh = collect_desktop_monitors(&app);
             if !fresh.is_empty() {
@@ -13761,11 +13764,11 @@ mod tests {
 
     #[test]
     fn adaptive_motion_pacing_matches_activities() {
-        // Adaptive motion frame pacing
+        // Adaptive motion frame pacing (strictly <= 30fps / 33ms hard perf redline)
         let t = Instant::now();
         assert_eq!(
             motion_frame_interval(PetActivity::Idle, true, false),
-            Some(Duration::from_millis(16))
+            Some(Duration::from_millis(33))
         );
         assert_eq!(
             motion_frame_interval(
@@ -13775,7 +13778,7 @@ mod tests {
                 false,
                 false
             ),
-            Some(Duration::from_millis(16))
+            Some(Duration::from_millis(33))
         );
         assert_eq!(
             motion_frame_interval(
@@ -13793,7 +13796,7 @@ mod tests {
         );
         assert_eq!(
             motion_frame_interval(PetActivity::Chasing { still_since: None }, false, false),
-            Some(Duration::from_millis(16))
+            Some(Duration::from_millis(33))
         );
         assert_eq!(
             motion_frame_interval(PetActivity::Chasing { still_since: Some(t) }, false, true),
