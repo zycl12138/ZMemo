@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+env:
+  # Prefer IPv4 in Node.js fetch/undici to avoid occasional 10s IPv6 Connect Timeout on GitHub macOS runners.
+  NODE_OPTIONS: '--dns-result-order=ipv4first'
+
 jobs:
   prepare-release:
     name: Prepare Draft Release
@@ -177,12 +181,14 @@ jobs:
   publish-tauri:
     name: Build & Upload (${{ matrix.label }})
     needs: prepare-release
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
           - label: macOS Universal
-            os: macos-latest
+            # Pin to macos-15 (Apple Silicon, supported through 2027-08) to avoid macos-latest (macos-26-arm64) queue congestion.
+            os: macos-15
             rustTargets: 'aarch64-apple-darwin,x86_64-apple-darwin'
             # Ad-hoc sign the macOS bundle so downloads show "unverified developer" instead of "damaged".
             args: '--target universal-apple-darwin --config src-tauri/tauri.adhoc-sign.conf.json'
@@ -231,12 +237,15 @@ jobs:
           cargo test --manifest-path src-tauri/Cargo.toml
 
       - name: Build signed bundles & upload to shared draft release with latest.json
+        id: tauri-upload
+        continue-on-error: true
         uses: tauri-apps/tauri-action@v0
         env:
           # Single public repository release: uses the built-in GITHUB_TOKEN with contents:write.
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          NODE_OPTIONS: '--dns-result-order=ipv4first'
         with:
           owner: zycl12138
           repo: ZMemo
@@ -247,7 +256,28 @@ jobs:
           releaseBody: ${{ needs.prepare-release.outputs.body }}
           releaseDraft: true
           prerelease: false
-          retryAttempts: 2
+          retryAttempts: 3
+          args: ${{ matrix.args }}
+
+      - name: Retry Tauri upload once on transient GitHub API timeout (reuses warm Cargo target)
+        if: steps.tauri-upload.outcome == 'failure'
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          NODE_OPTIONS: '--dns-result-order=ipv4first'
+        with:
+          owner: zycl12138
+          repo: ZMemo
+          releaseId: ${{ needs.prepare-release.outputs.release_id }}
+          updaterJsonPreferNsis: true
+          tagName: v${{ needs.prepare-release.outputs.version }}
+          releaseName: "ZMemo v${{ needs.prepare-release.outputs.version }}"
+          releaseBody: ${{ needs.prepare-release.outputs.body }}
+          releaseDraft: true
+          prerelease: false
+          retryAttempts: 3
           args: ${{ matrix.args }}
 
   publish-release:
