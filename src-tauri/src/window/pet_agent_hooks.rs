@@ -955,10 +955,10 @@ fi
 "$CURL_BIN" -sS --noproxy '*' -X POST "http://127.0.0.1:${PORT}/pet-hook" \
   -H "Content-Type: application/json" \
   -H "X-ZMemo-Token: ${TOKEN}" \
-  --connect-timeout 0.2 \
-  --max-time 0.4 \
+  --connect-timeout 0.15 \
+  --max-time 0.35 \
   -d "$PAYLOAD" \
-  </dev/null >/dev/null 2>&1 &
+  </dev/null >/dev/null 2>&1 || :
 
 exit 0
 "#;
@@ -1432,22 +1432,33 @@ try {
 exit 0
 "#;
 
-fn ensure_helper_scripts(app_data_dir: &Path) -> Result<PathBuf, String> {
+fn ensure_helper_scripts_with_count(app_data_dir: &Path) -> Result<(PathBuf, usize), String> {
     let hooks_dir = app_data_dir.join(HOOKS_SUBDIR);
+    let mut written = 0usize;
     #[cfg(target_os = "windows")]
     {
         let cmd_path = hooks_dir.join(WIN_HELPER_CMD_FILE);
         let ps1_path = hooks_dir.join(WIN_HELPER_PS1_FILE);
-        write_if_changed(&ps1_path, WIN_HELPER_PS1_SCRIPT, None)?;
-        write_if_changed(&cmd_path, WIN_HELPER_CMD_SCRIPT, None)?;
-        Ok(cmd_path)
+        if write_if_changed(&ps1_path, WIN_HELPER_PS1_SCRIPT, None)? {
+            written += 1;
+        }
+        if write_if_changed(&cmd_path, WIN_HELPER_CMD_SCRIPT, None)? {
+            written += 1;
+        }
+        Ok((cmd_path, written))
     }
     #[cfg(not(target_os = "windows"))]
     {
         let sh_path = hooks_dir.join(UNIX_HELPER_SCRIPT_FILE);
-        write_if_changed(&sh_path, UNIX_HELPER_SCRIPT, Some(0o700))?;
-        Ok(sh_path)
+        if write_if_changed(&sh_path, UNIX_HELPER_SCRIPT, Some(0o700))? {
+            written += 1;
+        }
+        Ok((sh_path, written))
     }
+}
+
+fn ensure_helper_scripts(app_data_dir: &Path) -> Result<PathBuf, String> {
+    ensure_helper_scripts_with_count(app_data_dir).map(|(path, _)| path)
 }
 
 fn format_hook_command(script_path: &Path, agent: &str, state: &str, mode: &str) -> String {
@@ -1577,11 +1588,11 @@ fn load_or_init_json_object(path: &Path) -> Result<Map<String, Value>, String> {
     }
 }
 
-fn write_json_object(path: &Path, root: &Map<String, Value>) -> Result<(), String> {
+fn write_json_object(path: &Path, root: &Map<String, Value>) -> Result<bool, String> {
     let mut formatted = serde_json::to_string_pretty(&Value::Object(root.clone()))
         .map_err(|e| format!("序列化配置文件失败 ({}): {e}", path.display()))?;
     formatted.push('\n');
-    atomic_write_text(path, &formatted, None)
+    write_if_changed(path, &formatted, None)
 }
 
 /// Strip ZMemo-owned entries from an event array (supports both flat `{ command }` entries
@@ -1678,17 +1689,21 @@ fn append_hook_entry(
     Ok(())
 }
 
-fn apply_claude_hook(env: &ScanEnv, script_path: Option<&Path>, enabled: bool) -> Result<(), String> {
+fn apply_claude_hook(
+    env: &ScanEnv,
+    script_path: Option<&Path>,
+    enabled: bool,
+) -> Result<bool, String> {
     let path = AgentKind::Claude.config_path(&env.home_dir);
     if !enabled {
         if !path.exists() {
-            return Ok(());
+            return Ok(false);
         }
         let mut root = load_or_init_json_object(&path)?;
         if strip_zmemo_from_hooks_map(&mut root)? {
-            write_json_object(&path, &root)?;
+            return write_json_object(&path, &root);
         }
-        return Ok(());
+        return Ok(false);
     }
 
     let script = script_path.ok_or_else(|| "缺少 Hook 脚本路径".to_string())?;
@@ -1696,34 +1711,44 @@ fn apply_claude_hook(env: &ScanEnv, script_path: Option<&Path>, enabled: bool) -
     strip_zmemo_from_hooks_map(&mut root)?;
     let hooks_map = ensure_hooks_map(&mut root)?;
 
-    // Full Claude Code lifecycle (all async: true -> 0ms blocking on the Agent).
+    // Claude Code lifecycle: ONLY `UserPromptSubmit` uses `"async": true`.
+    // All other events MUST be synchronous (omitting `"async"`) so Claude Code never cancels
+    // `Stop` at turn-end and `PostToolUse` can never arrive out-of-order after `Stop`.
+    // `Interrupt` (invalid in Claude Code 2.1.x) and `SubagentStop` (resurrects finished parent
+    // sessions when background subagents complete after main turn `Stop`) are intentionally omitted.
     // Tool/permission/elicitation events carry `"matcher": "*"`, session/turn events omit matcher.
-    const EVENTS: &[(&str, &str, Option<&str>, u64)] = &[
-        ("SessionStart", "idle", None, 5),
-        ("UserPromptSubmit", "coding", None, 5),
-        ("PreToolUse", "running", Some("*"), 5),
-        ("PostToolUse", "coding", Some("*"), 5),
-        ("PostToolUseFailure", "auto_claude_tool_fail", Some("*"), 5),
-        ("PermissionRequest", "needs_attention", Some("*"), 5),
-        ("PermissionDenied", "coding", Some("*"), 5),
-        ("Elicitation", "needs_attention", Some("*"), 5),
-        ("ElicitationResult", "coding", Some("*"), 5),
-        ("Notification", "auto_claude_notify", None, 5),
-        ("SubagentStart", "coding", None, 5),
-        ("SubagentStop", "coding", None, 5),
-        ("Interrupt", "idle", None, 3),
-        ("Stop", "success", None, 5),
-        ("StopFailure", "error", None, 5),
-        ("SessionEnd", "idle", None, 3),
+    const EVENTS: &[(&str, &str, Option<&str>, u64, bool)] = &[
+        ("SessionStart", "idle", None, 5, false),
+        ("UserPromptSubmit", "coding", None, 5, true),
+        ("PreToolUse", "running", Some("*"), 5, false),
+        ("PostToolUse", "coding", Some("*"), 5, false),
+        ("PostToolUseFailure", "auto_claude_tool_fail", Some("*"), 5, false),
+        ("PermissionRequest", "needs_attention", Some("*"), 5, false),
+        ("PermissionDenied", "coding", Some("*"), 5, false),
+        ("Elicitation", "needs_attention", Some("*"), 5, false),
+        ("ElicitationResult", "coding", Some("*"), 5, false),
+        ("Notification", "auto_claude_notify", None, 5, false),
+        ("SubagentStart", "coding", None, 5, false),
+        ("Stop", "success", None, 5, false),
+        ("StopFailure", "error", None, 5, false),
+        ("SessionEnd", "idle", None, 3, false),
     ];
-    for (event, state, matcher, timeout_secs) in EVENTS {
+    for (event, state, matcher, timeout_secs, is_async) in EVENTS {
         let cmd = format_hook_command(script, "claude", state, "plain");
-        let hook_item = json!({
-            "type": "command",
-            "command": cmd,
-            "timeout": timeout_secs,
-            "async": true
-        });
+        let hook_item = if *is_async {
+            json!({
+                "type": "command",
+                "command": cmd,
+                "timeout": timeout_secs,
+                "async": true
+            })
+        } else {
+            json!({
+                "type": "command",
+                "command": cmd,
+                "timeout": timeout_secs
+            })
+        };
         let entry = match matcher {
             Some(m) => json!({
                 "matcher": m,
@@ -1739,18 +1764,31 @@ fn apply_claude_hook(env: &ScanEnv, script_path: Option<&Path>, enabled: bool) -
     write_json_object(&path, &root)
 }
 
-fn apply_codex_hook(env: &ScanEnv, script_path: Option<&Path>, enabled: bool) -> Result<(), String> {
+fn apply_codex_hook(
+    env: &ScanEnv,
+    script_path: Option<&Path>,
+    enabled: bool,
+) -> Result<bool, String> {
+    apply_codex_hook_inner(env, script_path, enabled, true)
+}
+
+fn apply_codex_hook_inner(
+    env: &ScanEnv,
+    script_path: Option<&Path>,
+    enabled: bool,
+    ensure_toml: bool,
+) -> Result<bool, String> {
     let hooks_path = AgentKind::Codex.config_path(&env.home_dir);
     if !enabled {
         if !hooks_path.exists() {
-            return Ok(());
+            return Ok(false);
         }
         let mut root = load_or_init_json_object(&hooks_path)?;
         if strip_zmemo_from_hooks_map(&mut root)? {
-            write_json_object(&hooks_path, &root)?;
+            return write_json_object(&hooks_path, &root);
         }
         // NEVER disable [features] hooks = true in config.toml on disable!
-        return Ok(());
+        return Ok(false);
     }
 
     let script = script_path.ok_or_else(|| "缺少 Hook 脚本路径".to_string())?;
@@ -1786,27 +1824,31 @@ fn apply_codex_hook(env: &ScanEnv, script_path: Option<&Path>, enabled: bool) ->
         append_hook_entry(hooks_map, event, entry)?;
     }
 
-    write_json_object(&hooks_path, &root)?;
-    let toml_path = env.home_dir.join(".codex").join("config.toml");
-    ensure_codex_config_toml_hooks_enabled(&toml_path)?;
-    Ok(())
+    let mut wrote_any = write_json_object(&hooks_path, &root)?;
+    if ensure_toml {
+        let toml_path = env.home_dir.join(".codex").join("config.toml");
+        if ensure_codex_config_toml_hooks_enabled(&toml_path)? {
+            wrote_any = true;
+        }
+    }
+    Ok(wrote_any)
 }
 
 fn apply_antigravity_hook(
     env: &ScanEnv,
     script_path: Option<&Path>,
     enabled: bool,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let path = AgentKind::Antigravity.config_path(&env.home_dir);
     if !enabled {
         if !path.exists() {
-            return Ok(());
+            return Ok(false);
         }
         let mut root = load_or_init_json_object(&path)?;
         if root.remove("zmemo-pet").is_some() {
-            write_json_object(&path, &root)?;
+            return write_json_object(&path, &root);
         }
-        return Ok(());
+        return Ok(false);
     }
 
     let script = script_path.ok_or_else(|| "缺少 Hook 脚本路径".to_string())?;
@@ -1886,17 +1928,17 @@ fn apply_cursor_hook(
     env: &ScanEnv,
     script_path: Option<&Path>,
     enabled: bool,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let path = AgentKind::Cursor.config_path(&env.home_dir);
     if !enabled {
         if !path.exists() {
-            return Ok(());
+            return Ok(false);
         }
         let mut root = load_or_init_json_object(&path)?;
         if strip_zmemo_from_hooks_map(&mut root)? {
-            write_json_object(&path, &root)?;
+            return write_json_object(&path, &root);
         }
-        return Ok(());
+        return Ok(false);
     }
 
     let script = script_path.ok_or_else(|| "缺少 Hook 脚本路径".to_string())?;
@@ -1932,17 +1974,17 @@ fn apply_gemini_cli_hook(
     env: &ScanEnv,
     script_path: Option<&Path>,
     enabled: bool,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let path = AgentKind::GeminiCli.config_path(&env.home_dir);
     if !enabled {
         if !path.exists() {
-            return Ok(());
+            return Ok(false);
         }
         let mut root = load_or_init_json_object(&path)?;
         if strip_zmemo_from_hooks_map(&mut root)? {
-            write_json_object(&path, &root)?;
+            return write_json_object(&path, &root);
         }
-        return Ok(());
+        return Ok(false);
     }
 
     let script = script_path.ok_or_else(|| "缺少 Hook 脚本路径".to_string())?;
@@ -1985,17 +2027,17 @@ fn apply_workbuddy_hook(
     env: &ScanEnv,
     script_path: Option<&Path>,
     enabled: bool,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let path = AgentKind::WorkBuddy.config_path(&env.home_dir);
     if !enabled {
         if !path.exists() {
-            return Ok(());
+            return Ok(false);
         }
         let mut root = load_or_init_json_object(&path)?;
         if strip_zmemo_from_hooks_map(&mut root)? {
-            write_json_object(&path, &root)?;
+            return write_json_object(&path, &root);
         }
-        return Ok(());
+        return Ok(false);
     }
 
     let script = script_path.ok_or_else(|| "缺少 Hook 脚本路径".to_string())?;
@@ -2003,49 +2045,66 @@ fn apply_workbuddy_hook(
     strip_zmemo_from_hooks_map(&mut root)?;
     let hooks_map = ensure_hooks_map(&mut root)?;
 
-    // WorkBuddy / CodeBuddy native hook lifecycle (all async: true -> 0ms blocking).
-    // Note: WorkBuddy's HookEvent enum omits `Interrupt` (cancellations surface via
-    // `PostToolUseFailure` with `is_interrupt: true`, `FinalStop`, and `SessionEnd`).
+    // WorkBuddy / CodeBuddy native hook lifecycle: ONLY `UserPromptSubmit` uses `"async": true`.
+    // All other events MUST be synchronous (omitting `"async"`) to avoid turn-end cancel races
+    // and out-of-order delivery. `Interrupt` (unsupported) and `SubagentStop` (resurrects finished
+    // parent sessions) are intentionally omitted.
     // On Windows, explicitly specify `"shell": "powershell"` so WorkBuddy runs without Git Bash.
-    const EVENTS: &[(&str, &str, Option<&str>, u64)] = &[
-        ("SessionStart", "idle", None, 5),
-        ("UserPromptSubmit", "coding", None, 5),
-        ("PreToolUse", "running", Some("*"), 5),
-        ("PostToolUse", "coding", Some("*"), 5),
-        ("PostToolUseFailure", "auto_claude_tool_fail", Some("*"), 5),
-        ("PermissionRequest", "needs_attention", Some("*"), 5),
-        ("PermissionDenied", "coding", Some("*"), 5),
-        ("Elicitation", "needs_attention", Some("*"), 5),
-        ("ElicitationResult", "coding", Some("*"), 5),
-        ("Notification", "auto_workbuddy_notify", None, 5),
-        ("SubagentStart", "coding", None, 5),
-        ("SubagentStop", "coding", None, 5),
-        ("Stop", "success", None, 5),
-        ("StopFailure", "error", None, 5),
-        ("FinalStop", "auto_workbuddy_stop", None, 5),
-        ("SessionEnd", "idle", None, 3),
+    const EVENTS: &[(&str, &str, Option<&str>, u64, bool)] = &[
+        ("SessionStart", "idle", None, 5, false),
+        ("UserPromptSubmit", "coding", None, 5, true),
+        ("PreToolUse", "running", Some("*"), 5, false),
+        ("PostToolUse", "coding", Some("*"), 5, false),
+        ("PostToolUseFailure", "auto_claude_tool_fail", Some("*"), 5, false),
+        ("PermissionRequest", "needs_attention", Some("*"), 5, false),
+        ("PermissionDenied", "coding", Some("*"), 5, false),
+        ("Elicitation", "needs_attention", Some("*"), 5, false),
+        ("ElicitationResult", "coding", Some("*"), 5, false),
+        ("Notification", "auto_workbuddy_notify", None, 5, false),
+        ("SubagentStart", "coding", None, 5, false),
+        ("Stop", "success", None, 5, false),
+        ("StopFailure", "error", None, 5, false),
+        ("FinalStop", "auto_workbuddy_stop", None, 5, false),
+        ("SessionEnd", "idle", None, 3, false),
     ];
-    for (event, state, matcher, timeout_secs) in EVENTS {
+    for (event, state, matcher, timeout_secs, is_async) in EVENTS {
         #[cfg(target_os = "windows")]
         let hook_item = {
             let cmd = format_powershell_hook_command(script, "workbuddy", state, "plain");
-            json!({
-                "type": "command",
-                "command": cmd,
-                "shell": "powershell",
-                "timeout": timeout_secs,
-                "async": true
-            })
+            if *is_async {
+                json!({
+                    "type": "command",
+                    "command": cmd,
+                    "shell": "powershell",
+                    "timeout": timeout_secs,
+                    "async": true
+                })
+            } else {
+                json!({
+                    "type": "command",
+                    "command": cmd,
+                    "shell": "powershell",
+                    "timeout": timeout_secs
+                })
+            }
         };
         #[cfg(not(target_os = "windows"))]
         let hook_item = {
             let cmd = format_hook_command(script, "workbuddy", state, "plain");
-            json!({
-                "type": "command",
-                "command": cmd,
-                "timeout": timeout_secs,
-                "async": true
-            })
+            if *is_async {
+                json!({
+                    "type": "command",
+                    "command": cmd,
+                    "timeout": timeout_secs,
+                    "async": true
+                })
+            } else {
+                json!({
+                    "type": "command",
+                    "command": cmd,
+                    "timeout": timeout_secs
+                })
+            }
         };
         let entry = match matcher {
             Some(m) => json!({
@@ -2822,16 +2881,89 @@ pub fn toggle_agent_hook_in_env(
         None
     };
 
-    match kind {
+    let _ = match kind {
         AgentKind::Claude => apply_claude_hook(env, script_path.as_deref(), enabled)?,
         AgentKind::Codex => apply_codex_hook(env, script_path.as_deref(), enabled)?,
         AgentKind::Antigravity => apply_antigravity_hook(env, script_path.as_deref(), enabled)?,
         AgentKind::Cursor => apply_cursor_hook(env, script_path.as_deref(), enabled)?,
         AgentKind::GeminiCli => apply_gemini_cli_hook(env, script_path.as_deref(), enabled)?,
         AgentKind::WorkBuddy => apply_workbuddy_hook(env, script_path.as_deref(), enabled)?,
-    }
+    };
 
     Ok(scan_local_agents_in_env(env))
+}
+
+/// Zero-SSD-wear startup sync helper inside an explicit `ScanEnv`.
+/// Upgrades helper scripts and already-enabled agent hook configs ONLY when their serialized
+/// content actually differs from disk. Returns the count of files modified (0 when clean or
+/// when no agent has ZMemo hooks enabled). Never creates configs for disabled/unconfigured
+/// agents and never fails on corrupt JSON.
+pub fn sync_enabled_agent_hooks_in_env(env: &ScanEnv) -> usize {
+    let enabled_kinds: Vec<AgentKind> = ALL_AGENTS
+        .iter()
+        .copied()
+        .filter(|&kind| inspect_agent_hook_status(env, kind).0)
+        .collect();
+
+    if enabled_kinds.is_empty() {
+        return 0;
+    }
+
+    let (script_path, mut modified_files) =
+        match ensure_helper_scripts_with_count(&env.app_data_dir) {
+            Ok(res) => res,
+            Err(err) => {
+                crate::diagnostics::record_log(
+                    "WARN",
+                    "pet-agent-hooks",
+                    format!("startup sync failed to update helper scripts: {err}"),
+                );
+                return 0;
+            }
+        };
+
+    for kind in enabled_kinds {
+        let res = match kind {
+            AgentKind::Claude => apply_claude_hook(env, Some(&script_path), true),
+            AgentKind::Codex => apply_codex_hook_inner(env, Some(&script_path), true, false),
+            AgentKind::Antigravity => apply_antigravity_hook(env, Some(&script_path), true),
+            AgentKind::Cursor => apply_cursor_hook(env, Some(&script_path), true),
+            AgentKind::GeminiCli => apply_gemini_cli_hook(env, Some(&script_path), true),
+            AgentKind::WorkBuddy => apply_workbuddy_hook(env, Some(&script_path), true),
+        };
+        match res {
+            Ok(true) => modified_files += 1,
+            Ok(false) => {}
+            Err(err) => {
+                crate::diagnostics::record_log(
+                    "WARN",
+                    "pet-agent-hooks",
+                    format!("startup sync skipped {} due to error: {err}", kind.id()),
+                );
+            }
+        }
+    }
+
+    modified_files
+}
+
+/// Zero-SSD-wear startup sync: when the pet hook listener is enabled, silently refreshes helper
+/// scripts and already-enabled agent hook configs if their serialized content changed.
+pub fn sync_enabled_agent_hooks_on_startup(app: &AppHandle, enabled: bool) {
+    if !enabled {
+        return;
+    }
+    let Ok(env) = ScanEnv::from_app(app) else {
+        return;
+    };
+    let modified = sync_enabled_agent_hooks_in_env(&env);
+    if modified > 0 {
+        crate::diagnostics::record_log(
+            "INFO",
+            "pet-agent-hooks",
+            format!("startup sync upgraded {modified} agent hook file(s)"),
+        );
+    }
 }
 
 pub fn toggle_local_agent_hook(
@@ -2975,12 +3107,27 @@ mod tests {
                         ]
                     }
                 ],
+                "Interrupt": [
+                    {
+                        "hooks": [
+                            { "type": "command", "command": "'/legacy/zmemo-agent-hook.sh' claude idle plain", "timeout": 3, "async": true }
+                        ]
+                    }
+                ],
+                "SubagentStop": [
+                    {
+                        "hooks": [
+                            { "type": "command", "command": "custom-subagent-logger" },
+                            { "type": "command", "command": "'/legacy/zmemo-agent-hook.sh' claude coding plain", "timeout": 5, "async": true }
+                        ]
+                    }
+                ],
                 "CustomEvent": []
             }
         });
         fs::write(&settings_path, serde_json::to_string_pretty(&initial).unwrap()).unwrap();
 
-        // Enable twice -> idempotent (no duplicate ZMemo entries)
+        // Enable twice -> idempotent (no duplicate ZMemo entries), strips legacy Interrupt & SubagentStop
         let after_first = toggle_agent_hook_in_env(&t.env, "claude", true).unwrap();
         let claude = after_first.iter().find(|a| a.id == "claude").unwrap();
         assert!(claude.hook_enabled);
@@ -2991,7 +3138,17 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
         assert_eq!(parsed["theme"], "dark");
         assert_eq!(parsed["permissions"]["allow"][0], "Bash(ls:*)");
-        // UserPromptSubmit has kb + 1 ZMemo entry
+        // Legacy ZMemo Interrupt & SubagentStop must be stripped, while non-ZMemo SubagentStop stays
+        assert!(parsed["hooks"].get("Interrupt").is_none());
+        let subagent_stop = parsed["hooks"]["SubagentStop"].as_array().unwrap();
+        assert_eq!(subagent_stop.len(), 1);
+        assert_eq!(
+            subagent_stop[0]["hooks"][0]["command"],
+            "custom-subagent-logger"
+        );
+        assert!(!json_contains_zmemo_command(&parsed["hooks"]["SubagentStop"]));
+
+        // UserPromptSubmit has kb + 1 ZMemo entry (the ONLY async: true event)
         let ups = parsed["hooks"]["UserPromptSubmit"].as_array().unwrap();
         assert_eq!(ups.len(), 2);
         assert_eq!(ups[0]["hooks"][0]["command"], "kb hook prompt");
@@ -3001,26 +3158,27 @@ mod tests {
             .contains(ZMEMO_HOOK_MARKER));
         assert_eq!(ups[1]["hooks"][0]["async"], true);
         assert_eq!(ups[1]["hooks"][0]["timeout"], 5);
-        // All 16 Claude events present with exact async, timeout, and matcher contracts
-        let expected_claude: &[(&str, &str, Option<&str>, u64)] = &[
-            ("SessionStart", "idle", None, 5),
-            ("UserPromptSubmit", "coding", None, 5),
-            ("PreToolUse", "running", Some("*"), 5),
-            ("PostToolUse", "coding", Some("*"), 5),
-            ("PostToolUseFailure", "auto_claude_tool_fail", Some("*"), 5),
-            ("PermissionRequest", "needs_attention", Some("*"), 5),
-            ("PermissionDenied", "coding", Some("*"), 5),
-            ("Elicitation", "needs_attention", Some("*"), 5),
-            ("ElicitationResult", "coding", Some("*"), 5),
-            ("Notification", "auto_claude_notify", None, 5),
-            ("SubagentStart", "coding", None, 5),
-            ("SubagentStop", "coding", None, 5),
-            ("Interrupt", "idle", None, 3),
-            ("Stop", "success", None, 5),
-            ("StopFailure", "error", None, 5),
-            ("SessionEnd", "idle", None, 3),
+
+        // All 14 Claude events present: ONLY UserPromptSubmit has async: true; all others omit async
+        let expected_claude: &[(&str, &str, Option<&str>, u64, bool)] = &[
+            ("SessionStart", "idle", None, 5, false),
+            ("UserPromptSubmit", "coding", None, 5, true),
+            ("PreToolUse", "running", Some("*"), 5, false),
+            ("PostToolUse", "coding", Some("*"), 5, false),
+            ("PostToolUseFailure", "auto_claude_tool_fail", Some("*"), 5, false),
+            ("PermissionRequest", "needs_attention", Some("*"), 5, false),
+            ("PermissionDenied", "coding", Some("*"), 5, false),
+            ("Elicitation", "needs_attention", Some("*"), 5, false),
+            ("ElicitationResult", "coding", Some("*"), 5, false),
+            ("Notification", "auto_claude_notify", None, 5, false),
+            ("SubagentStart", "coding", None, 5, false),
+            ("Stop", "success", None, 5, false),
+            ("StopFailure", "error", None, 5, false),
+            ("SessionEnd", "idle", None, 3, false),
         ];
-        for (ev, expected_state, expected_matcher, expected_timeout) in expected_claude {
+        for (ev, expected_state, expected_matcher, expected_timeout, expect_async) in
+            expected_claude
+        {
             let arr = parsed["hooks"][ev]
                 .as_array()
                 .unwrap_or_else(|| panic!("missing Claude event {ev}"));
@@ -3034,7 +3192,14 @@ mod tests {
                 "unexpected matcher for Claude {ev}"
             );
             let hook = &zmemo_entry["hooks"][0];
-            assert_eq!(hook["async"], true, "Claude {ev} must be async");
+            if *expect_async {
+                assert_eq!(hook["async"], true, "Claude {ev} must be async");
+            } else {
+                assert!(
+                    hook.get("async").is_none(),
+                    "Claude {ev} must be synchronous (omit async)"
+                );
+            }
             assert_eq!(
                 hook["timeout"], *expected_timeout,
                 "unexpected timeout for Claude {ev}"
@@ -3049,7 +3214,7 @@ mod tests {
             );
         }
 
-        // Disable -> strips ONLY ZMemo entries, preserves kb/orca/herdr and pre-existing empty CustomEvent
+        // Disable -> strips ONLY ZMemo entries, preserves kb/orca/herdr/custom-subagent-logger and CustomEvent
         let after_disable = toggle_agent_hook_in_env(&t.env, "claude", false).unwrap();
         let claude_off = after_disable.iter().find(|a| a.id == "claude").unwrap();
         assert!(!claude_off.hook_enabled);
@@ -3071,6 +3236,10 @@ mod tests {
             restored["hooks"]["Stop"][0]["hooks"][1]["command"],
             "herdr ping"
         );
+        assert_eq!(
+            restored["hooks"]["SubagentStop"][0]["hooks"][0]["command"],
+            "custom-subagent-logger"
+        );
         for ev in [
             "SessionStart",
             "PreToolUse",
@@ -3082,7 +3251,6 @@ mod tests {
             "ElicitationResult",
             "Notification",
             "SubagentStart",
-            "SubagentStop",
             "Interrupt",
             "StopFailure",
             "SessionEnd",
@@ -3093,6 +3261,19 @@ mod tests {
             );
         }
         assert!(restored["hooks"].get("CustomEvent").is_some());
+
+        // Direct disable on legacy Interrupt & SubagentStop entries also strips them cleanly
+        fs::write(&settings_path, serde_json::to_string_pretty(&initial).unwrap()).unwrap();
+        let disabled_legacy = toggle_agent_hook_in_env(&t.env, "claude", false).unwrap();
+        assert!(!disabled_legacy.iter().find(|a| a.id == "claude").unwrap().hook_enabled);
+        let legacy_cleaned: Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert!(legacy_cleaned["hooks"].get("Interrupt").is_none());
+        assert_eq!(
+            legacy_cleaned["hooks"]["SubagentStop"][0]["hooks"][0]["command"],
+            "custom-subagent-logger"
+        );
+        assert!(!json_contains_zmemo_command(&legacy_cleaned));
     }
 
     #[test]
@@ -3705,6 +3886,10 @@ mod tests {
         // Verify both Unix & Windows script templates are properly structured on all platforms
         assert!(UNIX_HELPER_SCRIPT.contains("pet-hook-client.json"));
         assert!(UNIX_HELPER_SCRIPT.contains("--noproxy '*'"));
+        assert!(UNIX_HELPER_SCRIPT.contains("--connect-timeout 0.15"));
+        assert!(UNIX_HELPER_SCRIPT.contains("--max-time 0.35"));
+        assert!(UNIX_HELPER_SCRIPT.contains("</dev/null >/dev/null 2>&1 || :"));
+        assert!(!UNIX_HELPER_SCRIPT.contains("</dev/null >/dev/null 2>&1 &"));
         assert!(!UNIX_HELPER_SCRIPT.contains("python3"));
         assert!(!UNIX_HELPER_SCRIPT.contains("jq"));
         assert!(WIN_HELPER_CMD_SCRIPT.is_ascii());
@@ -3792,10 +3977,53 @@ mod tests {
                 while std::time::Instant::now() < deadline {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
+                            // On macOS/BSD, accepted sockets inherit O_NONBLOCK from a nonblocking listener.
+                            // Switch back to blocking mode with a bounded read timeout before reading the HTTP request.
+                            let _ = stream.set_nonblocking(false);
                             let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                            let mut buf = [0u8; 4096];
-                            let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
-                            let req_str = String::from_utf8_lossy(&buf[..n]).into_owned();
+                            let mut req_bytes = Vec::with_capacity(512);
+                            let mut chunk = [0u8; 1024];
+                            let mut expected_total: Option<usize> = None;
+                            while req_bytes.len() < 8192 {
+                                match std::io::Read::read(&mut stream, &mut chunk) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        req_bytes.extend_from_slice(&chunk[..n]);
+                                        if expected_total.is_none() {
+                                            if let Some(pos) =
+                                                req_bytes.windows(4).position(|w| w == b"\r\n\r\n")
+                                            {
+                                                let hdr =
+                                                    String::from_utf8_lossy(&req_bytes[..pos]);
+                                                let cl = hdr
+                                                    .lines()
+                                                    .find_map(|line| {
+                                                        let (k, v) = line.split_once(':')?;
+                                                        if k.trim().eq_ignore_ascii_case(
+                                                            "content-length",
+                                                        ) {
+                                                            v.trim().parse::<usize>().ok()
+                                                        } else {
+                                                            None
+                                                        }
+                                                    })
+                                                    .unwrap_or(0);
+                                                expected_total = Some(pos + 4 + cl);
+                                            }
+                                        }
+                                        if let Some(total) = expected_total {
+                                            if req_bytes.len() >= total {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                                        continue;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            let req_str = String::from_utf8_lossy(&req_bytes).into_owned();
                             let _ = stream.write_all(
                                 b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
                             );
@@ -4273,7 +4501,30 @@ mod tests {
         let wb_initial = json!({
             "sandbox": { "networkDenyAllMigrated": true },
             "claw": { "channels": { "wechatmp": {} } },
-            "enabledPlugins": { "tencent-docs-plugin@workbuddy-builtin": true }
+            "enabledPlugins": { "tencent-docs-plugin@workbuddy-builtin": true },
+            "hooks": {
+                "Stop": [
+                    {
+                        "hooks": [
+                            { "type": "command", "command": "custom-wb-stop" }
+                        ]
+                    }
+                ],
+                "Interrupt": [
+                    {
+                        "hooks": [
+                            { "type": "command", "command": "'/legacy/zmemo-agent-hook.sh' workbuddy idle plain", "async": true }
+                        ]
+                    }
+                ],
+                "SubagentStop": [
+                    {
+                        "hooks": [
+                            { "type": "command", "command": "'/legacy/zmemo-agent-hook.sh' workbuddy coding plain", "async": true }
+                        ]
+                    }
+                ]
+            }
         });
         fs::write(&wb_settings, serde_json::to_string_pretty(&wb_initial).unwrap()).unwrap();
 
@@ -4289,33 +4540,45 @@ mod tests {
         assert_eq!(wb_parsed["sandbox"], wb_initial["sandbox"]);
         assert_eq!(wb_parsed["claw"], wb_initial["claw"]);
         assert_eq!(wb_parsed["enabledPlugins"], wb_initial["enabledPlugins"]);
-        // WorkBuddy schema must NOT include unsupported `Interrupt`
+        // WorkBuddy schema must NOT include unsupported `Interrupt` or stale-resurrecting `SubagentStop`
         assert!(wb_parsed["hooks"].get("Interrupt").is_none());
-        for (ev, st, matcher, timeout_s) in [
-            ("SessionStart", "idle", None, 5u64),
-            ("UserPromptSubmit", "coding", None, 5),
-            ("PreToolUse", "running", Some("*"), 5),
-            ("PostToolUse", "coding", Some("*"), 5),
-            ("PostToolUseFailure", "auto_claude_tool_fail", Some("*"), 5),
-            ("PermissionRequest", "needs_attention", Some("*"), 5),
-            ("PermissionDenied", "coding", Some("*"), 5),
-            ("Elicitation", "needs_attention", Some("*"), 5),
-            ("ElicitationResult", "coding", Some("*"), 5),
-            ("Notification", "auto_workbuddy_notify", None, 5),
-            ("SubagentStart", "coding", None, 5),
-            ("SubagentStop", "coding", None, 5),
-            ("Stop", "success", None, 5),
-            ("StopFailure", "error", None, 5),
-            ("FinalStop", "auto_workbuddy_stop", None, 5),
-            ("SessionEnd", "idle", None, 3),
+        assert!(wb_parsed["hooks"].get("SubagentStop").is_none());
+        for (ev, st, matcher, timeout_s, expect_async) in [
+            ("SessionStart", "idle", None, 5u64, false),
+            ("UserPromptSubmit", "coding", None, 5, true),
+            ("PreToolUse", "running", Some("*"), 5, false),
+            ("PostToolUse", "coding", Some("*"), 5, false),
+            ("PostToolUseFailure", "auto_claude_tool_fail", Some("*"), 5, false),
+            ("PermissionRequest", "needs_attention", Some("*"), 5, false),
+            ("PermissionDenied", "coding", Some("*"), 5, false),
+            ("Elicitation", "needs_attention", Some("*"), 5, false),
+            ("ElicitationResult", "coding", Some("*"), 5, false),
+            ("Notification", "auto_workbuddy_notify", None, 5, false),
+            ("SubagentStart", "coding", None, 5, false),
+            ("Stop", "success", None, 5, false),
+            ("StopFailure", "error", None, 5, false),
+            ("FinalStop", "auto_workbuddy_stop", None, 5, false),
+            ("SessionEnd", "idle", None, 3, false),
         ] {
             let arr = wb_parsed["hooks"][ev]
                 .as_array()
                 .unwrap_or_else(|| panic!("missing WorkBuddy event {ev}"));
-            assert_eq!(arr.len(), 1, "idempotency check for WorkBuddy {ev}");
-            assert_eq!(arr[0].get("matcher").and_then(Value::as_str), matcher);
-            let h = &arr[0]["hooks"][0];
-            assert_eq!(h["async"], true);
+            let expected_len = if ev == "Stop" { 2 } else { 1 };
+            assert_eq!(arr.len(), expected_len, "idempotency check for WorkBuddy {ev}");
+            let zmemo_entry = arr
+                .iter()
+                .find(|entry| json_contains_zmemo_command(entry))
+                .unwrap_or_else(|| panic!("missing ZMemo entry in WorkBuddy event {ev}"));
+            assert_eq!(zmemo_entry.get("matcher").and_then(Value::as_str), matcher);
+            let h = &zmemo_entry["hooks"][0];
+            if expect_async {
+                assert_eq!(h["async"], true, "WorkBuddy {ev} must be async");
+            } else {
+                assert!(
+                    h.get("async").is_none(),
+                    "WorkBuddy {ev} must be synchronous (omit async)"
+                );
+            }
             assert_eq!(h["timeout"], timeout_s);
             assert!(h["command"]
                 .as_str()
@@ -4323,7 +4586,7 @@ mod tests {
                 .ends_with(&format!(" workbuddy {st} plain")));
         }
 
-        // Disable strips all 16 WorkBuddy ZMemo entries while preserving original keys
+        // Disable strips all 15 WorkBuddy ZMemo entries while preserving original keys & third-party Stop hook
         let agents_off = toggle_agent_hook_in_env(&t.env, "workbuddy", false).unwrap();
         assert!(!agents_off.iter().find(|a| a.id == "workbuddy").unwrap().hook_enabled);
         let wb_restored: Value =
@@ -4331,7 +4594,13 @@ mod tests {
         assert_eq!(wb_restored["sandbox"], wb_initial["sandbox"]);
         assert_eq!(wb_restored["claw"], wb_initial["claw"]);
         assert_eq!(wb_restored["enabledPlugins"], wb_initial["enabledPlugins"]);
-        assert_eq!(wb_restored["hooks"].as_object().unwrap().len(), 0);
+        assert_eq!(wb_restored["hooks"].as_object().unwrap().len(), 1);
+        assert_eq!(
+            wb_restored["hooks"]["Stop"][0]["hooks"][0]["command"],
+            "custom-wb-stop"
+        );
+        assert!(wb_restored["hooks"].get("Interrupt").is_none());
+        assert!(wb_restored["hooks"].get("SubagentStop").is_none());
     }
 
     #[test]
@@ -4491,5 +4760,181 @@ mod tests {
             "note = '''\n[features]\nhooks = true\n'''\n\n[features]\nhooks = true\n"
         );
         assert!(codex_config_toml_has_hooks_enabled(&toml_path));
+    }
+
+    #[test]
+    fn startup_sync_upgrades_stale_claude_hooks_and_is_zero_write_when_clean() {
+        // 0. When NO agents have ZMemo hooks enabled, startup sync performs 0 writes and
+        //    never creates helper scripts or agent configs.
+        let empty = TempEnvGuard::new("startup-sync-empty");
+        fs::create_dir_all(empty.env.home_dir.join(".claude")).unwrap();
+        assert_eq!(sync_enabled_agent_hooks_in_env(&empty.env), 0);
+        assert!(!empty.env.app_data_dir.join(HOOKS_SUBDIR).exists());
+        assert!(!empty.env.home_dir.join(".claude").join("settings.json").exists());
+
+        // 1. Legacy Claude settings.json with old async Stop + Interrupt + SubagentStop + Orca hook
+        let t = TempEnvGuard::new("startup-sync");
+        let claude_path = t.env.home_dir.join(".claude").join("settings.json");
+        fs::create_dir_all(claude_path.parent().unwrap()).unwrap();
+        let legacy_claude = json!({
+            "theme": "dark",
+            "hooks": {
+                "UserPromptSubmit": [
+                    {
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": "'/old/path/zmemo-agent-hook.sh' claude coding plain",
+                                "timeout": 5,
+                                "async": true
+                            }
+                        ]
+                    }
+                ],
+                "PostToolUse": [
+                    {
+                        "matcher": "*",
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": "'/old/path/zmemo-agent-hook.sh' claude coding plain",
+                                "timeout": 5,
+                                "async": true
+                            }
+                        ]
+                    }
+                ],
+                "Stop": [
+                    {
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": "orca notify stop"
+                            }
+                        ]
+                    },
+                    {
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": "'/old/path/zmemo-agent-hook.sh' claude success plain",
+                                "timeout": 5,
+                                "async": true
+                            }
+                        ]
+                    }
+                ],
+                "Interrupt": [
+                    {
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": "'/old/path/zmemo-agent-hook.sh' claude idle plain",
+                                "timeout": 3,
+                                "async": true
+                            }
+                        ]
+                    }
+                ],
+                "SubagentStop": [
+                    {
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": "'/old/path/zmemo-agent-hook.sh' claude coding plain",
+                                "timeout": 5,
+                                "async": true
+                            }
+                        ]
+                    }
+                ]
+            }
+        });
+        fs::write(
+            &claude_path,
+            serde_json::to_string_pretty(&legacy_claude).unwrap(),
+        )
+        .unwrap();
+
+        // Disabled / unconfigured / corrupt agents MUST NEVER be touched by startup sync
+        let cursor_path = t.env.home_dir.join(".cursor").join("hooks.json");
+        fs::create_dir_all(cursor_path.parent().unwrap()).unwrap();
+        let cursor_raw = "{\"version\":1,\"hooks\":{\"stop\":[{\"command\":\"other-cursor-hook\"}]}}";
+        fs::write(&cursor_path, cursor_raw).unwrap();
+
+        let codex_path = t.env.home_dir.join(".codex").join("hooks.json");
+        fs::create_dir_all(codex_path.parent().unwrap()).unwrap();
+        let codex_corrupt = "{ broken json,,,";
+        fs::write(&codex_path, codex_corrupt).unwrap();
+
+        fs::create_dir_all(t.env.home_dir.join(".workbuddy")).unwrap();
+        let workbuddy_path = t.env.home_dir.join(".workbuddy").join("settings.json");
+
+        // First startup sync upgrades helper script(s) + Claude settings.json
+        let first_modified = sync_enabled_agent_hooks_in_env(&t.env);
+        assert!(
+            first_modified >= 2,
+            "expected helper script(s) and Claude settings.json to be upgraded, got {first_modified}"
+        );
+
+        let upgraded: Value =
+            serde_json::from_str(&fs::read_to_string(&claude_path).unwrap()).unwrap();
+        assert_eq!(upgraded["theme"], "dark");
+        assert!(
+            upgraded["hooks"].get("Interrupt").is_none(),
+            "old ZMemo Interrupt must be stripped on startup sync"
+        );
+        assert!(
+            upgraded["hooks"].get("SubagentStop").is_none(),
+            "old ZMemo SubagentStop must be stripped on startup sync"
+        );
+
+        // Orca hook preserved and ZMemo Stop hook is now synchronous
+        let stop_entries = upgraded["hooks"]["Stop"].as_array().unwrap();
+        assert_eq!(stop_entries.len(), 2);
+        assert_eq!(stop_entries[0]["hooks"][0]["command"], "orca notify stop");
+        let zmemo_stop = &stop_entries[1]["hooks"][0];
+        assert!(zmemo_stop["command"]
+            .as_str()
+            .unwrap()
+            .ends_with(" claude success plain"));
+        assert!(
+            zmemo_stop.get("async").is_none(),
+            "upgraded Stop hook must be synchronous (omit async)"
+        );
+
+        // UserPromptSubmit stays async: true; PostToolUse & SessionEnd become synchronous
+        let ups_hook = &upgraded["hooks"]["UserPromptSubmit"][0]["hooks"][0];
+        assert_eq!(ups_hook["async"], true);
+        let post_tool_hook = &upgraded["hooks"]["PostToolUse"][0]["hooks"][0];
+        assert!(post_tool_hook.get("async").is_none());
+        let session_end_hook = &upgraded["hooks"]["SessionEnd"][0]["hooks"][0];
+        assert!(session_end_hook.get("async").is_none());
+        assert_eq!(session_end_hook["timeout"], 3);
+
+        // 2. Second startup sync must perform ZERO disk writes (0 files modified)
+        let second_modified = sync_enabled_agent_hooks_in_env(&t.env);
+        assert_eq!(
+            second_modified, 0,
+            "repeated startup sync must perform 0 disk writes when configs are clean"
+        );
+
+        // 3. Disabled / unconfigured / corrupt agents were NEVER touched
+        assert_eq!(fs::read_to_string(&cursor_path).unwrap(), cursor_raw);
+        assert_eq!(fs::read_to_string(&codex_path).unwrap(), codex_corrupt);
+        assert!(!workbuddy_path.exists());
+        assert!(!t
+            .env
+            .home_dir
+            .join(".gemini")
+            .join("config")
+            .join("hooks.json")
+            .exists());
+        assert!(!t
+            .env
+            .home_dir
+            .join(".gemini")
+            .join("settings.json")
+            .exists());
     }
 }

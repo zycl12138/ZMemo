@@ -1,4 +1,5 @@
 import type { PetAnim, PetPose, PetSpecies } from '../species';
+import { NEUTRAL_PART_DEFORM, type PartDeformParams } from './partMesh';
 import alertSheet from './assets/sheets/alert.webp';
 import batPawSheet from './assets/sheets/bat_paw.webp';
 import bellyRollSheet from './assets/sheets/belly_roll.webp';
@@ -556,6 +557,13 @@ export interface MicroMotionPose {
   frameOverride?: number;
 }
 
+export interface PartMotionPose {
+  deform: PartDeformParams;
+  /** Optional real blink/reaction frame override (`blink_purr` for zero-jitter stand/sit eyes). */
+  atlasOverride?: AtlasId;
+  frameOverride?: number;
+}
+
 export const MICRO_STEP_MS = 25; // ~40fps smooth finite discrete setTimeout steps (0% idle CPU)
 
 export function microAnimDurationMs(anim: PetAnim): number {
@@ -611,99 +619,141 @@ function blinkOverrideForClip(
 }
 
 /**
- * Crisp, foot-anchored 2D micro-motion for in-place small reactions (`tilt`, `perk`, `nod`, `shy`,
- * `pat`, `land`, `type`). Runs via finite discrete `setTimeout` steps (~14fps) then settles to 0 timers.
+ * Foot-anchored physics cushion strictly for landing impact (`land`).
  */
-export function microMotionAt(anim: PetAnim, clip: ClipId, elapsedMs: number): MicroMotionPose {
+export function landMotionAt(elapsedMs: number): MicroMotionPose {
+  const dur = microAnimDurationMs('land');
+  const u = clamp01(elapsedMs / dur);
+  const squash = Math.sin(Math.PI * clamp01(u / 0.44));
+  const rebound = u > 0.44 ? Math.sin(Math.PI * clamp01((u - 0.44) / 0.56)) : 0;
+  return {
+    scaleX: 1 + 0.052 * squash - 0.014 * rebound,
+    scaleY: 1 - 0.058 * squash + 0.016 * rebound,
+    rotateDeg: 0,
+    dxFrac: 0,
+    dyFrac: 0.01 * squash - 0.003 * rebound
+  };
+}
+
+/**
+ * Anatomical localized soft-mesh micro-motion for in-place reactions (`tilt`, `perk`, `nod`,
+ * `shy`, `pat`, `type`). Paws stay 100% floor-pinned while ONLY head/ears/tail/chest move!
+ */
+export function microPartMotionAt(anim: PetAnim, clip: ClipId, elapsedMs: number): PartMotionPose {
   const dur = microAnimDurationMs(anim);
   const u = anim === 'type' ? (elapsedMs % dur) / dur : clamp01(elapsedMs / dur);
 
   switch (anim) {
     case 'tilt': {
-      const e = envBell(u, 0.24, 0.7);
+      const e = envBell(u, 0.22, 0.7);
       const dir = clip === 'sit' ? -1 : 1;
       return {
-        scaleX: 1 + 0.012 * e,
-        scaleY: 1 - 0.01 * e,
-        rotateDeg: dir * 3.4 * e,
-        dxFrac: dir * 0.008 * e,
-        dyFrac: 0
+        deform: {
+          headTiltDeg: dir * 7.0 * e,
+          headDx: dir * 0.005 * e,
+          headDy: -0.004 * e,
+          earLTwitch: (dir < 0 ? 0.5 : 0.14) * e,
+          earRTwitch: (dir > 0 ? 0.5 : 0.14) * e,
+          tailSway: 0.28 * dir * e,
+          tailLift: 0.14 * e,
+          breathe: 0
+        }
       };
     }
     case 'perk': {
-      const e = envBell(u, 0.18, 0.65);
-      const hop = Math.sin(Math.PI * clamp01(u / 0.55));
+      const e = envBell(u, 0.16, 0.65);
+      const snap = Math.sin(Math.PI * clamp01(u / 0.48));
       return {
-        scaleX: 1 - 0.024 * e,
-        scaleY: 1 + 0.042 * e,
-        rotateDeg: -1.4 * e,
-        dxFrac: 0,
-        dyFrac: -0.014 * hop
+        deform: {
+          headTiltDeg: -3.2 * e,
+          headDx: 0.007 * e,
+          headDy: -0.018 * e - 0.005 * snap,
+          earLTwitch: 0.52 * snap,
+          earRTwitch: 0.52 * snap,
+          tailSway: 0.18 * snap,
+          tailLift: 0.68 * e,
+          breathe: 0.22 * e
+        }
       };
     }
     case 'nod': {
-      const e = envBell(u, 0.16, 0.78);
-      const dip = Math.abs(Math.sin(Math.PI * 2 * u));
+      const e = envBell(u, 0.14, 0.8);
+      // Two gentle rhythmic chin nods
+      const dip = (0.5 - 0.5 * Math.cos(Math.PI * 4 * u)) * e;
       return {
-        scaleX: 1 + 0.018 * dip * e,
-        scaleY: 1 - 0.026 * dip * e,
-        rotateDeg: 2.2 * dip * e,
-        dxFrac: 0,
-        dyFrac: 0.008 * dip * e,
+        deform: {
+          headTiltDeg: 5.4 * dip,
+          headDx: 0.006 * dip,
+          headDy: 0.014 * dip,
+          earLTwitch: 0.18 * dip,
+          earRTwitch: 0.18 * dip,
+          tailSway: 0,
+          tailLift: 0,
+          breathe: 0
+        },
         ...blinkOverrideForClip(clip, u)
       };
     }
     case 'shy': {
       const e = envBell(u, 0.22, 0.74);
       return {
-        scaleX: 1 + 0.024 * e,
-        scaleY: 1 - 0.032 * e,
-        rotateDeg: 2.6 * e,
-        dxFrac: -0.006 * e,
-        dyFrac: 0.008 * e,
+        deform: {
+          headTiltDeg: 5.5 * e,
+          headDx: -0.011 * e,
+          headDy: 0.015 * e,
+          earLTwitch: 0.42 * e,
+          earRTwitch: 0.36 * e,
+          tailSway: -0.68 * e,
+          tailLift: -0.24 * e,
+          breathe: -0.25 * e
+        },
         ...blinkOverrideForClip(clip, u)
       };
     }
     case 'pat': {
-      const e = envBell(u, 0.2, 0.74);
-      const sway = Math.sin(Math.PI * 3 * u) * e;
+      const e = envBell(u, 0.18, 0.74);
+      const nuzzle = Math.sin(Math.PI * 2.5 * u) * e;
       return {
-        scaleX: 1 + 0.028 * e,
-        scaleY: 1 - 0.034 * e,
-        rotateDeg: 2.1 * sway,
-        dxFrac: 0.006 * sway,
-        dyFrac: 0.01 * e,
+        deform: {
+          headTiltDeg: -3.6 * e + 3.1 * nuzzle,
+          headDx: 0.007 * e,
+          headDy: -0.008 * e + 0.007 * Math.abs(nuzzle),
+          earLTwitch: 0.28 * e,
+          earRTwitch: 0.28 * e,
+          tailSway: Math.sin(Math.PI * 3 * u) * 0.85 * e,
+          tailLift: 0.56 * e,
+          breathe: 0.42 * Math.sin(Math.PI * 2 * u) * e
+        },
         ...blinkOverrideForClip(clip, u)
-      };
-    }
-    case 'land': {
-      const squash = Math.sin(Math.PI * clamp01(u / 0.44));
-      const rebound = u > 0.44 ? Math.sin(Math.PI * clamp01((u - 0.44) / 0.56)) : 0;
-      return {
-        scaleX: 1 + 0.052 * squash - 0.014 * rebound,
-        scaleY: 1 - 0.058 * squash + 0.016 * rebound,
-        rotateDeg: 0,
-        dxFrac: 0,
-        dyFrac: 0.01 * squash - 0.003 * rebound
       };
     }
     case 'type': {
       const pulse = Math.sin(Math.PI * 2 * u);
-      const tap = Math.abs(pulse);
+      const bob = 0.5 - 0.5 * Math.cos(Math.PI * 2 * u);
       return {
-        scaleX: 1 + 0.014 * tap,
-        scaleY: 1 - 0.016 * tap,
-        rotateDeg: 1.3 * pulse,
-        dxFrac: 0,
-        dyFrac: 0.005 * tap
+        deform: {
+          headTiltDeg: 2.6 * pulse,
+          headDx: 0.003 * pulse,
+          headDy: 0.008 * bob,
+          earLTwitch: pulse > 0.62 ? Math.min(0.6, (pulse - 0.62) * 1.45) : 0,
+          earRTwitch: pulse < -0.62 ? Math.min(0.6, (-pulse - 0.62) * 1.45) : 0,
+          tailSway: 0.32 * pulse,
+          tailLift: 0.1 * bob,
+          breathe: 0
+        }
       };
     }
     default:
-      return { scaleX: 1, scaleY: 1, rotateDeg: 0, dxFrac: 0, dyFrac: 0 };
+      return { deform: NEUTRAL_PART_DEFORM };
   }
 }
 
-export const IDLE_BREATHE_DURATION_MS = 980;
+export const IDLE_TAIL_BREATHE_DURATION_MS = 1600;
+export const IDLE_EAR_TWITCH_DURATION_MS = 260;
+export const SIT_CURIOUS_DURATION_MS = 1180;
+
+export type IdlePartMotionKind = 'idle-tail-breathe' | 'idle-ear-twitch' | 'sit-curious';
+
 /** Zero-jitter real-eyelid blink cycles across all 3 resting postures. */
 export const STAND_BLINK_FRAMES = [0, 1, 2, 1, 0] as const;
 export const SIT_BLINK_FRAMES = [4, 5, 6, 5, 4] as const;
@@ -717,35 +767,73 @@ export const PEEK_BLINK_DURATIONS = [32, 82, 32] as const;
 export const LOAF_SLOW_BLINK_FRAMES = LOAF_BLINK_FRAMES;
 export const LOAF_SLOW_BLINK_DURATIONS = QUICK_BLINK_DURATIONS;
 
-/**
- * Calm one-shot foot-anchored breathe/settle sign for `sit` / `loaf` (shared `sleep` atlas).
- */
-export function idleBreatheMotionAt(elapsedMs: number): MicroMotionPose {
-  const u = clamp01(elapsedMs / IDLE_BREATHE_DURATION_MS);
-  const s = Math.sin(Math.PI * u);
-  return {
-    scaleX: 1 + 0.014 * s,
-    scaleY: 1 - 0.012 * s,
-    rotateDeg: 0.9 * Math.sin(Math.PI * 2 * u) * s,
-    dxFrac: 0,
-    dyFrac: 0.003 * s
-  };
+export function idlePartMotionDurationMs(kind: IdlePartMotionKind): number {
+  switch (kind) {
+    case 'idle-tail-breathe':
+      return IDLE_TAIL_BREATHE_DURATION_MS;
+    case 'idle-ear-twitch':
+      return IDLE_EAR_TWITCH_DURATION_MS;
+    case 'sit-curious':
+      return SIT_CURIOUS_DURATION_MS;
+  }
 }
 
-export const SIT_CURIOUS_DURATION_MS = 1080;
-
 /**
- * Subtle real-cat curious head-tilt & posture shift while awake and sitting (0 extra atlases).
+ * Independent awake idle micro-signs driven purely by `partMesh` (paws 100% floor-pinned!):
+ * - `idle-tail-breathe` (~1.6s): gentle ribcage breath + lazy tail swish (head stays calm)
+ * - `idle-ear-twitch` (~260ms): crisp feline flick of a single ear tip (body & head stay rock solid)
+ * - `sit-curious` (~1.18s): neck-pivoted curious head tilt + ear perk (body & paws stay rock solid)
  */
-export function sitCuriousMotionAt(elapsedMs: number): MicroMotionPose {
+export function idlePartMotionAt(
+  kind: IdlePartMotionKind,
+  elapsedMs: number,
+  variant: -1 | 1 = 1
+): PartDeformParams {
+  if (kind === 'idle-tail-breathe') {
+    const u = clamp01(elapsedMs / IDLE_TAIL_BREATHE_DURATION_MS);
+    const e = envBell(u, 0.16, 0.8);
+    return {
+      headTiltDeg: 0,
+      headDx: 0,
+      headDy: 0,
+      earLTwitch: 0,
+      earRTwitch: 0,
+      tailSway: Math.sin(Math.PI * 2 * u) * 0.78 * variant * e,
+      tailLift: Math.sin(Math.PI * u) * 0.46,
+      breathe: Math.sin(Math.PI * u) * 0.92
+    };
+  }
+
+  if (kind === 'idle-ear-twitch') {
+    const u = clamp01(elapsedMs / IDLE_EAR_TWITCH_DURATION_MS);
+    const flick =
+      u < 0.34
+        ? smoothstep(0, 0.34, u)
+        : 1 - smoothstep(0.34, 0.92, u);
+    return {
+      headTiltDeg: 0,
+      headDx: 0,
+      headDy: 0,
+      earLTwitch: variant < 0 ? flick * 0.95 : 0,
+      earRTwitch: variant > 0 ? flick * 0.95 : 0,
+      tailSway: 0,
+      tailLift: 0,
+      breathe: 0
+    };
+  }
+
+  // `sit-curious`: neck-pivoted head tilt + subtle ear perk
   const u = clamp01(elapsedMs / SIT_CURIOUS_DURATION_MS);
-  const e = envBell(u, 0.24, 0.72);
+  const e = envBell(u, 0.22, 0.72);
   return {
-    scaleX: 1 - 0.01 * e,
-    scaleY: 1 + 0.016 * e,
-    rotateDeg: -2.1 * e,
-    dxFrac: -0.004 * e,
-    dyFrac: -0.004 * e
+    headTiltDeg: variant * 6.5 * e,
+    headDx: variant * 0.005 * e,
+    headDy: -0.007 * e,
+    earLTwitch: (variant < 0 ? 0.44 : 0.1) * e,
+    earRTwitch: (variant > 0 ? 0.44 : 0.1) * e,
+    tailSway: Math.sin(Math.PI * u) * 0.32 * variant,
+    tailLift: 0.22 * e,
+    breathe: 0
   };
 }
 

@@ -636,7 +636,7 @@ mod macos_impl {
     use objc2::runtime::AnyObject;
     use objc2::{class, define_class, msg_send, MainThreadOnly};
     use objc2_app_kit::{
-        NSBackingStoreType, NSEvent, NSFloatingWindowLevel, NSScreen, NSView, NSWindow,
+        NSBackingStoreType, NSEvent, NSScreen, NSStatusWindowLevel, NSView, NSWindow,
         NSWindowCollectionBehavior, NSWindowStyleMask,
     };
     use objc2_core_graphics::{CGDisplayBounds, CGMainDisplayID};
@@ -759,9 +759,10 @@ mod macos_impl {
             window.setHasShadow(false);
             window.setIgnoresMouseEvents(true);
             window.setHidesOnDeactivate(false);
-            window.setLevel(NSFloatingWindowLevel + 1);
+            window.setLevel(NSStatusWindowLevel + 1);
             window.setCollectionBehavior(
                 NSWindowCollectionBehavior::CanJoinAllSpaces
+                    | NSWindowCollectionBehavior::FullScreenAuxiliary
                     | NSWindowCollectionBehavior::Stationary
                     | NSWindowCollectionBehavior::IgnoresCycle,
             );
@@ -799,8 +800,19 @@ mod macos_impl {
             let primary_h = primary_height(mtm);
             let ns_rect = top_left_to_appkit_rect(top_left_x, top_left_y, size, size, primary_h);
 
-            // Render at 2x Retina (112x112) for razor-sharp edges across Retina & standard screens
-            let px_size = (size * 2.0).round() as usize;
+            // Position window BEFORE querying backingScaleFactor & updating layer contents so
+            // moving from a 2x Retina display to a 1x external monitor never resets contentsScale.
+            // SAFETY: Valid AppKit main-thread window call (`MainThreadMarker` checked above).
+            let raw_backing_scale: f64 = unsafe {
+                holder.window.setFrameOrigin(ns_rect.origin);
+                msg_send![&*holder.window, backingScaleFactor]
+            };
+            let backing_scale = if raw_backing_scale.is_finite() && raw_backing_scale > 0.0 {
+                raw_backing_scale.clamp(1.0, 3.0)
+            } else {
+                2.0
+            };
+            let px_size = (size * backing_scale).round().max(16.0) as usize;
             let pixels = render_toy_pixels(&frame, px_size, false);
             let boxed = Box::new(pixels);
             let data_ptr = boxed.as_ptr() as *const c_void;
@@ -830,7 +842,7 @@ mod macos_impl {
                     if !cg_img.is_null() {
                         let layer: *mut AnyObject = msg_send![&*holder.view, layer];
                         if !layer.is_null() {
-                            let _: () = msg_send![layer, setContentsScale: 2.0_f64];
+                            let _: () = msg_send![layer, setContentsScale: backing_scale];
                             let _: () = msg_send![layer, setContents: cg_img as *mut AnyObject];
                         }
                         CGImageRelease(cg_img);
@@ -851,7 +863,6 @@ mod macos_impl {
                     holder.window.setIgnoresMouseEvents(!frame.clickable);
                     holder.last_clickable = frame.clickable;
                 }
-                holder.window.setFrameOrigin(ns_rect.origin);
                 if !holder.visible {
                     holder.window.orderFrontRegardless();
                     holder.visible = true;
@@ -880,8 +891,8 @@ mod windows_impl {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, GetWindowLongPtrW, RegisterClassExW, SetWindowLongPtrW,
         SetWindowPos, ShowWindow, UpdateLayeredWindow, GWL_EXSTYLE, HTCLIENT, HTTRANSPARENT,
-        HWND_TOPMOST, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
-        SW_SHOWNOACTIVATE, ULW_ALPHA, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCHITTEST,
+        HWND_TOPMOST, MA_NOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCHITTEST,
         WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
         WS_EX_TRANSPARENT, WS_POPUP,
     };
@@ -1020,7 +1031,8 @@ mod windows_impl {
 
             // SAFETY: Valid main-thread HWND and GDI objects created & destroyed in this scope.
             unsafe {
-                if holder.last_clickable != frame.clickable {
+                let clickable_changed = holder.last_clickable != frame.clickable;
+                if clickable_changed {
                     let cur = GetWindowLongPtrW(holder.hwnd, GWL_EXSTYLE);
                     let next = if frame.clickable {
                         cur & !(WS_EX_TRANSPARENT as isize)
@@ -1116,9 +1128,26 @@ mod windows_impl {
                         0,
                         0,
                         0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        SWP_NOMOVE
+                            | SWP_NOSIZE
+                            | SWP_NOACTIVATE
+                            | if clickable_changed {
+                                SWP_FRAMECHANGED
+                            } else {
+                                0
+                            },
                     );
                     holder.visible = true;
+                } else if clickable_changed {
+                    SetWindowPos(
+                        holder.hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    );
                 }
             }
         });

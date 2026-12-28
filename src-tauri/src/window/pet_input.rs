@@ -1005,7 +1005,7 @@ mod windows {
         gate: PassthroughGate,
         current_transparent: Option<bool>,
         last_cursor_pt: Option<(i32, i32)>,
-        last_probe_key: Option<(i32, i32, i32, i32)>,
+        last_probe_key: Option<(i32, i32, i32, i32, i32, i32)>,
         last_move_at: Instant,
         timer_interval_ms: u32,
         menu_timer_active: bool,
@@ -1266,7 +1266,7 @@ mod windows {
 
             let cursor_in_rect = got_rect
                 && !point_outside_rect(pt.x, pt.y, rect.left, rect.top, rect.right, rect.bottom);
-            let probe_key = (pt.x, pt.y, rect.left, rect.top);
+            let probe_key = (pt.x, pt.y, rect.left, rect.top, rect.right, rect.bottom);
 
             if !force_probe && entry.last_cursor_pt == Some(cur_pt) {
                 if !cursor_in_rect && entry.current_transparent == Some(true) && !entry.was_near {

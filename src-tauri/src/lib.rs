@@ -13,7 +13,7 @@ use crate::db::NoteRepository;
 use crate::state::AppState;
 use crate::window::drawer::{self, DRAWER_LABEL};
 use crate::window::geometry::DockSide;
-use crate::window::{pet, pet_hook, pet_memory, pet_rpg, sticky};
+use crate::window::{pet, pet_agent_hooks, pet_hook, pet_memory, pet_rpg, sticky};
 
 /// Idempotently flush all deferred in-memory state (pending sticky window bounds,
 /// dirty pet RPG/memory caches) and stop the local pet hook listener before app exit
@@ -205,6 +205,7 @@ pub fn run() {
             platform::tray::refresh_tray_click_through_state(&handle);
             pet_rpg::init_on_startup(&handle);
             pet_hook::sync_from_settings(&handle, &settings);
+            pet_agent_hooks::sync_enabled_agent_hooks_on_startup(&handle, settings.pet_hook_enabled);
             reminder::start(&handle);
 
             Ok(())

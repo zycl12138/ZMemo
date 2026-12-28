@@ -16,7 +16,7 @@ use crate::platform::{
 };
 use crate::state::AppState;
 use crate::window::drawer::{collect_monitors, DRAWER_LABEL, EVENT_SETTINGS_CHANGED};
-use crate::window::geometry::{DockSide, MonitorRect};
+use crate::window::geometry::{is_outer_edge, DockSide, MonitorRect};
 use crate::window::pet_events::{self, PetEventFrequency, MICRO_EVENT_LIFETIME};
 use crate::window::pet_input::{self, PetHitRegion};
 use crate::window::pet_memory::{self, CivilDate, MealSlot, PetLifeEventDto, PetMemorySummaryDto};
@@ -30,7 +30,7 @@ use crate::window::pet_physics::rest_pose::{
 };
 use crate::window::pet_physics::{
     compute_bottom_strip_x_bounds, compute_jump_to_perch, compute_release_velocity_scaled,
-    ensure_pet_on_visible_monitors, find_nearest_monitor_index,
+    ensure_pet_on_visible_monitors, find_horizontal_neighbor, find_nearest_monitor_index,
     find_nearest_screen_outer_edge_target, find_nearest_visible_window_climb_target,
     find_neighbor_below, has_horizontal_neighbor, initial_pet_position_for_size,
     is_window_perchable, is_window_top_occluded, monitor_scale_at, resolve_locomotion_anim,
@@ -635,6 +635,7 @@ struct PetRuntime {
     off_work_away: bool,
     off_work_exit_dir: f64,
     menu_open: bool,
+    display_change_pending: bool,
     pending_snap_move: Option<(f64, f64, f64, f64)>,
 }
 
@@ -751,6 +752,7 @@ impl PetRuntime {
             off_work_away: false,
             off_work_exit_dir: 1.0,
             menu_open: false,
+            display_change_pending: false,
             pending_snap_move: None,
         }
     }
@@ -781,10 +783,15 @@ impl PetRuntime {
         } = self.activity
         {
             if self.body.ball_active {
-                let scale = sanitize_scale(self.body.current_scale);
+                let body_scale = sanitize_scale(self.body.current_scale);
                 let stage = self.body.window_size.max(PET_WINDOW_SIZE);
-                let floor_world_y = self.body.y + (stage - 14.0) * scale;
-                let world_y = floor_world_y - ball_height * scale;
+                let floor_world_y = self.body.y + (stage - 14.0) * body_scale;
+                let world_y = floor_world_y - ball_height * body_scale;
+                let scale = if !self.cached_monitors.is_empty() {
+                    monitor_scale_at(&self.cached_monitors, ball_world_x, world_y)
+                } else {
+                    body_scale
+                };
                 return Some(NativeToyFrame {
                     kind: NativeToyKind::Ball,
                     world_x: ball_world_x,
@@ -803,7 +810,7 @@ impl PetRuntime {
         }
         if self.activity == PetActivity::PlayingToy {
             if let Some(session) = &self.active_toy_session {
-                return session.native_frame(&self.body, opacity);
+                return session.native_frame(&self.body, &self.cached_monitors, opacity);
             }
         }
         None
@@ -2085,6 +2092,8 @@ impl PetRuntime {
             find_nearest_monitor_index(monitors, self.body.center_x(), self.body.center_y())
         {
             let mon = &monitors[idx];
+            self.body
+                .sync_scale_preserving_feet(sanitize_scale(mon.scale_factor));
             let pet_sz = self.body.effective_window_size();
             let min_x = mon.work_x;
             let max_x = (mon.work_x + mon.work_width - pet_sz).max(min_x);
@@ -2630,8 +2639,11 @@ impl PetRuntime {
         self.drag_prev_vx = 0.0;
         self.last_drag_flip_at = None;
         self.drag_samples.clear();
-        let (init_x, init_y) = (self.body.x, self.body.y);
-        self.drag_samples.push((init_x, init_y, now));
+        // Record raw continuous cursor coordinates (not anchor-scaled window top-left) so
+        // crossing mixed-DPI Windows seams never injects an artificial jump into release velocity.
+        if let Some((cx, cy)) = cursor {
+            self.drag_samples.push((cx, cy, now));
+        }
         self.last_drag_emit = Some(now);
         self.activity = PetActivity::Idle;
         self.body.surface = PetSurface::Drag;
@@ -4096,10 +4108,26 @@ impl PetRuntime {
             let rx = (mon.work_x + mon.work_width - mon_size - pad).max(lx);
             (lx, rx)
         };
-        let target_x = if (self.body.x - left_x).abs() <= (self.body.x - right_x).abs() {
-            left_x
+        let target_x = if self.zone_mode == PetDesktopZoneMode::BottomStrip {
+            if (self.body.x - left_x).abs() <= (self.body.x - right_x).abs() {
+                left_x
+            } else {
+                right_x
+            }
         } else {
-            right_x
+            let left_outer = is_outer_edge(monitors, idx, DockSide::Left);
+            let right_outer = is_outer_edge(monitors, idx, DockSide::Right);
+            match (left_outer, right_outer) {
+                (true, false) => left_x,
+                (false, true) => right_x,
+                _ => {
+                    if (self.body.x - left_x).abs() <= (self.body.x - right_x).abs() {
+                        left_x
+                    } else {
+                        right_x
+                    }
+                }
+            }
         };
 
         self.body.chasing_cursor = false;
@@ -4625,17 +4653,27 @@ fn pick_zmemo_jump_target(
     monitors: &[MonitorRect],
 ) -> Option<(ExternalWindowRect, f64, f64)> {
     let current_key = body.anchored_window.map(|w| w.window_key).unwrap_or(0);
-    let candidates = zmemo_windows
+    let pet_cx = body.center_x();
+    let pet_mon = find_nearest_monitor_index(monitors, pet_cx, body.center_y());
+
+    let mut ranked: Vec<&ExternalWindowRect> = zmemo_windows
         .iter()
         .filter(|w| w.zmemo_type.is_some())
-        .filter(|w| current_key == 0 || w.window_key != current_key)
-        .chain(
-            zmemo_windows
-                .iter()
-                .filter(|w| w.zmemo_type.is_some() && current_key != 0 && w.window_key == current_key),
-        );
+        .collect();
+    ranked.sort_by(|a, b| {
+        let a_is_cur = current_key != 0 && a.window_key == current_key;
+        let b_is_cur = current_key != 0 && b.window_key == current_key;
+        let a_cx = a.x + a.width * 0.5;
+        let b_cx = b.x + b.width * 0.5;
+        let a_other_mon = find_nearest_monitor_index(monitors, a_cx, a.y + 10.0) != pet_mon;
+        let b_other_mon = find_nearest_monitor_index(monitors, b_cx, b.y + 10.0) != pet_mon;
+        a_is_cur
+            .cmp(&b_is_cur)
+            .then_with(|| a_other_mon.cmp(&b_other_mon))
+            .then_with(|| (a_cx - pet_cx).abs().total_cmp(&(b_cx - pet_cx).abs()))
+    });
 
-    for win in candidates {
+    for win in ranked {
         if let Some((vx, vy)) = compute_jump_to_perch(body, win, monitors) {
             return Some((*win, vx, vy));
         }
@@ -4909,6 +4947,41 @@ pub(crate) fn compute_pet_bubble_layout(
     )
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
+fn resolve_pet_window_frame_non_macos(
+    monitors: &[MonitorRect],
+    x: f64,
+    y: f64,
+    logical_window_size: f64,
+    cur_scale: f64,
+    wl: f64,
+    wr: f64,
+    wb: f64,
+) -> (f64, f64, f64, f64) {
+    let base_size = logical_window_size.max(PET_WINDOW_SIZE);
+    let safe_cur_scale = if cur_scale.is_finite() && cur_scale > 0.1 {
+        cur_scale
+    } else {
+        1.0
+    };
+    let scale = if !monitors.is_empty() {
+        monitor_scale_at(
+            monitors,
+            x + base_size * safe_cur_scale * 0.5,
+            y + base_size * safe_cur_scale * 0.5,
+        )
+    } else {
+        safe_cur_scale
+    };
+    let old_size = base_size * safe_cur_scale;
+    let new_size = base_size * scale;
+    let adj_x = x + (old_size - new_size) * 0.5;
+    let adj_y = y + (old_size - new_size);
+    let win_w = base_size + wl + wr;
+    let win_h = base_size + wb;
+    (adj_x - wl * scale, adj_y, win_w * scale, win_h * scale)
+}
+
 fn move_pet_window(
     win: &WebviewWindow,
     _monitors: &[MonitorRect],
@@ -4920,11 +4993,11 @@ fn move_pet_window(
     crate::diagnostics::record_pet_move();
     let base_size = logical_window_size.max(PET_WINDOW_SIZE);
     let (wl, wr, wb) = current_bubble_wings();
-    let win_w = base_size + wl + wr;
-    let win_h = base_size + wb;
     #[cfg(target_os = "macos")]
     {
         let _ = cur_scale;
+        let win_w = base_size + wl + wr;
+        let win_h = base_size + wb;
         let _ = platform::set_window_frame_logical(win, x - wl, y, win_w, win_h, None);
     }
     #[cfg(not(target_os = "macos"))]
@@ -4934,23 +5007,17 @@ fn move_pet_window(
         } else {
             win.scale_factor().unwrap_or(1.0).max(0.5)
         };
-        let scale = if !_monitors.is_empty() {
-            monitor_scale_at(
-                _monitors,
-                x + base_size * safe_cur_scale * 0.5,
-                y + base_size * safe_cur_scale * 0.5,
-            )
-        } else {
-            safe_cur_scale
-        };
-        let _ = platform::set_window_frame_desktop(
-            win,
-            x - wl * scale,
+        let (fx, fy, fw, fh) = resolve_pet_window_frame_non_macos(
+            _monitors,
+            x,
             y,
-            win_w * scale,
-            win_h * scale,
-            None,
+            base_size,
+            safe_cur_scale,
+            wl,
+            wr,
+            wb,
         );
+        let _ = platform::set_window_frame_desktop(win, fx, fy, fw, fh, None);
     }
 }
 
@@ -5054,13 +5121,13 @@ pub(crate) fn compute_pet_menu_layout(
     pet_window_size: f64,
     coord_scale: f64,
 ) -> (f64, f64, PetMenuLayoutDto) {
-    let scale = if coord_scale.is_finite() && coord_scale > 0.1 {
+    let init_scale = if coord_scale.is_finite() && coord_scale > 0.1 {
         coord_scale.clamp(0.5, 4.0)
     } else {
         1.0
     };
     let pet_size = pet_window_size.max(PET_WINDOW_SIZE);
-    let pet_desk = pet_size * scale;
+    let init_pet_desk = pet_size * init_scale;
     let gap = PET_MENU_GAP;
     let pad = PET_MENU_PAD;
 
@@ -5088,10 +5155,18 @@ pub(crate) fn compute_pet_menu_layout(
         );
     }
 
-    let mon_idx =
-        find_nearest_monitor_index(monitors, pet_x + pet_desk * 0.5, pet_y + pet_desk * 0.5)
-            .unwrap_or(0);
+    let mon_idx = find_nearest_monitor_index(
+        monitors,
+        pet_x + init_pet_desk * 0.5,
+        pet_y + init_pet_desk * 0.5,
+    )
+    .unwrap_or(0);
     let mon = &monitors[mon_idx];
+    #[cfg(not(target_os = "macos"))]
+    let scale = sanitize_scale(mon.scale_factor).clamp(0.5, 4.0);
+    #[cfg(target_os = "macos")]
+    let scale = init_scale;
+    let pet_desk = pet_size * scale;
     let mon_left = mon.work_x;
     let mon_top = mon.work_y;
     let mon_right = mon.work_x + mon.work_width;
@@ -5637,11 +5712,67 @@ impl PetRuntime {
                 self.body.surface = PetSurface::Floor;
                 snap_move = Some((self.body.x, self.body.y, self.body.window_size, scale));
             }
-            let mon_mid_x = mon.work_x + mon.work_width * 0.5;
-            if self.body.center_x() < mon_mid_x {
-                (-1.0, (mon.work_x - pet_sz * 0.25).min(self.body.x))
-            } else {
-                (1.0, (mon.work_x + mon.work_width - pet_sz * 0.75).max(self.body.x))
+            let left_outer = is_outer_edge(monitors, idx, DockSide::Left);
+            let right_outer = is_outer_edge(monitors, idx, DockSide::Right);
+            match (left_outer, right_outer) {
+                (true, false) => (-1.0, (mon.work_x - pet_sz * 0.25).min(self.body.x)),
+                (false, true) => (
+                    1.0,
+                    (mon.work_x + mon.work_width - pet_sz * 0.75).max(self.body.x),
+                ),
+                (true, true) => {
+                    let mon_mid_x = mon.work_x + mon.work_width * 0.5;
+                    if self.body.center_x() < mon_mid_x {
+                        (-1.0, (mon.work_x - pet_sz * 0.25).min(self.body.x))
+                    } else {
+                        (
+                            1.0,
+                            (mon.work_x + mon.work_width - pet_sz * 0.75).max(self.body.x),
+                        )
+                    }
+                }
+                (false, false) => {
+                    // Middle monitor in a 3+ horizontal row: drive to the closest true outer edge
+                    let mut left_idx = idx;
+                    let mut visited_l = vec![false; monitors.len()];
+                    visited_l[idx] = true;
+                    while let Some(n) = find_horizontal_neighbor(monitors, left_idx, DockSide::Left)
+                    {
+                        if visited_l[n] {
+                            break;
+                        }
+                        visited_l[n] = true;
+                        left_idx = n;
+                    }
+                    let mut right_idx = idx;
+                    let mut visited_r = vec![false; monitors.len()];
+                    visited_r[idx] = true;
+                    while let Some(n) =
+                        find_horizontal_neighbor(monitors, right_idx, DockSide::Right)
+                    {
+                        if visited_r[n] {
+                            break;
+                        }
+                        visited_r[n] = true;
+                        right_idx = n;
+                    }
+                    let l_mon = &monitors[left_idx];
+                    let r_mon = &monitors[right_idx];
+                    let dist_l = (self.body.center_x() - l_mon.work_x).abs();
+                    let dist_r = (r_mon.work_x + r_mon.work_width - self.body.center_x()).abs();
+                    if dist_l <= dist_r {
+                        let ls = l_mon.scale_factor.clamp(0.5, 4.0);
+                        let l_pet_sz = self.body.window_size.max(PET_WINDOW_SIZE) * ls;
+                        (-1.0, (l_mon.work_x - l_pet_sz * 0.25).min(self.body.x))
+                    } else {
+                        let rs = r_mon.scale_factor.clamp(0.5, 4.0);
+                        let r_pet_sz = self.body.window_size.max(PET_WINDOW_SIZE) * rs;
+                        (
+                            1.0,
+                            (r_mon.work_x + r_mon.work_width - r_pet_sz * 0.75).max(self.body.x),
+                        )
+                    }
+                }
             }
         } else {
             self.body.surface = PetSurface::Floor;
@@ -5696,34 +5827,58 @@ impl PetRuntime {
         self.body.sleeping = false;
         self.deep_sleep_active = false;
 
-        let enter_from_left = self.off_work_exit_dir < 0.0;
-        let drive_dir = if enter_from_left { 1.0 } else { -1.0 };
+        let mut enter_from_left = self.off_work_exit_dir < 0.0;
 
-        let (start_x, start_y, scale, target_x) = if let Some(idx) =
+        let (start_x, start_y, scale, target_x, drive_dir) = if let Some(mut idx) =
             find_nearest_monitor_index(monitors, self.body.center_x(), self.body.center_y())
                 .or_else(|| if monitors.is_empty() { None } else { Some(0) })
         {
+            let enter_side = if enter_from_left {
+                DockSide::Left
+            } else {
+                DockSide::Right
+            };
+            if !is_outer_edge(monitors, idx, enter_side) {
+                let mut cur = idx;
+                let mut visited = vec![false; monitors.len()];
+                visited[cur] = true;
+                while let Some(n) = find_horizontal_neighbor(monitors, cur, enter_side) {
+                    if visited[n] {
+                        break;
+                    }
+                    visited[n] = true;
+                    cur = n;
+                }
+                if is_outer_edge(monitors, cur, enter_side) {
+                    idx = cur;
+                } else if is_outer_edge(monitors, idx, enter_side.opposite()) {
+                    enter_from_left = !enter_from_left;
+                }
+            }
             let mon = &monitors[idx];
             let s = mon.scale_factor.clamp(0.5, 4.0);
             let pet_sz = self.body.window_size.max(PET_WINDOW_SIZE) * s;
             let floor_y = (mon.work_y + mon.work_height - pet_sz).max(mon.work_y);
             let inset = (mon.work_width * 0.18).clamp(110.0 * s, 260.0 * s);
+            let dir = if enter_from_left { 1.0 } else { -1.0 };
             if enter_from_left {
                 let sx = mon.work_x;
                 let tx = (mon.work_x + inset).min((mon.work_x + mon.work_width - pet_sz).max(sx));
-                (sx, floor_y, s, tx)
+                (sx, floor_y, s, tx, dir)
             } else {
                 let sx = (mon.work_x + mon.work_width - pet_sz).max(mon.work_x);
                 let tx = (sx - inset).max(mon.work_x);
-                (sx, floor_y, s, tx)
+                (sx, floor_y, s, tx, dir)
             }
         } else {
             let s = self.body.current_scale.clamp(0.5, 4.0);
+            let dir = if enter_from_left { 1.0 } else { -1.0 };
             (
                 self.body.x,
                 self.body.y,
                 s,
-                self.body.x + drive_dir * 160.0 * s,
+                self.body.x + dir * 160.0 * s,
+                dir,
             )
         };
 
@@ -5810,7 +5965,9 @@ impl PetRuntime {
             TaxiStage::BoardTaxi => {
                 if now >= stage_ends_at {
                     stage = TaxiStage::DriveAway;
-                    stage_ends_at = now + Duration::from_millis(3800);
+                    let drive_dist = (target_x - self.body.x).abs();
+                    let drive_secs = (drive_dist / (320.0 * scale) + 1.5).clamp(3.8, 9.0);
+                    stage_ends_at = now + Duration::from_millis((drive_secs * 1000.0) as u64);
                     speed = 115.0 * scale;
                     phase_accum = 0.0;
                     phase_b = false;
@@ -6823,6 +6980,25 @@ fn emit_state(app: &AppHandle, dto: &DesktopPetStateDto) {
     let _ = app.emit_to(DESKTOP_PET_LABEL, EVENT_DESKTOP_PET_STATE, dto);
 }
 
+/// Wake the pet controller immediately when displays are plugged, unplugged, or rearranged so
+/// off-screen or screen-edge-climbing pets recover immediately instead of waiting for idle polling.
+pub fn notify_display_changed() {
+    let should_wake = if let Ok(mut rt) = engine().inner.lock() {
+        if rt.active {
+            rt.display_change_pending = true;
+            rt.next_monitor_check_at = Instant::now();
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if should_wake {
+        engine().wake.notify_all();
+    }
+}
+
 /// Wake the pet controller immediately when an anchored ZMemo window moves, focuses, collapses, or closes.
 pub fn notify_zmemo_window_changed() {
     let should_wake = if let Ok(mut rt) = engine().inner.lock() {
@@ -7442,10 +7618,9 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
         let build_visible = false;
         #[cfg(not(target_os = "windows"))]
         let build_visible = initial_focus_mode != PetFocusMode::Hidden;
-        match WebviewWindowBuilder::new(app, DESKTOP_PET_LABEL, url)
+        let builder = WebviewWindowBuilder::new(app, DESKTOP_PET_LABEL, url)
             .title("ZMemo Pet")
             .inner_size(dto.window_size, dto.window_size)
-            .position(dto.x, dto.y)
             .transparent(true)
             .decorations(false)
             .shadow(false)
@@ -7455,8 +7630,13 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
             .content_protected(settings.content_protected)
             // Clicking the pet from another app must reach it at once, not just activate ZMemo.
             .accept_first_mouse(true)
-            .visible(build_visible)
-            .build()
+            .visible(build_visible);
+        // On Windows, `dto.x`/`dto.y` are physical virtual-desktop pixels while `position()` takes
+        // logical coordinates; omit `position()` on Windows because the window builds hidden and
+        // `move_pet_window` sets the exact physical frame immediately before showing.
+        #[cfg(not(target_os = "windows"))]
+        let builder = builder.position(dto.x, dto.y);
+        match builder.build()
         {
             Ok(win) => {
                 // Re-verify runtime generation and live settings immediately after build() so
@@ -7872,7 +8052,9 @@ fn step_active_drag(
         .map(|s| now.saturating_duration_since(s.2) >= Duration::from_millis(8))
         .unwrap_or(true);
     if should_sample {
-        rt.drag_samples.push((next_x, next_y, now));
+        // Record raw continuous cursor coordinates so crossing mixed-DPI Windows seams never
+        // introduces a `drag_anchor * delta_scale` discontinuity into release velocity.
+        rt.drag_samples.push((cursor.0, cursor.1, now));
         if rt.drag_samples.len() > 14 {
             let excess = rt.drag_samples.len() - 14;
             rt.drag_samples.drain(0..excess);
@@ -9340,6 +9522,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
         let mut pomodoro_due_check = false;
         let mut expedition_due_check = false;
         let mut hook_refresh_due = false;
+        let mut display_change_due = false;
         let (
             activity,
             dragging,
@@ -9363,6 +9546,10 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             };
             if !rt.active || rt.generation != my_gen {
                 return;
+            }
+            if rt.display_change_pending {
+                rt.display_change_pending = false;
+                display_change_due = true;
             }
 
             // Hidden focus mode: park indefinitely on Condvar (0% CPU, 0% GPU) until woken!
@@ -9716,6 +9903,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                         if !pomodoro_due_check
                             && !expedition_due_check
                             && !hook_refresh_due
+                            && !display_change_due
                             && !need_fullscreen_for_events
                             && !need_cursor_for_idle
                             && next_wake > now
@@ -9787,6 +9975,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             }
         }
         if screen_locked && !dragging {
+            pet_toy_window::sync_native_toy(&app, None);
             let cleared_dto = {
                 let mut guard = match engine().inner.lock() {
                     Ok(g) => g,
@@ -9834,11 +10023,13 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
         let dt = now.duration_since(last_tick).as_secs_f64().clamp(0.008, 0.05);
         last_tick = now;
 
-        // Skip monitor enumeration while sleeping next to a stationary cursor in chasing mode.
+        // Skip monitor enumeration while sleeping next to a stationary cursor in chasing mode,
+        // unless a display hotplug/arrangement notification just arrived.
         let chasing_asleep = matches!(activity, PetActivity::Chasing { .. }) && is_sleeping;
-        if !chasing_asleep
-            && (cached_monitors.is_empty()
-                || now.duration_since(monitors_refreshed_at) >= Duration::from_millis(450))
+        if display_change_due
+            || (!chasing_asleep
+                && (cached_monitors.is_empty()
+                    || now.duration_since(monitors_refreshed_at) >= Duration::from_millis(450)))
         {
             let fresh = collect_desktop_monitors(&app);
             if !fresh.is_empty() {
@@ -9848,6 +10039,17 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                 }
             }
             monitors_refreshed_at = now;
+        }
+        if display_change_due {
+            let menu_was_open = engine()
+                .inner
+                .lock()
+                .map(|rt| rt.menu_open)
+                .unwrap_or(false);
+            if menu_was_open {
+                close_menu_window_if_open(&app, &cached_monitors);
+                let _ = app.emit_to(DESKTOP_PET_LABEL, pet_input::EVENT_PET_MENU_DISMISS, ());
+            }
         }
 
         // Dedicated 60fps cross-screen dragging branch
@@ -10128,8 +10330,28 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
             }
 
             // Monitor unplug / layout change recovery: never leave pet stranded off-screen!
-            if now >= rt.next_monitor_check_at || matches!(activity, PetActivity::Idle) {
+            if display_change_due || now >= rt.next_monitor_check_at || matches!(activity, PetActivity::Idle) {
+                if display_change_due
+                    && matches!(
+                        rt.body.surface,
+                        PetSurface::ClimbLeft | PetSurface::ClimbRight
+                    )
+                    && rt.body.screen_edge_climb.is_some()
+                    && validate_supporting_surface(&mut rt.body, &cached_monitors, &cached_all_windows)
+                {
+                    rt.activity = PetActivity::Airborne {
+                        allow_wall_catch: false,
+                    };
+                    emit_dto = Some(rt.dto());
+                }
                 if !rt.menu_open && ensure_pet_on_visible_monitors(&mut rt.body, &cached_monitors) {
+                    if rt.body.surface == PetSurface::Air
+                        && !matches!(rt.activity, PetActivity::Chasing { .. })
+                    {
+                        rt.activity = PetActivity::Airborne {
+                            allow_wall_catch: false,
+                        };
+                    }
                     moved_to = Some((rt.body.x, rt.body.y, rt.body.window_size, rt.body.current_scale));
                     emit_dto = Some(rt.dto());
                 }
@@ -10732,6 +10954,7 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             );
                         let is_patting = pat_until.map(|t| now < t).unwrap_or(false);
                         let hold_in_place = is_patting || now < chase_delay_until;
+                        let prev_ball_y = rt.body.y;
                         let step_res = step_world_ball(
                             &mut rt.body,
                             &mut ball_world_x,
@@ -10745,7 +10968,12 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
                             hold_in_place,
                             dt,
                         );
-                        if step_res.pet_moved {
+                        crate::window::pet_skits::smooth_align_floor_y(
+                            &mut rt.body,
+                            &cached_monitors,
+                            dt,
+                        );
+                        if step_res.pet_moved || (rt.body.y - prev_ball_y).abs() > 0.05 {
                             moved_to = Some((
                                 rt.body.x,
                                 rt.body.y,
@@ -11337,12 +11565,30 @@ fn controller_loop(app: AppHandle, my_gen: u64) {
         if let (Some(win), Some((x, y, win_size, cur_scale))) =
             (app.get_webview_window(DESKTOP_PET_LABEL), moved_to)
         {
-            let menu_is_open = engine()
+            let (menu_is_open, can_sync_wings) = engine()
                 .inner
                 .lock()
-                .map(|rt| rt.menu_open)
-                .unwrap_or(false);
+                .map(|rt| {
+                    let ok_wings = rt.active
+                        && !rt.dragging
+                        && !rt.menu_open
+                        && !rt.off_work_away
+                        && rt.focus_mode != PetFocusMode::Hidden;
+                    (rt.menu_open, ok_wings)
+                })
+                .unwrap_or((false, false));
             if !menu_is_open {
+                // Sync bubble wings BEFORE `move_pet_window` when emitting a DTO on the same tick
+                // so wings & position apply atomically in one OS frame move instead of double-moving.
+                if can_sync_wings {
+                    if let Some(ref dto) = emit_dto {
+                        set_bubble_wings((
+                            dto.bubble_wing_left,
+                            dto.bubble_wing_right,
+                            dto.bubble_wing_bottom,
+                        ));
+                    }
+                }
                 move_pet_window(&win, &cached_monitors, x, y, win_size, cur_scale);
             }
         }
@@ -15319,6 +15565,273 @@ mod tests {
         assert!(
             throw_travel >= 220.0,
             "throw toy chase should sprint >= 220px, moved {throw_travel:.1}px"
+        );
+    }
+
+    #[test]
+    fn mixed_dpi_drag_release_across_seam_never_explodes_velocity() {
+        let left_1x = MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+            work_x: 0.0,
+            work_y: 0.0,
+            work_width: 1920.0,
+            work_height: 1040.0,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let right_2x = MonitorRect {
+            x: 1920.0,
+            y: 0.0,
+            width: 3840.0,
+            height: 2160.0,
+            work_x: 1920.0,
+            work_y: 0.0,
+            work_width: 3840.0,
+            work_height: 2080.0,
+            scale_factor: 2.0,
+            is_primary: false,
+        };
+        let monitors = vec![left_1x, right_2x];
+
+        let t0 = Instant::now();
+        let mut rt = PetRuntime::new_at(t0);
+        rt.active = true;
+        rt.body.sprite_width = 128.0;
+        rt.body.window_size = 284.0;
+        rt.body.current_scale = 1.0;
+        rt.body.x = 1770.0;
+        rt.body.y = 500.0;
+
+        // Gently drag rightward at +250 px/s (+4px per 16ms) across the 1.0x -> 2.0x seam at x=1920
+        rt.begin_drag(142.0, 100.0, Some((1912.0, 600.0)), t0);
+        let _ = step_active_drag(&mut rt, (1916.0, 600.0), 1.0, t0 + Duration::from_millis(16));
+        let _ = step_active_drag(&mut rt, (1920.0, 600.0), 1.0, t0 + Duration::from_millis(32));
+        // Seam crossed -> anchor_scale flips 1.0 -> 2.0, shifting window top-left by ~142px in 16ms
+        let _ = step_active_drag(&mut rt, (1924.0, 600.0), 2.0, t0 + Duration::from_millis(48));
+        let _ = step_active_drag(&mut rt, (1928.0, 600.0), 2.0, t0 + Duration::from_millis(64));
+
+        // Release within 32ms of crossing the seam: must retain gentle +250 px/s velocity, NOT -2600 px/s!
+        let _ = finish_drag_inner(&mut rt, &monitors, &[], t0 + Duration::from_millis(64));
+        assert!(
+            rt.body.vx > 0.0 && rt.body.vx < 500.0,
+            "gentle drag across 1x->2x seam must release gently forward, got vx={:.1}",
+            rt.body.vx
+        );
+        assert!(
+            rt.body.vy.abs() < 80.0,
+            "horizontal drag across 1x->2x seam must not explode vy, got vy={:.1}",
+            rt.body.vy
+        );
+
+        // Also verify non-macOS `resolve_pet_window_frame_non_macos` preserves visual feet on scale delta
+        let (fx, fy, fw, fh) = resolve_pet_window_frame_non_macos(
+            &monitors,
+            1940.0,
+            500.0 - PET_WINDOW_SIZE,
+            PET_WINDOW_SIZE,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        assert!((fw - PET_WINDOW_SIZE * 2.0).abs() < 1e-6);
+        assert!((fh - PET_WINDOW_SIZE * 2.0).abs() < 1e-6);
+        assert!(
+            ((fy + fh) - 500.0).abs() < 1e-6,
+            "rescaled pet frame must preserve visual feet_y=500, got {}",
+            fy + fh
+        );
+        assert!(
+            ((fx + fw * 0.5) - (1940.0 + PET_WINDOW_SIZE * 0.5)).abs() < 1e-6,
+            "rescaled pet frame must preserve visual center_x"
+        );
+    }
+
+    #[test]
+    fn dual_monitor_off_work_taxi_and_edge_peekaboo_use_outer_edges_only() {
+        let left = MonitorRect::simple(-1920.0, 0.0, 1920.0, 1080.0, false);
+        let right = MonitorRect::simple(0.0, 0.0, 1920.0, 1080.0, true);
+        let monitors = vec![left, right];
+
+        let mut now = Instant::now();
+
+        // 1. Off-work taxi on Right monitor near inner seam (x=80) MUST drive RIGHT to true outer edge
+        let mut rt_right = PetRuntime::new_at(now);
+        rt_right.active = true;
+        rt_right.body.x = 80.0;
+        rt_right.body.y = 1080.0 - PET_WINDOW_SIZE;
+        rt_right.body.surface = PetSurface::Floor;
+        rt_right.start_taxi_off_work(now, &monitors, "bye".to_string());
+        match rt_right.activity {
+            PetActivity::TaxiCommute {
+                drive_dir,
+                target_x,
+                ..
+            } => {
+                assert!(
+                    drive_dir > 0.0,
+                    "right-monitor taxi near seam must drive RIGHT to true outer edge"
+                );
+                assert!(target_x >= 1920.0 - PET_WINDOW_SIZE);
+            }
+            other => panic!("expected TaxiCommute, got {other:?}"),
+        }
+
+        // Complete departure & verify return taxi enters from the same true RIGHT outer edge
+        now += Duration::from_millis(1700);
+        rt_right.step_taxi_commute(now, 0.033);
+        now += Duration::from_millis(1200);
+        rt_right.step_taxi_commute(now, 0.033);
+        now += Duration::from_millis(800);
+        rt_right.step_taxi_commute(now, 0.033);
+        let mut hid = false;
+        for _ in 0..240 {
+            now += Duration::from_millis(33);
+            if rt_right.step_taxi_commute(now, 0.033).1 {
+                hid = true;
+                break;
+            }
+        }
+        assert!(hid && rt_right.off_work_away);
+        let _ = rt_right.start_taxi_work_return(now, &monitors);
+        assert!((rt_right.body.x - (1920.0 - PET_WINDOW_SIZE)).abs() < 1.0);
+        match rt_right.activity {
+            PetActivity::TaxiCommute { drive_dir, .. } => assert!(drive_dir < 0.0),
+            other => panic!("expected return TaxiCommute, got {other:?}"),
+        }
+
+        // 2. Off-work taxi on Left monitor near inner seam (x=-260) MUST drive LEFT to true outer edge
+        let mut rt_left = PetRuntime::new_at(now);
+        rt_left.active = true;
+        rt_left.body.x = -260.0;
+        rt_left.body.y = 1080.0 - PET_WINDOW_SIZE;
+        rt_left.body.surface = PetSurface::Floor;
+        rt_left.start_taxi_off_work(now, &monitors, "bye".to_string());
+        match rt_left.activity {
+            PetActivity::TaxiCommute {
+                drive_dir,
+                target_x,
+                ..
+            } => {
+                assert!(
+                    drive_dir < 0.0,
+                    "left-monitor taxi near seam must drive LEFT to true outer edge"
+                );
+                assert!(target_x <= -1920.0);
+            }
+            other => panic!("expected TaxiCommute, got {other:?}"),
+        }
+
+        // 3. EdgePeekaboo on Right monitor near inner seam MUST target true Right outer edge (never x=0)
+        let mut peek_right_body = PetBody {
+            x: 80.0,
+            y: 1080.0 - PET_WINDOW_SIZE,
+            surface: PetSurface::Floor,
+            ..Default::default()
+        };
+        let (skit_r, _) = SkitSession::start_edge_peekaboo(
+            now,
+            &mut peek_right_body,
+            &monitors,
+            PetDesktopZoneMode::Free,
+            60,
+            PetStripAlign::Center,
+            0,
+        );
+        match skit_r {
+            SkitSession::EdgePeekaboo {
+                edge_is_right,
+                edge_target_x,
+                ..
+            } => {
+                assert!(edge_is_right, "EdgePeekaboo on Right monitor must pick Right outer edge");
+                assert!((edge_target_x - (1920.0 - PET_WINDOW_SIZE)).abs() < 1.0);
+            }
+            other => panic!("expected EdgePeekaboo, got {other:?}"),
+        }
+
+        // 4. EdgePeekaboo on Left monitor near inner seam MUST target true Left outer edge (never x=0)
+        let mut peek_left_body = PetBody {
+            x: -260.0,
+            y: 1080.0 - PET_WINDOW_SIZE,
+            surface: PetSurface::Floor,
+            ..Default::default()
+        };
+        let (skit_l, _) = SkitSession::start_edge_peekaboo(
+            now,
+            &mut peek_left_body,
+            &monitors,
+            PetDesktopZoneMode::Free,
+            60,
+            PetStripAlign::Center,
+            0,
+        );
+        match skit_l {
+            SkitSession::EdgePeekaboo {
+                edge_is_right,
+                edge_target_x,
+                ..
+            } => {
+                assert!(!edge_is_right, "EdgePeekaboo on Left monitor must pick Left outer edge");
+                assert!((edge_target_x - (-1920.0)).abs() < 1.0);
+            }
+            other => panic!("expected EdgePeekaboo, got {other:?}"),
+        }
+
+        // 5. Laser toy tracks cursor across connected monitors AND resolves toy DPI scale at toy coords
+        let left_1x = MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+            work_x: 0.0,
+            work_y: 0.0,
+            work_width: 1920.0,
+            work_height: 1080.0,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let right_15x = MonitorRect {
+            x: 1920.0,
+            y: 0.0,
+            width: 2560.0,
+            height: 1080.0,
+            work_x: 1920.0,
+            work_y: 0.0,
+            work_width: 2560.0,
+            work_height: 1080.0,
+            scale_factor: 1.5,
+            is_primary: false,
+        };
+        let mixed = vec![left_1x, right_15x];
+        let mut rt_laser = PetRuntime::new_at(now);
+        rt_laser.active = true;
+        rt_laser.update_cached_monitors(&mixed);
+        rt_laser.body.x = 1600.0;
+        rt_laser.body.y = 1080.0 - PET_WINDOW_SIZE;
+        rt_laser.body.surface = PetSurface::Floor;
+        assert!(rt_laser.start_toy_laser(now, &mixed, Some((1750.0, 960.0))));
+        // Move cursor smoothly across onto the Right 1.5x monitor
+        for step in 1..=45 {
+            let t = now + Duration::from_millis(step * 33);
+            let cursor_x = 2400.0 + (step as f64) * 5.0;
+            rt_laser.step_active_toy(t, 0.033, &mixed, Some((cursor_x, 960.0)), 14);
+        }
+        let frame = rt_laser
+            .active_native_toy_frame()
+            .expect("laser native frame must be active");
+        assert!(
+            frame.world_x > 1920.0,
+            "laser must follow cursor onto adjacent monitor, got world_x={:.1}",
+            frame.world_x
+        );
+        assert!(
+            (frame.scale - 1.5).abs() < 1e-6,
+            "native toy frame on 1.5x monitor must resolve scale=1.5, got {}",
+            frame.scale
         );
     }
 }

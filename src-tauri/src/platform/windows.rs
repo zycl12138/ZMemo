@@ -908,12 +908,12 @@ unsafe fn set_desktop_pet_click_through_hwnd(hwnd: HWND, enabled: bool) -> Resul
 
     if SetWindowPos(
         hwnd,
-        HWND_TOPMOST,
+        std::ptr::null_mut(),
         0,
         0,
         0,
         0,
-        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
     ) == 0
     {
         let err_code = GetLastError();
@@ -922,7 +922,7 @@ unsafe fn set_desktop_pet_click_through_hwnd(hwnd: HWND, enabled: bool) -> Resul
             reset_desktop_pet_window_state();
         }
         return Err(format!(
-            "SetWindowPos(HWND_TOPMOST) failed after click-through update (enabled={enabled}, win32={err_code})"
+            "SetWindowPos(SWP_FRAMECHANGED) failed after click-through update (enabled={enabled}, win32={err_code})"
         ));
     }
 
@@ -1457,6 +1457,9 @@ pub fn set_window_frame_physical(
                     retry_flags,
                 )
             };
+            if window.label() == crate::window::pet::DESKTOP_PET_LABEL {
+                crate::window::pet_input::reapply_for_scale_change(window);
+            }
         }
     }
 

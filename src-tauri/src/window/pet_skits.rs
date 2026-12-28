@@ -1,12 +1,14 @@
 use std::time::{Duration, Instant};
 
 use crate::db::PetToyStateDto;
-use crate::window::geometry::MonitorRect;
+use crate::window::geometry::{is_outer_edge, DockSide, MonitorRect};
 use crate::window::pet_physics::habits::HabitProfile;
 use crate::window::pet_physics::{
-    compute_bottom_strip_x_bounds, find_nearest_monitor_index, paw_reach_physical,
-    resolve_locomotion_anim, sanitize_scale, step_walk_toward_x, PetBody, PetDesktopZoneMode,
-    PetFacing, PetStripAlign, PetSurface, WalkTowardStatus, PET_CHASE_ACCEL, PET_WINDOW_SIZE,
+    compute_bottom_strip_x_bounds, find_horizontal_neighbor, find_nearest_monitor_index,
+    find_nearest_screen_outer_edge_target, monitor_scale_at, paw_reach_physical,
+    resolve_locomotion_anim, sanitize_scale, step_walk_toward_x, ClimbTargetKind, PetBody,
+    PetDesktopZoneMode, PetFacing, PetStripAlign, PetSurface, WalkTowardStatus, PET_CHASE_ACCEL,
+    PET_WINDOW_SIZE,
 };
 use crate::window::pet_toy_window::{NativeToyFrame, NativeToyKind};
 
@@ -118,8 +120,108 @@ pub fn throw_toy_kind_for_profile(profile: HabitProfile) -> &'static str {
     }
 }
 
+/// Expand horizontally from `start_idx` across horizontally adjacent monitors sharing a
+/// compatible floor baseline (`<= 80 * scale` vertical delta) so `Free`-mode toys can roam
+/// across horizontal multi-monitor seams without an artificial wall or tick-1 clamp teleport.
+fn connected_free_floor_span(
+    monitors: &[MonitorRect],
+    start_idx: usize,
+    logical_window_size: f64,
+) -> (f64, f64, f64, f64) {
+    let base = &monitors[start_idx];
+    let base_scale = sanitize_scale(base.scale_factor);
+    let base_pet_sz = logical_window_size.max(PET_WINDOW_SIZE) * base_scale;
+
+    let mut min_x = base.work_x;
+    let mut max_right = base.work_x + base.work_width;
+    let mut min_top = base.work_y;
+    let mut max_bottom = base.work_y + base.work_height;
+    let mut right_edge_pet_sz = base_pet_sz;
+
+    let compatible = |a: &MonitorRect, b: &MonitorRect| -> bool {
+        let a_scale = sanitize_scale(a.scale_factor);
+        let b_scale = sanitize_scale(b.scale_factor);
+        let a_floor = a.work_y + a.work_height;
+        let b_floor = b.work_y + b.work_height;
+        (a_floor - b_floor).abs() <= 80.0 * a_scale.max(b_scale)
+    };
+
+    let mut visited = vec![false; monitors.len()];
+    visited[start_idx] = true;
+
+    let mut cur = start_idx;
+    while let Some(left_idx) = find_horizontal_neighbor(monitors, cur, DockSide::Left) {
+        if visited[left_idx] || !compatible(&monitors[cur], &monitors[left_idx]) {
+            break;
+        }
+        visited[left_idx] = true;
+        let m = &monitors[left_idx];
+        min_x = min_x.min(m.work_x);
+        min_top = min_top.min(m.work_y);
+        max_bottom = max_bottom.max(m.work_y + m.work_height);
+        cur = left_idx;
+    }
+
+    cur = start_idx;
+    while let Some(right_idx) = find_horizontal_neighbor(monitors, cur, DockSide::Right) {
+        if visited[right_idx] || !compatible(&monitors[cur], &monitors[right_idx]) {
+            break;
+        }
+        visited[right_idx] = true;
+        let m = &monitors[right_idx];
+        let m_right = m.work_x + m.work_width;
+        if m_right > max_right {
+            max_right = m_right;
+            right_edge_pet_sz =
+                logical_window_size.max(PET_WINDOW_SIZE) * sanitize_scale(m.scale_factor);
+        }
+        min_top = min_top.min(m.work_y);
+        max_bottom = max_bottom.max(m.work_y + m.work_height);
+        cur = right_idx;
+    }
+
+    let max_x = (max_right - right_edge_pet_sz).max(min_x);
+    (min_x, max_x, min_top, max_bottom)
+}
+
+/// Smoothly step `body.x` inside `[min_x, max_x]` without teleporting on tick 1 if `body.x`
+/// started slightly outside (e.g., straddling an inter-monitor seam).
+#[inline]
+fn step_x_clamped_smooth(cur_x: f64, next_x: f64, min_x: f64, max_x: f64) -> f64 {
+    if cur_x < min_x {
+        next_x.max(cur_x).min(max_x)
+    } else if cur_x > max_x {
+        next_x.min(cur_x).max(min_x)
+    } else {
+        next_x.clamp(min_x, max_x)
+    }
+}
+
+/// Smoothly align a floor-standing pet's `y` when crossing onto a horizontally adjacent monitor
+/// whose taskbar/dock baseline differs slightly (within the `connected_free_floor_span` tolerance).
+pub fn smooth_align_floor_y(body: &mut PetBody, monitors: &[MonitorRect], dt: f64) {
+    if body.surface != PetSurface::Floor || monitors.is_empty() {
+        return;
+    }
+    let Some(idx) = find_nearest_monitor_index(monitors, body.center_x(), body.center_y()) else {
+        return;
+    };
+    let mon = &monitors[idx];
+    let scale = sanitize_scale(mon.scale_factor);
+    body.sync_scale_preserving_feet(scale);
+    let pet_sz = body.effective_window_size();
+    let target_y = (mon.work_y + mon.work_height - pet_sz).max(mon.work_y);
+    let dy = target_y - body.y;
+    if dy.abs() <= 0.5 {
+        body.y = target_y;
+    } else {
+        let max_step = (180.0 * scale * dt).max(1.0);
+        body.y += dy.clamp(-max_step, max_step);
+    }
+}
+
 /// Resolve the horizontal `(min_x, max_x)` bounds for the pet window's top-left `x` inside the
-/// current allowed zone (anchored `WindowTop`, `BottomStrip`, or full monitor work area).
+/// current allowed zone (anchored `WindowTop`, `BottomStrip`, or connected `Free` floor span).
 pub fn allowed_pet_x_bounds(
     body: &PetBody,
     monitors: &[MonitorRect],
@@ -161,15 +263,9 @@ pub fn allowed_pet_x_bounds(
             );
         }
 
-        let min_x = mon.work_x;
-        let max_x = (mon.work_x + mon.work_width - m_pet_sz).max(min_x);
-        return (
-            min_x,
-            max_x,
-            mon.work_y,
-            mon.work_y + mon.work_height,
-            m_scale,
-        );
+        let (min_x, max_x, work_top, work_bottom) =
+            connected_free_floor_span(monitors, idx, body.window_size);
+        return (min_x, max_x, work_top, work_bottom, m_scale);
     }
 
     (
@@ -624,15 +720,26 @@ impl ToySession {
     }
 
     /// Build the independent native toy sprite frame (true world screen coordinates) for the
-    /// zero-WebView native overlay window.
-    pub fn native_frame(&self, body: &PetBody, opacity: f64) -> Option<NativeToyFrame> {
-        let scale = sanitize_scale(body.current_scale);
+    /// zero-WebView native overlay window, resolving DPI scale at the toy's actual world position.
+    pub fn native_frame(
+        &self,
+        body: &PetBody,
+        monitors: &[MonitorRect],
+        opacity: f64,
+    ) -> Option<NativeToyFrame> {
+        let resolve_scale = |wx: f64, wy: f64| -> f64 {
+            if !monitors.is_empty() {
+                monitor_scale_at(monitors, wx, wy)
+            } else {
+                sanitize_scale(body.current_scale)
+            }
+        };
         match self {
             Self::Laser(st) => Some(NativeToyFrame {
                 kind: NativeToyKind::Laser,
                 world_x: st.target_x,
                 world_y: st.target_y,
-                scale,
+                scale: resolve_scale(st.target_x, st.target_y),
                 vx: 0.0,
                 vy: 0.0,
                 rot_rad: 0.0,
@@ -646,7 +753,7 @@ impl ToySession {
                 kind,
                 world_x: st.world_x,
                 world_y: st.world_y,
-                scale,
+                scale: resolve_scale(st.world_x, st.world_y),
                 vx: st.vx,
                 vy: st.vy,
                 rot_rad: 0.0,
@@ -660,7 +767,7 @@ impl ToySession {
                 kind,
                 world_x: st.world_x,
                 world_y: st.world_y,
-                scale,
+                scale: resolve_scale(st.world_x, st.world_y),
                 vx: st.vx,
                 vy: st.vy,
                 rot_rad: 0.0,
@@ -845,25 +952,29 @@ fn step_laser_toy(
         st.phase = (st.phase + 1) % 3;
     }
 
-    // Track cursor motion inside the monitor work area without OS hooks
+    // Track cursor motion across ALL monitors without OS hooks
     let mut cursor_in_work_area = false;
     if let Some((cx, cy)) = cursor {
-        let in_mon = if let Some(idx) =
-            find_nearest_monitor_index(monitors, body.center_x(), body.center_y())
-        {
-            let m = &monitors[idx];
-            cx >= m.work_x
-                && cx <= m.work_x + m.work_width
-                && cy >= m.work_y
-                && cy <= m.work_y + m.work_height
-        } else {
+        let in_any_mon = if monitors.is_empty() {
             true
+        } else {
+            monitors.iter().any(|m| {
+                cx >= m.work_x
+                    && cx <= m.work_x + m.work_width
+                    && cy >= m.work_y
+                    && cy <= m.work_y + m.work_height
+            })
         };
-        if in_mon {
+        if in_any_mon {
             cursor_in_work_area = true;
+            let cursor_scale = if monitors.is_empty() {
+                scale
+            } else {
+                monitor_scale_at(monitors, cx, cy)
+            };
             let moved_cursor = st
                 .last_cursor
-                .map(|(px, py)| (cx - px).hypot(cy - py) >= 4.0 * scale)
+                .map(|(px, py)| (cx - px).hypot(cy - py) >= 4.0 * cursor_scale)
                 .unwrap_or(false);
             if moved_cursor {
                 st.last_cursor_moved_at = Some(now);
@@ -975,8 +1086,10 @@ fn step_laser_toy(
             body.vx += dv;
 
             let old_x = body.x;
-            body.x = (body.x + body.vx * dt).clamp(min_x, max_x);
-            if (body.x - old_x).abs() > 0.05 {
+            let old_y = body.y;
+            body.x = step_x_clamped_smooth(body.x, body.x + body.vx * dt, min_x, max_x);
+            smooth_align_floor_y(body, monitors, dt);
+            if (body.x - old_x).abs() > 0.05 || (body.y - old_y).abs() > 0.05 {
                 eff.moved = true;
             }
             if dx < -2.0 {
@@ -1175,8 +1288,10 @@ fn step_floating_toy(
             let max_dv = PET_CHASE_ACCEL * 0.75 * scale * dt;
             body.vx += (target_vx - body.vx).clamp(-max_dv, max_dv);
             let old_x = body.x;
-            body.x = (body.x + body.vx * dt).clamp(min_pet_x, max_pet_x);
-            if (body.x - old_x).abs() > 0.05 {
+            let old_y = body.y;
+            body.x = step_x_clamped_smooth(body.x, body.x + body.vx * dt, min_pet_x, max_pet_x);
+            smooth_align_floor_y(body, monitors, dt);
+            if (body.x - old_x).abs() > 0.05 || (body.y - old_y).abs() > 0.05 {
                 eff.moved = true;
             }
             let speed_logical = body.vx.abs() / scale;
@@ -1368,8 +1483,11 @@ fn step_throw_toy(
                 let max_dv = PET_CHASE_ACCEL * scale * dt;
                 body.vx += (target_vx - body.vx).clamp(-max_dv, max_dv);
                 let old_x = body.x;
-                body.x = (body.x + body.vx * dt).clamp(min_pet_x, max_pet_x);
-                if (body.x - old_x).abs() > 0.05 {
+                let old_y = body.y;
+                body.x =
+                    step_x_clamped_smooth(body.x, body.x + body.vx * dt, min_pet_x, max_pet_x);
+                smooth_align_floor_y(body, monitors, dt);
+                if (body.x - old_x).abs() > 0.05 || (body.y - old_y).abs() > 0.05 {
                     eff.moved = true;
                 }
                 body.facing = if run_dx < 0.0 {
@@ -1508,20 +1626,108 @@ impl SkitSession {
     ) -> (Self, Option<(String, Duration)>) {
         let (min_x, max_x, _wt, _wb, scale) =
             allowed_pet_x_bounds(body, monitors, zone_mode, strip_width_pct, strip_align);
-        let dist_left = (body.x - min_x).abs();
-        let dist_right = (max_x - body.x).abs();
-        let edge_is_right = if (dist_left - dist_right).abs() < 40.0 * scale {
-            (rng & 1) == 0
-        } else {
-            dist_right < dist_left
-        };
-        let edge_target_x = if edge_is_right { max_x } else { min_x };
-        let retreat_offset = 32.0 * scale;
-        let retreat_target_x = if edge_is_right {
-            (edge_target_x - retreat_offset).clamp(min_x, max_x)
-        } else {
-            (edge_target_x + retreat_offset).clamp(min_x, max_x)
-        };
+
+        // In Free desktop mode, strictly choose a true desktop OUTER screen edge so the pet
+        // never peeks out of thin air at an inner inter-monitor seam!
+        let (edge_is_right, edge_target_x, retreat_target_x) =
+            if body.surface != PetSurface::WindowTop
+                && zone_mode == PetDesktopZoneMode::Free
+                && !monitors.is_empty()
+            {
+                let cur_idx =
+                    find_nearest_monitor_index(monitors, body.center_x(), body.center_y())
+                        .unwrap_or(0);
+                let mon = &monitors[cur_idx];
+                let m_scale = sanitize_scale(mon.scale_factor);
+                let m_pet_sz = body.window_size.max(PET_WINDOW_SIZE) * m_scale;
+                let mon_min_x = mon.work_x;
+                let mon_max_x = (mon.work_x + mon.work_width - m_pet_sz).max(mon_min_x);
+                let left_outer = is_outer_edge(monitors, cur_idx, DockSide::Left);
+                let right_outer = is_outer_edge(monitors, cur_idx, DockSide::Right);
+                let retreat = 32.0 * m_scale;
+                match (left_outer, right_outer) {
+                    (true, false) => (
+                        false,
+                        mon_min_x,
+                        (mon_min_x + retreat).clamp(mon_min_x, mon_max_x),
+                    ),
+                    (false, true) => (
+                        true,
+                        mon_max_x,
+                        (mon_max_x - retreat).clamp(mon_min_x, mon_max_x),
+                    ),
+                    (true, true) => {
+                        let dist_left = (body.x - mon_min_x).abs();
+                        let dist_right = (mon_max_x - body.x).abs();
+                        let is_right = if (dist_left - dist_right).abs() < 40.0 * m_scale {
+                            (rng & 1) == 0
+                        } else {
+                            dist_right < dist_left
+                        };
+                        let etx = if is_right { mon_max_x } else { mon_min_x };
+                        let rtx = if is_right {
+                            (etx - retreat).clamp(mon_min_x, mon_max_x)
+                        } else {
+                            (etx + retreat).clamp(mon_min_x, mon_max_x)
+                        };
+                        (is_right, etx, rtx)
+                    }
+                    (false, false) => {
+                        // Middle monitor in a 3+ horizontal row: walk to the nearest true outer edge
+                        if let Some(target) = find_nearest_screen_outer_edge_target(body, monitors)
+                        {
+                            let (is_right, t_min, t_max, t_retreat) = match target.kind {
+                                ClimbTargetKind::ScreenOuterEdge {
+                                    monitor_index,
+                                    side,
+                                } => {
+                                    let tm = &monitors[monitor_index];
+                                    let ts = sanitize_scale(tm.scale_factor);
+                                    let t_pet = body.window_size.max(PET_WINDOW_SIZE) * ts;
+                                    let t_min = tm.work_x;
+                                    let t_max = (tm.work_x + tm.work_width - t_pet).max(t_min);
+                                    (side == DockSide::Right, t_min, t_max, 32.0 * ts)
+                                }
+                                ClimbTargetKind::WindowEdge { .. } => {
+                                    (target.approach_x > body.x, min_x, max_x, 32.0 * scale)
+                                }
+                            };
+                            let etx = target.approach_x;
+                            let rtx = if is_right {
+                                (etx - t_retreat).clamp(t_min, t_max)
+                            } else {
+                                (etx + t_retreat).clamp(t_min, t_max)
+                            };
+                            (is_right, etx, rtx)
+                        } else {
+                            let is_right = (max_x - body.x).abs() < (body.x - min_x).abs();
+                            let etx = if is_right { max_x } else { min_x };
+                            let rtx = if is_right {
+                                (etx - 32.0 * scale).clamp(min_x, max_x)
+                            } else {
+                                (etx + 32.0 * scale).clamp(min_x, max_x)
+                            };
+                            (is_right, etx, rtx)
+                        }
+                    }
+                }
+            } else {
+                let dist_left = (body.x - min_x).abs();
+                let dist_right = (max_x - body.x).abs();
+                let is_right = if (dist_left - dist_right).abs() < 40.0 * scale {
+                    (rng & 1) == 0
+                } else {
+                    dist_right < dist_left
+                };
+                let etx = if is_right { max_x } else { min_x };
+                let retreat_offset = 32.0 * scale;
+                let rtx = if is_right {
+                    (etx - retreat_offset).clamp(min_x, max_x)
+                } else {
+                    (etx + retreat_offset).clamp(min_x, max_x)
+                };
+                (is_right, etx, rtx)
+            };
 
         body.skit_prop = None;
         body.scene_badge = None;
@@ -1534,10 +1740,11 @@ impl SkitSession {
             PetFacing::Right
         };
 
+        let travel_secs = ((edge_target_x - body.x).abs() / (88.0 * scale) + 1.5).clamp(2.8, 8.0);
         (
             Self::EdgePeekaboo {
                 stage: 0,
-                stage_until: now + Duration::from_millis(2800),
+                stage_until: now + Duration::from_millis((travel_secs * 1000.0) as u64),
                 edge_target_x,
                 edge_is_right,
                 retreat_target_x,
@@ -1781,67 +1988,87 @@ impl SkitSession {
                 edge_target_x,
                 edge_is_right,
                 retreat_target_x,
-            } => match *stage {
-                0 => {
-                    let reached = walk_skit_toward_x(body, *edge_target_x, min_x, max_x, dt, monitors, zone_mode);
-                    if reached.moved {
-                        eff.moved = true;
+            } => {
+                let (walk_min, walk_max) =
+                    if zone_mode == PetDesktopZoneMode::Free && body.surface != PetSurface::WindowTop
+                    {
+                        (
+                            min_x.min(*edge_target_x).min(*retreat_target_x),
+                            max_x.max(*edge_target_x).max(*retreat_target_x),
+                        )
+                    } else {
+                        (min_x, max_x)
+                    };
+                match *stage {
+                    0 => {
+                        let reached = walk_skit_toward_x(
+                            body,
+                            *edge_target_x,
+                            walk_min,
+                            walk_max,
+                            dt,
+                            monitors,
+                            zone_mode,
+                        );
+                        if reached.moved {
+                            eff.moved = true;
+                        }
+                        if reached.arrived || now >= *stage_until {
+                            *stage = 1;
+                            *stage_until = now + Duration::from_millis(3200);
+                            body.vx = 0.0;
+                            body.facing = if *edge_is_right {
+                                PetFacing::Left
+                            } else {
+                                PetFacing::Right
+                            };
+                            body.skit_prop = Some("peek-edge".to_string());
+                            body.pose = "sit".to_string();
+                            body.anim = "perk".to_string();
+                            body.scene_badge = Some("idea".to_string());
+                            eff.bubble = Some((
+                                "悄悄偷看你在干嘛…".to_string(),
+                                Duration::from_millis(3000),
+                            ));
+                        }
                     }
-                    if reached.arrived || now >= *stage_until {
-                        *stage = 1;
-                        *stage_until = now + Duration::from_millis(3200);
-                        body.vx = 0.0;
-                        body.facing = if *edge_is_right {
-                            PetFacing::Left
-                        } else {
-                            PetFacing::Right
-                        };
-                        body.skit_prop = Some("peek-edge".to_string());
-                        body.pose = "sit".to_string();
-                        body.anim = "perk".to_string();
-                        body.scene_badge = Some("idea".to_string());
-                        eff.bubble = Some((
-                            "悄悄偷看你在干嘛…".to_string(),
-                            Duration::from_millis(3000),
-                        ));
+                    1 => {
+                        let cursor_near = cursor
+                            .map(|(cx, cy)| {
+                                (cx - body.center_x()).hypot(cy - body.center_y()) <= 120.0 * scale
+                            })
+                            .unwrap_or(false);
+                        if cursor_near || now >= *stage_until {
+                            *stage = 2;
+                            *stage_until = now + Duration::from_millis(1400);
+                            body.skit_prop = None;
+                            body.scene_badge = None;
+                            body.pose = "sit".to_string();
+                            body.anim = "shy".to_string();
+                            body.mood = "cozy".to_string();
+                            eff.bubble = Some((
+                                "哎呀被你发现啦！".to_string(),
+                                Duration::from_millis(1800),
+                            ));
+                        }
+                    }
+                    _ => {
+                        // Gently retreat slightly inward without teleporting
+                        let dx = *retreat_target_x - body.x;
+                        if dx.abs() > 1.5 * scale {
+                            let step = (90.0 * scale * dt).min(dx.abs());
+                            body.x = (body.x + dx.signum() * step).clamp(walk_min, walk_max);
+                            eff.moved = true;
+                        }
+                        if now >= *stage_until {
+                            body.skit_prop = None;
+                            body.scene_badge = None;
+                            body.vx = 0.0;
+                            eff.finished = true;
+                        }
                     }
                 }
-                1 => {
-                    let cursor_near = cursor
-                        .map(|(cx, cy)| {
-                            (cx - body.center_x()).hypot(cy - body.center_y()) <= 120.0 * scale
-                        })
-                        .unwrap_or(false);
-                    if cursor_near || now >= *stage_until {
-                        *stage = 2;
-                        *stage_until = now + Duration::from_millis(1400);
-                        body.skit_prop = None;
-                        body.scene_badge = None;
-                        body.pose = "sit".to_string();
-                        body.anim = "shy".to_string();
-                        body.mood = "cozy".to_string();
-                        eff.bubble = Some((
-                            "哎呀被你发现啦！".to_string(),
-                            Duration::from_millis(1800),
-                        ));
-                    }
-                }
-                _ => {
-                    // Gently retreat slightly inward without teleporting
-                    let dx = *retreat_target_x - body.x;
-                    if dx.abs() > 1.5 * scale {
-                        let step = (90.0 * scale * dt).min(dx.abs());
-                        body.x = (body.x + dx.signum() * step).clamp(min_x, max_x);
-                        eff.moved = true;
-                    }
-                    if now >= *stage_until {
-                        body.skit_prop = None;
-                        body.scene_badge = None;
-                        body.vx = 0.0;
-                        eff.finished = true;
-                    }
-                }
-            },
+            }
             Self::TreasureHunt {
                 stage,
                 stage_until,

@@ -8,30 +8,31 @@
   import type { PetAnim, PetPose } from '../species';
   import {
     CLIPS,
-    IDLE_BREATHE_DURATION_MS,
     LOAF_BLINK_FRAMES,
     MICRO_STEP_MS,
     PEEK_BLINK_DURATIONS,
     PEEK_BLINK_FRAMES,
     QUICK_BLINK_DURATIONS,
     SIT_BLINK_FRAMES,
-    SIT_CURIOUS_DURATION_MS,
     SLOW_KISS_BLINK_DURATIONS,
     SMOOTH_TWEEN_CLIPS,
     STAND_BLINK_FRAMES,
     TWEEN_SUBSTEP_MS,
     computeLocomotionFrameMs,
-    idleBreatheMotionAt,
+    idlePartMotionAt,
+    idlePartMotionDurationMs,
     isContinuousClip,
     isInPlaceMicroAnim,
     isLocomotionClip,
     isRestClip,
+    landMotionAt,
     microAnimDurationMs,
-    microMotionAt,
+    microPartMotionAt,
     resolveClip,
-    sitCuriousMotionAt,
     type AtlasId,
     type ClipId,
+    type IdlePartMotionKind,
+    type PartMotionPose,
     type RestClipId,
     type SceneInput
   } from './clips';
@@ -43,9 +44,19 @@
     type TransitionSegment
   } from './morph';
   import {
+    NEUTRAL_PART_DEFORM,
+    addPartDeforms,
+    isNeutralPartDeform,
+    rigIdForClip,
+    type PartDeformParams,
+    type PartRigId
+  } from './partMesh';
+  import {
     drawAtlasFrame,
     drawFrameBlend,
     drawOpaqueBridge,
+    drawPartDeformedBlend,
+    drawPartDeformedFrame,
     evictUnusedAtlases,
     getAtlasCacheStats,
     getCachedAtlas,
@@ -73,6 +84,10 @@
     petBias?: number;
     /** Normalized local vertical cursor bias [-1, 1] while petting (negative = above head). */
     petLift?: number;
+    /** Normalized local horizontal cursor look vector [-1, 1] (positive = in front of nose). */
+    lookX?: number;
+    /** Normalized vertical cursor look vector [-1, 1] (negative = above head). */
+    lookY?: number;
     /** Reports currently displayed clip so desktop hit-testing tightens to exact cat silhouette. */
     onclipchange?: (clip: ClipId) => void;
   }
@@ -89,12 +104,15 @@
     petting = false,
     petBias = 0,
     petLift = 0,
+    lookX = 0,
+    lookY = 0,
     onclipchange
   }: Props = $props();
 
   const IDLE_SIGN_MIN_MS = 4_500;
   const IDLE_SIGN_RANGE_MS = 4_000;
   const PET_STEP_MS = 45;
+  const LOOK_STEP_MS = 40;
   const EVICT_IDLE_MS = 45_000;
   const EVICT_DORMANT_MS = 15_000;
 
@@ -119,8 +137,7 @@
     | 'sit-blink'
     | 'loaf-blink'
     | 'peek-blink'
-    | 'breathe'
-    | 'sit-curious';
+    | IdlePartMotionKind;
 
   interface ActiveTransitionState {
     fromClip: ClipId | '_live_';
@@ -151,10 +168,18 @@
   let microAnim: PetAnim = 'none';
   let microElapsedMs = 0;
   let idleSignKind: IdleSignKind = 'clip';
+  let idleSignVariant: -1 | 1 = 1;
   let idleSignStep = 0;
   let idleSignElapsedMs = 0;
   let idleBlinkDurations: readonly number[] = QUICK_BLINK_DURATIONS;
   let idleBlinkDoublePending = false;
+
+  // Real-time near-cursor anatomical look-up spring state (0 timers once converged!)
+  let targetLookX = 0;
+  let targetLookY = 0;
+  let curLookX = 0;
+  let curLookY = 0;
+  let lookTimer: ReturnType<typeof setTimeout> | undefined;
 
   // Real-time hand-following live petting state
   let curPetting = false;
@@ -240,6 +265,13 @@
     }
   }
 
+  function clearLookTimer(): void {
+    if (lookTimer !== undefined) {
+      clearTimeout(lookTimer);
+      lookTimer = undefined;
+    }
+  }
+
   function clearEvictTimer(): void {
     if (evictTimer !== undefined) {
       clearTimeout(evictTimer);
@@ -251,6 +283,7 @@
   function clearAllTimers(): void {
     clearStepTimer();
     clearIdleTimer();
+    clearLookTimer();
     clearEvictTimer();
   }
 
@@ -304,6 +337,65 @@
     }, delay);
   }
 
+  function clampRange(v: number, lo: number, hi: number): number {
+    return v < lo ? lo : v > hi ? hi : v;
+  }
+
+  function computeLookDeform(rigId: PartRigId, lx: number, ly: number): PartDeformParams {
+    if (Math.abs(lx) < 0.01 && Math.abs(ly) < 0.01) {
+      return NEUTRAL_PART_DEFORM;
+    }
+    if (rigId === 'peek') {
+      return {
+        headTiltDeg: clampRange(lx * 6.2, -7.5, 7.5),
+        headDx: clampRange(lx * 0.016, -0.018, 0.018),
+        headDy: clampRange(ly * 0.017, -0.02, 0.014),
+        earLTwitch: clampRange(
+          (lx < -0.1 ? -lx * 0.36 : 0) + (ly < -0.15 ? -ly * 0.22 : 0),
+          0,
+          0.58
+        ),
+        earRTwitch: clampRange(
+          (lx > 0.1 ? lx * 0.36 : 0) + (ly < -0.15 ? -ly * 0.22 : 0),
+          0,
+          0.58
+        ),
+        tailSway: 0,
+        tailLift: 0,
+        breathe: 0
+      };
+    }
+    return {
+      headTiltDeg: clampRange(ly * 6.0 - lx * 1.8, -7.8, 7.2),
+      headDx: clampRange(lx * 0.014, -0.015, 0.016),
+      headDy: clampRange(ly * 0.016, -0.018, 0.014),
+      earLTwitch: clampRange(
+        (lx < -0.15 ? (-lx - 0.15) * 0.55 : 0) + (ly < -0.2 ? (-ly - 0.2) * 0.22 : 0),
+        0,
+        0.65
+      ),
+      earRTwitch: clampRange(
+        (lx > 0.15 ? (lx - 0.15) * 0.45 : 0) + (ly < -0.2 ? (-ly - 0.2) * 0.28 : 0),
+        0,
+        0.65
+      ),
+      tailSway: 0,
+      tailLift: clampRange(-ly * 0.18, 0, 0.22),
+      breathe: 0
+    };
+  }
+
+  function canApplyCursorLook(): boolean {
+    if (isDormant() || reducedMotion || !curClip) return false;
+    if (curScene.pose === 'sleep' || curClip === 'sleep') return false;
+    return rigIdForClip(curClip) !== null;
+  }
+
+  function currentLookDeformForRig(rigId: PartRigId): PartDeformParams {
+    if (!canApplyCursorLook()) return NEUTRAL_PART_DEFORM;
+    return computeLookDeform(rigId, curLookX, curLookY);
+  }
+
   function drawCurrentStatic(transform?: DrawTransform): void {
     if (!canvas) return;
     const img = getCachedAtlas(curAtlas);
@@ -311,10 +403,61 @@
     drawAtlasFrame(canvas, curAtlas, img, curFrame, transform);
   }
 
-  function drawMicroTransform(
+  function drawCurrentWithLook(): void {
+    if (!canvas) return;
+    const img = getCachedAtlas(curAtlas);
+    if (!img) return;
+    const rig = canApplyCursorLook() ? rigIdForClip(curClip) : null;
+    if (rig) {
+      const lookDeform = computeLookDeform(rig, curLookX, curLookY);
+      if (!isNeutralPartDeform(lookDeform)) {
+        drawPartDeformedFrame(canvas, curAtlas, img, curFrame, rig, lookDeform);
+        return;
+      }
+    }
+    drawAtlasFrame(canvas, curAtlas, img, curFrame);
+  }
+
+  function ensureLookStep(): void {
+    if (lookTimer !== undefined) return;
+    if (mode !== 'settled' || !canApplyCursorLook()) return;
+    if (
+      Math.abs(targetLookX - curLookX) <= 0.008 &&
+      Math.abs(targetLookY - curLookY) <= 0.008
+    ) {
+      return;
+    }
+    lookTimer = setTimeout(stepCursorLook, LOOK_STEP_MS);
+  }
+
+  function stepCursorLook(): void {
+    lookTimer = undefined;
+    if (mode !== 'settled' || !canApplyCursorLook() || !canvas) {
+      return;
+    }
+    curLookX += (targetLookX - curLookX) * 0.34;
+    curLookY += (targetLookY - curLookY) * 0.34;
+
+    const settled =
+      Math.abs(targetLookX - curLookX) < 0.01 &&
+      Math.abs(targetLookY - curLookY) < 0.01;
+    if (settled) {
+      curLookX = targetLookX;
+      curLookY = targetLookY;
+    }
+
+    drawCurrentWithLook();
+
+    if (!settled) {
+      lookTimer = setTimeout(stepCursorLook, LOOK_STEP_MS);
+    }
+  }
+
+  function drawPartMotion(
     atlas: AtlasId,
     baseFrame: number,
-    motion: ReturnType<typeof microMotionAt>
+    rig: PartRigId | null,
+    motion: PartMotionPose
   ): void {
     if (!canvas) return;
     let useAtlas = atlas;
@@ -329,7 +472,22 @@
     }
     const img = getCachedAtlas(useAtlas);
     if (!img) return;
-    drawAtlasFrame(canvas, useAtlas, img, frame, {
+    if (rig && !isNeutralPartDeform(motion.deform)) {
+      drawPartDeformedFrame(canvas, useAtlas, img, frame, rig, motion.deform);
+      return;
+    }
+    drawAtlasFrame(canvas, useAtlas, img, frame);
+  }
+
+  function drawLandTransform(
+    atlas: AtlasId,
+    baseFrame: number,
+    motion: ReturnType<typeof landMotionAt>
+  ): void {
+    if (!canvas) return;
+    const img = getCachedAtlas(atlas);
+    if (!img) return;
+    drawAtlasFrame(canvas, atlas, img, baseFrame, {
       scaleX: motion.scaleX,
       scaleY: motion.scaleY,
       rotateDeg: motion.rotateDeg,
@@ -395,6 +553,7 @@
     if (!rig) return;
     clearStepTimer();
     clearIdleTimer();
+    clearLookTimer();
     activeTransition = null;
     transitionTag = '';
     petAtlas = rig.atlas;
@@ -453,13 +612,34 @@
     const breathe = Math.sin((petPhaseMs / 1450) * Math.PI * 2);
     const purrHum = Math.sin((petPhaseMs / 360) * Math.PI * 2);
     const upLift = Math.max(0, -petSmoothedLift);
+    const rig: PartRigId = rigIdForClip(curClip) ?? 'sit';
 
-    const transform: DrawTransform = {
-      scaleX: 1 + (0.017 + 0.008 * breathe + 0.003 * purrHum) * petBlend,
-      scaleY: 1 + (-0.017 + 0.014 * upLift - 0.007 * breathe - 0.002 * purrHum) * petBlend,
-      rotateDeg: (petSmoothedBias * 4.2 + breathe * 1.05) * petBlend,
-      dxPx: petSmoothedBias * canvas.width * 0.01 * petBlend,
-      dyPx: canvas.height * 0.003 * petBlend
+    // Pure anatomical head-nuzzle + chest-purr + happy tail-swish (paws 100% floor-pinned!)
+    const petDeform: PartDeformParams = {
+      headTiltDeg: clampRange(
+        (-3.2 * upLift + petSmoothedBias * 5.2 + breathe * 1.35) * petBlend,
+        -8.2,
+        8.2
+      ),
+      headDx: clampRange(petSmoothedBias * 0.015 * petBlend, -0.02, 0.02),
+      headDy: clampRange(
+        (-0.013 * upLift + 0.004 * (1 - upLift) + purrHum * 0.002) * petBlend,
+        -0.02,
+        0.018
+      ),
+      earLTwitch: clampRange(
+        (0.22 + 0.16 * Math.max(0, -petSmoothedBias)) * petBlend,
+        0,
+        0.65
+      ),
+      earRTwitch: clampRange(
+        (0.22 + 0.16 * Math.max(0, petSmoothedBias)) * petBlend,
+        0,
+        0.65
+      ),
+      tailSway: clampRange(Math.sin((petPhaseMs / 920) * Math.PI * 2) * 0.78 * petBlend, -1, 1),
+      tailLift: clampRange((0.46 + 0.22 * breathe) * petBlend, -1, 1),
+      breathe: clampRange((0.62 * breathe + 0.2 * purrHum) * petBlend, -1, 1)
     };
 
     const [fOpen, fHalf, fClosed, fNuzzle] = petFrames;
@@ -467,12 +647,12 @@
       const t = petBlend / 0.36;
       curAtlas = petAtlas;
       curFrame = t < 0.5 ? fOpen : fHalf;
-      drawFrameBlend(canvas, petAtlas, img, fOpen, fHalf, t, transform);
+      drawPartDeformedBlend(canvas, petAtlas, img, fOpen, fHalf, t, rig, petDeform);
     } else if (petBlend < 0.72) {
       const t = (petBlend - 0.36) / 0.36;
       curAtlas = petAtlas;
       curFrame = t < 0.5 ? fHalf : fClosed;
-      drawFrameBlend(canvas, petAtlas, img, fHalf, fClosed, t, transform);
+      drawPartDeformedBlend(canvas, petAtlas, img, fHalf, fClosed, t, rig, petDeform);
     } else {
       // Hold razor-sharp single-photo `fClosed` (0.0) or `fNuzzle` (1.0) with snappy ~90ms crossover
       // so head/ear silhouette never lingers as a double-exposure ghost!
@@ -488,7 +668,7 @@
       }
       curAtlas = petAtlas;
       curFrame = petNuzzleMix >= 0.5 ? fNuzzle : fClosed;
-      drawFrameBlend(canvas, petAtlas, img, fClosed, fNuzzle, petNuzzleMix, transform);
+      drawPartDeformedBlend(canvas, petAtlas, img, fClosed, fNuzzle, petNuzzleMix, rig, petDeform);
     }
 
     stepTimer = setTimeout(stepLivePetting, PET_STEP_MS);
@@ -522,6 +702,7 @@
 
   function settleNow(skipRedraw = false): void {
     clearStepTimer();
+    clearLookTimer();
     activeTransition = null;
     transitionTag = '';
     curClipSubStep = 0;
@@ -534,7 +715,7 @@
       curAtlas = def.atlas;
       curFrame = def.settleFrame;
       displayedClip = curClip;
-      if (!skipRedraw) drawCurrentStatic();
+      if (!skipRedraw) drawCurrentWithLook();
     }
     if (pendingScene && !isDormant()) {
       flushPendingScene();
@@ -549,6 +730,7 @@
       clearIdleTimer();
       scheduleAtlasEviction(true);
     } else {
+      ensureLookStep();
       scheduleIdleSign();
       scheduleAtlasEviction(false);
     }
@@ -557,13 +739,15 @@
   function startIdleSign(): void {
     if (!curClip || isDormant()) return;
     clearIdleTimer();
+    clearLookTimer();
     idleBlinkDoublePending = false;
+    idleSignVariant = Math.random() < 0.5 ? -1 : 1;
     idleBlinkDurations =
       Math.random() < 0.18 ? SLOW_KISS_BLINK_DURATIONS : QUICK_BLINK_DURATIONS;
 
     if (curClip === 'stand') {
       const roll = Math.random();
-      if (getCachedAtlas('blink_purr') && roll < 0.68) {
+      if (getCachedAtlas('blink_purr') && roll < 0.46) {
         mode = 'idle-sign';
         idleSignKind = 'stand-blink';
         idleSignStep = 0;
@@ -573,7 +757,23 @@
         stepIdleSign();
         return;
       }
-      if (getCachedAtlas('stand_idle') && roll < 0.88) {
+      if (roll < 0.68) {
+        mode = 'idle-sign';
+        idleSignKind = 'idle-tail-breathe';
+        idleSignElapsedMs = 0;
+        loopActive = true;
+        stepIdleSign();
+        return;
+      }
+      if (roll < 0.82) {
+        mode = 'idle-sign';
+        idleSignKind = 'idle-ear-twitch';
+        idleSignElapsedMs = 0;
+        loopActive = true;
+        stepIdleSign();
+        return;
+      }
+      if (getCachedAtlas('stand_idle') && roll < 0.91) {
         mode = 'idle-sign';
         idleSignKind = 'clip';
         idleSignStep = 0;
@@ -582,7 +782,7 @@
         return;
       }
       mode = 'idle-sign';
-      idleSignKind = 'breathe';
+      idleSignKind = 'sit-curious';
       idleSignElapsedMs = 0;
       loopActive = true;
       stepIdleSign();
@@ -594,23 +794,42 @@
         scheduleIdleSign();
         return;
       }
+      const roll = Math.random();
       mode = 'idle-sign';
-      idleSignKind = Math.random() < 0.65 ? 'peek-blink' : 'clip';
-      idleSignStep = 0;
+      if (roll < 0.46) {
+        idleSignKind = 'peek-blink';
+        idleSignStep = 0;
+      } else if (roll < 0.68) {
+        idleSignKind = 'idle-ear-twitch';
+        idleSignElapsedMs = 0;
+      } else if (roll < 0.86) {
+        idleSignKind = 'sit-curious';
+        idleSignElapsedMs = 0;
+      } else {
+        idleSignKind = 'clip';
+        idleSignStep = 0;
+      }
       loopActive = true;
       stepIdleSign();
       return;
     }
 
     if (curClip === 'loaf') {
+      const roll = Math.random();
       mode = 'idle-sign';
-      if (getCachedAtlas('sleep') && Math.random() < 0.74) {
+      if (getCachedAtlas('sleep') && roll < 0.48) {
         idleSignKind = 'loaf-blink';
         idleSignStep = 0;
         idleBlinkDoublePending =
           idleBlinkDurations === QUICK_BLINK_DURATIONS && Math.random() < 0.18;
+      } else if (roll < 0.72) {
+        idleSignKind = 'idle-tail-breathe';
+        idleSignElapsedMs = 0;
+      } else if (roll < 0.88) {
+        idleSignKind = 'idle-ear-twitch';
+        idleSignElapsedMs = 0;
       } else {
-        idleSignKind = 'breathe';
+        idleSignKind = 'sit-curious';
         idleSignElapsedMs = 0;
       }
       loopActive = true;
@@ -621,16 +840,19 @@
     if (curClip === 'sit') {
       const roll = Math.random();
       mode = 'idle-sign';
-      if (getCachedAtlas('blink_purr') && roll < 0.68) {
+      if (getCachedAtlas('blink_purr') && roll < 0.46) {
         idleSignKind = 'sit-blink';
         idleSignStep = 0;
         idleBlinkDoublePending =
           idleBlinkDurations === QUICK_BLINK_DURATIONS && Math.random() < 0.2;
-      } else if (roll < 0.86) {
-        idleSignKind = 'sit-curious';
+      } else if (roll < 0.68) {
+        idleSignKind = 'idle-tail-breathe';
+        idleSignElapsedMs = 0;
+      } else if (roll < 0.84) {
+        idleSignKind = 'idle-ear-twitch';
         idleSignElapsedMs = 0;
       } else {
-        idleSignKind = 'breathe';
+        idleSignKind = 'sit-curious';
         idleSignElapsedMs = 0;
       }
       loopActive = true;
@@ -644,6 +866,12 @@
       clearStepTimer();
       return;
     }
+
+    // Keep cursor look-up smoothly tracking during idle signs with zero extra timers
+    curLookX += (targetLookX - curLookX) * 0.28;
+    curLookY += (targetLookY - curLookY) * 0.28;
+    if (Math.abs(targetLookX - curLookX) < 0.01) curLookX = targetLookX;
+    if (Math.abs(targetLookY - curLookY) < 0.01) curLookY = targetLookY;
 
     if (idleSignKind === 'stand-blink' || idleSignKind === 'sit-blink' || idleSignKind === 'loaf-blink') {
       const frames =
@@ -665,7 +893,7 @@
       }
       curAtlas = atlas;
       curFrame = frames[idleSignStep] ?? frames[0];
-      drawCurrentStatic();
+      drawCurrentWithLook();
       const dur = idleBlinkDurations[idleSignStep] ?? 42;
       idleSignStep += 1;
       stepTimer = setTimeout(stepIdleSign, dur);
@@ -679,7 +907,7 @@
       }
       curAtlas = 'peek';
       curFrame = PEEK_BLINK_FRAMES[idleSignStep] ?? 0;
-      drawCurrentStatic();
+      drawCurrentWithLook();
       const dur = PEEK_BLINK_DURATIONS[idleSignStep] ?? 45;
       idleSignStep += 1;
       stepTimer = setTimeout(stepIdleSign, dur);
@@ -701,18 +929,21 @@
       return;
     }
 
-    const totalMs =
-      idleSignKind === 'sit-curious' ? SIT_CURIOUS_DURATION_MS : IDLE_BREATHE_DURATION_MS;
+    const totalMs = idlePartMotionDurationMs(idleSignKind);
     if (idleSignElapsedMs >= totalMs) {
       settleNow();
       return;
     }
-    const motion =
-      idleSignKind === 'sit-curious'
-        ? sitCuriousMotionAt(idleSignElapsedMs)
-        : idleBreatheMotionAt(idleSignElapsedMs);
     const def = CLIPS[curClip];
-    drawMicroTransform(def.atlas, def.settleFrame, motion);
+    const rig = rigIdForClip(curClip);
+    let deform = idlePartMotionAt(idleSignKind, idleSignElapsedMs, idleSignVariant);
+    if (rig) {
+      const lookDeform = currentLookDeformForRig(rig);
+      if (!isNeutralPartDeform(lookDeform)) {
+        deform = addPartDeforms(deform, lookDeform);
+      }
+    }
+    drawPartMotion(def.atlas, def.settleFrame, rig, { deform });
     idleSignElapsedMs += MICRO_STEP_MS;
     stepTimer = setTimeout(stepIdleSign, MICRO_STEP_MS);
   }
@@ -721,6 +952,7 @@
     if (!curClip) return;
     clearStepTimer();
     clearIdleTimer();
+    clearLookTimer();
     activeTransition = null;
     transitionTag = '';
 
@@ -753,8 +985,14 @@
       settleNow();
       return;
     }
-    const motion = microMotionAt(microAnim, curClip, microElapsedMs);
-    drawMicroTransform(def.atlas, def.settleFrame, motion);
+    if (microAnim === 'land') {
+      // Genuine foot-anchored downward landing cushion
+      drawLandTransform(def.atlas, def.settleFrame, landMotionAt(microElapsedMs));
+    } else {
+      const rig = rigIdForClip(curClip);
+      const motion = microPartMotionAt(microAnim, curClip, microElapsedMs);
+      drawPartMotion(def.atlas, def.settleFrame, rig, motion);
+    }
     microElapsedMs += MICRO_STEP_MS;
     stepTimer = setTimeout(stepMicroReaction, MICRO_STEP_MS);
   }
@@ -762,6 +1000,7 @@
   function startClipPlayback(clip: ClipId, startIdx = 0, playEvenIfRest = true): void {
     clearStepTimer();
     clearIdleTimer();
+    clearLookTimer();
     activeTransition = null;
     transitionTag = '';
 
@@ -866,13 +1105,20 @@
       const subMs = Math.max(30, Math.round(waitMs / subCount));
       const u = curClipSubStep / subCount;
       const blendT = curClipSubStep === 0 ? 0 : Math.max(0, (u - 0.28) / 0.72);
-      const breathe = Math.sin(Math.PI * u) * 0.0045;
-      const transform: DrawTransform | undefined =
-        curClip === 'pet_purr' || curClip === 'belly_roll'
-          ? { scaleX: 1 + breathe, scaleY: 1 - breathe }
-          : undefined;
-
-      drawFrameBlend(canvas, def.atlas, img, curFrame, nextFrame, blendT, transform);
+      if (curClip === 'pet_purr') {
+        const chestBreath = Math.sin(Math.PI * u) * 0.35;
+        drawPartDeformedBlend(canvas, def.atlas, img, curFrame, nextFrame, blendT, 'sit', {
+          ...NEUTRAL_PART_DEFORM,
+          breathe: chestBreath
+        });
+      } else {
+        const breathe = Math.sin(Math.PI * u) * 0.0045;
+        const transform: DrawTransform | undefined =
+          curClip === 'belly_roll'
+            ? { scaleX: 1 + breathe, scaleY: 1 - breathe }
+            : undefined;
+        drawFrameBlend(canvas, def.atlas, img, curFrame, nextFrame, blendT, transform);
+      }
 
       curClipSubStep += 1;
       if (curClipSubStep < subCount) {
@@ -906,6 +1152,7 @@
   function startTransition(fromClip: ClipId | '_live_', toClip: ClipId, plan: TransitionPlan): void {
     clearStepTimer();
     clearIdleTimer();
+    clearLookTimer();
 
     if (plan.segments.length === 0 || isDormant()) {
       if (plan.skipsTargetPlay) {
@@ -1284,6 +1531,19 @@
     });
   });
 
+  // Sync near-cursor anatomical look-up target non-reactively (0 timers when cursor stops!)
+  $effect(() => {
+    const nextLx = Number.isFinite(lookX) ? clampRange(lookX, -1, 1) : 0;
+    const nextLy = Number.isFinite(lookY) ? clampRange(lookY, -1, 1) : 0;
+    untrack(() => {
+      targetLookX = nextLx;
+      targetLookY = nextLy;
+      if (mode === 'settled' && canApplyCursorLook()) {
+        ensureLookStep();
+      }
+    });
+  });
+
   // Notify host whenever Xiaoman's displayed clip changes so silhouette hit regions stay tight
   $effect(() => {
     const clip = displayedClip;
@@ -1328,7 +1588,7 @@
       el.height = px;
       untrack(() => {
         if (mode !== 'transition') {
-          drawCurrentStatic();
+          drawCurrentWithLook();
         }
       });
     }
@@ -1346,6 +1606,9 @@
       if (nextPaused) {
         clearStepTimer();
         clearIdleTimer();
+        clearLookTimer();
+        curLookX = 0;
+        curLookY = 0;
         scheduleAtlasEviction(true);
         void applySceneChange(nextScene, true);
         return;
@@ -1374,7 +1637,10 @@
         loadingTargetClip = null;
         clearStepTimer();
         clearIdleTimer();
+        clearLookTimer();
         clearEvictTimer();
+        curLookX = 0;
+        curLookY = 0;
         activeTransition = null;
         transitionTag = '';
         livePettingActive = false;
@@ -1412,6 +1678,7 @@
           hasPendingScene: pendingScene !== null,
           hasStepTimer: stepTimer !== undefined,
           hasIdleTimer: idleTimer !== undefined,
+          hasLookTimer: lookTimer !== undefined,
           hasEvictTimer: evictTimer !== undefined
         })
       };

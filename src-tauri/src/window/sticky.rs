@@ -435,6 +435,7 @@ pub fn schedule_display_recovery(app: &AppHandle) {
             if let Err(err) = recover_open_stickies(&handle) {
                 crate::diagnostics::record_log("WARN", "sticky", err);
             }
+            crate::window::pet::notify_display_changed();
         });
     });
 }

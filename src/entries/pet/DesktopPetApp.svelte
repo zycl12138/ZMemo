@@ -942,8 +942,20 @@
   const petEyeY = $derived(
     cursorAwareActive ? Number(Math.max(-2.0, Math.min(2.0, cursorRelDy * 2.0)).toFixed(2)) : 0
   );
+  const xiaomanLookX = $derived(
+    species === 'xiaoman' && cursorAwareActive
+      ? Number(
+          Math.max(-1, Math.min(1, facingLeft ? -cursorRelDx : cursorRelDx)).toFixed(3)
+        )
+      : 0
+  );
+  const xiaomanLookY = $derived(
+    species === 'xiaoman' && cursorAwareActive
+      ? Number(Math.max(-1, Math.min(1, cursorRelDy)).toFixed(3))
+      : 0
+  );
   const cursorLookStyle = $derived.by((): string | undefined => {
-    if (!cursorAwareActive) return undefined;
+    if (!cursorAwareActive || species === 'xiaoman') return undefined;
     const leanDeg = Math.max(-3.0, Math.min(3.0, cursorRelDx * 3.0));
     const liftY = cursorRelDy < -0.15 ? -2.2 : -0.8;
     return `transform:translate3d(0, ${liftY.toFixed(1)}px, 0) rotate(${leanDeg.toFixed(2)}deg);`;
@@ -3141,7 +3153,7 @@
         >
           <span
             class="desktop-look-wrap"
-            class:is-cursor-near={cursorAwareActive}
+            class:is-cursor-near={cursorAwareActive && species !== 'xiaoman'}
             style={cursorLookStyle}
           >
             <span
@@ -3155,6 +3167,8 @@
                   anim={effectiveAnim}
                   eyeX={petEyeX}
                   eyeY={petEyeY}
+                  lookX={xiaomanLookX}
+                  lookY={xiaomanLookY}
                   size={spriteWidth}
                   walkCycles="infinite"
                   moveSpeed={petState.moveSpeed}

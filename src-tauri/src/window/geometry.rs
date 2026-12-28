@@ -265,8 +265,10 @@ pub fn find_preferred_monitor(monitors: &[MonitorRect], point: Option<(f64, f64)
         let mut best_idx = 0;
         let mut best_dist = f64::INFINITY;
         for (i, m) in monitors.iter().enumerate() {
-            let dx = px - m.center_x();
-            let dy = py - m.center_y();
+            let clamped_x = px.clamp(m.x, m.right());
+            let clamped_y = py.clamp(m.y, m.bottom());
+            let dx = px - clamped_x;
+            let dy = py - clamped_y;
             let dist = dx * dx + dy * dy;
             if dist < best_dist {
                 best_dist = dist;

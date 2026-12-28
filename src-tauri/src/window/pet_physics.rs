@@ -479,6 +479,27 @@ impl PetBody {
         self.vx *= ratio;
         self.vy *= ratio;
     }
+
+    /// Adapt `current_scale` across a mid-air mixed-DPI seam while preserving both visual
+    /// `(center_x, feet_y)` and virtual-desktop ballistic velocity `(vx, vy)` so targeted jumps
+    /// and gentle throws never overshoot or jolt when crossing 1.0x <-> 2.0x seams mid-flight.
+    pub fn sync_scale_preserving_feet_keep_velocity(&mut self, new_scale: f64) {
+        let target_scale = if new_scale > 0.1 { new_scale } else { 1.0 };
+        let old_scale = if self.current_scale > 0.1 {
+            self.current_scale
+        } else {
+            1.0
+        };
+        if (target_scale - old_scale).abs() < 1e-4 {
+            return;
+        }
+        let cx = self.center_x();
+        let feet = self.feet_y();
+        self.current_scale = target_scale;
+        let new_size = self.effective_window_size();
+        self.x = cx - new_size * 0.5;
+        self.y = feet - new_size;
+    }
 }
 
 #[inline]
@@ -687,6 +708,64 @@ pub fn find_neighbor_below(monitors: &[MonitorRect], idx: usize, cx: f64) -> Opt
         }
     }
     None
+}
+
+/// Compute the contiguous horizontal monitor work-area span `[left, right]` containing `ref_x`
+/// across horizontally adjacent monitors whose vertical work area covers `y`.
+/// Keeps pets perched on windows spanning uneven-height monitors inside visible monitor bounds.
+fn visible_monitor_x_span_for_y(
+    monitors: &[MonitorRect],
+    ref_x: f64,
+    y: f64,
+) -> Option<(f64, f64)> {
+    if monitors.is_empty() {
+        return None;
+    }
+    let covers_y = |m: &MonitorRect| -> bool {
+        y >= m.work_y - 2.0 && y <= m.work_y + m.work_height + 2.0
+    };
+    let start_idx = monitors
+        .iter()
+        .position(|m| ref_x >= m.x && ref_x <= m.right() && covers_y(m))
+        .or_else(|| {
+            monitors
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| covers_y(m))
+                .min_by(|(_, a), (_, b)| {
+                    let da = (ref_x - ref_x.clamp(a.x, a.right())).abs();
+                    let db = (ref_x - ref_x.clamp(b.x, b.right())).abs();
+                    da.total_cmp(&db)
+                })
+                .map(|(i, _)| i)
+        })?;
+
+    let mut span_left = monitors[start_idx].work_x;
+    let mut span_right = monitors[start_idx].work_x + monitors[start_idx].work_width;
+
+    let mut visited = vec![false; monitors.len()];
+    visited[start_idx] = true;
+    let mut cur = start_idx;
+    while let Some(left_idx) = find_horizontal_neighbor(monitors, cur, DockSide::Left) {
+        if visited[left_idx] || !covers_y(&monitors[left_idx]) {
+            break;
+        }
+        visited[left_idx] = true;
+        span_left = span_left.min(monitors[left_idx].work_x);
+        cur = left_idx;
+    }
+
+    cur = start_idx;
+    while let Some(right_idx) = find_horizontal_neighbor(monitors, cur, DockSide::Right) {
+        if visited[right_idx] || !covers_y(&monitors[right_idx]) {
+            break;
+        }
+        visited[right_idx] = true;
+        span_right = span_right.max(monitors[right_idx].work_x + monitors[right_idx].work_width);
+        cur = right_idx;
+    }
+
+    Some((span_left, span_right))
 }
 
 /// Ensure the pet stays on visible monitors (e.g. after hot-unplugging an external display).
@@ -1178,7 +1257,7 @@ pub fn step_air(
 ) -> bool {
     let dt = dt.clamp(0.001, 0.05);
     let scale = body_scale(body, monitors);
-    body.sync_scale_preserving_feet(scale);
+    body.sync_scale_preserving_feet_keep_velocity(scale);
     let pet_size = body.effective_window_size();
     let prev_cx = body.x + pet_size * 0.5;
     let prev_cy = body.y + pet_size * 0.5;
@@ -1200,12 +1279,42 @@ pub fn step_air(
     if let Some(cur_idx) = find_nearest_monitor_index(monitors, prev_cx, prev_cy) {
         let cur_mon = &monitors[cur_idx];
         let next_mid_y = next_y + pet_size * 0.5;
-        let has_left =
-            find_horizontal_neighbor_at_y(monitors, cur_idx, DockSide::Left, next_mid_y).is_some()
-                || find_containing_monitor(monitors, next_x + pet_size * 0.5, next_mid_y).is_some();
-        let has_right =
-            find_horizontal_neighbor_at_y(monitors, cur_idx, DockSide::Right, next_mid_y).is_some()
-                || find_containing_monitor(monitors, next_x + pet_size * 0.5, next_mid_y).is_some();
+        let g = PET_GRAVITY * scale;
+        let pad = 6.0 * scale;
+        let can_cross_seam = |side: DockSide| -> bool {
+            if find_horizontal_neighbor_at_y(monitors, cur_idx, side, next_mid_y).is_some()
+                || find_containing_monitor(monitors, next_x + pet_size * 0.5, next_mid_y).is_some()
+            {
+                return true;
+            }
+            let Some(n_idx) = find_horizontal_neighbor(monitors, cur_idx, side) else {
+                return false;
+            };
+            let n_mon = &monitors[n_idx];
+            if next_mid_y >= n_mon.y - pad && next_mid_y <= n_mon.bottom() + pad {
+                return true;
+            }
+            // Entering `cur_mon` from this horizontal neighbor -> never bounce/snap against entry seam
+            let entering_from_neighbor = match side {
+                DockSide::Left => body.vx > 0.0,
+                DockSide::Right => body.vx < 0.0,
+            };
+            if entering_from_neighbor {
+                return true;
+            }
+            // Rising from below a higher neighbor: allow crossing if ballistic apex reaches into it
+            if body.vy < 0.0 && next_mid_y > n_mon.bottom() + pad {
+                let apex_y = next_mid_y - (body.vy * body.vy) / (2.0 * g);
+                return apex_y <= n_mon.bottom() + pad;
+            }
+            // Descending from above a lower-offset neighbor: allow crossing into its vertical span
+            if body.vy >= 0.0 && next_mid_y < n_mon.y - pad {
+                return true;
+            }
+            false
+        };
+        let has_left = can_cross_seam(DockSide::Left);
+        let has_right = can_cross_seam(DockSide::Right);
 
         if next_x < cur_mon.work_x && !has_left {
             next_x = cur_mon.work_x;
@@ -1318,7 +1427,7 @@ pub fn step_air(
         let new_scale = sanitize_scale(monitors[new_idx].scale_factor);
         body.x = next_x;
         body.y = next_y;
-        body.sync_scale_preserving_feet(new_scale);
+        body.sync_scale_preserving_feet_keep_velocity(new_scale);
     } else {
         body.x = next_x;
         body.y = next_y;
@@ -1373,9 +1482,19 @@ pub fn compute_jump_to_point(
     let target_scale = monitor_scale_at(monitors, target_cx, target_feet);
     let dx = target_cx - start_cx;
 
-    let min_apex_feet = find_nearest_monitor_index(monitors, target_cx, target_feet)
-        .map(|i| monitors[i].work_y + 30.0 * target_scale)
-        .unwrap_or(30.0 * target_scale);
+    let start_min_apex_feet =
+        find_nearest_monitor_index(monitors, start_cx, start_feet - 8.0 * start_scale)
+            .filter(|&i| find_neighbor_above(monitors, i, start_cx).is_none())
+            .map(|i| monitors[i].work_y + 30.0 * start_scale);
+    let target_min_apex_feet = find_nearest_monitor_index(monitors, target_cx, target_feet)
+        .filter(|&i| find_neighbor_above(monitors, i, target_cx).is_none())
+        .map(|i| monitors[i].work_y + 30.0 * target_scale);
+    let min_apex_feet = match (start_min_apex_feet, target_min_apex_feet) {
+        (Some(a), Some(b)) => a.max(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => 30.0 * target_scale,
+    };
 
     let g = PET_GRAVITY * start_scale;
     let highest_feet = start_feet.min(target_feet);
@@ -1410,10 +1529,11 @@ pub fn compute_jump_to_point(
         (vx, vy) = solve(rise);
     }
 
-    Some((
-        vx.clamp(-max_jump_vx, max_jump_vx),
-        vy.clamp(-max_jump_up_vy, -180.0 * start_scale),
-    ))
+    if !vx.is_finite() || !vy.is_finite() || vx.abs() > max_jump_vx {
+        return None;
+    }
+
+    Some((vx, vy.clamp(-max_jump_up_vy, -180.0 * start_scale)))
 }
 
 /// Compute ballistic launch velocity `(vx, vy)` so the pet arcs smoothly in a real parabola under
@@ -1451,22 +1571,38 @@ pub fn validate_supporting_surface(
                         .find(|(_, w)| w.window_key == prev.window_key)
                     {
                         if is_window_perchable(monitors, win) {
-                            let win_scale =
-                                monitor_scale_at(monitors, win.x + win.width * 0.5, win.y);
-                            let win_pet_size = body.window_size * win_scale;
                             let dx = win.x - prev.x;
                             let dy = win.y - prev.y;
+                            let prev_scale = sanitize_scale(body.current_scale);
+                            let prev_size = body.effective_window_size();
+                            let shifted_x = body.x + dx;
+                            let shifted_cx = shifted_x + prev_size * 0.5;
+                            let sample_x = shifted_cx.clamp(win.x, win.right());
+                            let win_scale = monitor_scale_at(monitors, sample_x, win.y);
+                            let win_pet_size = body.window_size * win_scale;
                             // If window teleported absurdly far in one poll (> 320px), drop instead of warping
-                            if dx.hypot(dy) <= 320.0 * win_scale {
+                            if dx.hypot(dy) <= 320.0 * prev_scale.max(win_scale) {
                                 let edge_pad = 20.0 * win_scale;
-                                let min_x = win.x + edge_pad - win_pet_size * 0.5;
-                                let max_x =
+                                let mut min_x = win.x + edge_pad - win_pet_size * 0.5;
+                                let mut max_x =
                                     (win.right() - edge_pad - win_pet_size * 0.5).max(min_x);
-                                let next_x = (body.x + dx).clamp(min_x, max_x);
+                                if let Some((vis_left, vis_right)) =
+                                    visible_monitor_x_span_for_y(monitors, sample_x, win.y)
+                                {
+                                    let vis_min_x = vis_left;
+                                    let vis_max_x = (vis_right - win_pet_size).max(vis_min_x);
+                                    if vis_min_x <= max_x && vis_max_x >= min_x {
+                                        min_x = min_x.max(vis_min_x);
+                                        max_x = max_x.min(vis_max_x).max(min_x);
+                                    }
+                                }
+                                let next_x = (shifted_cx - win_pet_size * 0.5).clamp(min_x, max_x);
                                 let next_cx = next_x + win_pet_size * 0.5;
                                 if !is_window_top_occluded(external_windows, idx, next_cx, win.y) {
-                                    body.current_scale = win_scale;
-                                    body.x = next_x;
+                                    body.x = shifted_x;
+                                    body.y = win.y - prev_size;
+                                    body.sync_scale_preserving_feet(win_scale);
+                                    body.x = body.x.clamp(min_x, max_x);
                                     body.y = win.y - win_pet_size;
                                     body.anchored_window = Some(*win);
                                     return false;
@@ -1491,7 +1627,7 @@ pub fn validate_supporting_surface(
                     && cx <= win.right() - 16.0 * win_scale
                     && !is_window_top_occluded(external_windows, idx, cx, win.y)
                 {
-                    body.current_scale = win_scale;
+                    body.sync_scale_preserving_feet(win_scale);
                     body.anchored_window = Some(*win);
                     body.y = win.y - win_pet_size;
                     return false;
@@ -1512,14 +1648,20 @@ pub fn validate_supporting_surface(
                     if let Some(mon) = monitors.get(edge.monitor_index) {
                         let mon_scale = sanitize_scale(mon.scale_factor);
                         let mon_pet_size = body.window_size * mon_scale;
-                        body.current_scale = mon_scale;
-                        body.x = match edge.side {
+                        let expected_x = match edge.side {
                             DockSide::Left => mon.work_x,
                             DockSide::Right => {
                                 (mon.work_x + mon.work_width - mon_pet_size).max(mon.work_x)
                             }
                         };
-                        return false;
+                        let tol = 48.0 * scale.max(mon_scale);
+                        let within_y = body.y + mon_pet_size >= mon.work_y - tol
+                            && body.y <= mon.work_y + mon.work_height + tol;
+                        if (body.x - expected_x).abs() <= tol && within_y {
+                            body.sync_scale_preserving_feet(mon_scale);
+                            body.x = expected_x;
+                            return false;
+                        }
                     }
                 }
                 drop_to_air(body, scale);
@@ -1569,26 +1711,27 @@ fn validate_window_climb_support(
                 .enumerate()
                 .find(|(_, w)| w.window_key == prev.window_key)
             {
-                let win_scale = monitor_scale_at(monitors, win.x + win.width * 0.5, win.y);
-                let win_pet_size = body.window_size * win_scale;
                 let dx = win.x - prev.x;
                 let dy = win.y - prev.y;
+                let sample_x = body.center_x().clamp(win.x, win.right());
+                let win_scale = monitor_scale_at(monitors, sample_x, win.y);
+                let win_pet_size = body.window_size * win_scale;
                 let candidate_y = body.y + dy;
                 let sample_y = candidate_y + win_pet_size * 0.5;
-                if dx.hypot(dy) <= 180.0 * win_scale
+                if dx.hypot(dy) <= 180.0 * scale.max(win_scale)
                     && candidate_y + win_pet_size >= win.y - 16.0 * win_scale
                     && candidate_y <= win.bottom() + 16.0 * win_scale
                     && is_window_side_geometrically_climbable(win, monitors, side, sample_y)
                 {
-                    body.current_scale = win_scale;
-                    body.anchored_window = Some(*win);
                     body.y = candidate_y;
+                    body.sync_scale_preserving_feet(win_scale);
+                    body.anchored_window = Some(*win);
                     body.x = window_climb_x(win, side, win_pet_size, win_scale);
                     if !is_window_side_occluded(
                         external_windows,
                         idx,
                         side,
-                        sample_y,
+                        body.y + win_pet_size * 0.5,
                         win_pet_size * 0.3,
                     ) {
                         return ClimbSupportCheck::Supported;
@@ -1620,9 +1763,10 @@ fn validate_window_climb_support(
             && is_window_side_geometrically_climbable(win, monitors, side, sample_y)
         {
             if !is_window_side_occluded(external_windows, idx, side, sample_y, pet_size * 0.3) {
-                let win_scale = monitor_scale_at(monitors, win.x + win.width * 0.5, win.y);
+                let sample_x = body.center_x().clamp(win.x, win.right());
+                let win_scale = monitor_scale_at(monitors, sample_x, win.y);
                 let win_pet_size = body.window_size * win_scale;
-                body.current_scale = win_scale;
+                body.sync_scale_preserving_feet(win_scale);
                 body.anchored_window = Some(*win);
                 body.x = window_climb_x(win, side, win_pet_size, win_scale);
                 return ClimbSupportCheck::Supported;
@@ -2010,7 +2154,8 @@ pub fn step_window_top_walk_with_braking(
     };
 
     let dt = dt.clamp(0.001, 0.05);
-    let scale = monitor_scale_at(monitors, win.x + win.width * 0.5, win.y);
+    let sample_x = body.center_x().clamp(win.x, win.right());
+    let scale = monitor_scale_at(monitors, sample_x, win.y);
     body.sync_scale_preserving_feet(scale);
     let pet_size = body.effective_window_size();
     let dir = match body.facing {
@@ -2039,8 +2184,16 @@ pub fn step_window_top_walk_with_braking(
     }
 
     let corner_pad = (body.sprite_width * 0.36).max(24.0) * scale;
-    let min_x = win.x + corner_pad - pet_size * 0.5;
-    let max_x = (win.right() - corner_pad - pet_size * 0.5).max(min_x);
+    let mut min_x = win.x + corner_pad - pet_size * 0.5;
+    let mut max_x = (win.right() - corner_pad - pet_size * 0.5).max(min_x);
+    if let Some((vis_left, vis_right)) = visible_monitor_x_span_for_y(monitors, sample_x, win.y) {
+        let vis_min_x = vis_left;
+        let vis_max_x = (vis_right - pet_size).max(vis_min_x);
+        if vis_min_x <= max_x && vis_max_x >= min_x {
+            min_x = min_x.max(vis_min_x);
+            max_x = max_x.min(vis_max_x).max(min_x);
+        }
+    }
     let next_x = body.x + body.vx * dt;
 
     body.pose = "walk".to_string();
@@ -2060,6 +2213,11 @@ pub fn step_window_top_walk_with_braking(
         return true;
     }
     body.x = next_x;
+    let post_scale = monitor_scale_at(monitors, body.center_x().clamp(win.x, win.right()), win.y);
+    if (post_scale - scale).abs() > 1e-4 {
+        body.sync_scale_preserving_feet(post_scale);
+        body.y = win.y - body.effective_window_size();
+    }
     false
 }
 
@@ -2089,10 +2247,13 @@ pub fn find_nearest_visible_window_climb_target(
         if !is_window_vertically_reachable_for_climb(body, win, scale) {
             continue;
         }
-        let win_scale = monitor_scale_at(monitors, win.x + win.width * 0.5, cur_cy);
-        let win_pet_size = body.window_size * win_scale;
-
         for side in [DockSide::Left, DockSide::Right] {
+            let edge_x = match side {
+                DockSide::Left => win.x,
+                DockSide::Right => win.right(),
+            };
+            let win_scale = monitor_scale_at(monitors, edge_x, cur_cy);
+            let win_pet_size = body.window_size * win_scale;
             if !is_window_side_climbable(
                 external_windows,
                 idx,
@@ -2103,10 +2264,6 @@ pub fn find_nearest_visible_window_climb_target(
             ) {
                 continue;
             }
-            let edge_x = match side {
-                DockSide::Left => win.x,
-                DockSide::Right => win.right(),
-            };
             let approach_x = window_climb_x(win, side, win_pet_size, win_scale);
             if !is_approach_x_reachable_on_floor(
                 monitors,
@@ -2216,11 +2373,11 @@ fn attach_body_to_window_side(
     side: DockSide,
     win_scale: f64,
 ) {
-    let win_pet_size = body.window_size * win_scale;
+    body.sync_scale_preserving_feet(win_scale);
+    let win_pet_size = body.effective_window_size();
     // Start strictly from current height (tiny safety clamp only within window span; never teleport!)
     let min_y = win.y - win_pet_size + 18.0 * win_scale;
     let max_y = (win.bottom() - win_pet_size * 0.45).max(min_y);
-    body.current_scale = win_scale;
     body.y = body.y.clamp(min_y, max_y);
     body.vx = 0.0;
     body.vy = 0.0;
@@ -2276,10 +2433,13 @@ pub fn try_attach_window_climb(
             continue;
         }
 
-        let win_scale = monitor_scale_at(monitors, win.x + win.width * 0.5, cy);
-        let win_pet_size = body.window_size * win_scale;
-
         for side in [DockSide::Left, DockSide::Right] {
+            let edge_x = match side {
+                DockSide::Left => win.x,
+                DockSide::Right => win.right(),
+            };
+            let win_scale = monitor_scale_at(monitors, edge_x, cy);
+            let win_pet_size = body.window_size * win_scale;
             if !is_window_side_climbable(
                 external_windows,
                 idx,
@@ -2293,10 +2453,6 @@ pub fn try_attach_window_climb(
             let target_x = window_climb_x(win, side, win_pet_size, win_scale);
             let dist = (body.x - target_x).abs();
             // Also check distance from pet center to edge for drop-near-edge ergonomics
-            let edge_x = match side {
-                DockSide::Left => win.x,
-                DockSide::Right => win.right(),
-            };
             let center_dist = (cx - edge_x).abs();
             let effective_dist = dist.min(center_dist);
             if effective_dist <= eff_max_dist
@@ -2328,7 +2484,11 @@ pub fn try_attach_window_climb(
         return false;
     };
 
-    let win_scale = monitor_scale_at(monitors, win.x + win.width * 0.5, cy);
+    let sample_x = match side {
+        DockSide::Left => win.x,
+        DockSide::Right => win.right(),
+    };
+    let win_scale = monitor_scale_at(monitors, sample_x, cy);
     attach_body_to_window_side(body, win, side, win_scale);
     true
 }
@@ -2359,7 +2519,11 @@ pub fn try_attach_climb_target(
                 return false;
             }
             let cy = body.center_y();
-            let win_scale = monitor_scale_at(monitors, win.x + win.width * 0.5, cy);
+            let edge_x = match side {
+                DockSide::Left => win.x,
+                DockSide::Right => win.right(),
+            };
+            let win_scale = monitor_scale_at(monitors, edge_x, cy);
             let win_pet_size = body.window_size * win_scale;
             if !is_window_side_climbable(
                 external_windows,
@@ -2418,8 +2582,6 @@ pub fn try_start_window_climb_down(
         return false;
     };
     let win = &external_windows[idx];
-    let scale = monitor_scale_at(monitors, win.x + win.width * 0.5, win.y);
-    let pet_size = body.window_size * scale;
     let cx = body.center_x();
     let left_dist = (cx - win.x).abs();
     let right_dist = (cx - win.right()).abs();
@@ -2428,6 +2590,12 @@ pub fn try_start_window_climb_down(
     } else {
         DockSide::Right
     };
+    let edge_x = match side {
+        DockSide::Left => win.x,
+        DockSide::Right => win.right(),
+    };
+    let scale = monitor_scale_at(monitors, edge_x, win.y);
+    let pet_size = body.window_size * scale;
     let edge_dist = left_dist.min(right_dist);
     if edge_dist > (body.sprite_width * 0.75 + 24.0) * scale {
         return false;
@@ -2999,12 +3167,58 @@ pub fn step_chase_cursor_with_stop_dist(
             }
         };
 
-        if !can_cross_horizontal(DockSide::Left) && nx < mon.work_x {
-            nx = clamp_smooth(body.x, mon.work_x, max_clamp_step);
-        }
+        let bias_step = PET_CHASE_SPEED * scale * dt;
         let max_x = (mon.work_x + mon.work_width - mon_pet_size).max(mon.work_x);
-        if !can_cross_horizontal(DockSide::Right) && nx > max_x {
-            nx = clamp_smooth(body.x, max_x, max_clamp_step);
+
+        let blocked_side = if !can_cross_horizontal(DockSide::Left) && nx < mon.work_x {
+            Some((DockSide::Left, mon.work_x))
+        } else if !can_cross_horizontal(DockSide::Right) && nx > max_x {
+            Some((DockSide::Right, max_x))
+        } else {
+            None
+        };
+
+        if let Some((side, seam_x)) = blocked_side {
+            let cursor_past_seam = match side {
+                DockSide::Left => cursor.0 < mon.x,
+                DockSide::Right => cursor.0 > mon.right(),
+            };
+            let mut entered_corridor_now = false;
+            if cursor_past_seam {
+                if let Some(n_idx) = find_horizontal_neighbor(monitors, mon_idx, side) {
+                    let n_mon = &monitors[n_idx];
+                    let n_scale = sanitize_scale(n_mon.scale_factor);
+                    let n_pet_size = body.window_size * n_scale;
+                    let corr_min_y = n_mon.work_y;
+                    let corr_max_y = (n_mon.work_y + n_mon.work_height
+                        - n_pet_size.max(pet_size * 0.5))
+                        .max(corr_min_y);
+                    let target_ny = ny.clamp(corr_min_y, corr_max_y);
+                    if (body.y - target_ny).abs() <= bias_step
+                        && find_horizontal_neighbor_at_y(
+                            monitors,
+                            mon_idx,
+                            side,
+                            target_ny + pet_size * 0.5,
+                        )
+                        .is_some()
+                    {
+                        ny = target_ny;
+                        entered_corridor_now = true;
+                    } else {
+                        nx = clamp_smooth(body.x, seam_x, max_clamp_step);
+                        ny = clamp_smooth(body.y, target_ny, bias_step);
+                        body.vy = (ny - body.y) / dt;
+                    }
+                } else {
+                    nx = clamp_smooth(body.x, seam_x, max_clamp_step);
+                }
+            } else {
+                nx = clamp_smooth(body.x, seam_x, max_clamp_step);
+            }
+            if entered_corridor_now {
+                body.vy = (ny - body.y) / dt;
+            }
         }
         if find_neighbor_above(monitors, mon_idx, check_cx).is_none() && ny < mon.work_y {
             ny = clamp_smooth(body.y, mon.work_y, max_clamp_step);
@@ -3167,7 +3381,14 @@ pub fn step_world_ball(
             let target_vx = run_dx.signum() * desired_speed;
             let max_dv = PET_CHASE_ACCEL * 1.1 * scale * dt;
             body.vx += (target_vx - body.vx).clamp(-max_dv, max_dv);
-            body.x = (body.x + body.vx * dt).clamp(min_pet_x, max_pet_x);
+            let next_x = body.x + body.vx * dt;
+            body.x = if body.x < min_pet_x {
+                next_x.max(body.x).min(max_pet_x)
+            } else if body.x > max_pet_x {
+                next_x.min(body.x).max(min_pet_x)
+            } else {
+                next_x.clamp(min_pet_x, max_pet_x)
+            };
         } else {
             body.vx = 0.0;
         }
@@ -6236,5 +6457,328 @@ mod tests {
         }
         assert!(entered, "pet must smoothly walk into the bottom strip");
         assert!(hit_right, "pet must bounce at strip boundary");
+    }
+
+    #[test]
+    fn cursor_chase_crosses_uneven_monitor_seam_without_deadlock() {
+        // Left monitor is taller (0..1080), Right monitor has shorter work area (40..860).
+        // Chasing a cursor near the bottom OR top of the Right monitor previously deadlocked
+        // forever against the seam once `dy` reached 0 outside the neighbor's vertical corridor.
+        let left = MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+            work_x: 0.0,
+            work_y: 0.0,
+            work_width: 1920.0,
+            work_height: 1080.0,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let right = MonitorRect {
+            x: 1920.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 900.0,
+            work_x: 1920.0,
+            work_y: 40.0,
+            work_width: 1920.0,
+            work_height: 820.0,
+            scale_factor: 1.0,
+            is_primary: false,
+        };
+        let monitors = vec![left, right];
+
+        // 1. Lower band deadlock regression: pet near Left floor chasing near Right floor
+        let mut body_low = PetBody {
+            x: 1740.0,
+            y: 880.0,
+            chasing_cursor: true,
+            ..Default::default()
+        };
+        let target_low = (2250.0, 820.0);
+        let mut prev = (body_low.center_x(), body_low.feet_y());
+        let mut reached_low = false;
+        for _ in 0..600 {
+            let moving = step_chase_cursor_with_stop_dist(
+                &mut body_low,
+                target_low,
+                1.0 / 60.0,
+                &monitors,
+                48.0,
+            );
+            let cur = (body_low.center_x(), body_low.feet_y());
+            assert!(
+                (cur.0 - prev.0).hypot(cur.1 - prev.1) <= 10.0,
+                "uneven seam corridor slide must stay smooth without teleports"
+            );
+            prev = cur;
+            if !moving {
+                reached_low = true;
+                break;
+            }
+        }
+        assert!(reached_low, "pet must cross lower uneven seam without deadlocking");
+        assert!(body_low.center_x() > 2150.0);
+
+        // 2. Upper band deadlock regression: pet at Left top chasing near Right top work_y
+        let mut body_high = PetBody {
+            x: 1740.0,
+            y: 0.0,
+            chasing_cursor: true,
+            ..Default::default()
+        };
+        let target_high = (2250.0, 120.0);
+        let mut prev_h = (body_high.center_x(), body_high.feet_y());
+        let mut reached_high = false;
+        for _ in 0..600 {
+            let moving = step_chase_cursor_with_stop_dist(
+                &mut body_high,
+                target_high,
+                1.0 / 60.0,
+                &monitors,
+                48.0,
+            );
+            let cur = (body_high.center_x(), body_high.feet_y());
+            assert!((cur.0 - prev_h.0).hypot(cur.1 - prev_h.1) <= 10.0);
+            prev_h = cur;
+            if !moving {
+                reached_high = true;
+                break;
+            }
+        }
+        assert!(reached_high, "pet must cross upper uneven seam without deadlocking");
+        assert!(body_high.center_x() > 2150.0);
+    }
+
+    #[test]
+    fn mid_air_jump_crosses_uneven_height_monitor_seam_without_bounce() {
+        // Left monitor sits lower (y=200..1280, floor=1240); Right monitor sits higher (y=0..900, floor=860).
+        let left = MonitorRect {
+            x: 0.0,
+            y: 200.0,
+            width: 1920.0,
+            height: 1080.0,
+            work_x: 0.0,
+            work_y: 200.0,
+            work_width: 1920.0,
+            work_height: 1040.0,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let right = MonitorRect {
+            x: 1920.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 900.0,
+            work_x: 1920.0,
+            work_y: 0.0,
+            work_width: 1920.0,
+            work_height: 860.0,
+            scale_factor: 1.0,
+            is_primary: false,
+        };
+        let monitors = vec![left, right];
+
+        // 1. Rising ballistic jump from lower Left floor up onto higher Right floor
+        let mut rising = PetBody {
+            x: 1720.0,
+            y: 1240.0 - PET_WINDOW_SIZE,
+            surface: PetSurface::Floor,
+            ..Default::default()
+        };
+        let (vx, vy) = compute_jump_to_point(&rising, 2140.0, 860.0, &monitors)
+            .expect("reachable jump up across uneven seam must succeed");
+        rising.vx = vx;
+        rising.vy = vy;
+        rising.surface = PetSurface::Air;
+
+        let mut landed_right = false;
+        for _ in 0..300 {
+            let landed = step_air(&mut rising, 1.0 / 60.0, &monitors, &[]);
+            if landed {
+                landed_right = true;
+                break;
+            }
+            assert!(
+                rising.vx > 0.0,
+                "rising jump across uneven seam must never bounce off an invisible wall (vx={})",
+                rising.vx
+            );
+        }
+        assert!(landed_right, "rising jump must land cleanly on higher Right monitor");
+        assert_eq!(rising.surface, PetSurface::Floor);
+        assert!(rising.center_x() > 1920.0);
+        assert!((rising.feet_y() - 860.0).abs() < 1e-6);
+
+        // 2. Descending jump from upper band of higher Right monitor down onto lower-offset Left monitor
+        let mut descending = PetBody {
+            x: 1940.0,
+            y: 20.0,
+            vx: -260.0,
+            vy: 40.0,
+            surface: PetSurface::Air,
+            ..Default::default()
+        };
+        let mut landed_left = false;
+        for _ in 0..300 {
+            let landed = step_air(&mut descending, 1.0 / 60.0, &monitors, &[]);
+            if landed {
+                landed_left = true;
+                break;
+            }
+            assert!(
+                descending.vx < 0.0,
+                "descending jump into lower-offset neighbor must never bounce (vx={})",
+                descending.vx
+            );
+        }
+        assert!(landed_left, "descending jump must land cleanly on lower Left monitor");
+        assert!(descending.center_x() < 1920.0);
+        assert!((descending.feet_y() - 1240.0).abs() < 1e-6);
+
+        // 3. Unreachable extreme cross-desktop jump returns None instead of launching a doomed arc
+        assert!(
+            compute_jump_to_point(&rising, rising.center_x() + 12000.0, 860.0, &monitors).is_none()
+        );
+    }
+
+    #[test]
+    fn mixed_dpi_spanning_window_perch_preserves_feet_and_stays_in_visible_monitors() {
+        let left_1x = MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+            work_x: 0.0,
+            work_y: 0.0,
+            work_width: 1920.0,
+            work_height: 1080.0,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let right_15x_short = MonitorRect {
+            x: 1920.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 800.0,
+            work_x: 1920.0,
+            work_y: 0.0,
+            work_width: 1920.0,
+            work_height: 800.0,
+            scale_factor: 1.5,
+            is_primary: false,
+        };
+        let monitors = vec![left_1x, right_15x_short];
+
+        // 1. Spanning window at y=500 (visible on BOTH 1.0x Left and 1.5x Right; midpoint 2000 is on Right!)
+        let span_win = ExternalWindowRect::external_with_key(1400.0, 500.0, 1200.0, 260.0, 77);
+        let mut body = PetBody {
+            x: 1560.0,
+            y: 500.0 - PET_WINDOW_SIZE,
+            facing: PetFacing::Right,
+            surface: PetSurface::WindowTop,
+            anchored_window: Some(span_win),
+            current_scale: 1.0,
+            ..Default::default()
+        };
+
+        // Must sample scale at pet's horizontal position (1.0x), NOT window midpoint (1.5x)
+        assert!(!validate_supporting_surface(&mut body, &monitors, &[span_win]));
+        assert!((body.current_scale - 1.0).abs() < 1e-6);
+        assert!((body.feet_y() - 500.0).abs() < 1e-6);
+
+        // Walk across the mixed-DPI seam onto the Right 1.5x portion -> feet stay glued to y=500
+        let mut crossed_to_15x = false;
+        for _ in 0..400 {
+            let _ = step_window_top_walk_with_braking(
+                &mut body,
+                1.0 / 60.0,
+                &monitors,
+                &[span_win],
+                false,
+            );
+            assert!(
+                (body.feet_y() - 500.0).abs() < 1e-6,
+                "feet must stay flush on spanning window top across mixed-DPI seam, got {}",
+                body.feet_y()
+            );
+            if body.center_x() > 1920.0 {
+                assert!((body.current_scale - 1.5).abs() < 1e-6);
+                crossed_to_15x = true;
+                break;
+            }
+        }
+        assert!(crossed_to_15x, "pet must walk across mixed-DPI spanning window onto 1.5x side");
+
+        // 2. Spanning window at y=880 (visible on Left 0..1080, OFF-SCREEN below shorter Right 0..800!)
+        let low_span = ExternalWindowRect::external_with_key(1200.0, 880.0, 1200.0, 180.0, 88);
+        let mut low_body = PetBody {
+            x: 1650.0,
+            y: 880.0 - PET_WINDOW_SIZE,
+            facing: PetFacing::Right,
+            surface: PetSurface::WindowTop,
+            anchored_window: Some(low_span),
+            current_scale: 1.0,
+            ..Default::default()
+        };
+        let mut turned_at_visible_edge = false;
+        for _ in 0..240 {
+            let hit = step_window_top_walk_with_braking(
+                &mut low_body,
+                1.0 / 60.0,
+                &monitors,
+                &[low_span],
+                false,
+            );
+            assert!(
+                low_body.x + low_body.effective_window_size() <= 1920.0 + 1e-6,
+                "pet must never walk off-screen beneath a shorter adjacent monitor (right={})",
+                low_body.x + low_body.effective_window_size()
+            );
+            if hit && low_body.facing == PetFacing::Left {
+                turned_at_visible_edge = true;
+                break;
+            }
+        }
+        assert!(
+            turned_at_visible_edge,
+            "pet must turn around at the visible monitor boundary on a low spanning window"
+        );
+    }
+
+    #[test]
+    fn screen_edge_climb_drops_cleanly_when_monitor_index_shifts_on_unplug() {
+        let left = MonitorRect::simple(-1920.0, 0.0, 1920.0, 1080.0, false);
+        let right = MonitorRect::simple(0.0, 0.0, 1920.0, 1080.0, true);
+        let dual = vec![left, right];
+
+        let mut body = PetBody {
+            x: -1920.0,
+            y: 500.0,
+            surface: PetSurface::Floor,
+            ..Default::default()
+        };
+        assert!(try_attach_screen_edge_climb(&mut body, &dual));
+        assert_eq!(body.surface, PetSurface::ClimbLeft);
+        assert_eq!(
+            body.screen_edge_climb.map(|e| (e.monitor_index, e.side)),
+            Some((0, DockSide::Left))
+        );
+
+        // Unplug Left monitor: Right shifts into index 0 (whose Left edge at x=0 is now an outer edge).
+        // Validation MUST detect the horizontal mismatch (>48px) and drop cleanly instead of warping!
+        let remaining = vec![right];
+        assert!(
+            validate_supporting_surface(&mut body, &remaining, &[]),
+            "shifted monitor index after unplug must invalidate stale ScreenEdgeClimb"
+        );
+        assert_eq!(body.surface, PetSurface::Air);
+        assert!(body.screen_edge_climb.is_none());
+
+        // Recovery pulls the pet cleanly onto the remaining monitor
+        assert!(ensure_pet_on_visible_monitors(&mut body, &remaining));
+        assert!(body.x >= 0.0 && body.x + body.effective_window_size() <= 1920.0);
     }
 }

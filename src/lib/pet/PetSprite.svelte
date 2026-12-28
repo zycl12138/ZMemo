@@ -40,6 +40,10 @@
     petBias?: number;
     /** Normalized local vertical cursor bias [-1, 1] while petting. */
     petLift?: number;
+    /** Normalized local horizontal cursor look vector [-1, 1] (positive = in front of nose). */
+    lookX?: number;
+    /** Normalized vertical cursor look vector [-1, 1] (negative = above head). */
+    lookY?: number;
     /** Optional callback reporting the currently displayed pose so bubbles/hearts track visual height smoothly. */
     onvisualpose?: (visualPose: PetPose) => void;
     /** Optional callback reporting Xiaoman's active clip so desktop silhouette hit-testing stays tight. */
@@ -65,6 +69,8 @@
     petting = false,
     petBias = 0,
     petLift = 0,
+    lookX = 0,
+    lookY = 0,
     onvisualpose,
     onxiaomanclip
   }: Props = $props();
@@ -688,6 +694,8 @@
       {petting}
       {petBias}
       {petLift}
+      {lookX}
+      {lookY}
       onclipchange={onxiaomanclip}
     />
   </span>

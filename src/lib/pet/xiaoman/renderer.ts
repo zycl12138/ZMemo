@@ -1,5 +1,13 @@
 import { ATLASES, CORE_ATLASES, GROUND_Y, type AtlasId } from './clips';
 import type { BridgeStyle } from './morph';
+import {
+  drawPartDeformedBlend as drawPartDeformedBlendCore,
+  drawPartDeformedFrame as drawPartDeformedFrameCore,
+  isNeutralPartDeform,
+  releasePartMeshScratch,
+  type PartDeformParams,
+  type PartRigId
+} from './partMesh';
 
 /**
  * Pure 2D `<canvas>` multi-frame sprite renderer & lazy LRU atlas cache.
@@ -91,6 +99,7 @@ export function releaseAllAtlases(): void {
   atlasImages.clear();
   atlasPending.clear();
   atlasLastUsed.clear();
+  releasePartMeshScratch();
 }
 
 export interface AtlasCacheStats {
@@ -336,4 +345,44 @@ export function drawOpaqueBridge(
 
   ctx.globalAlpha = 1;
   return true;
+}
+
+/**
+ * Draw a single frame with localized 2D anatomical soft-mesh deformation (`partMesh.ts`).
+ * Fast-paths straight to `drawAtlasFrame` when params are neutral (0 mesh overhead).
+ */
+export function drawPartDeformedFrame(
+  target: HTMLCanvasElement,
+  atlasId: AtlasId,
+  img: HTMLImageElement,
+  frameIndex: number,
+  rigId: PartRigId,
+  params: PartDeformParams
+): boolean {
+  atlasLastUsed.set(atlasId, Date.now());
+  if (isNeutralPartDeform(params)) {
+    return drawAtlasFrame(target, atlasId, img, frameIndex);
+  }
+  return drawPartDeformedFrameCore(target, atlasId, img, frameIndex, rigId, params);
+}
+
+/**
+ * Draw an opaque-overlap two-frame blend with synchronized 2D anatomical soft-mesh deformation.
+ * Fast-paths straight to `drawFrameBlend` when params are neutral.
+ */
+export function drawPartDeformedBlend(
+  target: HTMLCanvasElement,
+  atlasId: AtlasId,
+  img: HTMLImageElement,
+  frameA: number,
+  frameB: number,
+  t: number,
+  rigId: PartRigId,
+  params: PartDeformParams
+): boolean {
+  atlasLastUsed.set(atlasId, Date.now());
+  if (isNeutralPartDeform(params)) {
+    return drawFrameBlend(target, atlasId, img, frameA, frameB, t);
+  }
+  return drawPartDeformedBlendCore(target, atlasId, img, frameA, frameB, t, rigId, params);
 }

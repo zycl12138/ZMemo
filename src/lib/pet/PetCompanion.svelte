@@ -290,6 +290,12 @@
   let eyeX = $state(0);
   let eyeY = $state(0);
   let lookingUp = $state(false);
+  const xiaomanLookX = $derived(
+    species === 'xiaoman' ? Number(Math.max(-1, Math.min(1, eyeX / 1.8)).toFixed(3)) : 0
+  );
+  const xiaomanLookY = $derived(
+    species === 'xiaoman' ? Number(Math.max(-1, Math.min(1, eyeY / 1.4)).toFixed(3)) : 0
+  );
   let petAsleep = $state(false);
   let mischiefActive = $state(false);
   let showPatPuff = $state(false);
@@ -4025,6 +4031,8 @@
             petting={livePetting}
             petBias={petHandBias}
             petLift={petHandLift}
+            lookX={xiaomanLookX}
+            lookY={xiaomanLookY}
             sleeping={effectiveSleeping || petAsleep}
             dormant={effectiveSleeping}
             peek={true}
@@ -4382,7 +4390,7 @@
           class:is-drop-target={isDropTarget}
           class:is-departing={isShuttleDeparting}
           class:is-arriving={isShuttleArriving}
-          class:is-anim-land={anim === 'land' && !isShuttleArriving}
+          class:is-anim-land={anim === 'land' && !isShuttleArriving && species !== 'xiaoman'}
           class:is-anim-yawn={anim === 'yawn' && species !== 'xiaoman'}
           aria-label="桌面宠物，单击互动、双击快捷动作、拖动拎起、摸头撒娇、拖入文本快记、右键打开菜单"
           tabindex={interactive && !isGhostFocus ? 0 : -1}
@@ -4412,6 +4420,8 @@
                   compact={context === 'sticky'}
                   {eyeX}
                   {eyeY}
+                  lookX={xiaomanLookX}
+                  lookY={xiaomanLookY}
                   {walkCycles}
                   moveSpeed={moveSpeedPx}
                   petting={livePetting}
