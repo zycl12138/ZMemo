@@ -1535,7 +1535,7 @@ pub fn on_foreground_app_changed(app: &AppHandle, active_app_id: &str) {
         match action {
             AppBoundStickyAction::Hide => {
                 if let Some(win) = app.get_webview_window(&label) {
-                    if win.hide().is_ok() {
+                    if platform::hide_tool_window(&win).is_ok() {
                         mark_sticky_hidden_by_app(&sticky.id);
                         let _ = app.emit(
                             EVENT_STICKY_SLEEP,

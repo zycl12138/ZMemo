@@ -2214,8 +2214,10 @@
               <span class="group-text">{targetGroup.name}</span>
             </span>
           {:else if isListMode}
-            <span class="sticky-label">待办清单</span>
-          {:else}
+            {#if !isAppBound}
+              <span class="sticky-label">待办清单</span>
+            {/if}
+          {:else if !isAppBound}
             <span class="sticky-label">便签</span>
           {/if}
           {#if isAppBound}
@@ -3062,7 +3064,8 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 7px 8px 6px 10px;
+    gap: 4px;
+    padding: 7px 7px 6px 9px;
     cursor: grab;
     flex-shrink: 0;
   }
@@ -3289,8 +3292,10 @@
   .toolbar-left {
     display: flex;
     align-items: center;
-    gap: 5px;
+    gap: 4px;
+    flex: 1;
     min-width: 0;
+    overflow: hidden;
   }
 
   .grip-icon {
@@ -3333,7 +3338,7 @@
     display: inline-flex;
     align-items: center;
     gap: 3px;
-    max-width: 112px;
+    max-width: 100%;
     padding: 1px 6px;
     border: 1px solid transparent;
     border-radius: 999px;
@@ -3368,7 +3373,8 @@
   .toolbar-actions {
     display: flex;
     align-items: center;
-    gap: 2px;
+    gap: 1px;
+    flex-shrink: 0;
     opacity: 0.4;
     transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1);
   }
@@ -3384,8 +3390,8 @@
   }
 
   .mini-tool {
-    width: 24px;
-    height: 24px;
+    width: 22px;
+    height: 22px;
     padding: 0;
     border: 0;
     border-radius: 7px;

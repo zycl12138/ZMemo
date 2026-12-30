@@ -1194,6 +1194,46 @@ pub fn show_tool_window_no_activate(window: &WebviewWindow) {
     }
 }
 
+/// Hide a tool window directly via Win32 `ShowWindow(SW_HIDE)` on its owning UI thread.
+/// Required as the symmetrical pair of `show_tool_window_no_activate`: sticky windows are
+/// created with `.visible(false)` and shown via raw `SetWindowPos(SWP_SHOWWINDOW)`, so tao's
+/// cached `WindowFlags::VISIBLE` stays `false` and `window.hide()` silently becomes a no-op.
+pub fn hide_tool_window(window: &WebviewWindow) -> Result<(), String> {
+    let raw_hwnd = window
+        .hwnd()
+        .map_err(|e| format!("failed to read tool window HWND: {e}"))?;
+    let hwnd = raw_hwnd.0 as HWND;
+    if hwnd.is_null() || unsafe { IsWindow(hwnd) == 0 } {
+        return Err("tool window HWND is null or invalid".to_string());
+    }
+    let owner_tid = unsafe { GetWindowThreadProcessId(hwnd, std::ptr::null_mut()) };
+    let current_tid = unsafe { GetCurrentThreadId() };
+    if owner_tid != 0 && owner_tid == current_tid {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        return Ok(());
+    }
+    let hwnd_raw = hwnd as isize;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    window
+        .run_on_main_thread(move || {
+            let h = hwnd_raw as HWND;
+            let res = if h.is_null() || unsafe { IsWindow(h) == 0 } {
+                Err("tool window HWND became invalid before hide".to_string())
+            } else {
+                unsafe {
+                    let _ = ShowWindow(h, SW_HIDE);
+                }
+                Ok(())
+            };
+            let _ = tx.send(res);
+        })
+        .map_err(|e| format!("failed to dispatch hide_tool_window to UI thread: {e}"))?;
+    rx.recv_timeout(Duration::from_secs(2))
+        .map_err(|_| "hide_tool_window UI-thread dispatch timed out".to_string())?
+}
+
 /// Toggle always-on-top on a tool window via `SetWindowPos` while preserving `WS_EX_TOOLWINDOW`
 /// (unlike `tao 0.38.0`'s `set_always_on_top()`, which rewrites `GWL_EXSTYLE` and activates).
 pub fn set_tool_window_always_on_top(window: &WebviewWindow, topmost: bool) {

@@ -720,6 +720,23 @@ pub fn show_tool_window_no_activate(window: &WebviewWindow) {
     }
 }
 
+/// Symmetrical hide helper for tool windows shown via `show_tool_window_no_activate`.
+/// Uses native `ShowWindow(SW_HIDE)` on Windows so tao's cached `WindowFlags::VISIBLE` never
+/// turns hiding into a no-op.
+pub fn hide_tool_window(window: &WebviewWindow) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::hide_tool_window(window)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        window
+            .hide()
+            .map_err(|e| format!("failed to hide tool window: {e}"))
+    }
+}
+
 /// Toggle always-on-top on a tool window while preserving `WS_EX_TOOLWINDOW` on Windows.
 pub fn set_tool_window_always_on_top(window: &WebviewWindow, topmost: bool) {
     #[cfg(target_os = "windows")]
