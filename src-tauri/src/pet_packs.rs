@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tauri::{AppHandle, Emitter, Manager};
 use ulid::Ulid;
 
@@ -83,13 +83,6 @@ pub const ALLOWED_STATE_KEYS: &[&str] = &[
 
 /// Rest/idle states strictly clamped to `<= 5.0 fps` per ZMemo performance redline.
 pub const IDLE_STATE_KEYS: &[&str] = &["idle", "stand", "sit", "lie", "loaf", "sleep"];
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct PetPacksChangedPayload {
-    reason: String,
-    pack_id: String,
-}
 
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
@@ -1077,10 +1070,7 @@ pub fn import_custom_pet_pack(
 
     let _ = app.emit(
         EVENT_PET_PACKS_CHANGED,
-        PetPacksChangedPayload {
-            reason: "imported".to_string(),
-            pack_id: dto.id.clone(),
-        },
+        list_custom_pet_packs_in_dir(&dir),
     );
 
     if let Some(state) = app.try_state::<AppState>() {
@@ -1197,10 +1187,7 @@ pub fn delete_custom_pet_pack(
 
     let _ = app.emit(
         EVENT_PET_PACKS_CHANGED,
-        PetPacksChangedPayload {
-            reason: "deleted".to_string(),
-            pack_id: pack_id.trim().to_string(),
-        },
+        list_custom_pet_packs_in_dir(&packs_dir),
     );
 
     Ok(result)

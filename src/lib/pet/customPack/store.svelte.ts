@@ -36,7 +36,11 @@ function applyList(list: CustomPetPacksListDto): void {
 function ensureSubscribed(): void {
   if (subscribed || subscriptionPromise) return;
   subscriptionPromise = onPetPacksChanged((list) => {
-    applyList(list);
+    if (list && Array.isArray(list.packs)) {
+      applyList(list);
+    } else {
+      void refreshCustomPetPacks().catch(() => {});
+    }
   })
     .then((unlisten) => {
       unlistenFn = unlisten;
