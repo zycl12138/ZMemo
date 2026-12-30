@@ -1,6 +1,6 @@
 use tauri::{AppHandle, State};
 
-use crate::db::{OpenStickyWindowInput, StickyWindowDto};
+use crate::db::{OpenStickyWindowInput, RunningAppDto, StickyWindowDto};
 use crate::state::AppState;
 use crate::window::sticky;
 use crate::window::sticky_input::{self, Region};
@@ -79,4 +79,24 @@ pub fn set_sticky_click_through(
 #[tauri::command]
 pub fn restore_all_click_through(app: AppHandle) -> Result<usize, String> {
     sticky::restore_all_click_through_windows(&app)
+}
+
+#[tauri::command]
+pub fn list_running_apps() -> Vec<RunningAppDto> {
+    crate::platform::active_app::list_running_apps()
+}
+
+#[tauri::command]
+pub fn set_sticky_bound_app(
+    app: AppHandle,
+    id: String,
+    app_id: Option<String>,
+    app_name: Option<String>,
+) -> Result<StickyWindowDto, String> {
+    sticky::set_sticky_bound_app(&app, &id, app_id, app_name)
+}
+
+#[tauri::command]
+pub fn force_show_sticky_window(app: AppHandle, id: String) -> Result<StickyWindowDto, String> {
+    sticky::force_show_sticky_window(&app, &id)
 }

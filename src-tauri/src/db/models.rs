@@ -310,6 +310,8 @@ pub struct NoteDto {
     pub is_pinned: bool,
     pub is_menubar_pinned: bool,
     pub is_archived: bool,
+    #[serde(default)]
+    pub is_private: bool,
     pub sort_order: f64,
     pub remind_at: Option<i64>,
     #[serde(default)]
@@ -378,6 +380,28 @@ pub struct StickyWindowDto {
     #[serde(default)]
     pub click_through: bool,
     pub is_open: bool,
+    #[serde(default)]
+    pub bound_app_id: Option<String>,
+    #[serde(default)]
+    pub bound_app_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RunningAppDto {
+    pub app_id: String,
+    pub app_name: String,
+    #[serde(default)]
+    pub is_recent: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HookJumpResultDto {
+    pub jumped: bool,
+    pub target_name: Option<String>,
+    pub fallback_to_hub: bool,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -801,6 +825,8 @@ pub struct CreateNoteInput {
     pub remind_at: Option<i64>,
     #[serde(default)]
     pub remind_repeat: Option<String>,
+    #[serde(default)]
+    pub is_private: Option<bool>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -817,6 +843,8 @@ pub struct UpdateNoteInput {
     pub clear_group: Option<bool>,
     #[serde(default)]
     pub is_pinned: Option<bool>,
+    #[serde(default)]
+    pub is_private: Option<bool>,
     #[serde(default)]
     pub remind_at: Option<i64>,
     #[serde(default)]
@@ -839,6 +867,8 @@ pub struct UpdateNoteInput {
     pub base_remind_repeat: Option<Option<String>>,
     #[serde(default)]
     pub base_is_pinned: Option<bool>,
+    #[serde(default)]
+    pub base_is_private: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

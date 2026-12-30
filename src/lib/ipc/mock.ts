@@ -63,6 +63,7 @@ import {
   type RemindRepeat,
   type ReminderCardItemDto,
   type ReminderCardStateDto,
+  type RunningAppDto,
   type SavedAttachmentDto,
   type StickyTargetType,
   type StickyWindowDto,
@@ -1150,6 +1151,7 @@ export async function mockCreateNote(input: CreateNoteInput): Promise<NoteDto> {
     isPinned: false,
     isMenubarPinned: false,
     isArchived: false,
+    isPrivate: Boolean(input.isPrivate),
     sortOrder: maxOrder + 1,
     remindAt: input.remindAt ?? null,
     remindRepeat: input.remindAt ? (input.remindRepeat ?? null) : null,
@@ -1215,7 +1217,8 @@ export async function mockUpdateNote(input: UpdateNoteInput): Promise<NoteDto> {
       input.baseContent !== undefined ||
       input.baseGroupId !== undefined ||
       input.baseRemindAt !== undefined ||
-      input.baseIsPinned !== undefined;
+      input.baseIsPinned !== undefined ||
+      input.baseIsPrivate !== undefined;
 
     if (!hasFieldBases) {
       throw new Error('NOTE_CONFLICT: 该备忘已在其他窗口修改，已保留当前草稿');
@@ -1259,6 +1262,14 @@ export async function mockUpdateNote(input: UpdateNoteInput): Promise<NoteDto> {
           : target.isPinned !== input.isPinned;
       if (conflicted) conflictingFields.push('置顶状态');
     }
+    if (input.isPrivate !== undefined) {
+      const conflicted =
+        input.baseIsPrivate !== undefined
+          ? Boolean(target.isPrivate) !== input.baseIsPrivate &&
+            Boolean(target.isPrivate) !== input.isPrivate
+          : Boolean(target.isPrivate) !== input.isPrivate;
+      if (conflicted) conflictingFields.push('隐私状态');
+    }
 
     if (conflictingFields.length > 0) {
       throw new Error(
@@ -1271,6 +1282,7 @@ export async function mockUpdateNote(input: UpdateNoteInput): Promise<NoteDto> {
   if (input.content !== undefined) target.content = input.content;
   if (hasGroupPatch) target.groupId = nextGroupId ?? null;
   if (input.isPinned !== undefined) target.isPinned = input.isPinned;
+  if (input.isPrivate !== undefined) target.isPrivate = input.isPrivate;
   if (hasRemindPatch) target.remindAt = nextRemindAt ?? null;
   if (hasRepeatPatch) target.remindRepeat = nextRemindRepeat ?? null;
   if (target.remindAt === null) target.remindRepeat = null;
@@ -1696,7 +1708,9 @@ export async function mockOpenStickyWindow(input: OpenStickyInput): Promise<Stic
       height: size.height,
       alwaysOnTop: true,
       clickThrough: false,
-      isOpen: true
+      isOpen: true,
+      boundAppId: null,
+      boundAppName: null
     };
     store.stickies.push(sticky);
     persistStore(store);
@@ -1765,6 +1779,41 @@ export async function mockSetStickyClickThrough(
   }
   persistStore(store);
   emitEvent(EVENT_NOTES_CHANGED, { reason: 'sticky-click-through-updated' });
+  return { ...target };
+}
+
+export async function mockListRunningApps(): Promise<RunningAppDto[]> {
+  return [
+    { appId: 'com.microsoft.VSCode', appName: 'Visual Studio Code', isRecent: true },
+    { appId: 'com.google.Chrome', appName: 'Google Chrome', isRecent: false },
+    { appId: 'com.apple.Terminal', appName: 'Terminal', isRecent: false }
+  ];
+}
+
+export async function mockSetStickyBoundApp(
+  id: string,
+  appId: string | null,
+  appName: string | null
+): Promise<StickyWindowDto> {
+  const store = readStore();
+  const target = store.stickies.find((s) => s.id === id);
+  if (!target) {
+    throw new Error(`Sticky window not found: ${id}`);
+  }
+  const cleanId = appId?.trim() || null;
+  target.boundAppId = cleanId;
+  target.boundAppName = cleanId ? appName?.trim() || cleanId : null;
+  persistStore(store);
+  emitEvent(EVENT_NOTES_CHANGED, { reason: 'sticky-bound-app-updated' });
+  return { ...target };
+}
+
+export async function mockForceShowStickyWindow(id: string): Promise<StickyWindowDto> {
+  const store = readStore();
+  const target = store.stickies.find((s) => s.id === id);
+  if (!target) {
+    throw new Error(`Sticky window not found: ${id}`);
+  }
   return { ...target };
 }
 

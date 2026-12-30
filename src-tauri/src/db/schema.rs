@@ -61,6 +61,7 @@ pub fn init_schema(conn: &mut Connection) -> Result<(), String> {
             is_pinned INTEGER NOT NULL DEFAULT 0,
             is_menubar_pinned INTEGER NOT NULL DEFAULT 0,
             is_archived INTEGER NOT NULL DEFAULT 0,
+            is_private INTEGER NOT NULL DEFAULT 0,
             sort_order REAL NOT NULL,
             remind_at INTEGER,
             remind_repeat TEXT,
@@ -84,6 +85,8 @@ pub fn init_schema(conn: &mut Connection) -> Result<(), String> {
             always_on_top INTEGER NOT NULL DEFAULT 1,
             click_through INTEGER NOT NULL DEFAULT 0,
             is_open INTEGER NOT NULL DEFAULT 1,
+            bound_app_id TEXT,
+            bound_app_name TEXT,
             updated_at INTEGER NOT NULL
         );
 
@@ -176,8 +179,28 @@ pub fn init_schema(conn: &mut Connection) -> Result<(), String> {
         .map_err(|e| format!("failed to add sticky_windows.click_through column: {e}"))?;
     }
 
-    // Idempotent column migration: add `remind_repeat` on pre-existing notes tables.
-    let has_remind_repeat: bool = {
+    // Idempotent column migration: add `bound_app_id` and `bound_app_name` on pre-existing sticky_windows tables.
+    let sticky_cols: Vec<String> = {
+        let mut stmt = tx
+            .prepare("PRAGMA table_info(sticky_windows)")
+            .map_err(|e| format!("failed to inspect sticky_windows columns: {e}"))?;
+        let cols: Result<Vec<String>, _> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| format!("failed to query sticky_windows columns: {e}"))?
+            .collect();
+        cols.map_err(|e| format!("failed to read sticky_windows columns: {e}"))?
+    };
+    if !sticky_cols.iter().any(|name| name == "bound_app_id") {
+        tx.execute("ALTER TABLE sticky_windows ADD COLUMN bound_app_id TEXT", [])
+            .map_err(|e| format!("failed to add sticky_windows.bound_app_id column: {e}"))?;
+    }
+    if !sticky_cols.iter().any(|name| name == "bound_app_name") {
+        tx.execute("ALTER TABLE sticky_windows ADD COLUMN bound_app_name TEXT", [])
+            .map_err(|e| format!("failed to add sticky_windows.bound_app_name column: {e}"))?;
+    }
+
+    // Idempotent column migration: add `remind_repeat` and `is_private` on pre-existing notes tables.
+    let note_cols: Vec<String> = {
         let mut stmt = tx
             .prepare("PRAGMA table_info(notes)")
             .map_err(|e| format!("failed to inspect notes columns: {e}"))?;
@@ -186,12 +209,17 @@ pub fn init_schema(conn: &mut Connection) -> Result<(), String> {
             .map_err(|e| format!("failed to query notes columns: {e}"))?
             .collect();
         cols.map_err(|e| format!("failed to read notes columns: {e}"))?
-            .iter()
-            .any(|name| name == "remind_repeat")
     };
-    if !has_remind_repeat {
+    if !note_cols.iter().any(|name| name == "remind_repeat") {
         tx.execute("ALTER TABLE notes ADD COLUMN remind_repeat TEXT", [])
             .map_err(|e| format!("failed to add notes.remind_repeat column: {e}"))?;
+    }
+    if !note_cols.iter().any(|name| name == "is_private") {
+        tx.execute(
+            "ALTER TABLE notes ADD COLUMN is_private INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|e| format!("failed to add notes.is_private column: {e}"))?;
     }
 
     // Ensure stable ULID device_id in sync_meta

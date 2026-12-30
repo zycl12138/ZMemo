@@ -37,6 +37,7 @@ export interface NoteDto {
   isPinned: boolean;
   isMenubarPinned: boolean;
   isArchived: boolean;
+  isPrivate?: boolean;
   sortOrder: number;
   remindAt: number | null;
   remindRepeat?: RemindRepeat | null;
@@ -99,6 +100,21 @@ export interface StickyWindowDto {
   alwaysOnTop: boolean;
   clickThrough: boolean;
   isOpen: boolean;
+  boundAppId?: string | null;
+  boundAppName?: string | null;
+}
+
+export interface RunningAppDto {
+  appId: string;
+  appName: string;
+  isRecent?: boolean;
+}
+
+export interface HookJumpResultDto {
+  jumped: boolean;
+  targetName: string | null;
+  fallbackToHub: boolean;
+  message: string;
 }
 
 export interface AppSettingsDto {
@@ -201,6 +217,7 @@ export interface CreateNoteInput {
   groupId?: string | null;
   remindAt?: number | null;
   remindRepeat?: RemindRepeat | null;
+  isPrivate?: boolean;
 }
 
 export interface UpdateNoteInput {
@@ -210,6 +227,7 @@ export interface UpdateNoteInput {
   groupId?: string | null;
   clearGroup?: boolean;
   isPinned?: boolean;
+  isPrivate?: boolean;
   remindAt?: number | null;
   clearRemind?: boolean;
   remindRepeat?: RemindRepeat | null;
@@ -221,6 +239,7 @@ export interface UpdateNoteInput {
   baseRemindAt?: number | null;
   baseRemindRepeat?: RemindRepeat | null;
   baseIsPinned?: boolean;
+  baseIsPrivate?: boolean;
 }
 
 export interface InstallUpdateOptions {
@@ -666,6 +685,10 @@ export interface AgentHookItemDto {
   note: string | null;
   updatedAtMs: number;
   expiresAtMs: number;
+  sourceApp?: string | null;
+  sourceBundleId?: string | null;
+  sourceCwd?: string | null;
+  sourcePid?: number | null;
 }
 
 export interface PetHookStatusDto {

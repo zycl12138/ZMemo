@@ -476,17 +476,19 @@ impl NoteRepository {
             )
             .map_err(|e| format!("failed to compute next note sort_order: {e}"))?;
 
+        let is_private = input.is_private.unwrap_or(false);
         conn.execute(
             "INSERT INTO notes
                 (id, group_id, title, content, is_done, done_at, is_pinned, is_menubar_pinned,
-                 is_archived, sort_order, remind_at, remind_repeat, created_at, updated_at,
+                 is_archived, is_private, sort_order, remind_at, remind_repeat, created_at, updated_at,
                  deleted_at, version, device_id, sync_status)
-             VALUES (?1, ?2, ?3, ?4, 0, NULL, 0, 0, 0, ?5, ?6, ?7, ?8, ?9, NULL, 1, ?10, 'pending')",
+             VALUES (?1, ?2, ?3, ?4, 0, NULL, 0, 0, 0, ?5, ?6, ?7, ?8, ?9, ?10, NULL, 1, ?11, 'pending')",
             params![
                 id,
                 group_id,
                 title,
                 content,
+                bool_to_i64(is_private),
                 next_order,
                 input.remind_at,
                 remind_repeat,
@@ -508,6 +510,7 @@ impl NoteRepository {
             is_pinned: false,
             is_menubar_pinned: false,
             is_archived: false,
+            is_private,
             sort_order: next_order,
             remind_at: input.remind_at,
             remind_repeat,
@@ -574,7 +577,8 @@ impl NoteRepository {
                     || input.base_group_id.is_some()
                     || input.base_remind_at.is_some()
                     || input.base_remind_repeat.is_some()
-                    || input.base_is_pinned.is_some();
+                    || input.base_is_pinned.is_some()
+                    || input.base_is_private.is_some();
 
                 if !has_field_bases {
                     return Err(
@@ -637,6 +641,15 @@ impl NoteRepository {
                         conflicting_fields.push("置顶状态");
                     }
                 }
+                if let Some(incoming) = input.is_private {
+                    let conflicted = match input.base_is_private {
+                        Some(base) => note.is_private != base && note.is_private != incoming,
+                        None => note.is_private != incoming,
+                    };
+                    if conflicted {
+                        conflicting_fields.push("隐私状态");
+                    }
+                }
 
                 if !conflicting_fields.is_empty() {
                     return Err(format!(
@@ -659,6 +672,9 @@ impl NoteRepository {
         if let Some(is_pinned) = input.is_pinned {
             note.is_pinned = is_pinned;
         }
+        if let Some(is_private) = input.is_private {
+            note.is_private = is_private;
+        }
         if let Some(remind_at) = next_remind_patch {
             note.remind_at = remind_at;
         }
@@ -677,14 +693,15 @@ impl NoteRepository {
         let affected = conn
             .execute(
                 "UPDATE notes
-                 SET title = ?1, content = ?2, group_id = ?3, is_pinned = ?4, remind_at = ?5,
-                     remind_repeat = ?6, updated_at = ?7, version = ?8, sync_status = 'pending'
-                 WHERE id = ?9 AND version = ?10 AND deleted_at IS NULL",
+                 SET title = ?1, content = ?2, group_id = ?3, is_pinned = ?4, is_private = ?5,
+                     remind_at = ?6, remind_repeat = ?7, updated_at = ?8, version = ?9, sync_status = 'pending'
+                 WHERE id = ?10 AND version = ?11 AND deleted_at IS NULL",
                 params![
                     note.title,
                     note.content,
                     note.group_id,
                     bool_to_i64(note.is_pinned),
+                    bool_to_i64(note.is_private),
                     note.remind_at,
                     note.remind_repeat,
                     note.updated_at,
@@ -1042,7 +1059,7 @@ impl NoteRepository {
         let mut stmt = conn
             .prepare(
                 "SELECT id, group_id, title, content, is_done, done_at, is_pinned,
-                        is_menubar_pinned, is_archived, sort_order, remind_at, remind_repeat,
+                        is_menubar_pinned, is_archived, is_private, sort_order, remind_at, remind_repeat,
                         created_at, updated_at, deleted_at, version, device_id, sync_status
                  FROM notes
                  WHERE deleted_at IS NOT NULL
@@ -1280,9 +1297,9 @@ impl NoteRepository {
                     tx.execute(
                         "INSERT INTO notes
                             (id, group_id, title, content, is_done, done_at, is_pinned,
-                             is_menubar_pinned, is_archived, sort_order, remind_at, remind_repeat,
+                             is_menubar_pinned, is_archived, is_private, sort_order, remind_at, remind_repeat,
                              created_at, updated_at, deleted_at, version, device_id, sync_status)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13, NULL, ?14, ?15, 'pending')",
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14, NULL, ?15, ?16, 'pending')",
                         params![
                             n.id,
                             safe_group_id,
@@ -1292,6 +1309,7 @@ impl NoteRepository {
                             n.done_at,
                             bool_to_i64(n.is_pinned),
                             bool_to_i64(n.is_archived),
+                            bool_to_i64(n.is_private),
                             n.sort_order,
                             n.remind_at,
                             safe_repeat,
@@ -1309,10 +1327,10 @@ impl NoteRepository {
                         tx.execute(
                             "UPDATE notes
                              SET group_id = ?1, title = ?2, content = ?3, is_done = ?4, done_at = ?5,
-                                 is_pinned = ?6, is_archived = ?7, sort_order = ?8, remind_at = ?9,
-                                 remind_repeat = ?10, updated_at = ?11, deleted_at = NULL,
-                                 version = MAX(version, ?12) + 1, sync_status = 'pending'
-                             WHERE id = ?13",
+                                 is_pinned = ?6, is_archived = ?7, is_private = ?8, sort_order = ?9,
+                                 remind_at = ?10, remind_repeat = ?11, updated_at = ?12, deleted_at = NULL,
+                                 version = MAX(version, ?13) + 1, sync_status = 'pending'
+                             WHERE id = ?14",
                             params![
                                 safe_group_id,
                                 n.title,
@@ -1321,6 +1339,7 @@ impl NoteRepository {
                                 n.done_at,
                                 bool_to_i64(n.is_pinned),
                                 bool_to_i64(n.is_archived),
+                                bool_to_i64(n.is_private),
                                 n.sort_order,
                                 n.remind_at,
                                 safe_repeat,
@@ -1480,7 +1499,7 @@ impl NoteRepository {
         let mut stmt = conn
             .prepare(
                 "SELECT id, group_id, title, content, is_done, done_at, is_pinned,
-                        is_menubar_pinned, is_archived, sort_order, remind_at, remind_repeat,
+                        is_menubar_pinned, is_archived, is_private, sort_order, remind_at, remind_repeat,
                         created_at, updated_at, deleted_at, version, device_id, sync_status
                  FROM notes
                  WHERE deleted_at IS NULL
@@ -1516,7 +1535,7 @@ impl NoteRepository {
         let mut stmt = conn
             .prepare(
                 "SELECT id, group_id, title, content, is_done, done_at, is_pinned,
-                        is_menubar_pinned, is_archived, sort_order, remind_at, remind_repeat,
+                        is_menubar_pinned, is_archived, is_private, sort_order, remind_at, remind_repeat,
                         created_at, updated_at, deleted_at, version, device_id, sync_status
                  FROM notes
                  WHERE deleted_at IS NULL
@@ -1562,7 +1581,7 @@ impl NoteRepository {
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, click_through, is_open
+                "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, click_through, is_open, bound_app_id, bound_app_name
                  FROM sticky_windows
                  ORDER BY updated_at DESC",
             )
@@ -1583,7 +1602,7 @@ impl NoteRepository {
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, click_through, is_open
+                "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, click_through, is_open, bound_app_id, bound_app_name
                  FROM sticky_windows
                  WHERE is_open = 1
                  ORDER BY updated_at ASC",
@@ -1604,7 +1623,7 @@ impl NoteRepository {
     pub fn get_sticky_window(&self, id: &str) -> Result<Option<StickyWindowDto>, String> {
         let conn = self.lock_conn()?;
         conn.query_row(
-            "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, click_through, is_open
+            "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, click_through, is_open, bound_app_id, bound_app_name
              FROM sticky_windows
              WHERE id = ?1",
             params![id],
@@ -1621,7 +1640,7 @@ impl NoteRepository {
     ) -> Result<Option<StickyWindowDto>, String> {
         let conn = self.lock_conn()?;
         conn.query_row(
-            "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, click_through, is_open
+            "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, click_through, is_open, bound_app_id, bound_app_name
              FROM sticky_windows
              WHERE target_type = ?1 AND target_id = ?2
              ORDER BY is_open DESC, updated_at DESC
@@ -1640,10 +1659,26 @@ impl NoteRepository {
         let conn = self.lock_conn()?;
         let ts = now_ms();
         let effective_always_on_top = sticky.always_on_top || sticky.click_through;
+        let bound_app_id = sticky
+            .bound_app_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let bound_app_name = if bound_app_id.is_some() {
+            sticky
+                .bound_app_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        };
         conn.execute(
             "INSERT INTO sticky_windows
-                (id, target_type, target_id, skin_id, x, y, width, height, always_on_top, click_through, is_open, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                (id, target_type, target_id, skin_id, x, y, width, height, always_on_top, click_through, is_open, bound_app_id, bound_app_name, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(id) DO UPDATE SET
                 target_type = excluded.target_type,
                 target_id = excluded.target_id,
@@ -1655,6 +1690,8 @@ impl NoteRepository {
                 always_on_top = excluded.always_on_top,
                 click_through = excluded.click_through,
                 is_open = excluded.is_open,
+                bound_app_id = excluded.bound_app_id,
+                bound_app_name = excluded.bound_app_name,
                 updated_at = excluded.updated_at",
             params![
                 sticky.id,
@@ -1668,6 +1705,8 @@ impl NoteRepository {
                 bool_to_i64(effective_always_on_top),
                 bool_to_i64(sticky.click_through),
                 bool_to_i64(sticky.is_open),
+                bound_app_id,
+                bound_app_name,
                 ts
             ],
         )
@@ -1676,6 +1715,8 @@ impl NoteRepository {
 
         let mut saved = sticky.clone();
         saved.always_on_top = effective_always_on_top;
+        saved.bound_app_id = bound_app_id;
+        saved.bound_app_name = bound_app_name;
         Ok(saved)
     }
 
@@ -1741,7 +1782,7 @@ impl NoteRepository {
         crate::diagnostics::record_db_write("sticky");
 
         conn.query_row(
-            "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, click_through, is_open
+            "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, click_through, is_open, bound_app_id, bound_app_name
              FROM sticky_windows WHERE id = ?1",
             params![id],
             map_sticky_row,
@@ -1774,7 +1815,7 @@ impl NoteRepository {
         crate::diagnostics::record_db_write("sticky");
 
         conn.query_row(
-            "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, click_through, is_open
+            "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, click_through, is_open, bound_app_id, bound_app_name
              FROM sticky_windows WHERE id = ?1",
             params![id],
             map_sticky_row,
@@ -1808,7 +1849,7 @@ impl NoteRepository {
         crate::diagnostics::record_db_write("sticky");
 
         conn.query_row(
-            "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, click_through, is_open
+            "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, click_through, is_open, bound_app_id, bound_app_name
              FROM sticky_windows WHERE id = ?1",
             params![id],
             map_sticky_row,
@@ -1841,7 +1882,7 @@ impl NoteRepository {
 
         let mut stmt = conn
             .prepare(
-                "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, click_through, is_open
+                "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, click_through, is_open, bound_app_id, bound_app_name
                  FROM sticky_windows
                  WHERE is_open = 1
                  ORDER BY updated_at ASC",
@@ -1855,6 +1896,64 @@ impl NoteRepository {
             list.push(row.map_err(|e| format!("failed to decode sticky_window row: {e}"))?);
         }
         Ok(list)
+    }
+
+    pub fn set_sticky_bound_app(
+        &self,
+        id: &str,
+        bound_app_id: Option<String>,
+        bound_app_name: Option<String>,
+    ) -> Result<StickyWindowDto, String> {
+        let normalized_id = bound_app_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let normalized_name = if let Some(ref app_id) = normalized_id {
+            Some(
+                bound_app_name
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| app_id.clone()),
+            )
+        } else {
+            None
+        };
+
+        let conn = self.lock_conn()?;
+        let ts = now_ms();
+        let affected = conn
+            .execute(
+                "UPDATE sticky_windows
+                 SET bound_app_id = ?1, bound_app_name = ?2, updated_at = ?3
+                 WHERE id = ?4",
+                params![normalized_id, normalized_name, ts, id],
+            )
+            .map_err(|e| format!("failed to update sticky bound_app: {e}"))?;
+
+        if affected == 0 {
+            return Err(format!("sticky window not found: {id}"));
+        }
+        crate::diagnostics::record_db_write("sticky");
+
+        conn.query_row(
+            "SELECT id, target_type, target_id, skin_id, x, y, width, height, always_on_top, click_through, is_open, bound_app_id, bound_app_name
+             FROM sticky_windows WHERE id = ?1",
+            params![id],
+            map_sticky_row,
+        )
+        .map_err(|e| format!("failed to reload sticky window: {e}"))
+    }
+
+    pub fn has_any_open_bound_sticky(&self) -> Result<bool, String> {
+        let conn = self.lock_conn()?;
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sticky_windows
+                 WHERE is_open = 1 AND bound_app_id IS NOT NULL AND TRIM(bound_app_id) != ''",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("failed to count open bound sticky_windows: {e}"))?;
+        Ok(count > 0)
     }
 
     /// One-time transactional migration of legacy non-macOS sticky `(x, y)` coordinates
@@ -2376,7 +2475,7 @@ fn list_groups_with_conn(conn: &Connection) -> Result<Vec<GroupDto>, String> {
 fn list_notes_with_conn(conn: &Connection, query: &ListNotesQuery) -> Result<Vec<NoteDto>, String> {
     let mut sql = String::from(
         "SELECT id, group_id, title, content, is_done, done_at, is_pinned,
-                is_menubar_pinned, is_archived, sort_order, remind_at, remind_repeat,
+                is_menubar_pinned, is_archived, is_private, sort_order, remind_at, remind_repeat,
                 created_at, updated_at, deleted_at, version, device_id, sync_status
          FROM notes
          WHERE deleted_at IS NULL",
@@ -2460,12 +2559,12 @@ fn read_note_by_id(
 ) -> Result<Option<NoteDto>, String> {
     let sql = if include_deleted {
         "SELECT id, group_id, title, content, is_done, done_at, is_pinned,
-                is_menubar_pinned, is_archived, sort_order, remind_at, remind_repeat,
+                is_menubar_pinned, is_archived, is_private, sort_order, remind_at, remind_repeat,
                 created_at, updated_at, deleted_at, version, device_id, sync_status
          FROM notes WHERE id = ?1"
     } else {
         "SELECT id, group_id, title, content, is_done, done_at, is_pinned,
-                is_menubar_pinned, is_archived, sort_order, remind_at, remind_repeat,
+                is_menubar_pinned, is_archived, is_private, sort_order, remind_at, remind_repeat,
                 created_at, updated_at, deleted_at, version, device_id, sync_status
          FROM notes WHERE id = ?1 AND deleted_at IS NULL"
     };
@@ -2498,15 +2597,16 @@ fn map_note_row(row: &Row<'_>) -> rusqlite::Result<NoteDto> {
         is_pinned: row.get::<_, i64>(6)? != 0,
         is_menubar_pinned: row.get::<_, i64>(7)? != 0,
         is_archived: row.get::<_, i64>(8)? != 0,
-        sort_order: row.get(9)?,
-        remind_at: row.get(10)?,
-        remind_repeat: row.get(11)?,
-        created_at: row.get(12)?,
-        updated_at: row.get(13)?,
-        deleted_at: row.get(14)?,
-        version: row.get(15)?,
-        device_id: row.get(16)?,
-        sync_status: row.get(17)?,
+        is_private: row.get::<_, i64>(9)? != 0,
+        sort_order: row.get(10)?,
+        remind_at: row.get(11)?,
+        remind_repeat: row.get(12)?,
+        created_at: row.get(13)?,
+        updated_at: row.get(14)?,
+        deleted_at: row.get(15)?,
+        version: row.get(16)?,
+        device_id: row.get(17)?,
+        sync_status: row.get(18)?,
     })
 }
 
@@ -2523,6 +2623,8 @@ fn map_sticky_row(row: &Row<'_>) -> rusqlite::Result<StickyWindowDto> {
         always_on_top: row.get::<_, i64>(8)? != 0,
         click_through: row.get::<_, i64>(9)? != 0,
         is_open: row.get::<_, i64>(10)? != 0,
+        bound_app_id: row.get(11)?,
+        bound_app_name: row.get(12)?,
     })
 }
 
@@ -3432,6 +3534,8 @@ struct BackupNote {
     is_pinned: bool,
     #[serde(default)]
     is_archived: bool,
+    #[serde(default)]
+    is_private: bool,
     #[serde(default = "default_import_sort")]
     sort_order: f64,
     #[serde(default)]

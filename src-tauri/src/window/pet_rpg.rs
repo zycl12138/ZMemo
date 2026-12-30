@@ -2578,6 +2578,7 @@ mod tests {
                 group_id: Some(secret_group.id.clone()),
                 remind_at: None,
                 remind_repeat: None,
+                is_private: None,
             })
             .expect("create note");
         src_repo
@@ -2680,6 +2681,7 @@ mod tests {
                 group_id: Some(dst_group.id.clone()),
                 remind_at: None,
                 remind_repeat: None,
+                is_private: None,
             })
             .expect("dst note");
         let _dst_sticky = dst_repo
@@ -2695,6 +2697,8 @@ mod tests {
                 always_on_top: true,
                 click_through: false,
                 is_open: true,
+                bound_app_id: None,
+                bound_app_name: None,
             })
             .expect("dst sticky");
         dst_repo

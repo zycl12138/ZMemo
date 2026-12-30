@@ -7,6 +7,7 @@ import {
   type DetectedAgentHookDto,
   type ExpeditionRoutesDto,
   type ExpeditionRouteSummaryDto,
+  type HookJumpResultDto,
   type MysteryBoxRewardDto,
   type NoteDto,
   type PetBackupExportDto,
@@ -900,6 +901,27 @@ export async function mockPetTestHookEvent(
   });
   emitMockEvent(EVENT_PET_HOOK_CHANGED, status);
   return status;
+}
+
+export async function mockPetJumpToHookAgent(agentId: string | null): Promise<HookJumpResultDto> {
+  const status = await buildMockHookStatus();
+  const target = agentId
+    ? status.activeAgents.find((a) => a.agentId === agentId)
+    : status.activeAgents[0];
+  if (!target) {
+    return {
+      jumped: false,
+      targetName: null,
+      fallbackToHub: true,
+      message: '未找到活跃的外部 Agent'
+    };
+  }
+  return {
+    jumped: true,
+    targetName: target.sourceApp || target.label,
+    fallbackToHub: false,
+    message: `已切换到 ${target.sourceApp || target.label}`
+  };
 }
 
 const mockLocalAgents: DetectedAgentHookDto[] = [

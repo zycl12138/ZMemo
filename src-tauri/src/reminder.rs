@@ -1600,6 +1600,7 @@ mod tests {
             group_id: None,
             remind_at,
             remind_repeat: None,
+            is_private: None,
         })
         .expect("create note")
     }

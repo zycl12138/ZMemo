@@ -23,6 +23,7 @@ pub fn flush_state_before_exit(app: &AppHandle) {
     pet_rpg::flush_pet_rpg_if_dirty(app);
     pet_memory::flush_pet_memory_if_dirty(app);
     pet_hook::stop();
+    platform::active_app::stop_observer();
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -202,6 +203,7 @@ pub fn run() {
             }
 
             sticky::restore_open_stickies(&handle);
+            sticky::sync_app_binding_observer(&handle);
             pet::sync_desktop_pet_window(&handle);
             platform::tray::refresh_tray_click_through_state(&handle);
             pet_rpg::init_on_startup(&handle);
@@ -263,6 +265,9 @@ pub fn run() {
             commands::sticky::restore_all_click_through,
             commands::sticky::set_sticky_regions,
             commands::sticky::set_sticky_backdrop,
+            commands::sticky::list_running_apps,
+            commands::sticky::set_sticky_bound_app,
+            commands::sticky::force_show_sticky_window,
             // Desktop pet & cross-window companion signals
             commands::pet::emit_pet_signal,
             commands::pet::get_inwindow_pet_host,
@@ -300,6 +305,7 @@ pub fn run() {
             commands::pet::get_pet_hook_status,
             commands::pet::pet_clear_hook_agent,
             commands::pet::pet_test_hook_event,
+            commands::pet::pet_jump_to_hook_agent,
             commands::pet::pet_scan_local_agents,
             commands::pet::pet_toggle_local_agent_hook,
             commands::pet::pet_claim_micro_event,

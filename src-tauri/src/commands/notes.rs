@@ -157,6 +157,7 @@ pub fn capture_clipboard_to_note_internal(
         group_id: None,
         remind_at: None,
         remind_repeat: None,
+        is_private: None,
     })?;
     crate::window::pet_memory::record_reliable_activity(app);
     crate::window::pet_rpg::record_note_created(app);
@@ -784,6 +785,7 @@ mod tests {
                 group_id: None,
                 remind_at: Some(overdue_ts),
                 remind_repeat: None,
+                is_private: None,
             })
             .expect("seed overdue note directly in repo");
 

@@ -2375,6 +2375,7 @@ mod tests {
                 group_id: None,
                 remind_at: None,
                 remind_repeat: None,
+                is_private: None,
             })
             .expect("create note");
 

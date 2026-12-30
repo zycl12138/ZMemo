@@ -35,6 +35,7 @@ import {
   mockExportDiagnostics,
   mockExportNotes,
   mockExportNotesToFile,
+  mockForceShowStickyWindow,
   mockGetAppVersion,
   mockGetDesktopPetState,
   mockGetDrawerState,
@@ -50,6 +51,7 @@ import {
   mockListDeletedNotes,
   mockListGroups,
   mockListNotes,
+  mockListRunningApps,
   mockListStickyWindows,
   mockListen,
   mockOpenExternalUrl,
@@ -73,6 +75,7 @@ import {
   mockSaveNoteAttachment,
   mockSetNoteArchived,
   mockSetStickyAlwaysOnTop,
+  mockSetStickyBoundApp,
   mockSetStickyClickThrough,
   mockSetStickySkin,
   mockToggleNoteDone,
@@ -127,6 +130,7 @@ import {
   type ExportFormat,
   type FileExportDto,
   type GroupDto,
+  type HookJumpResultDto,
   type InWindowPetHostDto,
   type InstallUpdateOptions,
   type ListNotesQuery,
@@ -155,6 +159,7 @@ import {
   type PetSignalKind,
   type PlatformKind,
   type ReminderCardStateDto,
+  type RunningAppDto,
   type SavedAttachmentDto,
   type StickyHoverEvent,
   type StickySleepEvent,
@@ -511,6 +516,25 @@ export async function restoreAllClickThrough(): Promise<number> {
   return invoke<number>('restore_all_click_through');
 }
 
+export async function listRunningApps(): Promise<RunningAppDto[]> {
+  if (!isTauriRuntime()) return mockListRunningApps();
+  return invoke<RunningAppDto[]>('list_running_apps');
+}
+
+export async function setStickyBoundApp(
+  id: string,
+  appId: string | null,
+  appName: string | null
+): Promise<StickyWindowDto> {
+  if (!isTauriRuntime()) return mockSetStickyBoundApp(id, appId, appName);
+  return invoke<StickyWindowDto>('set_sticky_bound_app', { id, appId, appName });
+}
+
+export async function forceShowStickyWindow(id: string): Promise<StickyWindowDto> {
+  if (!isTauriRuntime()) return mockForceShowStickyWindow(id);
+  return invoke<StickyWindowDto>('force_show_sticky_window', { id });
+}
+
 // ============================================================
 // Settings & Sync Status
 // ============================================================
@@ -801,6 +825,13 @@ export async function petTestHookEvent(
     state,
     note: note ?? null
   });
+}
+
+export async function petJumpToHookAgent(agentId?: string | null): Promise<HookJumpResultDto> {
+  if (!isTauriRuntime()) {
+    return (await import('./mockRpg')).mockPetJumpToHookAgent(agentId ?? null);
+  }
+  return invoke<HookJumpResultDto>('pet_jump_to_hook_agent', { agentId: agentId ?? null });
 }
 
 export async function petScanLocalAgents(): Promise<DetectedAgentHookDto[]> {

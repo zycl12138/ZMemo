@@ -62,6 +62,7 @@ fn note_crud_ulid_soft_delete_restore_and_version_tracking() {
             group_id: Some(work_group_id.clone()),
             remind_at: Some(1_900_000_000_000),
             remind_repeat: None,
+            is_private: None,
         })
         .expect("create note");
 
@@ -155,6 +156,7 @@ fn deleting_group_detaches_notes_to_inbox() {
             group_id: Some(custom.id.clone()),
             remind_at: None,
             remind_repeat: None,
+            is_private: None,
         })
         .expect("create note");
 
@@ -175,6 +177,7 @@ fn auto_archive_only_archives_done_notes_older_than_threshold() {
             group_id: None,
             remind_at: None,
             remind_repeat: None,
+            is_private: None,
         })
         .expect("create old_done");
     let recent_done = repo
@@ -184,6 +187,7 @@ fn auto_archive_only_archives_done_notes_older_than_threshold() {
             group_id: None,
             remind_at: None,
             remind_repeat: None,
+            is_private: None,
         })
         .expect("create recent_done");
     let still_open = repo
@@ -193,6 +197,7 @@ fn auto_archive_only_archives_done_notes_older_than_threshold() {
             group_id: None,
             remind_at: None,
             remind_repeat: None,
+            is_private: None,
         })
         .expect("create still_open");
 
@@ -237,6 +242,7 @@ fn menubar_pin_is_strictly_exclusive_and_clears_on_unpin_or_archive() {
             group_id: None,
             remind_at: None,
             remind_repeat: None,
+            is_private: None,
         })
         .expect("create n1");
     let n2 = repo
@@ -246,6 +252,7 @@ fn menubar_pin_is_strictly_exclusive_and_clears_on_unpin_or_archive() {
             group_id: None,
             remind_at: None,
             remind_repeat: None,
+            is_private: None,
         })
         .expect("create n2");
 
@@ -287,6 +294,7 @@ fn markdown_and_json_export_formats_are_valid() {
             group_id: Some(work_id),
             remind_at: None,
             remind_repeat: None,
+            is_private: None,
         })
         .expect("create n1");
     repo.update_note(UpdateNoteInput {
@@ -303,6 +311,7 @@ fn markdown_and_json_export_formats_are_valid() {
             group_id: None,
             remind_at: None,
             remind_repeat: None,
+            is_private: None,
         })
         .expect("create n2");
     repo.toggle_note_done(&n2.id).expect("done n2");
@@ -400,6 +409,8 @@ fn sticky_window_persistence_lifecycle() {
         always_on_top: true,
         click_through: false,
         is_open: true,
+        bound_app_id: None,
+        bound_app_name: None,
     };
 
     repo.upsert_sticky_window(&sticky).expect("upsert sticky");
@@ -623,6 +634,8 @@ fn legacy_v1_sticky_windows_table_upgrades_losslessly_for_list_and_compose() {
         always_on_top: true,
         click_through: false,
         is_open: true,
+        bound_app_id: None,
+        bound_app_name: None,
     };
     let compose_sticky = StickyWindowDto {
         id: Ulid::new().to_string(),
@@ -636,6 +649,8 @@ fn legacy_v1_sticky_windows_table_upgrades_losslessly_for_list_and_compose() {
         always_on_top: true,
         click_through: false,
         is_open: true,
+        bound_app_id: None,
+        bound_app_name: None,
     };
     repo.upsert_sticky_window(&list_sticky)
         .expect("upsert list sticky");
@@ -894,6 +909,7 @@ fn rich_text_html_exports_clean_markdown_while_json_preserves_raw_html() {
         group_id: None,
         remind_at: None,
             remind_repeat: None,
+        is_private: None,
     })
     .expect("create rich note");
 
@@ -1156,6 +1172,7 @@ fn restore_note_clears_group_if_referenced_group_was_deleted() {
             group_id: Some(group.id.clone()),
             remind_at: None,
             remind_repeat: None,
+            is_private: None,
         })
         .expect("create note");
 
@@ -1178,6 +1195,7 @@ fn restore_note_clears_group_if_referenced_group_was_deleted() {
             group_id: Some(active_group.id.clone()),
             remind_at: None,
             remind_repeat: None,
+            is_private: None,
         })
         .expect("create note2");
     repo.delete_note(&note2.id).expect("delete note2");
@@ -1217,6 +1235,8 @@ fn legacy_sticky_coords_migration_is_atomic_idempotent_and_skips_empty_monitors(
         always_on_top: true,
         click_through: false,
         is_open: true,
+        bound_app_id: None,
+        bound_app_name: None,
     };
     let s_right_100 = StickyWindowDto {
         id: Ulid::new().to_string(),
@@ -1230,6 +1250,8 @@ fn legacy_sticky_coords_migration_is_atomic_idempotent_and_skips_empty_monitors(
         always_on_top: true,
         click_through: false,
         is_open: true,
+        bound_app_id: None,
+        bound_app_name: None,
     };
     let s_left_neg_150 = StickyWindowDto {
         id: Ulid::new().to_string(),
@@ -1243,6 +1265,8 @@ fn legacy_sticky_coords_migration_is_atomic_idempotent_and_skips_empty_monitors(
         always_on_top: true,
         click_through: false,
         is_open: false, // closed sticky must also migrate!
+        bound_app_id: None,
+        bound_app_name: None,
     };
     fresh.upsert_sticky_window(&s_primary_150).expect("seed 1");
     fresh.upsert_sticky_window(&s_right_100).expect("seed 2");
@@ -2120,6 +2144,8 @@ fn sticky_click_through_migration_auto_pin_batch_toggle_and_shortcut_collision()
         always_on_top: false,
         click_through: false,
         is_open: false,
+        bound_app_id: None,
+        bound_app_name: None,
     })
     .expect("seed closed sticky");
 
@@ -2187,6 +2213,7 @@ fn update_note_optimistic_field_conflict_merges_unrelated_fields_and_blocks_same
             group_id: Some(work_id.clone()),
             remind_at: None,
             remind_repeat: None,
+            is_private: None,
         })
         .expect("create note");
     assert_eq!(note.version, 1);
@@ -2297,6 +2324,7 @@ fn mark_note_done_is_atomic_idempotent_and_skips_write_when_already_done() {
             group_id: None,
             remind_at: None,
             remind_repeat: None,
+            is_private: None,
         })
         .expect("create note");
     assert_eq!(created.version, 1);
@@ -2341,6 +2369,7 @@ fn auto_archive_hours_clamps_and_handles_huge_u64_without_i64_wrap() {
             group_id: None,
             remind_at: None,
             remind_repeat: None,
+            is_private: None,
         })
         .expect("create note");
 
@@ -2391,6 +2420,8 @@ fn set_sticky_always_on_top_enforces_click_through_invariant() {
         always_on_top: true,
         click_through: true,
         is_open: true,
+        bound_app_id: None,
+        bound_app_name: None,
     })
     .expect("upsert click-through sticky");
 
@@ -2468,6 +2499,7 @@ fn export_notes_markdown_preserves_orphaned_group_notes_under_fallback_section()
             group_id: Some(work_id),
             remind_at: None,
             remind_repeat: None,
+            is_private: None,
         })
         .expect("create normal note");
     let mut orphaned = repo
@@ -2477,6 +2509,7 @@ fn export_notes_markdown_preserves_orphaned_group_notes_under_fallback_section()
             group_id: None,
             remind_at: None,
             remind_repeat: None,
+            is_private: None,
         })
         .expect("create orphaned note");
     orphaned.group_id = Some("deleted-group-id".to_string());
@@ -2557,6 +2590,7 @@ fn recurring_note_toggle_rolls_original_forward_and_records_today_checkin() {
             group_id: None,
             remind_at: Some(t0),
             remind_repeat: Some("daily".to_string()),
+            is_private: None,
         })
         .expect("create recurring note");
     assert_eq!(note.remind_repeat.as_deref(), Some("daily"));
@@ -2619,6 +2653,7 @@ fn trash_lifecycle_group_update_and_idempotent_backup_import_work() {
             group_id: Some(work.id.clone()),
             remind_at: None,
             remind_repeat: None,
+            is_private: None,
         })
         .expect("create n1");
     let n2 = repo
@@ -2628,6 +2663,7 @@ fn trash_lifecycle_group_update_and_idempotent_backup_import_work() {
             group_id: None,
             remind_at: None,
             remind_repeat: None,
+            is_private: None,
         })
         .expect("create n2");
 

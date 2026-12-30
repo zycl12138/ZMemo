@@ -598,6 +598,8 @@ pub fn open_sticky_window(
         always_on_top: true,
         click_through: false,
         is_open: true,
+        bound_app_id: None,
+        bound_app_name: None,
     };
 
     let persisted = state.repo.upsert_sticky_window(&dto)?;
@@ -1326,6 +1328,49 @@ fn persist_window_bounds(
     schedule_sticky_bounds_persist(app, sticky_id, saved_x, saved_y, logical_w, logical_h);
 }
 
+pub fn sync_app_binding_observer(app: &AppHandle) {
+    let enabled = app
+        .try_state::<AppState>()
+        .and_then(|s| s.repo.has_any_open_bound_sticky().ok())
+        .unwrap_or(false);
+    platform::active_app::sync_observer(app, enabled);
+}
+
+pub fn set_sticky_bound_app(
+    app: &AppHandle,
+    id: &str,
+    bound_app_id: Option<String>,
+    bound_app_name: Option<String>,
+) -> Result<StickyWindowDto, String> {
+    let state = app.state::<AppState>();
+    let updated = state
+        .repo
+        .set_sticky_bound_app(id, bound_app_id, bound_app_name)?;
+    sync_app_binding_observer(app);
+    let _ = app.emit(
+        EVENT_NOTES_CHANGED,
+        NotesChangedPayload {
+            reason: "sticky-bound-app-updated".to_string(),
+        },
+    );
+    Ok(updated)
+}
+
+pub fn force_show_sticky_window(app: &AppHandle, id: &str) -> Result<StickyWindowDto, String> {
+    let state = app.state::<AppState>();
+    let existing = state
+        .repo
+        .get_sticky_window(id)?
+        .ok_or_else(|| format!("sticky window not found: {id}"))?;
+    let label = sticky_label(id);
+    if let Some(win) = app.get_webview_window(&label) {
+        let _ = win.unminimize();
+        platform::show_tool_window_no_activate(&win);
+        let _ = win.set_focus();
+    }
+    Ok(existing)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1344,6 +1389,8 @@ mod tests {
             always_on_top: true,
             click_through: false,
             is_open: true,
+            bound_app_id: None,
+            bound_app_name: None,
         }
     }
 
@@ -1506,6 +1553,8 @@ mod tests {
             always_on_top,
             click_through,
             is_open: true,
+            bound_app_id: None,
+            bound_app_name: None,
         })
         .expect("upsert sticky")
     }
@@ -1656,6 +1705,8 @@ mod tests {
             always_on_top: false,
             click_through: false,
             is_open: true,
+            bound_app_id: None,
+            bound_app_name: None,
         };
 
         let mut calls = Vec::new();

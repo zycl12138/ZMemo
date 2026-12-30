@@ -56,6 +56,14 @@ pub struct AgentHookItemDto {
     pub note: Option<String>,
     pub updated_at_ms: i64,
     pub expires_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_bundle_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_pid: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -403,6 +411,10 @@ impl PetHookCore {
                 note: s.note.clone(),
                 updated_at_ms: s.updated_at_ms,
                 expires_at_ms: s.expires_at_ms,
+                source_app: None,
+                source_bundle_id: None,
+                source_cwd: None,
+                source_pid: None,
             })
             .collect();
 
@@ -1234,6 +1246,10 @@ pub fn inject_test_hook_event(
     };
     notify_app_of_hook_update(app, &status, false);
     Ok(status)
+}
+
+pub fn jump_to_hook_agent(_agent_id: Option<&str>) -> crate::db::HookJumpResultDto {
+    crate::platform::window_focus::focus_agent_window(&crate::platform::window_focus::WindowFocusTarget::default())
 }
 
 #[cfg(test)]

@@ -1,8 +1,8 @@
 use tauri::{AppHandle, State};
 
 use crate::db::{
-    AppSettingsDto, CreateNoteInput, DesktopPetStateDto, InWindowPetHostDto, NoteDto,
-    PetMenuLayoutDto,
+    AppSettingsDto, CreateNoteInput, DesktopPetStateDto, HookJumpResultDto, InWindowPetHostDto,
+    NoteDto, PetMenuLayoutDto,
 };
 use crate::state::AppState;
 use crate::window::hub;
@@ -234,6 +234,11 @@ pub fn pet_test_hook_event(
 }
 
 #[tauri::command]
+pub fn pet_jump_to_hook_agent(agent_id: Option<String>) -> HookJumpResultDto {
+    pet_hook::jump_to_hook_agent(agent_id.as_deref())
+}
+
+#[tauri::command]
 pub fn pet_scan_local_agents(app: AppHandle) -> Result<Vec<DetectedAgentHookDto>, String> {
     pet_agent_hooks::scan_local_agents(&app)
 }
@@ -304,6 +309,7 @@ pub fn pet_quick_note_from_drop(
         group_id: None,
         remind_at: None,
         remind_repeat: None,
+        is_private: None,
     })?;
     pet_memory::record_reliable_activity(&app);
     pet_rpg::record_note_created(&app);

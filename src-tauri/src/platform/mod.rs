@@ -1,7 +1,9 @@
+pub mod active_app;
 pub mod clipboard;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod tray;
+pub mod window_focus;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
