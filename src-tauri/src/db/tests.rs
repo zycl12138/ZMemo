@@ -2759,3 +2759,302 @@ fn clipboard_capture_settings_defaults_normalize_and_enforce_shortcut_uniqueness
     assert_eq!(cleared.click_through_shortcut, "");
     assert_eq!(cleared.clipboard_capture_shortcut, "");
 }
+
+#[test]
+fn note_is_private_persists_through_create_update_and_list() {
+    let repo = NoteRepository::open_in_memory().expect("in-memory repo");
+
+    // Default when omitted is false
+    let public_note = repo
+        .create_note(CreateNoteInput {
+            title: "公开便签".to_string(),
+            content: Some("普通内容".to_string()),
+            group_id: None,
+            remind_at: None,
+            remind_repeat: None,
+            is_private: None,
+        })
+        .expect("create default public note");
+    assert!(!public_note.is_private);
+
+    // Explicit is_private = Some(true) persists on create
+    let private_note = repo
+        .create_note(CreateNoteInput {
+            title: "隐私账号信息".to_string(),
+            content: Some("仅自己可见".to_string()),
+            group_id: None,
+            remind_at: None,
+            remind_repeat: None,
+            is_private: Some(true),
+        })
+        .expect("create private note");
+    assert!(private_note.is_private);
+    assert!(repo
+        .get_note(&private_note.id)
+        .expect("get private note")
+        .expect("exists")
+        .is_private);
+
+    // Toggle false -> true via update_note
+    let toggled_on = repo
+        .update_note(UpdateNoteInput {
+            id: public_note.id.clone(),
+            is_private: Some(true),
+            expected_version: Some(public_note.version),
+            base_is_private: Some(false),
+            ..Default::default()
+        })
+        .expect("enable privacy");
+    assert!(toggled_on.is_private);
+    assert_eq!(toggled_on.version, 2);
+
+    // Toggle true -> false via update_note
+    let toggled_off = repo
+        .update_note(UpdateNoteInput {
+            id: private_note.id.clone(),
+            is_private: Some(false),
+            expected_version: Some(private_note.version),
+            base_is_private: Some(true),
+            ..Default::default()
+        })
+        .expect("disable privacy");
+    assert!(!toggled_off.is_private);
+    assert_eq!(toggled_off.version, 2);
+
+    let listed = repo
+        .list_notes(ListNotesQuery::default())
+        .expect("list notes");
+    let listed_public = listed.iter().find(|n| n.id == public_note.id).unwrap();
+    let listed_private = listed.iter().find(|n| n.id == private_note.id).unwrap();
+    assert!(listed_public.is_private);
+    assert!(!listed_private.is_private);
+}
+
+#[test]
+fn note_is_private_optimistic_lock_detects_conflict_and_merges_unrelated_fields() {
+    let repo = NoteRepository::open_in_memory().expect("in-memory repo");
+    let created = repo
+        .create_note(CreateNoteInput {
+            title: "初始标题".to_string(),
+            content: Some("初始内容".to_string()),
+            group_id: None,
+            remind_at: None,
+            remind_repeat: None,
+            is_private: Some(false),
+        })
+        .expect("create note");
+    assert_eq!(created.version, 1);
+    assert!(!created.is_private);
+
+    // Window A updates only title (v1 -> v2)
+    let after_title = repo
+        .update_note(UpdateNoteInput {
+            id: created.id.clone(),
+            title: Some("窗口A修改后的标题".to_string()),
+            expected_version: Some(1),
+            base_title: Some("初始标题".to_string()),
+            ..Default::default()
+        })
+        .expect("window A title update");
+    assert_eq!(after_title.version, 2);
+
+    // Window B (stale v1) updates only is_private with accurate base_is_private=false -> merges cleanly
+    let merged_private = repo
+        .update_note(UpdateNoteInput {
+            id: created.id.clone(),
+            is_private: Some(true),
+            expected_version: Some(1),
+            base_is_private: Some(false),
+            ..Default::default()
+        })
+        .expect("non-conflicting privacy toggle should merge");
+    assert_eq!(merged_private.version, 3);
+    assert_eq!(merged_private.title, "窗口A修改后的标题");
+    assert!(merged_private.is_private);
+
+    // Window C (stale v2, where is_private was false) tries to write is_private=false while remote is now true -> conflict!
+    let conflict_err = repo
+        .update_note(UpdateNoteInput {
+            id: created.id.clone(),
+            is_private: Some(false),
+            expected_version: Some(2),
+            base_is_private: Some(false),
+            ..Default::default()
+        })
+        .expect_err("concurrent privacy state modification must conflict");
+    assert!(
+        conflict_err.starts_with("NOTE_CONFLICT:"),
+        "expected NOTE_CONFLICT prefix, got: {conflict_err}"
+    );
+    assert!(
+        conflict_err.contains("隐私状态"),
+        "expected conflict message to mention 隐私状态, got: {conflict_err}"
+    );
+
+    // Verify stored note remains untouched after conflict rejection
+    let reloaded = repo
+        .get_note(&created.id)
+        .expect("get note")
+        .expect("exists");
+    assert_eq!(reloaded.version, 3);
+    assert!(reloaded.is_private);
+}
+
+#[test]
+fn json_backup_export_and_import_preserves_is_private_roundtrip() {
+    let src = NoteRepository::open_in_memory().expect("src repo");
+    let secret = src
+        .create_note(CreateNoteInput {
+            title: "隐私备忘条目".to_string(),
+            content: Some("敏感正文".to_string()),
+            group_id: None,
+            remind_at: None,
+            remind_repeat: None,
+            is_private: Some(true),
+        })
+        .expect("create private note");
+    let normal = src
+        .create_note(CreateNoteInput {
+            title: "公开备忘条目".to_string(),
+            content: Some("公开正文".to_string()),
+            group_id: None,
+            remind_at: None,
+            remind_repeat: None,
+            is_private: Some(false),
+        })
+        .expect("create public note");
+
+    let json_raw = src.export_notes("json").expect("export json");
+    let parsed: Value = serde_json::from_str(&json_raw).expect("valid json");
+    let exported_notes = parsed["notes"].as_array().expect("notes array");
+    let exported_secret = exported_notes
+        .iter()
+        .find(|n| n["id"] == secret.id)
+        .expect("exported secret note");
+    let exported_normal = exported_notes
+        .iter()
+        .find(|n| n["id"] == normal.id)
+        .expect("exported normal note");
+    assert_eq!(exported_secret["isPrivate"], Value::Bool(true));
+    assert_eq!(exported_normal["isPrivate"], Value::Bool(false));
+
+    // Import into clean destination DB and verify lossless is_private roundtrip
+    let dst = NoteRepository::open_in_memory().expect("dst repo");
+    let import_res = dst.import_notes_json(&json_raw).expect("import json");
+    assert_eq!(import_res.notes_added, 2);
+
+    let imported_secret = dst
+        .get_note(&secret.id)
+        .expect("get imported secret")
+        .expect("secret exists");
+    let imported_normal = dst
+        .get_note(&normal.id)
+        .expect("get imported normal")
+        .expect("normal exists");
+    assert!(imported_secret.is_private);
+    assert!(!imported_normal.is_private);
+
+    // Flip privacy on source (bumping version) and re-import to verify update path preserves is_private
+    src.update_note(UpdateNoteInput {
+        id: normal.id.clone(),
+        is_private: Some(true),
+        ..Default::default()
+    })
+    .expect("flip normal to private");
+    let json_v2 = src.export_notes("json").expect("export json v2");
+    let update_res = dst.import_notes_json(&json_v2).expect("re-import json v2");
+    assert_eq!(update_res.notes_updated, 1);
+    assert!(dst
+        .get_note(&normal.id)
+        .expect("get updated normal")
+        .expect("exists")
+        .is_private);
+}
+
+#[test]
+fn legacy_notes_table_without_is_private_migrates_idempotently() {
+    let temp_dir = std::env::temp_dir().join(format!("zmemo_legacy_private_{}", Ulid::new()));
+    let db_path = temp_dir.join("zmemo.db");
+    std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+
+    let legacy_note_id = Ulid::new().to_string();
+    let legacy_device_id = Ulid::new().to_string();
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open legacy sqlite");
+        conn.execute_batch(
+            "
+            CREATE TABLE groups (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                color TEXT NOT NULL,
+                sort_order REAL NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                deleted_at INTEGER,
+                version INTEGER NOT NULL DEFAULT 1,
+                device_id TEXT NOT NULL,
+                sync_status TEXT NOT NULL DEFAULT 'pending'
+            );
+            CREATE TABLE notes (
+                id TEXT PRIMARY KEY,
+                group_id TEXT REFERENCES groups(id) ON DELETE SET NULL,
+                title TEXT NOT NULL,
+                content TEXT NOT NULL DEFAULT '',
+                is_done INTEGER NOT NULL DEFAULT 0,
+                done_at INTEGER,
+                is_pinned INTEGER NOT NULL DEFAULT 0,
+                is_menubar_pinned INTEGER NOT NULL DEFAULT 0,
+                is_archived INTEGER NOT NULL DEFAULT 0,
+                sort_order REAL NOT NULL,
+                remind_at INTEGER,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                deleted_at INTEGER,
+                version INTEGER NOT NULL DEFAULT 1,
+                device_id TEXT NOT NULL,
+                sync_status TEXT NOT NULL DEFAULT 'pending'
+            );
+            ",
+        )
+        .expect("create legacy notes table without is_private");
+        conn.execute(
+            "INSERT INTO notes
+                (id, group_id, title, content, is_done, done_at, is_pinned, is_menubar_pinned, is_archived, sort_order, remind_at, created_at, updated_at, deleted_at, version, device_id, sync_status)
+             VALUES (?1, NULL, '老版本便签', '历史正文', 0, NULL, 0, 0, 0, 1000.0, NULL, 1700000000000, 1700000000000, NULL, 1, ?2, 'synced')",
+            rusqlite::params![legacy_note_id, legacy_device_id],
+        )
+        .expect("insert legacy note");
+    }
+
+    // First open runs init_schema migration adding is_private DEFAULT 0
+    {
+        let repo = NoteRepository::open(&db_path).expect("open and migrate legacy db");
+        let migrated = repo
+            .get_note(&legacy_note_id)
+            .expect("query migrated note")
+            .expect("legacy note preserved");
+        assert_eq!(migrated.title, "老版本便签");
+        assert!(!migrated.is_private, "legacy notes must default to is_private = false");
+
+        let updated = repo
+            .update_note(UpdateNoteInput {
+                id: legacy_note_id.clone(),
+                is_private: Some(true),
+                ..Default::default()
+            })
+            .expect("mark migrated note private");
+        assert!(updated.is_private);
+    }
+
+    // Reopening runs init_schema a second time to verify idempotency
+    {
+        let repo = NoteRepository::open(&db_path).expect("reopen migrated db idempotently");
+        let persisted = repo
+            .get_note(&legacy_note_id)
+            .expect("query after reopen")
+            .expect("exists");
+        assert!(persisted.is_private);
+    }
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

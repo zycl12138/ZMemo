@@ -46,10 +46,11 @@
     buildRemindPresets,
     formatLocalDateInput
   } from '../../../lib/components/DateTimePicker.svelte';
+  import PrivacyMaskCover from '../../../lib/components/PrivacyMaskCover.svelte';
   import RichNoteEditor from '../../../lib/components/RichNoteEditor.svelte';
   import TodoCheckbox from '../../../lib/components/TodoCheckbox.svelte';
   import { ICONS } from '../../../lib/components/icons';
-  import { openExternalUrl } from '../../../lib/ipc';
+  import { openExternalUrl, updateNote } from '../../../lib/ipc';
   import type { GroupDto, NoteDto, UpdateNoteInput } from '../../../lib/ipc/types';
   import type { ConcreteSkinId } from '../../../lib/skins/types';
   import {
@@ -58,6 +59,11 @@
     isCrossDayNote,
     toDatetimeLocalValue
   } from '../../../lib/utils/format';
+  import {
+    buildNotePrivacyPatch,
+    isNotePrivate,
+    shouldMaskNoteContent
+  } from '../../../lib/utils/privacyMask';
   import { formatRemindRepeatLabel } from '../../../lib/utils/quickParse';
   import {
     buildNoteUpdatePatch,
@@ -96,6 +102,7 @@
     ontearoff: (note: NoteDto) => void;
     onpinmenubar: (note: NoteDto) => void;
     onpintop: (note: NoteDto) => void;
+    ontoggleprivate?: (note: NoteDto, nextPrivate: boolean) => void;
     onarchive?: (note: NoteDto) => void;
     ondelete: (note: NoteDto) => void;
     onrowhover?: (rowEl: HTMLElement) => void;
@@ -121,6 +128,7 @@
     ontearoff,
     onpinmenubar,
     onpintop,
+    ontoggleprivate,
     onarchive,
     ondelete,
     onrowhover,
@@ -137,6 +145,11 @@
     { id: 'monthly', label: '每月' }
   ];
 
+  const LOCK_CLOSED_ICON =
+    'M4.5 7.2V5.4a3.5 3.5 0 1 1 7 0v1.8M3.6 7.2h8.8a.9.9 0 0 1 .9.9v4.6a.9.9 0 0 1-.9.9H3.6a.9.9 0 0 1-.9-.9V8.1a.9.9 0 0 1 .9-.9Z';
+  const LOCK_OPEN_ICON =
+    'M5.1 7.2V5.3a3.2 3.2 0 0 1 5.9-1.6M3.6 7.2h8.8a.9.9 0 0 1 .9.9v4.6a.9.9 0 0 1-.9.9H3.6a.9.9 0 0 1-.9-.9V8.1a.9.9 0 0 1 .9-.9Z';
+
   let draftTitle = $state('');
   let draftContent = $state('');
   let draftGroupId = $state('');
@@ -147,6 +160,7 @@
   let saveError = $state<string | null>(null);
   let remindCheckNow = $state(Date.now());
   let saving = $state(false);
+  let togglingPrivate = $state(false);
   let rowEl = $state<HTMLDivElement | null>(null);
   let showTearoffTip = $state(false);
   let tearoffTipTimer: ReturnType<typeof setTimeout> | null = null;
@@ -377,6 +391,33 @@
   });
   const titleSegments = $derived(splitTextWithLinks(note.title));
   const previewSegments = $derived(splitTextWithLinks(contentPreview));
+  const isPrivateNote = $derived(isNotePrivate(note));
+  const isContentMasked = $derived(shouldMaskNoteContent(isPrivateNote, false, expanded));
+  const hasNonSensitiveMeta = $derived(
+    Boolean(group || note.remindAt || isCrossDay || note.isPinned || note.isMenubarPinned)
+  );
+
+  async function handleTogglePrivate(): Promise<void> {
+    if (togglingPrivate) return;
+    const nextPrivate = !isPrivateNote;
+    if (ontoggleprivate) {
+      ontoggleprivate(note, nextPrivate);
+      return;
+    }
+    togglingPrivate = true;
+    try {
+      const patch = buildNotePrivacyPatch(note, nextPrivate);
+      if (onupdate) {
+        await onupdate(patch);
+      } else {
+        await updateNote(patch);
+      }
+    } catch {
+      // Ignore transient toggle errors in standalone fallback path
+    } finally {
+      togglingPrivate = false;
+    }
+  }
 
   function handleReadonlyLinkClick(event: MouseEvent, href: string): void {
     event.preventDefault();
@@ -563,75 +604,14 @@
     }}
     title="点击展开备注与提醒"
   >
-    <div class="todo-headline">
-      {#if skinId === 'cyber-neon'}
-        <span class="cyber-prompt" aria-hidden="true">&gt;</span>
-      {/if}
-      <span class="todo-title-text" class:is-done={note.isDone}>
-        {#each titleSegments as seg, idx (idx)}
-          {#if seg.href}
-            <a
-              class="readonly-note-link"
-              href={seg.href}
-              title={`点击打开 ${seg.href}`}
-              onclick={(e) => handleReadonlyLinkClick(e, seg.href!)}
-            >{seg.text}</a>
-          {:else}
-            {seg.text}
+    {#if isContentMasked}
+      <PrivacyMaskCover masked={true}>
+        <div class="todo-headline">
+          {#if skinId === 'cyber-neon'}
+            <span class="cyber-prompt" aria-hidden="true">&gt;</span>
           {/if}
-        {/each}
-      </span>
-    </div>
-
-    {#if !expanded && (group || contentPreview || attachmentCount > 0 || note.remindAt || isCrossDay || note.isPinned || note.isMenubarPinned)}
-      <div class="todo-meta">
-        {#if group}
-          <span class="meta-dot-tag">
-            <span class="dot" style={`background:${group.color}`}></span>
-            {group.name}
-          </span>
-        {/if}
-        {#if note.isPinned}
-          <span class="meta-icon" title="已置顶" aria-label="已置顶">
-            <svg viewBox="0 0 16 16" width="11" height="11" fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" aria-hidden="true">
-              <path d={ICONS.star} />
-            </svg>
-          </span>
-        {/if}
-        {#if note.isMenubarPinned}
-          <span class="meta-icon is-accent" title="已钉在菜单栏" aria-label="已钉在菜单栏">
-            <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d={ICONS.menubar} />
-            </svg>
-          </span>
-        {/if}
-        {#if isCrossDay}
-          <span class="meta-recorded" title={`录入时间：${formatShortDateTime(note.createdAt, effectiveNow)}`}>
-            {recordedAtLabel}
-          </span>
-        {/if}
-        {#if note.remindAt}
-          <span
-            class="meta-remind"
-            class:is-overdue={isOverdue}
-            title={note.remindRepeat
-              ? `提醒：${formatShortDateTime(note.remindAt, effectiveNow)}（${formatRemindRepeatLabel(note.remindRepeat)}重复）`
-              : `提醒：${formatShortDateTime(note.remindAt, effectiveNow)}`}
-          >
-            {formatShortDateTime(note.remindAt, effectiveNow)}{#if note.remindRepeat}<span class="meta-repeat-badge">↻{formatRemindRepeatLabel(note.remindRepeat)}</span>{/if}
-          </span>
-        {/if}
-        {#if attachmentCount > 0}
-          <span class="meta-att-badge" title={`包含 ${attachmentCount} 张截图`}>
-            <svg viewBox="0 0 16 16" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d={ICONS.image} />
-            </svg>
-            {attachmentCount}
-          </span>
-        {/if}
-        {#if contentPreview}
-          <span class="meta-snippet">
-            {#each previewSegments as seg, idx (idx)}
+          <span class="todo-title-text" class:is-done={note.isDone}>
+            {#each titleSegments as seg, idx (idx)}
               {#if seg.href}
                 <a
                   class="readonly-note-link"
@@ -644,8 +624,163 @@
               {/if}
             {/each}
           </span>
+        </div>
+
+        {#if attachmentCount > 0 || contentPreview}
+          <div class="todo-meta todo-privacy-preview">
+            {#if attachmentCount > 0}
+              <span class="meta-att-badge" title={`包含 ${attachmentCount} 张截图`}>
+                <svg viewBox="0 0 16 16" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d={ICONS.image} />
+                </svg>
+                {attachmentCount}
+              </span>
+            {/if}
+            {#if contentPreview}
+              <span class="meta-snippet">
+                {#each previewSegments as seg, idx (idx)}
+                  {#if seg.href}
+                    <a
+                      class="readonly-note-link"
+                      href={seg.href}
+                      title={`点击打开 ${seg.href}`}
+                      onclick={(e) => handleReadonlyLinkClick(e, seg.href!)}
+                    >{seg.text}</a>
+                  {:else}
+                    {seg.text}
+                  {/if}
+                {/each}
+              </span>
+            {/if}
+          </div>
         {/if}
+      </PrivacyMaskCover>
+
+      {#if hasNonSensitiveMeta}
+        <div class="todo-meta">
+          {#if group}
+            <span class="meta-dot-tag">
+              <span class="dot" style={`background:${group.color}`}></span>
+              {group.name}
+            </span>
+          {/if}
+          {#if note.isPinned}
+            <span class="meta-icon" title="已置顶" aria-label="已置顶">
+              <svg viewBox="0 0 16 16" width="11" height="11" fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" aria-hidden="true">
+                <path d={ICONS.star} />
+              </svg>
+            </span>
+          {/if}
+          {#if note.isMenubarPinned}
+            <span class="meta-icon is-accent" title="已钉在菜单栏" aria-label="已钉在菜单栏">
+              <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d={ICONS.menubar} />
+              </svg>
+            </span>
+          {/if}
+          {#if isCrossDay}
+            <span class="meta-recorded" title={`录入时间：${formatShortDateTime(note.createdAt, effectiveNow)}`}>
+              {recordedAtLabel}
+            </span>
+          {/if}
+          {#if note.remindAt}
+            <span
+              class="meta-remind"
+              class:is-overdue={isOverdue}
+              title={note.remindRepeat
+                ? `提醒：${formatShortDateTime(note.remindAt, effectiveNow)}（${formatRemindRepeatLabel(note.remindRepeat)}重复）`
+                : `提醒：${formatShortDateTime(note.remindAt, effectiveNow)}`}
+            >
+              {formatShortDateTime(note.remindAt, effectiveNow)}{#if note.remindRepeat}<span class="meta-repeat-badge">↻{formatRemindRepeatLabel(note.remindRepeat)}</span>{/if}
+            </span>
+          {/if}
+        </div>
+      {/if}
+    {:else}
+      <div class="todo-headline">
+        {#if skinId === 'cyber-neon'}
+          <span class="cyber-prompt" aria-hidden="true">&gt;</span>
+        {/if}
+        <span class="todo-title-text" class:is-done={note.isDone}>
+          {#each titleSegments as seg, idx (idx)}
+            {#if seg.href}
+              <a
+                class="readonly-note-link"
+                href={seg.href}
+                title={`点击打开 ${seg.href}`}
+                onclick={(e) => handleReadonlyLinkClick(e, seg.href!)}
+              >{seg.text}</a>
+            {:else}
+              {seg.text}
+            {/if}
+          {/each}
+        </span>
       </div>
+
+      {#if !expanded && (group || contentPreview || attachmentCount > 0 || note.remindAt || isCrossDay || note.isPinned || note.isMenubarPinned)}
+        <div class="todo-meta">
+          {#if group}
+            <span class="meta-dot-tag">
+              <span class="dot" style={`background:${group.color}`}></span>
+              {group.name}
+            </span>
+          {/if}
+          {#if note.isPinned}
+            <span class="meta-icon" title="已置顶" aria-label="已置顶">
+              <svg viewBox="0 0 16 16" width="11" height="11" fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" aria-hidden="true">
+                <path d={ICONS.star} />
+              </svg>
+            </span>
+          {/if}
+          {#if note.isMenubarPinned}
+            <span class="meta-icon is-accent" title="已钉在菜单栏" aria-label="已钉在菜单栏">
+              <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d={ICONS.menubar} />
+              </svg>
+            </span>
+          {/if}
+          {#if isCrossDay}
+            <span class="meta-recorded" title={`录入时间：${formatShortDateTime(note.createdAt, effectiveNow)}`}>
+              {recordedAtLabel}
+            </span>
+          {/if}
+          {#if note.remindAt}
+            <span
+              class="meta-remind"
+              class:is-overdue={isOverdue}
+              title={note.remindRepeat
+                ? `提醒：${formatShortDateTime(note.remindAt, effectiveNow)}（${formatRemindRepeatLabel(note.remindRepeat)}重复）`
+                : `提醒：${formatShortDateTime(note.remindAt, effectiveNow)}`}
+            >
+              {formatShortDateTime(note.remindAt, effectiveNow)}{#if note.remindRepeat}<span class="meta-repeat-badge">↻{formatRemindRepeatLabel(note.remindRepeat)}</span>{/if}
+            </span>
+          {/if}
+          {#if attachmentCount > 0}
+            <span class="meta-att-badge" title={`包含 ${attachmentCount} 张截图`}>
+              <svg viewBox="0 0 16 16" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d={ICONS.image} />
+              </svg>
+              {attachmentCount}
+            </span>
+          {/if}
+          {#if contentPreview}
+            <span class="meta-snippet">
+              {#each previewSegments as seg, idx (idx)}
+                {#if seg.href}
+                  <a
+                    class="readonly-note-link"
+                    href={seg.href}
+                    title={`点击打开 ${seg.href}`}
+                    onclick={(e) => handleReadonlyLinkClick(e, seg.href!)}
+                  >{seg.text}</a>
+                {:else}
+                  {seg.text}
+                {/if}
+              {/each}
+            </span>
+          {/if}
+        </div>
+      {/if}
     {/if}
   </div>
 
@@ -702,6 +837,24 @@
     >
       <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
         <path d={ICONS.star} />
+      </svg>
+    </button>
+
+    <button
+      type="button"
+      class="action-btn"
+      class:is-active={Boolean(note.isPrivate)}
+      title={note.isPrivate ? '取消隐私遮罩' : '开启隐私遮罩（防偷窥）'}
+      aria-label={note.isPrivate ? '取消隐私遮罩' : '开启隐私遮罩（防偷窥）'}
+      aria-pressed={Boolean(note.isPrivate)}
+      disabled={togglingPrivate}
+      onclick={(e) => {
+        e.stopPropagation();
+        void handleTogglePrivate();
+      }}
+    >
+      <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+        <path d={note.isPrivate ? LOCK_CLOSED_ICON : LOCK_OPEN_ICON} />
       </svg>
     </button>
 
@@ -958,6 +1111,10 @@
     color: var(--text-muted);
     min-width: 0;
     overflow: hidden;
+  }
+
+  .todo-privacy-preview {
+    margin-top: 2px;
   }
 
   .meta-dot-tag {

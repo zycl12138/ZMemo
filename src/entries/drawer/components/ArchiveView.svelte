@@ -1,4 +1,5 @@
 <script lang="ts">
+  import PrivacyMaskCover from '../../../lib/components/PrivacyMaskCover.svelte';
   import { ICONS } from '../../../lib/components/icons';
   import {
     emptyTrash,
@@ -18,6 +19,7 @@
     type ArchiveTimeRangeKind
   } from '../../../lib/utils/format';
   import { copyPlainText } from '../../../lib/utils/clipboard';
+  import { isNotePrivate, PRIVACY_PALETTE_TITLE } from '../../../lib/utils/privacyMask';
   import { richHtmlToPlainText, splitTextWithLinks } from '../../../lib/utils/richtext';
 
   type TimeRangeKind = ArchiveTimeRangeKind;
@@ -256,7 +258,11 @@
       await restoreNote(note.id);
       trashItems = trashItems.filter((item) => item.id !== note.id);
       await onchanged?.();
-      onnotify?.(`已恢复「${note.title.slice(0, 14)}」`);
+      onnotify?.(
+        isNotePrivate(note)
+          ? '已恢复「隐私备忘」'
+          : `已恢复「${note.title.slice(0, 14)}」`
+      );
     } catch {
       onnotify?.('恢复备忘失败');
     } finally {
@@ -271,7 +277,11 @@
     try {
       await purgeNote(note.id);
       trashItems = trashItems.filter((item) => item.id !== note.id);
-      onnotify?.(`已彻底删除「${note.title.slice(0, 14)}」`);
+      onnotify?.(
+        isNotePrivate(note)
+          ? '已彻底删除「隐私备忘」'
+          : `已彻底删除「${note.title.slice(0, 14)}」`
+      );
     } catch {
       onnotify?.('彻底删除失败');
     } finally {
@@ -338,7 +348,8 @@
         const tag = note.groupId ? groupMap.get(note.groupId)?.name : undefined;
         const tagText = tag ? ` [${tag}]` : '';
         const timeText = formatTimeHHMM(note.createdAt);
-        lines.push(`- ${mark} ${timeText}${tagText} ${note.title}`);
+        const displayTitle = isNotePrivate(note) ? PRIVACY_PALETTE_TITLE : note.title;
+        lines.push(`- ${mark} ${timeText}${tagText} ${displayTitle}`);
       }
       lines.push('');
     }
@@ -493,10 +504,12 @@
             {@const plainContent = richHtmlToPlainText(note.content)}
             <div class="archive-card is-trash-card">
               <div class="archive-main">
-                <div class="archive-title">{note.title}</div>
-                {#if plainContent}
-                  <div class="archive-content">{plainContent}</div>
-                {/if}
+                <PrivacyMaskCover masked={isNotePrivate(note)} compact={true}>
+                  <div class="archive-title">{note.title}</div>
+                  {#if plainContent}
+                    <div class="archive-content">{plainContent}</div>
+                  {/if}
+                </PrivacyMaskCover>
                 <div class="archive-meta">
                   {#if note.deletedAt}
                     <span class="meta-time">
@@ -605,22 +618,9 @@
                   note.doneAt !== null && !isSameLocalDay(note.createdAt, note.doneAt)}
                 <div class="archive-card">
                   <div class="archive-main">
-                    <div class="archive-title" class:is-done={note.isDone || note.isArchived}>
-                      {#each titleSegs as seg, idx (idx)}
-                        {#if seg.href}
-                          <a
-                            class="archive-link"
-                            href={seg.href}
-                            onclick={(e) => handleOpenArchiveLink(e, seg.href!)}
-                          >{seg.text}</a>
-                        {:else}
-                          {seg.text}
-                        {/if}
-                      {/each}
-                    </div>
-                    {#if plainContent}
-                      <div class="archive-content">
-                        {#each contentSegs as seg, idx (idx)}
+                    <PrivacyMaskCover masked={isNotePrivate(note)} compact={true}>
+                      <div class="archive-title" class:is-done={note.isDone || note.isArchived}>
+                        {#each titleSegs as seg, idx (idx)}
                           {#if seg.href}
                             <a
                               class="archive-link"
@@ -632,7 +632,22 @@
                           {/if}
                         {/each}
                       </div>
-                    {/if}
+                      {#if plainContent}
+                        <div class="archive-content">
+                          {#each contentSegs as seg, idx (idx)}
+                            {#if seg.href}
+                              <a
+                                class="archive-link"
+                                href={seg.href}
+                                onclick={(e) => handleOpenArchiveLink(e, seg.href!)}
+                              >{seg.text}</a>
+                            {:else}
+                              {seg.text}
+                            {/if}
+                          {/each}
+                        </div>
+                      {/if}
+                    </PrivacyMaskCover>
                     <div class="archive-meta">
                       <span class="meta-time" title={`录入时间：${formatShortDateTime(note.createdAt, nowAnchor)}`}>
                         {formatTimeHHMM(note.createdAt)} 录入
