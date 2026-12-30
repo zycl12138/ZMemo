@@ -91,6 +91,110 @@ fn is_sticky_closing(label: &str) -> bool {
         .unwrap_or(false)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppBoundStickyAction {
+    Show,
+    Hide,
+    Keep,
+}
+
+/// Pure visibility state-machine decision for an open sticky window bound to a foreground app.
+pub fn decide_app_bound_sticky_visibility(
+    bound_app_id: Option<&str>,
+    active_external_app_id: Option<&str>,
+    is_currently_hidden_by_app: bool,
+    is_force_shown: bool,
+) -> AppBoundStickyAction {
+    let bound = bound_app_id.map(str::trim).filter(|s| !s.is_empty());
+    if bound.is_none() || is_force_shown {
+        return if is_currently_hidden_by_app {
+            AppBoundStickyAction::Show
+        } else {
+            AppBoundStickyAction::Keep
+        };
+    }
+
+    let active = active_external_app_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(active_id) = active else {
+        // Foreground external app is not yet known (e.g. just launched): do not hide prematurely.
+        return AppBoundStickyAction::Keep;
+    };
+
+    if platform::active_app::matches_bound_app(bound, Some(active_id)) {
+        if is_currently_hidden_by_app {
+            AppBoundStickyAction::Show
+        } else {
+            AppBoundStickyAction::Keep
+        }
+    } else if !is_currently_hidden_by_app {
+        AppBoundStickyAction::Hide
+    } else {
+        AppBoundStickyAction::Keep
+    }
+}
+
+fn app_hidden_stickies() -> &'static Mutex<HashSet<String>> {
+    static HIDDEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    HIDDEN.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn force_shown_stickies() -> &'static Mutex<HashSet<String>> {
+    static FORCED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    FORCED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+pub fn is_sticky_hidden_by_app(id: &str) -> bool {
+    app_hidden_stickies()
+        .lock()
+        .map(|set| set.contains(id))
+        .unwrap_or(false)
+}
+
+fn mark_sticky_hidden_by_app(id: &str) {
+    if let Ok(mut set) = app_hidden_stickies().lock() {
+        set.insert(id.to_string());
+    }
+}
+
+fn clear_sticky_hidden_by_app(id: &str) -> bool {
+    app_hidden_stickies()
+        .lock()
+        .map(|mut set| set.remove(id))
+        .unwrap_or(false)
+}
+
+fn is_sticky_force_shown(id: &str) -> bool {
+    force_shown_stickies()
+        .lock()
+        .map(|set| set.contains(id))
+        .unwrap_or(false)
+}
+
+fn mark_sticky_force_shown(id: &str) {
+    if let Ok(mut set) = force_shown_stickies().lock() {
+        set.insert(id.to_string());
+    }
+}
+
+fn clear_sticky_force_shown(id: &str) {
+    if let Ok(mut set) = force_shown_stickies().lock() {
+        set.remove(id);
+    }
+}
+
+fn clear_all_force_shown_stickies() {
+    if let Ok(mut set) = force_shown_stickies().lock() {
+        set.clear();
+    }
+}
+
+fn clear_sticky_app_binding_runtime_state(id: &str) {
+    let _ = clear_sticky_hidden_by_app(id);
+    clear_sticky_force_shown(id);
+}
+
 fn wait_for_closing_sticky_with<FClosing, FExists>(
     timeout: Duration,
     poll_interval: Duration,
@@ -402,6 +506,9 @@ fn recover_open_stickies(app: &AppHandle) -> Result<(), String> {
         return Ok(());
     }
     for mut sticky in app.state::<AppState>().repo.list_open_sticky_windows()? {
+        if is_sticky_hidden_by_app(&sticky.id) {
+            continue;
+        }
         let Some(win) = app.get_webview_window(&sticky_label(&sticky.id)) else {
             continue;
         };
@@ -508,6 +615,13 @@ pub fn open_sticky_window(
             clear_sticky_closing(&label);
         }
         let window = app.get_webview_window(&label);
+        let was_hidden_by_app = is_sticky_hidden_by_app(&existing.id);
+        let has_bound_app = existing
+            .bound_app_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some();
         if let Some(win) = &window {
             if was_click_through {
                 super::sticky_input::set_click_through(win, false, existing.always_on_top)?;
@@ -534,8 +648,23 @@ pub fn open_sticky_window(
                 }
                 return Err(err);
             }
+            if was_hidden_by_app || has_bound_app {
+                mark_sticky_force_shown(&existing.id);
+                let _ = clear_sticky_hidden_by_app(&existing.id);
+                let _ = app.emit(
+                    EVENT_STICKY_SLEEP,
+                    StickySleepPayload {
+                        label: label.clone(),
+                        sleeping: false,
+                    },
+                );
+            }
         } else {
             clamp_sticky(&mut existing, &monitors);
+            if was_hidden_by_app || has_bound_app {
+                mark_sticky_force_shown(&existing.id);
+                let _ = clear_sticky_hidden_by_app(&existing.id);
+            }
         }
         existing.is_open = true;
         let persisted = match state.repo.upsert_sticky_window(&existing) {
@@ -558,6 +687,7 @@ pub fn open_sticky_window(
                 return Err(err);
             }
         }
+        sync_app_binding_observer(app);
         crate::window::pet::sync_inwindow_pet_host(app, "sync");
         platform::tray::refresh_tray_click_through_state(app);
         let _ = app.emit(
@@ -635,7 +765,17 @@ pub fn restore_open_stickies(app: &AppHandle) {
         return;
     };
 
+    let mut has_any_bound = false;
     for mut sticky in open_stickies {
+        if sticky
+            .bound_app_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some()
+        {
+            has_any_bound = true;
+        }
         let label = sticky_label(&sticky.id);
         if app.get_webview_window(&label).is_none() {
             if clamp_sticky(&mut sticky, &monitors) {
@@ -659,12 +799,19 @@ pub fn restore_open_stickies(app: &AppHandle) {
             }
         }
     }
+    sync_app_binding_observer(app);
+    if has_any_bound {
+        if let Some(active_app_id) = platform::active_app::current_external_app_id() {
+            on_foreground_app_changed(app, &active_app_id);
+        }
+    }
     crate::window::pet::sync_inwindow_pet_host(app, "sync");
     platform::tray::refresh_tray_click_through_state(app);
 }
 
 pub fn close_sticky_window(app: &AppHandle, id: &str) -> Result<(), String> {
     flush_pending_sticky_bounds(app, id);
+    clear_sticky_app_binding_runtime_state(id);
     let state = app.state::<AppState>();
     state.repo.set_sticky_open(id, false)?;
 
@@ -678,6 +825,7 @@ pub fn close_sticky_window(app: &AppHandle, id: &str) -> Result<(), String> {
     } else {
         clear_sticky_closing(&label);
     }
+    sync_app_binding_observer(app);
     crate::window::pet::notify_zmemo_window_changed();
     crate::window::pet::sync_inwindow_pet_host(app, "evacuate");
     platform::tray::refresh_tray_click_through_state(app);
@@ -984,13 +1132,19 @@ pub fn toggle_all_click_through_windows(app: &AppHandle) -> Result<bool, String>
         return Ok(false);
     }
 
-    if open_stickies.is_empty() && !pet_can_ghost {
+    // Do not disturb or surface app-bound stickies currently hidden because another app is active.
+    let visible_open_stickies: Vec<StickyWindowDto> = open_stickies
+        .into_iter()
+        .filter(|s| !is_sticky_hidden_by_app(&s.id))
+        .collect();
+
+    if visible_open_stickies.is_empty() && !pet_can_ghost {
         return Ok(false);
     }
 
     let summary = apply_batch_click_through_with(
         &state.repo,
-        &open_stickies,
+        &visible_open_stickies,
         true,
         pet_can_ghost,
         |sticky, enabled, topmost| {
@@ -1178,6 +1332,7 @@ fn spawn_sticky_webview(app: &AppHandle, dto: &StickyWindowDto) -> Result<Webvie
         }
         WindowEvent::Destroyed => {
             flush_pending_sticky_bounds(&app_handle, &sticky_id);
+            clear_sticky_app_binding_runtime_state(&sticky_id);
             platform::clear_sticky_click_through_state_for_window(&win_for_events);
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             super::sticky_input::remove(&label_clone);
@@ -1186,6 +1341,7 @@ fn spawn_sticky_webview(app: &AppHandle, dto: &StickyWindowDto) -> Result<Webvie
                 let _ = state.repo.set_sticky_open(&sticky_id, false);
             }
             clear_sticky_closing(&label_clone);
+            sync_app_binding_observer(&app_handle);
             crate::window::pet::notify_zmemo_window_changed();
             crate::window::pet::sync_inwindow_pet_host(&app_handle, "evacuate");
             platform::tray::refresh_tray_click_through_state(&app_handle);
@@ -1336,6 +1492,87 @@ pub fn sync_app_binding_observer(app: &AppHandle) {
     platform::active_app::sync_observer(app, enabled);
 }
 
+/// Event-driven visibility reconciliation triggered by OS foreground application changes.
+/// Never modifies SQLite `is_open`, never destroys WebViews, and never steals keyboard focus.
+pub fn on_foreground_app_changed(app: &AppHandle, active_app_id: &str) {
+    let active_trimmed = active_app_id.trim();
+    if active_trimmed.is_empty() {
+        return;
+    }
+
+    // Switching to another external application ends any temporary manual force-show override.
+    clear_all_force_shown_stickies();
+
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let Ok(open_stickies) = state.repo.list_open_sticky_windows() else {
+        return;
+    };
+
+    let mut any_changed = false;
+    for sticky in open_stickies {
+        let is_hidden = is_sticky_hidden_by_app(&sticky.id);
+        let has_bound = sticky
+            .bound_app_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some();
+        if !has_bound && !is_hidden {
+            continue;
+        }
+
+        let is_forced = is_sticky_force_shown(&sticky.id);
+        let action = decide_app_bound_sticky_visibility(
+            sticky.bound_app_id.as_deref(),
+            Some(active_trimmed),
+            is_hidden,
+            is_forced,
+        );
+
+        let label = sticky_label(&sticky.id);
+        match action {
+            AppBoundStickyAction::Hide => {
+                if let Some(win) = app.get_webview_window(&label) {
+                    if win.hide().is_ok() {
+                        mark_sticky_hidden_by_app(&sticky.id);
+                        let _ = app.emit(
+                            EVENT_STICKY_SLEEP,
+                            StickySleepPayload {
+                                label,
+                                sleeping: true,
+                            },
+                        );
+                        any_changed = true;
+                    }
+                }
+            }
+            AppBoundStickyAction::Show => {
+                if let Some(win) = app.get_webview_window(&label) {
+                    platform::show_tool_window_no_activate(&win);
+                    let _ = clear_sticky_hidden_by_app(&sticky.id);
+                    let _ = app.emit(
+                        EVENT_STICKY_SLEEP,
+                        StickySleepPayload {
+                            label,
+                            sleeping: false,
+                        },
+                    );
+                    any_changed = true;
+                } else {
+                    let _ = clear_sticky_hidden_by_app(&sticky.id);
+                }
+            }
+            AppBoundStickyAction::Keep => {}
+        }
+    }
+
+    if any_changed {
+        crate::window::pet::notify_zmemo_window_changed();
+    }
+}
+
 pub fn set_sticky_bound_app(
     app: &AppHandle,
     id: &str,
@@ -1346,6 +1583,44 @@ pub fn set_sticky_bound_app(
     let updated = state
         .repo
         .set_sticky_bound_app(id, bound_app_id, bound_app_name)?;
+
+    let label = sticky_label(id);
+    if updated.bound_app_id.is_none() {
+        let was_hidden = clear_sticky_hidden_by_app(id);
+        clear_sticky_force_shown(id);
+        if let Some(win) = app.get_webview_window(&label) {
+            if was_hidden || !win.is_visible().unwrap_or(true) {
+                platform::show_tool_window_no_activate(&win);
+                let _ = app.emit(
+                    EVENT_STICKY_SLEEP,
+                    StickySleepPayload {
+                        label,
+                        sleeping: false,
+                    },
+                );
+                crate::window::pet::notify_zmemo_window_changed();
+            }
+        }
+    } else {
+        // Keep the sticky visible right after binding so the user sees confirmation until
+        // they next switch to another external application.
+        mark_sticky_force_shown(id);
+        let was_hidden = clear_sticky_hidden_by_app(id);
+        if was_hidden {
+            if let Some(win) = app.get_webview_window(&label) {
+                platform::show_tool_window_no_activate(&win);
+                let _ = app.emit(
+                    EVENT_STICKY_SLEEP,
+                    StickySleepPayload {
+                        label,
+                        sleeping: false,
+                    },
+                );
+                crate::window::pet::notify_zmemo_window_changed();
+            }
+        }
+    }
+
     sync_app_binding_observer(app);
     let _ = app.emit(
         EVENT_NOTES_CHANGED,
@@ -1362,11 +1637,25 @@ pub fn force_show_sticky_window(app: &AppHandle, id: &str) -> Result<StickyWindo
         .repo
         .get_sticky_window(id)?
         .ok_or_else(|| format!("sticky window not found: {id}"))?;
+
+    mark_sticky_force_shown(id);
+    let was_hidden = clear_sticky_hidden_by_app(id);
+
     let label = sticky_label(id);
     if let Some(win) = app.get_webview_window(&label) {
         let _ = win.unminimize();
         platform::show_tool_window_no_activate(&win);
         let _ = win.set_focus();
+        let _ = app.emit(
+            EVENT_STICKY_SLEEP,
+            StickySleepPayload {
+                label,
+                sleeping: false,
+            },
+        );
+        if was_hidden {
+            crate::window::pet::notify_zmemo_window_changed();
+        }
     }
     Ok(existing)
 }
@@ -1813,5 +2102,118 @@ mod tests {
             || false
         )
         .is_ok());
+    }
+
+    #[test]
+    fn decide_app_bound_sticky_visibility_handles_unbound_and_force_show_rules() {
+        // Unbound sticky: show if previously hidden by app, otherwise keep
+        assert_eq!(
+            decide_app_bound_sticky_visibility(None, Some("com.google.chrome"), true, false),
+            AppBoundStickyAction::Show
+        );
+        assert_eq!(
+            decide_app_bound_sticky_visibility(None, Some("com.google.chrome"), false, false),
+            AppBoundStickyAction::Keep
+        );
+        // Whitespace-only bound_app_id behaves as unbound
+        assert_eq!(
+            decide_app_bound_sticky_visibility(Some("   "), Some("code.exe"), true, false),
+            AppBoundStickyAction::Show
+        );
+
+        // Force-shown sticky stays visible even when foreground app mismatches
+        assert_eq!(
+            decide_app_bound_sticky_visibility(
+                Some("com.microsoft.vscode"),
+                Some("com.google.chrome"),
+                true,
+                true
+            ),
+            AppBoundStickyAction::Show
+        );
+        assert_eq!(
+            decide_app_bound_sticky_visibility(
+                Some("com.microsoft.vscode"),
+                Some("com.google.chrome"),
+                false,
+                true
+            ),
+            AppBoundStickyAction::Keep
+        );
+    }
+
+    #[test]
+    fn decide_app_bound_sticky_visibility_switches_on_match_mismatch_and_unknown_active_app() {
+        // Unknown foreground external app on cold startup -> never hide prematurely
+        assert_eq!(
+            decide_app_bound_sticky_visibility(Some("com.microsoft.vscode"), None, false, false),
+            AppBoundStickyAction::Keep
+        );
+        assert_eq!(
+            decide_app_bound_sticky_visibility(Some("com.microsoft.vscode"), Some("  "), false, false),
+            AppBoundStickyAction::Keep
+        );
+
+        // Matching foreground app (case/whitespace insensitive): show when hidden, keep when visible
+        assert_eq!(
+            decide_app_bound_sticky_visibility(
+                Some("com.microsoft.VSCode"),
+                Some(" com.microsoft.vscode "),
+                true,
+                false
+            ),
+            AppBoundStickyAction::Show
+        );
+        assert_eq!(
+            decide_app_bound_sticky_visibility(
+                Some("Code.exe"),
+                Some("code.exe"),
+                false,
+                false
+            ),
+            AppBoundStickyAction::Keep
+        );
+
+        // Mismatching external app: hide when visible, keep when already hidden
+        assert_eq!(
+            decide_app_bound_sticky_visibility(
+                Some("com.microsoft.vscode"),
+                Some("com.google.chrome"),
+                false,
+                false
+            ),
+            AppBoundStickyAction::Hide
+        );
+        assert_eq!(
+            decide_app_bound_sticky_visibility(
+                Some("com.microsoft.vscode"),
+                Some("com.google.chrome"),
+                true,
+                false
+            ),
+            AppBoundStickyAction::Keep
+        );
+    }
+
+    #[test]
+    fn app_bound_sticky_runtime_sets_track_hidden_force_shown_and_cleanup() {
+        let id = "unit-test-app-bound-sticky-state";
+        clear_sticky_app_binding_runtime_state(id);
+        assert!(!is_sticky_hidden_by_app(id));
+        assert!(!is_sticky_force_shown(id));
+
+        mark_sticky_hidden_by_app(id);
+        assert!(is_sticky_hidden_by_app(id));
+
+        mark_sticky_force_shown(id);
+        assert!(is_sticky_force_shown(id));
+
+        clear_all_force_shown_stickies();
+        assert!(!is_sticky_force_shown(id));
+        assert!(is_sticky_hidden_by_app(id));
+
+        assert!(clear_sticky_hidden_by_app(id));
+        assert!(!is_sticky_hidden_by_app(id));
+        assert!(!clear_sticky_hidden_by_app(id));
     }
 }
