@@ -2,6 +2,7 @@
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import RemindEditor from '../../lib/components/RemindEditor.svelte';
   import GroupPicker from '../../lib/components/GroupPicker.svelte';
+  import PrivacyMaskCover from '../../lib/components/PrivacyMaskCover.svelte';
   import RichNoteEditor from '../../lib/components/RichNoteEditor.svelte';
   import SkinDecorations from '../../lib/components/SkinDecorations.svelte';
   import SkinHeaderAccent from '../../lib/components/SkinHeaderAccent.svelte';
@@ -72,6 +73,7 @@
   } from '../../lib/utils/format';
   import { formatRemindRepeatLabel, parseQuickNoteInput } from '../../lib/utils/quickParse';
   import { detectInlineCalc, type InlineCalcMatch } from '../../lib/utils/inlineCalc';
+  import { buildNotePrivacyPatch, isNotePrivate } from '../../lib/utils/privacyMask';
   import { splitTextWithLinks } from '../../lib/utils/richtext';
   import {
     buildNoteUpdatePatch,
@@ -189,6 +191,9 @@
 
   // Local editable drafts for single-note sticky mode
   let draftTitle = $state('');
+  let singleNotePrivacyRevealed = $state(false);
+  let singleNoteFocused = $state(false);
+  let togglingNotePrivate = $state(false);
   let draftContent = $state('');
   let singleEditSnapshot = $state<NoteEditSnapshot | null>(null);
   let singleConflictMessage = $state<string | null>(null);
@@ -231,6 +236,11 @@
   const isSleeping = $derived(
     docHidden || ((remoteSleeping || windowBlurred) && !composeHovered && !cardHovered)
   );
+  $effect(() => {
+    if ((isSleeping || windowBlurred) && !singleNoteFocused) {
+      singleNotePrivacyRevealed = false;
+    }
+  });
   // Chrome only appears while the mouse hovers the capsule, never just because the input is focused
   const composeChromeVisible = $derived(
     (composeHovered && composeChromeArmed) || skinPickerOpen || appPickerOpen || resizeOrigin !== null
@@ -1440,6 +1450,27 @@
     }
   }
 
+  async function handleToggleNotePrivate(note: NoteDto): Promise<void> {
+    if (togglingNotePrivate) return;
+    togglingNotePrivate = true;
+    try {
+      await flushSingleNoteEdits();
+      const latest = noteItem ?? note;
+      const nextPrivate = !isNotePrivate(latest);
+      const updated = await updateNote(buildNotePrivacyPatch(latest, nextPrivate));
+      noteItem = updated;
+      if (nextPrivate) {
+        singleNotePrivacyRevealed = false;
+        singleNoteFocused = false;
+      }
+      dismissStickyActionError();
+    } catch (err) {
+      showStickyActionError(`更新隐私遮罩失败：${formatStickyError(err)}`);
+    } finally {
+      togglingNotePrivate = false;
+    }
+  }
+
   function isCurrentBoundApp(appId: string): boolean {
     const current = sticky?.boundAppId?.trim().toLowerCase();
     return Boolean(current && current === appId.trim().toLowerCase());
@@ -2258,6 +2289,26 @@
             </svg>
           </button>
 
+          {#if sticky?.targetType === 'note' && noteItem}
+            <button
+              type="button"
+              class="mini-tool"
+              class:is-active={isNotePrivate(noteItem)}
+              data-privacy-toggle
+              disabled={togglingNotePrivate}
+              title={isNotePrivate(noteItem) ? '取消隐私遮罩' : '开启隐私遮罩（防偷窥）'}
+              aria-label={isNotePrivate(noteItem) ? '取消隐私遮罩' : '开启隐私遮罩'}
+              onclick={() => {
+                if (noteItem) void handleToggleNotePrivate(noteItem);
+              }}
+            >
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3.25" y="7.25" width="9.5" height="6.5" rx="1.6" />
+                <path d="M5.5 7.25V5.25a2.5 2.5 0 0 1 5 0v2" />
+              </svg>
+            </button>
+          {/if}
+
           <button
             type="button"
             class="mini-tool"
@@ -2362,176 +2413,189 @@
             <div class="sticky-empty">该备忘已删除</div>
           {:else}
             <div class="single-note-wrap">
-              <div class="single-note-head">
-                <TodoCheckbox
-                  checked={noteItem.isDone}
-                  skinId={resolvedSkin}
-                  ontoggle={() => {
-                    if (noteItem) void handleToggle(noteItem);
-                  }}
-                />
-                <input
-                  type="text"
-                  class="single-title-input"
-                  class:is-done={noteItem.isDone}
-                  bind:value={draftTitle}
-                  placeholder="输入标题…"
-                  oninput={scheduleSingleNoteSave}
-                  onblur={() => {
-                    void flushSingleNoteEdits();
-                  }}
-                />
-              </div>
+              <PrivacyMaskCover
+                masked={isNotePrivate(noteItem) && !singleNoteFocused}
+                revealed={singleNotePrivacyRevealed}
+                onrevealchange={(next) => {
+                  singleNotePrivacyRevealed = next;
+                }}
+              >
+                <div class="single-note-head">
+                  <TodoCheckbox
+                    checked={noteItem.isDone}
+                    skinId={resolvedSkin}
+                    ontoggle={() => {
+                      if (noteItem) void handleToggle(noteItem);
+                    }}
+                  />
+                  <input
+                    type="text"
+                    class="single-title-input"
+                    class:is-done={noteItem.isDone}
+                    bind:value={draftTitle}
+                    placeholder="输入标题…"
+                    onfocus={() => {
+                      singleNoteFocused = true;
+                    }}
+                    oninput={scheduleSingleNoteSave}
+                    onblur={() => {
+                      singleNoteFocused = false;
+                      void flushSingleNoteEdits();
+                    }}
+                  />
+                </div>
 
-              <div class="single-meta-row">
-                <GroupPicker
-                  {groups}
-                  value={noteItem.groupId}
-                  variant="chip"
-                  noneLabel="无分组"
-                  onchange={(groupId) => {
-                    if (noteItem) void handleSetNoteGroup(noteItem, groupId);
-                  }}
-                />
+                <div class="single-meta-row">
+                  <GroupPicker
+                    {groups}
+                    value={noteItem.groupId}
+                    variant="chip"
+                    noneLabel="无分组"
+                    onchange={(groupId) => {
+                      if (noteItem) void handleSetNoteGroup(noteItem, groupId);
+                    }}
+                  />
 
-                {#if isCrossDayNote(noteItem.createdAt, nowTick)}
-                  <span class="single-recorded-chip" title="录入时间">
-                    {formatRecordedAtLabel(noteItem.createdAt, nowTick)}
-                  </span>
-                {/if}
-
-                {#if remindEditingId !== noteItem.id}
-                  {#if noteItem.remindAt}
-                    <button
-                      type="button"
-                      class="single-remind-chip"
-                      class:is-overdue={isRemindOverdue(noteItem)}
-                      class:is-done={noteItem.isDone}
-                      data-remind-trigger
-                      title="点击修改或清除提醒时间"
-                      onclick={() => {
-                        if (noteItem) toggleRemindEditor(noteItem.id);
-                      }}
-                    >
-                      <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                        <path d={ICONS.clock} />
-                      </svg>
-                      <span>
-                        提醒：{formatShortDateTime(noteItem.remindAt, nowTick)}{#if noteItem.remindRepeat} · ↻{formatRemindRepeatLabel(noteItem.remindRepeat)}{/if}
-                      </span>
-                    </button>
-                  {:else if !noteItem.isDone}
-                    <button
-                      type="button"
-                      class="single-remind-add"
-                      data-remind-trigger
-                      title="给这条备忘添加到点提醒"
-                      onclick={() => {
-                        if (noteItem) toggleRemindEditor(noteItem.id);
-                      }}
-                    >
-                      <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                        <path d={ICONS.clock} />
-                      </svg>
-                      <span>添加提醒</span>
-                    </button>
+                  {#if isCrossDayNote(noteItem.createdAt, nowTick)}
+                    <span class="single-recorded-chip" title="录入时间">
+                      {formatRecordedAtLabel(noteItem.createdAt, nowTick)}
+                    </span>
                   {/if}
+
+                  {#if remindEditingId !== noteItem.id}
+                    {#if noteItem.remindAt}
+                      <button
+                        type="button"
+                        class="single-remind-chip"
+                        class:is-overdue={isRemindOverdue(noteItem)}
+                        class:is-done={noteItem.isDone}
+                        data-remind-trigger
+                        title="点击修改或清除提醒时间"
+                        onclick={() => {
+                          if (noteItem) toggleRemindEditor(noteItem.id);
+                        }}
+                      >
+                        <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d={ICONS.clock} />
+                        </svg>
+                        <span>
+                          提醒：{formatShortDateTime(noteItem.remindAt, nowTick)}{#if noteItem.remindRepeat} · ↻{formatRemindRepeatLabel(noteItem.remindRepeat)}{/if}
+                        </span>
+                      </button>
+                    {:else if !noteItem.isDone}
+                      <button
+                        type="button"
+                        class="single-remind-add"
+                        data-remind-trigger
+                        title="给这条备忘添加到点提醒"
+                        onclick={() => {
+                          if (noteItem) toggleRemindEditor(noteItem.id);
+                        }}
+                      >
+                        <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d={ICONS.clock} />
+                        </svg>
+                        <span>添加提醒</span>
+                      </button>
+                    {/if}
+                  {/if}
+                </div>
+
+                {#if remindEditingId === noteItem.id}
+                  <RemindEditor
+                    value={noteItem.remindAt}
+                    repeat={noteItem.remindRepeat ?? null}
+                    onsave={(next, nextRepeat) => {
+                      if (noteItem) void handleSetRemind(noteItem, next, nextRepeat);
+                    }}
+                    oncancel={() => {
+                      remindEditingId = null;
+                    }}
+                  />
                 {/if}
-              </div>
 
-              {#if remindEditingId === noteItem.id}
-                <RemindEditor
-                  value={noteItem.remindAt}
-                  repeat={noteItem.remindRepeat ?? null}
-                  onsave={(next, nextRepeat) => {
-                    if (noteItem) void handleSetRemind(noteItem, next, nextRepeat);
+                {#if singleConflictMessage}
+                  <div class="single-save-alert" role="alert">
+                    <div class="single-save-alert-text">
+                      <strong>{singleSavePendingClose ? '检测到编辑冲突，已取消关闭并保留草稿' : '检测到多窗口编辑冲突'}</strong>
+                      <span>{singleConflictMessage}</span>
+                    </div>
+                    <div class="single-save-alert-actions">
+                      <button
+                        type="button"
+                        class="single-save-retry-btn"
+                        disabled={singleSaving || closingSticky}
+                        onclick={() => void handleForceSaveSingleNote()}
+                      >
+                        {singleSaving ? '保存中…' : singleSavePendingClose ? '覆盖并关闭' : '覆盖保存'}
+                      </button>
+                      <button
+                        type="button"
+                        class="single-save-discard-btn"
+                        disabled={singleSaving || closingSticky}
+                        onclick={() => void handleReloadLatestSingleNote()}
+                      >
+                        加载最新
+                      </button>
+                      {#if singleSavePendingClose}
+                        <button
+                          type="button"
+                          class="single-save-discard-btn"
+                          disabled={singleSaving || closingSticky}
+                          onclick={() => void handleForceCloseSticky()}
+                        >
+                          放弃并关闭
+                        </button>
+                      {/if}
+                    </div>
+                  </div>
+                {:else if singleSaveError}
+                  <div class="single-save-alert" role="alert">
+                    <div class="single-save-alert-text">
+                      <strong>{singleSavePendingClose ? '保存失败，已取消关闭并保留草稿' : '保存失败，草稿已保留'}</strong>
+                      <span>{singleSaveError}</span>
+                    </div>
+                    <div class="single-save-alert-actions">
+                      <button
+                        type="button"
+                        class="single-save-retry-btn"
+                        disabled={singleSaving || closingSticky}
+                        onclick={() => void handleRetrySingleNoteSave()}
+                      >
+                        {singleSaving ? '重试中…' : singleSavePendingClose ? '重试并关闭' : '重试保存'}
+                      </button>
+                      {#if singleSavePendingClose}
+                        <button
+                          type="button"
+                          class="single-save-discard-btn"
+                          disabled={singleSaving || closingSticky}
+                          onclick={() => void handleForceCloseSticky()}
+                        >
+                          放弃并关闭
+                        </button>
+                      {/if}
+                    </div>
+                  </div>
+                {/if}
+
+                <RichNoteEditor
+                  value={draftContent}
+                  placeholder="在这里随手记下细节、草稿或链接，自动同步回主抽屉…"
+                  autoHideToolbar={true}
+                  onchange={(html) => {
+                    draftContent = html;
+                    scheduleSingleNoteSave();
                   }}
-                  oncancel={() => {
-                    remindEditingId = null;
+                  onfocuschange={(focused) => {
+                    singleNoteFocused = focused;
+                    if (!focused) {
+                      clearSingleSaveTimer();
+                      void flushSingleNoteEdits();
+                    }
                   }}
+                  ontyping={notifyTyping}
                 />
-              {/if}
-
-              {#if singleConflictMessage}
-                <div class="single-save-alert" role="alert">
-                  <div class="single-save-alert-text">
-                    <strong>{singleSavePendingClose ? '检测到编辑冲突，已取消关闭并保留草稿' : '检测到多窗口编辑冲突'}</strong>
-                    <span>{singleConflictMessage}</span>
-                  </div>
-                  <div class="single-save-alert-actions">
-                    <button
-                      type="button"
-                      class="single-save-retry-btn"
-                      disabled={singleSaving || closingSticky}
-                      onclick={() => void handleForceSaveSingleNote()}
-                    >
-                      {singleSaving ? '保存中…' : singleSavePendingClose ? '覆盖并关闭' : '覆盖保存'}
-                    </button>
-                    <button
-                      type="button"
-                      class="single-save-discard-btn"
-                      disabled={singleSaving || closingSticky}
-                      onclick={() => void handleReloadLatestSingleNote()}
-                    >
-                      加载最新
-                    </button>
-                    {#if singleSavePendingClose}
-                      <button
-                        type="button"
-                        class="single-save-discard-btn"
-                        disabled={singleSaving || closingSticky}
-                        onclick={() => void handleForceCloseSticky()}
-                      >
-                        放弃并关闭
-                      </button>
-                    {/if}
-                  </div>
-                </div>
-              {:else if singleSaveError}
-                <div class="single-save-alert" role="alert">
-                  <div class="single-save-alert-text">
-                    <strong>{singleSavePendingClose ? '保存失败，已取消关闭并保留草稿' : '保存失败，草稿已保留'}</strong>
-                    <span>{singleSaveError}</span>
-                  </div>
-                  <div class="single-save-alert-actions">
-                    <button
-                      type="button"
-                      class="single-save-retry-btn"
-                      disabled={singleSaving || closingSticky}
-                      onclick={() => void handleRetrySingleNoteSave()}
-                    >
-                      {singleSaving ? '重试中…' : singleSavePendingClose ? '重试并关闭' : '重试保存'}
-                    </button>
-                    {#if singleSavePendingClose}
-                      <button
-                        type="button"
-                        class="single-save-discard-btn"
-                        disabled={singleSaving || closingSticky}
-                        onclick={() => void handleForceCloseSticky()}
-                      >
-                        放弃并关闭
-                      </button>
-                    {/if}
-                  </div>
-                </div>
-              {/if}
-
-              <RichNoteEditor
-                value={draftContent}
-                placeholder="在这里随手记下细节、草稿或链接，自动同步回主抽屉…"
-                autoHideToolbar={true}
-                onchange={(html) => {
-                  draftContent = html;
-                  scheduleSingleNoteSave();
-                }}
-                onfocuschange={(focused) => {
-                  if (!focused) {
-                    clearSingleSaveTimer();
-                    void flushSingleNoteEdits();
-                  }
-                }}
-                ontyping={notifyTyping}
-              />
+              </PrivacyMaskCover>
             </div>
           {/if}
         {:else if sticky.targetType === 'list'}
@@ -2624,20 +2688,22 @@
                       ontoggle={() => void handleToggle(item)}
                     />
                     <div class="list-row-content">
-                      <span class="todo-title-text group-row-text">
-                        {#each splitTextWithLinks(item.title) as seg, idx (idx)}
-                          {#if seg.href}
-                            <a
-                              class="sticky-inline-link"
-                              href={seg.href}
-                              title={`点击打开 ${seg.href}`}
-                              onclick={(e) => handleReadonlyLinkClick(e, seg.href!)}
-                            >{seg.text}</a>
-                          {:else}
-                            {seg.text}
-                          {/if}
-                        {/each}
-                      </span>
+                      <PrivacyMaskCover masked={isNotePrivate(item)} compact={true}>
+                        <span class="todo-title-text group-row-text">
+                          {#each splitTextWithLinks(item.title) as seg, idx (idx)}
+                            {#if seg.href}
+                              <a
+                                class="sticky-inline-link"
+                                href={seg.href}
+                                title={`点击打开 ${seg.href}`}
+                                onclick={(e) => handleReadonlyLinkClick(e, seg.href!)}
+                              >{seg.text}</a>
+                            {:else}
+                              {seg.text}
+                            {/if}
+                          {/each}
+                        </span>
+                      </PrivacyMaskCover>
                       <span class="row-meta">
                         {#if isCrossDayNote(item.createdAt, nowTick)}
                           <span class="row-recorded-chip" title="录入时间">
@@ -2695,9 +2761,11 @@
                             ontoggle={() => void handleToggle(item)}
                           />
                           <div class="list-row-content">
-                            <span class="todo-title-text group-row-text is-done">
-                              {item.title}
-                            </span>
+                            <PrivacyMaskCover masked={isNotePrivate(item)} compact={true}>
+                              <span class="todo-title-text group-row-text is-done">
+                                {item.title}
+                              </span>
+                            </PrivacyMaskCover>
                             {#if isCrossDayNote(item.createdAt, nowTick)}
                               <span class="row-meta">
                                 <span class="row-recorded-chip" title="录入时间">
@@ -2758,20 +2826,22 @@
                       ontoggle={() => void handleToggle(item)}
                     />
                     <div class="list-row-content">
-                      <span class="todo-title-text group-row-text" class:is-done={item.isDone}>
-                        {#each splitTextWithLinks(item.title) as seg, idx (idx)}
-                          {#if seg.href}
-                            <a
-                              class="sticky-inline-link"
-                              href={seg.href}
-                              title={`点击打开 ${seg.href}`}
-                              onclick={(e) => handleReadonlyLinkClick(e, seg.href!)}
-                            >{seg.text}</a>
-                          {:else}
-                            {seg.text}
-                          {/if}
-                        {/each}
-                      </span>
+                      <PrivacyMaskCover masked={isNotePrivate(item)} compact={true}>
+                        <span class="todo-title-text group-row-text" class:is-done={item.isDone}>
+                          {#each splitTextWithLinks(item.title) as seg, idx (idx)}
+                            {#if seg.href}
+                              <a
+                                class="sticky-inline-link"
+                                href={seg.href}
+                                title={`点击打开 ${seg.href}`}
+                                onclick={(e) => handleReadonlyLinkClick(e, seg.href!)}
+                              >{seg.text}</a>
+                            {:else}
+                              {seg.text}
+                            {/if}
+                          {/each}
+                        </span>
+                      </PrivacyMaskCover>
                       <span class="row-meta">
                         {#if isCrossDayNote(item.createdAt, nowTick)}
                           <span class="row-recorded-chip" title="录入时间">

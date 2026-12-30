@@ -32,6 +32,7 @@
     emitUpdateDraftProbe,
     emitUpdateDraftReply,
     exportNotesToFile,
+    forceShowStickyWindow,
     getAppVersion,
     getDrawerState,
     getInWindowPetHost,
@@ -65,6 +66,7 @@
     restoreNote,
     runAutoArchive,
     setNoteArchived,
+    setStickyBoundApp,
     setStickyClickThrough,
     toggleNoteDone,
     transferInWindowPet,
@@ -104,6 +106,7 @@
   import { createLocalDayWatcher } from '../../lib/utils/dayClock';
   import { formatShortDateTime, groupNotesByCreatedDay, toLocalDayKey } from '../../lib/utils/format';
   import { detectInlineCalc } from '../../lib/utils/inlineCalc';
+  import { buildNotePrivacyPatch, isNotePrivate, PRIVACY_MASK_TITLE } from '../../lib/utils/privacyMask';
   import type { CommandPaletteActionId } from '../../lib/utils/commandPalette';
   import { formatRemindRepeatLabel, parseQuickNoteInput } from '../../lib/utils/quickParse';
   import {
@@ -701,6 +704,9 @@
       return { kind: '分组', title: grp ? grp.name : '分组便签' };
     }
     const matched = notes.find((n) => n.id === s.targetId);
+    if (matched && isNotePrivate(matched)) {
+      return { kind: '便签', title: `🔒 ${PRIVACY_MASK_TITLE}` };
+    }
     return { kind: '便签', title: matched?.title || '单条便签' };
   }
 
@@ -3195,6 +3201,18 @@
     }
   }
 
+  async function handleTogglePrivate(note: NoteDto, nextPrivate: boolean): Promise<void> {
+    const saved = await ensureExpandedNoteSavedBeforeSwitch(note.id);
+    if (!saved) return;
+    try {
+      await updateNote(buildNotePrivacyPatch(note, nextPrivate));
+      await refreshData();
+      showToast(nextPrivate ? '已开启隐私遮罩（悬停或点击临时查看）' : '已取消隐私遮罩');
+    } catch (err) {
+      showToast(formatErrorMessage(err, '更新隐私遮罩失败'));
+    }
+  }
+
   async function handleArchiveNote(note: NoteDto): Promise<void> {
     try {
       await setNoteArchived(note.id, true);
@@ -3546,6 +3564,25 @@
       showToast(next ? '已开启置顶穿透（可从托盘/抽屉或快捷键恢复）' : '已恢复窗口交互操作');
     } catch (err) {
       showToast(formatErrorMessage(err, '切换穿透状态失败'));
+    }
+  }
+
+  async function handleForceShowSticky(sticky: StickyWindowDto): Promise<void> {
+    try {
+      await forceShowStickyWindow(sticky.id);
+      showToast('已临时显示该悬浮便签');
+    } catch (err) {
+      showToast(formatErrorMessage(err, '显示悬浮便签失败'));
+    }
+  }
+
+  async function handleUnbindStickyApp(sticky: StickyWindowDto): Promise<void> {
+    try {
+      const updated = await setStickyBoundApp(sticky.id, null, null);
+      openStickies = openStickies.map((s) => (s.id === updated.id ? updated : s));
+      showToast('已解除应用绑定，恢复始终显示');
+    } catch (err) {
+      showToast(formatErrorMessage(err, '解除应用绑定失败'));
     }
   }
 
@@ -4262,6 +4299,7 @@
             ontearoff={(n) => void handleTearOffNote(n)}
             onpinmenubar={(n) => void handlePinMenubar(n)}
             onpintop={(n) => void handlePinTop(n)}
+            ontoggleprivate={(n, next) => void handleTogglePrivate(n, next)}
             onarchive={showArchive ? (n) => void handleArchiveNote(n) : undefined}
             ondelete={(n) => void handleDeleteNote(n)}
             onrowhover={handleTodoRowHover}
@@ -4525,19 +4563,47 @@
           <div class="floating-menu-list zm-scroll">
             {#each openStickies as st (st.id)}
               {@const info = stickyDisplayLabel(st)}
-              <div class="floating-row" class:is-ct={st.clickThrough}>
-                <div class="floating-row-info">
-                  <span class="floating-kind-pill">{info.kind}</span>
-                  <span class="floating-row-title" title={info.title}>{info.title}</span>
+              <div class="floating-row" class:is-ct={st.clickThrough} class:is-app-bound={Boolean(st.boundAppId)}>
+                <div class="floating-row-main">
+                  <div class="floating-row-info">
+                    <span class="floating-kind-pill">{info.kind}</span>
+                    <span class="floating-row-title" title={info.title}>{info.title}</span>
+                  </div>
+                  <button
+                    type="button"
+                    class="floating-ct-toggle"
+                    class:is-ct={st.clickThrough}
+                    onclick={() => void handleToggleStickyClickThrough(st)}
+                  >
+                    {st.clickThrough ? '恢复操作' : '置顶穿透'}
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  class="floating-ct-toggle"
-                  class:is-ct={st.clickThrough}
-                  onclick={() => void handleToggleStickyClickThrough(st)}
-                >
-                  {st.clickThrough ? '恢复操作' : '置顶穿透'}
-                </button>
+                {#if st.boundAppId}
+                  <div class="floating-row-bind">
+                    <span
+                      class="floating-bind-pill"
+                      title={`仅在「${st.boundAppName || st.boundAppId}」前台时自动显示`}
+                    >
+                      📌 {st.boundAppName || st.boundAppId}
+                    </span>
+                    <div class="floating-bind-actions">
+                      <button
+                        type="button"
+                        class="floating-bind-btn"
+                        onclick={() => void handleForceShowSticky(st)}
+                      >
+                        立即显示
+                      </button>
+                      <button
+                        type="button"
+                        class="floating-bind-btn is-unbind"
+                        onclick={() => void handleUnbindStickyApp(st)}
+                      >
+                        解绑
+                      </button>
+                    </div>
+                  </div>
+                {/if}
               </div>
             {/each}
 
@@ -5686,13 +5752,69 @@
 
   .floating-row {
     display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
+    flex-direction: column;
+    gap: 5px;
     padding: 5px 7px;
     border-radius: 8px;
     border: 1px solid var(--border-subtle);
     background: var(--bg-card);
+  }
+
+  .floating-row-main {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    width: 100%;
+  }
+
+  .floating-row-bind {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding-top: 4px;
+    border-top: 1px dashed var(--border-subtle);
+  }
+
+  .floating-bind-pill {
+    font-size: 10.5px;
+    color: var(--text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .floating-bind-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .floating-bind-btn {
+    border: 1px solid var(--border-subtle);
+    border-radius: 5px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 10px;
+    padding: 1.5px 6px;
+    cursor: pointer;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+  }
+
+  .floating-bind-btn:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+    background: var(--accent-soft);
+  }
+
+  .floating-bind-btn.is-unbind:hover {
+    border-color: var(--danger, #e5534b);
+    color: var(--danger, #e5534b);
+    background: rgba(229, 83, 75, 0.1);
   }
 
   .floating-row.is-ct {
