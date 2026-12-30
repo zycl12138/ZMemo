@@ -1,9 +1,11 @@
 use tauri::{AppHandle, State};
 
 use crate::db::{
-    AppSettingsDto, CreateNoteInput, DesktopPetStateDto, HookJumpResultDto, InWindowPetHostDto,
-    NoteDto, PetMenuLayoutDto,
+    AppSettingsDto, CreateNoteInput, CustomPetPackDto, CustomPetPacksListDto,
+    DeleteCustomPetPackResultDto, DesktopPetStateDto, HookJumpResultDto, ImportPetPackInput,
+    InWindowPetHostDto, NoteDto, PetMenuLayoutDto,
 };
+use crate::pet_packs;
 use crate::state::AppState;
 use crate::window::hub;
 use crate::window::pet;
@@ -273,6 +275,38 @@ pub fn pet_save_backup_file(app: AppHandle) -> Result<PetBackupFileExportDto, St
 #[tauri::command]
 pub fn pet_import_backup(app: AppHandle, json: String) -> Result<PetRpgStateDto, String> {
     pet_rpg::pet_import_backup(&app, json)
+}
+
+#[tauri::command]
+pub async fn list_custom_pet_packs(app: AppHandle) -> Result<CustomPetPacksListDto, String> {
+    tauri::async_runtime::spawn_blocking(move || pet_packs::list_custom_pet_packs(&app))
+        .await
+        .map_err(|e| format!("failed to join list_custom_pet_packs task: {e}"))?
+}
+
+#[tauri::command]
+pub async fn import_custom_pet_pack(
+    app: AppHandle,
+    input: ImportPetPackInput,
+) -> Result<CustomPetPackDto, String> {
+    tauri::async_runtime::spawn_blocking(move || pet_packs::import_custom_pet_pack(&app, input))
+        .await
+        .map_err(|e| format!("failed to join import_custom_pet_pack task: {e}"))?
+}
+
+#[tauri::command]
+pub async fn delete_custom_pet_pack(
+    app: AppHandle,
+    pack_id: String,
+) -> Result<DeleteCustomPetPackResultDto, String> {
+    tauri::async_runtime::spawn_blocking(move || pet_packs::delete_custom_pet_pack(&app, pack_id))
+        .await
+        .map_err(|e| format!("failed to join delete_custom_pet_pack task: {e}"))?
+}
+
+#[tauri::command]
+pub fn open_pet_packs_dir(app: AppHandle) -> Result<String, String> {
+    pet_packs::open_pet_packs_dir(&app)
 }
 
 #[tauri::command]

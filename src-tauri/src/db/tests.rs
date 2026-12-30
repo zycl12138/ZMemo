@@ -3058,3 +3058,94 @@ fn legacy_notes_table_without_is_private_migrates_idempotently() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn custom_pet_pack_id_validation_persistence_and_auto_width_extension() {
+    use crate::db::{
+        auto_pet_width_for_id, is_valid_pet_id, is_valid_pet_pack_id, parse_custom_pet_pack_id,
+        resolve_pet_sprite_width, resolve_pet_window_size,
+    };
+
+    // Valid custom pack IDs
+    for valid_pack in ["my-cat", "shiba_01", "a", "0pet-pack_9"] {
+        assert!(is_valid_pet_pack_id(valid_pack), "should allow {valid_pack}");
+        let pet_id = format!("custom:{valid_pack}");
+        assert_eq!(parse_custom_pet_pack_id(&pet_id), Some(valid_pack));
+        assert!(is_valid_pet_id(&pet_id), "should allow {pet_id}");
+        assert_eq!(auto_pet_width_for_id(&pet_id), 100.0);
+        assert_eq!(resolve_pet_sprite_width("auto", &pet_id), 100.0);
+        assert_eq!(resolve_pet_window_size(auto_pet_width_for_id(&pet_id)), 204.0);
+    }
+
+    // Invalid pack IDs & legacy invalid pet IDs must remain strictly rejected
+    for invalid_pack in [
+        "",
+        "auto",
+        "none",
+        "cat",
+        "puppy",
+        "pixel",
+        "xiaoman",
+        "-leading-dash",
+        "_leading_under",
+        "UpperCase",
+        "has space",
+        "../escape",
+        "dir/sub",
+        "pack:nested",
+        &"a".repeat(49),
+    ] {
+        assert!(
+            !is_valid_pet_pack_id(invalid_pack),
+            "should reject pack id '{invalid_pack}'"
+        );
+        let pet_id = format!("custom:{invalid_pack}");
+        assert_eq!(parse_custom_pet_pack_id(&pet_id), None);
+        assert!(!is_valid_pet_id(&pet_id), "should reject pet id '{pet_id}'");
+    }
+
+    // Existing non-custom unknown IDs stay rejected
+    assert!(!is_valid_pet_id("dragon"));
+    assert!(!is_valid_pet_id("unknown-pet"));
+    assert!(!is_valid_pet_id("custom:"));
+
+    // Persistence in NoteRepository accepts valid custom:<pack-id> and rejects malformed ones
+    let repo = NoteRepository::open_in_memory().expect("open in-memory repo");
+    let updated = repo
+        .update_settings(UpdateSettingsInput {
+            pet_id: Some("custom:my-cat_01".to_string()),
+            ..Default::default()
+        })
+        .expect("persist valid custom pet_id");
+    assert_eq!(updated.pet_id, "custom:my-cat_01");
+    assert_eq!(repo.get_settings().expect("reload").pet_id, "custom:my-cat_01");
+
+    for bad_pet_id in ["dragon", "unknown-pet", "custom:../evil", "custom:cat", "custom:BadCaps"] {
+        assert!(
+            repo.update_settings(UpdateSettingsInput {
+                pet_id: Some(bad_pet_id.to_string()),
+                ..Default::default()
+            })
+            .is_err(),
+            "repo should reject invalid pet_id '{bad_pet_id}'"
+        );
+    }
+
+    // Legacy/corrupt persisted custom petId falls back to "auto" on read
+    repo.set_meta(
+        META_APP_SETTINGS_JSON,
+        r#"{"onboardingDone":true,"petId":"custom:../bad","petInteractive":true}"#,
+    )
+    .expect("seed bad custom petId");
+    assert_eq!(repo.get_settings().expect("fallback read").pet_id, "auto");
+
+    // Concrete species resolution for custom packs stays stably mapped to "cat" across skins
+    assert_eq!(
+        crate::window::pet_memory::resolve_concrete_species("custom:my-cat", "pixel-pet"),
+        Some("cat")
+    );
+    assert_eq!(
+        crate::window::pet_memory::resolve_concrete_species("custom:my-cat", "creamy-puppy"),
+        Some("cat")
+    );
+}

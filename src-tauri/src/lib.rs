@@ -1,6 +1,7 @@
 pub mod commands;
 pub mod db;
 pub mod diagnostics;
+pub mod pet_packs;
 pub mod platform;
 pub mod reminder;
 pub mod state;
@@ -57,6 +58,14 @@ pub fn run() {
                 .header("Access-Control-Allow-Origin", "*")
                 .body(bytes)
                 .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
+        })
+        .register_uri_scheme_protocol("zmemo-pet", |ctx, request| {
+            let uri_path = request
+                .uri()
+                .path_and_query()
+                .map(|pq| pq.as_str())
+                .unwrap_or_else(|| request.uri().path());
+            pet_packs::handle_protocol_request(ctx.app_handle(), uri_path)
         })
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             if args.iter().any(|a| a == "--autostart") {
@@ -204,6 +213,7 @@ pub fn run() {
 
             sticky::restore_open_stickies(&handle);
             sticky::sync_app_binding_observer(&handle);
+            pet_packs::ensure_active_pet_id_exists(&handle);
             pet::sync_desktop_pet_window(&handle);
             platform::tray::refresh_tray_click_through_state(&handle);
             pet_rpg::init_on_startup(&handle);
@@ -312,6 +322,10 @@ pub fn run() {
             commands::pet::pet_export_backup,
             commands::pet::pet_save_backup_file,
             commands::pet::pet_import_backup,
+            commands::pet::list_custom_pet_packs,
+            commands::pet::import_custom_pet_pack,
+            commands::pet::delete_custom_pet_pack,
+            commands::pet::open_pet_packs_dir,
             // Note reminder card & background scheduler
             commands::reminder::get_reminder_state,
             commands::reminder::complete_reminder_note,
