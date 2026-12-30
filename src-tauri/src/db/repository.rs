@@ -14,12 +14,13 @@ use crate::db::models::{
     is_valid_pet_focus_mode, is_valid_pet_id, is_valid_pet_mode, is_valid_pet_sedentary_minutes,
     is_valid_pet_size, is_valid_pet_strip_align, is_valid_reminder_auto_dismiss_seconds,
     is_valid_reminder_pet_advance_minutes, is_valid_skin_id, is_valid_update_mirror_mode,
-    normalize_default_sticky_opacity, normalize_drawer_collapsed_width, normalize_drawer_height,
-    normalize_drawer_opacity, normalize_drawer_width, normalize_font_size_px,
-    normalize_pet_ghost_opacity, normalize_pet_hook_port, normalize_pet_opacity,
-    normalize_pet_sedentary_minutes, normalize_pet_strip_width_pct,
-    normalize_reminder_auto_dismiss_seconds, normalize_reminder_pet_advance_minutes,
-    normalize_update_check_interval_minutes, normalize_update_mirror_url, now_ms, AppSettingsDto,
+    normalize_clipboard_capture_mode, normalize_default_sticky_opacity,
+    normalize_drawer_collapsed_width, normalize_drawer_height, normalize_drawer_opacity,
+    normalize_drawer_width, normalize_font_size_px, normalize_pet_ghost_opacity,
+    normalize_pet_hook_port, normalize_pet_opacity, normalize_pet_sedentary_minutes,
+    normalize_pet_strip_width_pct, normalize_reminder_auto_dismiss_seconds,
+    normalize_reminder_pet_advance_minutes, normalize_update_check_interval_minutes,
+    normalize_update_mirror_url, now_ms, validate_distinct_shortcut_strings, AppSettingsDto,
     CreateGroupInput, CreateNoteInput, GroupDto, ListNotesQuery, NoteBackupImportPreviewDto,
     NoteBackupImportResultDto, NoteDto, StickyWindowDto, TrayBadgeInfo, UpdateGroupInput,
     UpdateNoteInput, UpdateSettingsInput,
@@ -2064,6 +2065,9 @@ impl NoteRepository {
             normalize_reminder_auto_dismiss_seconds(settings.reminder_auto_dismiss_seconds);
         settings.reminder_pet_advance_minutes =
             normalize_reminder_pet_advance_minutes(settings.reminder_pet_advance_minutes);
+        settings.clipboard_capture_shortcut = settings.clipboard_capture_shortcut.trim().to_string();
+        settings.clipboard_capture_mode =
+            normalize_clipboard_capture_mode(&settings.clipboard_capture_mode);
         settings.resolved_platform = current_platform().to_string();
         Ok(settings)
     }
@@ -2102,14 +2106,17 @@ impl NoteRepository {
         if let Some(v) = input.click_through_shortcut {
             settings.click_through_shortcut = v.trim().to_string();
         }
-        if !settings.global_shortcut.is_empty()
-            && !settings.click_through_shortcut.is_empty()
-            && settings
-                .global_shortcut
-                .eq_ignore_ascii_case(&settings.click_through_shortcut)
-        {
-            return Err("一键穿透快捷键不能与全局呼出快捷键相同".to_string());
+        if let Some(v) = input.clipboard_capture_shortcut {
+            settings.clipboard_capture_shortcut = v.trim().to_string();
         }
+        if let Some(mode) = input.clipboard_capture_mode {
+            settings.clipboard_capture_mode = normalize_clipboard_capture_mode(&mode);
+        }
+        validate_distinct_shortcut_strings(&[
+            &settings.global_shortcut,
+            &settings.click_through_shortcut,
+            &settings.clipboard_capture_shortcut,
+        ])?;
         if let Some(v) = input.sound_enabled {
             settings.sound_enabled = v;
         }

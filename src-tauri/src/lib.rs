@@ -191,6 +191,7 @@ pub fn run() {
                 &handle,
                 &settings.global_shortcut,
                 &settings.click_through_shortcut,
+                &settings.clipboard_capture_shortcut,
             ) {
                 diagnostics::record_log(
                     "WARN",
@@ -235,6 +236,7 @@ pub fn run() {
             commands::notes::open_external_url,
             commands::notes::save_note_attachment,
             commands::notes::delete_note_attachment,
+            commands::notes::capture_clipboard_to_note,
             // Drawer docking & control
             commands::drawer::get_drawer_state,
             commands::drawer::drawer_expand,

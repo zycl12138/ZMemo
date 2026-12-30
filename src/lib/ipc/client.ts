@@ -4,6 +4,7 @@ import { emit, listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
   mockBumpPetAffection,
+  mockCaptureClipboardToNote,
   mockCheckForUpdate,
   mockCloseStickyWindow,
   mockCompleteReminderNote,
@@ -83,6 +84,7 @@ import {
   resolveMockAttachmentUrl
 } from './mock';
 import {
+  EVENT_CLIPBOARD_CAPTURED,
   EVENT_DESKTOP_PET_STATE,
   EVENT_DRAWER_FOCUS_OVERDUE,
   EVENT_DOCK_PROXIMITY,
@@ -108,6 +110,7 @@ import {
   EVENT_UPDATE_DRAFT_REPLY,
   EVENT_UPDATE_PROGRESS,
   type AppSettingsDto,
+  type ClipboardCaptureResultDto,
   type CreateGroupInput,
   type CreateNoteInput,
   type DesktopPetAction,
@@ -322,6 +325,16 @@ export async function saveNoteAttachment(dataBase64: string): Promise<SavedAttac
 export async function deleteNoteAttachment(filename: string): Promise<boolean> {
   if (!isTauriRuntime()) return mockDeleteNoteAttachment(filename);
   return invoke<boolean>('delete_note_attachment', { filename });
+}
+
+export async function captureClipboardToNote(
+  openStickyOverride?: boolean
+): Promise<ClipboardCaptureResultDto> {
+  if (!isTauriRuntime()) return mockCaptureClipboardToNote(openStickyOverride);
+  return invoke<ClipboardCaptureResultDto>(
+    'capture_clipboard_to_note',
+    openStickyOverride !== undefined ? { openStickyOverride } : {}
+  );
 }
 
 export function resolveAttachmentUrl(filename: string): string {
@@ -866,6 +879,17 @@ export async function onNotesChanged(
 ): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return mockListen<NotesChangedEvent>(EVENT_NOTES_CHANGED, handler);
   return listen<NotesChangedEvent>(EVENT_NOTES_CHANGED, (event) => handler(event.payload));
+}
+
+export async function onClipboardCaptured(
+  handler: (payload: ClipboardCaptureResultDto) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return mockListen<ClipboardCaptureResultDto>(EVENT_CLIPBOARD_CAPTURED, handler);
+  }
+  return listen<ClipboardCaptureResultDto>(EVENT_CLIPBOARD_CAPTURED, (event) =>
+    handler(event.payload)
+  );
 }
 
 export async function onDrawerState(

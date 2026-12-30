@@ -18,6 +18,7 @@
   } from '../../../lib/ipc';
   import type {
     AppSettingsDto,
+    ClipboardCaptureMode,
     DockSide,
     ExportFormat,
     ListDensity,
@@ -69,7 +70,8 @@
     none: PET_AVATAR_NONE_SVG
   };
 
-  type SettingsTab = 'general' | 'appearance' | 'pet' | 'about';
+  type SettingsTab = 'general' | 'shortcuts' | 'appearance' | 'pet' | 'about';
+  type GlobalShortcutField = 'globalShortcut' | 'clickThroughShortcut' | 'clipboardCaptureShortcut';
   type EdgeDockSensitivity = 'fast' | 'standard' | 'slow';
   type PetRoamMode = 'in-window' | 'bottom-strip' | 'free';
   type PetCompanionTier = 'static' | 'quiet' | 'balanced' | 'lively';
@@ -108,9 +110,67 @@
 
   const SETTINGS_TABS: readonly { id: SettingsTab; label: string }[] = [
     { id: 'general', label: '常规' },
+    { id: 'shortcuts', label: '快捷键' },
     { id: 'appearance', label: '界面' },
     { id: 'pet', label: '宠物' },
     { id: 'about', label: '数据与关于' }
+  ];
+
+  const DEFAULT_GLOBAL_SHORTCUTS: Record<GlobalShortcutField, string> = {
+    globalShortcut: 'Alt+`',
+    clickThroughShortcut: 'Alt+Shift+P',
+    clipboardCaptureShortcut: 'Alt+Shift+V'
+  };
+
+  const GLOBAL_SHORTCUT_ITEMS: readonly {
+    field: GlobalShortcutField;
+    label: string;
+    desc: string;
+    defaultValue: string;
+  }[] = [
+    {
+      field: 'globalShortcut',
+      label: '呼出 / 收起主抽屉',
+      desc: '在任意应用前快速唤出或隐藏 ZMemo 主抽屉',
+      defaultValue: DEFAULT_GLOBAL_SHORTCUTS.globalShortcut
+    },
+    {
+      field: 'clickThroughShortcut',
+      label: '一键开关全部穿透窗',
+      desc: '置顶便签、输入框、列表与桌宠一键切为穿透或全部恢复',
+      defaultValue: DEFAULT_GLOBAL_SHORTCUTS.clickThroughShortcut
+    },
+    {
+      field: 'clipboardCaptureShortcut',
+      label: '剪贴板一键变便签',
+      desc: '按需抓取当前系统剪贴板中的文本或截图，一键保存为便签',
+      defaultValue: DEFAULT_GLOBAL_SHORTCUTS.clipboardCaptureShortcut
+    }
+  ];
+
+  const CLIPBOARD_CAPTURE_MODE_OPTIONS: readonly {
+    id: ClipboardCaptureMode;
+    label: string;
+    desc: string;
+  }[] = [
+    {
+      id: 'drawer',
+      label: '存入抽屉并提示',
+      desc: '提示条附带一键「撕到桌面」按钮，静默不打扰'
+    },
+    {
+      id: 'sticky',
+      label: '直接撕成桌面便签',
+      desc: '按下快捷键后直接弹出一张置顶悬浮便签'
+    }
+  ];
+
+  const IN_APP_SHORTCUT_ITEMS: readonly { keys: readonly string[]; desc: string }[] = [
+    { keys: ['Cmd/Ctrl', 'K'], desc: '打开极速命令面板（搜索便签与快捷动作）' },
+    { keys: ['Enter'], desc: '保存便签（自动识别时间、倒计时与分组）' },
+    { keys: ['Shift', 'Enter'], desc: '按原文保存（跳过智能识别）' },
+    { keys: ['Tab'], desc: '采纳行内计算结果' },
+    { keys: ['Esc'], desc: '收起编辑 / 关闭面板' }
   ];
 
   const EDGE_SENSITIVITY_OPTIONS: readonly {
@@ -252,8 +312,9 @@
   let lastInitialTab: SettingsTab | 'data' | null = null;
 
   let archiveHours = $state(24);
-  let shortcutText = $state('Alt+`');
-  let clickThroughShortcutText = $state('Alt+Shift+P');
+  let recordingField = $state<GlobalShortcutField | null>(null);
+  let shortcutError = $state<string | null>(null);
+  let savingShortcutField = $state<GlobalShortcutField | 'reset' | null>(null);
   let mirrorUrlInput = $state('');
   let mirrorUrlError = $state<string | null>(null);
   let savingMirrorUrl = $state(false);
@@ -395,6 +456,237 @@
       ? settings.updateMirrorMode
       : 'auto'
   );
+  const currentClipboardCaptureMode = $derived<ClipboardCaptureMode>(
+    settings.clipboardCaptureMode === 'sticky' ? 'sticky' : 'drawer'
+  );
+  const currentClipboardCaptureModeMeta = $derived(
+    CLIPBOARD_CAPTURE_MODE_OPTIONS.find((opt) => opt.id === currentClipboardCaptureMode) ??
+      CLIPBOARD_CAPTURE_MODE_OPTIONS[0]
+  );
+
+  function getShortcutValue(field: GlobalShortcutField): string {
+    if (field === 'globalShortcut') {
+      return (settings.globalShortcut ?? '').trim();
+    }
+    if (field === 'clickThroughShortcut') {
+      return (settings.clickThroughShortcut ?? DEFAULT_GLOBAL_SHORTCUTS.clickThroughShortcut).trim();
+    }
+    return (
+      settings.clipboardCaptureShortcut ?? DEFAULT_GLOBAL_SHORTCUTS.clipboardCaptureShortcut
+    ).trim();
+  }
+
+  function normalizeShortcutCompareKey(raw: string): string {
+    const trimmed = raw.trim();
+    if (!trimmed) return '';
+    const tokens = trimmed
+      .split('+')
+      .map((part) => part.trim().toLowerCase())
+      .filter((part) => part.length > 0);
+    if (tokens.length === 0) return '';
+    const key = tokens[tokens.length - 1];
+    const mods = tokens
+      .slice(0, -1)
+      .map((m) => {
+        if (m === 'commandorcontrol' || m === 'cmdorctrl' || m === 'command' || m === 'cmd') {
+          return settings.resolvedPlatform === 'macos' ? 'meta' : 'ctrl';
+        }
+        if (m === 'control' || m === 'ctrl') return 'ctrl';
+        if (m === 'option' || m === 'alt') return 'alt';
+        if (m === 'shift') return 'shift';
+        if (m === 'super' || m === 'meta' || m === 'win') return 'meta';
+        return m;
+      })
+      .sort();
+    return [...mods, key].join('+');
+  }
+
+  function mapEventCodeToAcceleratorKey(code: string): string | null {
+    if (/^Key[A-Z]$/.test(code)) return code.slice(3);
+    if (/^Digit[0-9]$/.test(code)) return code.slice(5);
+    if (/^F([1-9]|1[0-9]|2[0-4])$/.test(code)) return code;
+    if (/^Numpad[0-9]$/.test(code)) return `Num${code.slice(6)}`;
+    const codeMap: Record<string, string> = {
+      Backquote: '`',
+      Space: 'Space',
+      Minus: '-',
+      Equal: '=',
+      BracketLeft: '[',
+      BracketRight: ']',
+      Backslash: '\\',
+      Semicolon: ';',
+      Quote: "'",
+      Comma: ',',
+      Period: '.',
+      Slash: '/',
+      ArrowUp: 'Up',
+      ArrowDown: 'Down',
+      ArrowLeft: 'Left',
+      ArrowRight: 'Right',
+      Home: 'Home',
+      End: 'End',
+      PageUp: 'PageUp',
+      PageDown: 'PageDown',
+      Insert: 'Insert',
+      Tab: 'Tab',
+      Enter: 'Enter'
+    };
+    return codeMap[code] ?? null;
+  }
+
+  function formatAcceleratorFromKeydown(event: KeyboardEvent): {
+    accelerator: string | null;
+    hint?: string;
+  } {
+    const bareModifierCodes = new Set([
+      'ShiftLeft',
+      'ShiftRight',
+      'ControlLeft',
+      'ControlRight',
+      'AltLeft',
+      'AltRight',
+      'MetaLeft',
+      'MetaRight',
+      'CapsLock',
+      'NumLock',
+      'ScrollLock',
+      'OSLeft',
+      'OSRight'
+    ]);
+    if (bareModifierCodes.has(event.code)) {
+      return { accelerator: null };
+    }
+
+    const keyName = mapEventCodeToAcceleratorKey(event.code);
+    if (!keyName) {
+      return { accelerator: null, hint: '暂不支持该按键，请尝试字母、数字、反引号或功能键' };
+    }
+
+    const isMac = settings.resolvedPlatform === 'macos';
+    const modifiers: string[] = [];
+    if (isMac) {
+      if (event.metaKey) modifiers.push('CmdOrCtrl');
+      if (event.ctrlKey) modifiers.push('Ctrl');
+    } else {
+      if (event.ctrlKey) modifiers.push('CmdOrCtrl');
+      if (event.metaKey) modifiers.push('Super');
+    }
+    if (event.altKey) modifiers.push('Alt');
+    if (event.shiftKey) modifiers.push('Shift');
+
+    const isFunctionKey = /^F([1-9]|1[0-9]|2[0-4])$/.test(keyName);
+    if (modifiers.length === 0 && !isFunctionKey) {
+      return {
+        accelerator: null,
+        hint: '请至少搭配一个修饰键（Alt / Ctrl / Shift / Cmd）'
+      };
+    }
+
+    return {
+      accelerator: [...modifiers, keyName].join('+')
+    };
+  }
+
+  function hasDuplicateShortcut(field: GlobalShortcutField, candidate: string): boolean {
+    const normalizedCandidate = normalizeShortcutCompareKey(candidate);
+    if (!normalizedCandidate) return false;
+    const otherFields: GlobalShortcutField[] = (
+      ['globalShortcut', 'clickThroughShortcut', 'clipboardCaptureShortcut'] as const
+    ).filter((f) => f !== field);
+    return otherFields.some(
+      (other) => normalizeShortcutCompareKey(getShortcutValue(other)) === normalizedCandidate
+    );
+  }
+
+  async function commitGlobalShortcut(field: GlobalShortcutField, nextValue: string): Promise<void> {
+    const trimmed = nextValue.trim();
+    const current = getShortcutValue(field);
+    recordingField = null;
+
+    if (trimmed && hasDuplicateShortcut(field, trimmed)) {
+      const msg = '快捷键冲突：不能与已有全局快捷键重复';
+      shortcutError = msg;
+      onnotify(msg);
+      return;
+    }
+
+    shortcutError = null;
+    if (trimmed === current) return;
+
+    savingShortcutField = field;
+    try {
+      const ok = await saveSettingsPatch({ [field]: trimmed });
+      if (!ok) {
+        shortcutError = '注册快捷键失败，请更换其他组合键';
+        return;
+      }
+      const label = GLOBAL_SHORTCUT_ITEMS.find((i) => i.field === field)?.label ?? '快捷键';
+      onnotify(trimmed ? `已更新「${label}」：${trimmed}` : `已关闭「${label}」快捷键`);
+    } finally {
+      savingShortcutField = null;
+    }
+  }
+
+  function handleShortcutRecorderKeydown(field: GlobalShortcutField, event: KeyboardEvent): void {
+    if (recordingField !== field) {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        shortcutError = null;
+        recordingField = field;
+      }
+      return;
+    }
+
+    event.preventDefault();
+    event.stopPropagation();
+
+    const noModifiers = !event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey;
+    if (noModifiers && event.key === 'Escape') {
+      recordingField = null;
+      shortcutError = null;
+      return;
+    }
+    if (noModifiers && (event.key === 'Backspace' || event.key === 'Delete')) {
+      void commitGlobalShortcut(field, '');
+      return;
+    }
+
+    const { accelerator, hint } = formatAcceleratorFromKeydown(event);
+    if (!accelerator) {
+      if (hint) shortcutError = hint;
+      return;
+    }
+    void commitGlobalShortcut(field, accelerator);
+  }
+
+  async function handleResetAllGlobalShortcuts(): Promise<void> {
+    if (savingShortcutField !== null) return;
+    recordingField = null;
+    shortcutError = null;
+    const alreadyDefault =
+      getShortcutValue('globalShortcut') === DEFAULT_GLOBAL_SHORTCUTS.globalShortcut &&
+      getShortcutValue('clickThroughShortcut') === DEFAULT_GLOBAL_SHORTCUTS.clickThroughShortcut &&
+      getShortcutValue('clipboardCaptureShortcut') ===
+        DEFAULT_GLOBAL_SHORTCUTS.clipboardCaptureShortcut;
+    if (alreadyDefault) {
+      onnotify('全局快捷键已是默认配置');
+      return;
+    }
+    savingShortcutField = 'reset';
+    try {
+      const ok = await saveSettingsPatch({ ...DEFAULT_GLOBAL_SHORTCUTS });
+      if (ok) {
+        onnotify('已恢复全部全局快捷键为默认配置');
+      }
+    } finally {
+      savingShortcutField = null;
+    }
+  }
+
+  async function handleSelectClipboardCaptureMode(mode: ClipboardCaptureMode): Promise<void> {
+    if (mode === currentClipboardCaptureMode) return;
+    await onupdatesettings({ clipboardCaptureMode: mode });
+  }
 
   function normalizeInitialTab(tab: SettingsTab | 'data'): SettingsTab {
     return tab === 'data' ? 'about' : tab;
@@ -760,8 +1052,6 @@
   }
 
   let prevArchiveHours: number | undefined;
-  let prevShortcut: string | undefined;
-  let prevClickThroughShortcut: string | undefined;
   let prevStripWidth: number | undefined;
   let prevPetOpacity: number | undefined;
   let prevPetGhostOpacity: number | undefined;
@@ -777,18 +1067,6 @@
     if (nextArchiveHours !== prevArchiveHours) {
       prevArchiveHours = nextArchiveHours;
       archiveHours = nextArchiveHours;
-    }
-
-    const nextShortcut = settings.globalShortcut ?? '';
-    if (nextShortcut !== prevShortcut) {
-      prevShortcut = nextShortcut;
-      shortcutText = nextShortcut;
-    }
-
-    const nextCtShortcut = settings.clickThroughShortcut ?? 'Alt+Shift+P';
-    if (nextCtShortcut !== prevClickThroughShortcut) {
-      prevClickThroughShortcut = nextCtShortcut;
-      clickThroughShortcutText = nextCtShortcut;
     }
 
     const nextStripWidth =
@@ -1009,33 +1287,6 @@
     }
   }
 
-  async function commitShortcut(): Promise<void> {
-    const trimmed = shortcutText.trim();
-    shortcutText = trimmed;
-    if (trimmed !== settings.globalShortcut) {
-      const ok = await saveSettingsPatch({ globalShortcut: trimmed });
-      if (!ok) {
-        shortcutText = settings.globalShortcut ?? '';
-        return;
-      }
-      onnotify(trimmed ? `已更新快捷键：${trimmed}` : '已禁用全局呼出快捷键');
-    }
-  }
-
-  async function commitClickThroughShortcut(): Promise<void> {
-    const trimmed = clickThroughShortcutText.trim();
-    clickThroughShortcutText = trimmed;
-    const current = settings.clickThroughShortcut ?? 'Alt+Shift+P';
-    if (trimmed !== current) {
-      const ok = await saveSettingsPatch({ clickThroughShortcut: trimmed });
-      if (!ok) {
-        clickThroughShortcutText = settings.clickThroughShortcut ?? 'Alt+Shift+P';
-        return;
-      }
-      onnotify(trimmed ? `已更新一键穿透快捷键：${trimmed}` : '已关闭一键穿透快捷键');
-    }
-  }
-
   async function handleRunAutoArchive(): Promise<void> {
     busy = true;
     try {
@@ -1167,7 +1418,7 @@
     </button>
   </div>
 
-  <!-- 4-Tab Segmented Switcher -->
+  <!-- 5-Tab Segmented Switcher -->
   <div class="settings-tabs" role="tablist" aria-label="设置分类">
     {#each SETTINGS_TABS as tab (tab.id)}
       <button
@@ -1178,6 +1429,8 @@
         class:is-active={activeTab === tab.id}
         onclick={() => {
           activeTab = tab.id;
+          recordingField = null;
+          shortcutError = null;
         }}
       >
         <span>{tab.label}</span>
@@ -1190,9 +1443,9 @@
 
   <div class="settings-tab-body zm-scroll">
     {#if activeTab === 'general'}
-      <!-- Launch & Shortcuts -->
+      <!-- Launch & Icon -->
       <div class="setting-group">
-        <div class="group-heading">启动与快捷键</div>
+        <div class="group-heading">启动与图标</div>
 
         <div class="privacy-box">
           <label class="toggle-row">
@@ -1222,43 +1475,6 @@
               })}
           />
         </label>
-
-        <label class="setting-row">
-          <span>全局呼出快捷键</span>
-          <input
-            type="text"
-            class="shortcut-input"
-            placeholder="Alt+`（留空禁用）"
-            bind:value={shortcutText}
-            onblur={() => void commitShortcut()}
-            onkeydown={(e) => {
-              if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
-                (e.currentTarget as HTMLInputElement).blur();
-              }
-            }}
-          />
-        </label>
-
-        <div class="privacy-box">
-          <label class="setting-row">
-            <span>一键穿透快捷键</span>
-            <input
-              type="text"
-              class="shortcut-input"
-              placeholder="Alt+Shift+P（留空关闭）"
-              bind:value={clickThroughShortcutText}
-              onblur={() => void commitClickThroughShortcut()}
-              onkeydown={(e) => {
-                if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
-                  (e.currentTarget as HTMLInputElement).blur();
-                }
-              }}
-            />
-          </label>
-          <p class="privacy-note">
-            默认开启：按一下将桌面便签、输入框、列表和桌宠全部切为置顶穿透，再按一下全部恢复操作；留空即可关闭。
-          </p>
-        </div>
       </div>
 
       <!-- Unified Edge Docking -->
@@ -1424,6 +1640,136 @@
               诚实说明：macOS 15+ 下部分基于 ScreenCaptureKit 的录屏或会议软件可能忽略系统的窗口防共享保护标记，敏感内容仍建议收起抽屉。
             {/if}
           </p>
+        </div>
+      </div>
+    {:else if activeTab === 'shortcuts'}
+      <!-- Global Shortcuts Recorder -->
+      <div class="setting-group">
+        <div class="group-heading-row">
+          <span class="group-heading">全局快捷键</span>
+          <button
+            type="button"
+            class="reset-link-btn"
+            disabled={savingShortcutField !== null}
+            onclick={() => void handleResetAllGlobalShortcuts()}
+          >
+            恢复默认
+          </button>
+        </div>
+
+        <div class="pet-mode-box shortcut-card">
+          {#each GLOBAL_SHORTCUT_ITEMS as item (item.field)}
+            {@const currentVal = getShortcutValue(item.field)}
+            {@const isRecording = recordingField === item.field}
+            <div class="shortcut-recorder-row">
+              <div class="shortcut-recorder-info">
+                <span class="shortcut-recorder-label">{item.label}</span>
+                <span class="shortcut-recorder-desc">{item.desc}</span>
+              </div>
+              <div class="shortcut-recorder-controls">
+                <button
+                  type="button"
+                  class="shortcut-recorder-btn"
+                  class:is-recording={isRecording}
+                  class:is-empty={!isRecording && !currentVal}
+                  disabled={savingShortcutField !== null}
+                  aria-label={`${item.label}快捷键：${isRecording ? '正在录制，请按下组合键' : currentVal || '未设置'}，点击录制`}
+                  title={isRecording
+                    ? '按下组合键完成录制，Esc 取消，Backspace 清空'
+                    : '点击录制新快捷键'}
+                  onclick={(e) => {
+                    shortcutError = null;
+                    if (isRecording) {
+                      recordingField = null;
+                    } else {
+                      recordingField = item.field;
+                      (e.currentTarget as HTMLButtonElement).focus();
+                    }
+                  }}
+                  onkeydown={(e) => handleShortcutRecorderKeydown(item.field, e)}
+                  onblur={() => {
+                    if (recordingField === item.field) {
+                      recordingField = null;
+                    }
+                  }}
+                >
+                  {#if isRecording}
+                    请按下组合键…
+                  {:else if currentVal}
+                    {currentVal}
+                  {:else}
+                    未设置
+                  {/if}
+                </button>
+                {#if currentVal && !isRecording}
+                  <button
+                    type="button"
+                    class="shortcut-clear-btn"
+                    disabled={savingShortcutField !== null}
+                    title={`清空「${item.label}」快捷键`}
+                    onclick={() => void commitGlobalShortcut(item.field, '')}
+                  >
+                    清空
+                  </button>
+                {/if}
+              </div>
+            </div>
+          {/each}
+
+          {#if shortcutError}
+            <p class="update-status is-error" role="alert">{shortcutError}</p>
+          {:else}
+            <p class="pet-mode-note">
+              点击按键框后直接按下组合键即可录制；按 Esc 取消，按 Backspace 或点「清空」关闭该快捷键。
+            </p>
+          {/if}
+        </div>
+      </div>
+
+      <!-- Clipboard Capture Behavior -->
+      <div class="setting-group">
+        <div class="group-heading">剪贴板速记行为</div>
+
+        <div class="pet-mode-box">
+          <div class="pet-grid-2" role="radiogroup" aria-label="剪贴板速记行为">
+            {#each CLIPBOARD_CAPTURE_MODE_OPTIONS as opt (opt.id)}
+              <button
+                type="button"
+                role="radio"
+                aria-checked={currentClipboardCaptureMode === opt.id}
+                class="pet-mode-btn"
+                class:is-selected={currentClipboardCaptureMode === opt.id}
+                onclick={() => void handleSelectClipboardCaptureMode(opt.id)}
+              >
+                {opt.label}
+              </button>
+            {/each}
+          </div>
+          <p class="pet-mode-note">{currentClipboardCaptureModeMeta.desc}。</p>
+          <p class="privacy-note">
+            仅在按下快捷键瞬间读取一次剪贴板，不做后台监听，支持纯文本与截图。
+          </p>
+        </div>
+      </div>
+
+      <!-- In-App Shortcuts Cheat Sheet -->
+      <div class="setting-group">
+        <div class="group-heading">应用内快捷键</div>
+
+        <div class="pet-mode-box shortcut-cheatsheet">
+          {#each IN_APP_SHORTCUT_ITEMS as row (row.desc)}
+            <div class="cheatsheet-row">
+              <span class="cheatsheet-desc">{row.desc}</span>
+              <span class="cheatsheet-keys" aria-label={row.keys.join(' + ')}>
+                {#each row.keys as k, idx (idx)}
+                  {#if idx > 0}
+                    <span class="cheatsheet-plus" aria-hidden="true">+</span>
+                  {/if}
+                  <kbd class="shortcut-kbd">{k}</kbd>
+                {/each}
+              </span>
+            </div>
+          {/each}
         </div>
       </div>
     {:else if activeTab === 'appearance'}
@@ -2313,8 +2659,8 @@
   }
 
   .settings-tabs {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    display: flex;
+    align-items: stretch;
     gap: 2px;
     padding: 3px;
     border-radius: 9px;
@@ -2325,18 +2671,19 @@
 
   .settings-tab-btn {
     position: relative;
+    flex: 1 0 auto;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     gap: 3px;
     min-width: 0;
-    padding: 5px 4px;
+    padding: 5px 5px;
     border: 0;
     border-radius: 6px;
     background: transparent;
     color: var(--text-secondary);
     font-family: inherit;
-    font-size: 11px;
+    font-size: 10.5px;
     font-weight: 500;
     white-space: nowrap;
     cursor: pointer;
@@ -2438,8 +2785,7 @@
     color: var(--text-primary);
   }
 
-  .setting-row input[type='number'],
-  .shortcut-input {
+  .setting-row input[type='number'] {
     width: 82px;
     border: 1px solid var(--border-subtle);
     border-radius: 6px;
@@ -2451,9 +2797,155 @@
     outline: none;
   }
 
-  .shortcut-input {
-    width: 112px;
+  .shortcut-card {
+    gap: 8px;
+  }
+
+  .shortcut-recorder-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-bottom: 7px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .shortcut-recorder-row:last-of-type {
+    padding-bottom: 2px;
+    border-bottom: 0;
+  }
+
+  .shortcut-recorder-info {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .shortcut-recorder-label {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-primary);
+    line-height: 1.3;
+  }
+
+  .shortcut-recorder-desc {
+    font-size: 10px;
+    line-height: 1.35;
+    color: var(--text-muted);
+  }
+
+  .shortcut-recorder-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .shortcut-recorder-btn {
+    min-width: 96px;
+    max-width: 126px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-input);
+    color: var(--text-primary);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 10.5px;
+    font-weight: 600;
+    line-height: 1.3;
     text-align: center;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    cursor: pointer;
+    outline: none;
+    transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+  }
+
+  .shortcut-recorder-btn:hover {
+    border-color: var(--accent);
+  }
+
+  .shortcut-recorder-btn.is-empty {
+    font-family: inherit;
+    font-weight: 400;
+    color: var(--text-muted);
+  }
+
+  .shortcut-recorder-btn.is-recording {
+    font-family: inherit;
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+    box-shadow: 0 0 0 2px var(--accent-soft);
+  }
+
+  .shortcut-clear-btn {
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-muted);
+    font-family: inherit;
+    font-size: 10px;
+    padding: 3.5px 6px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: border-color 140ms ease, color 140ms ease;
+  }
+
+  .shortcut-clear-btn:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .shortcut-cheatsheet {
+    gap: 6px;
+  }
+
+  .cheatsheet-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11px;
+    line-height: 1.35;
+  }
+
+  .cheatsheet-desc {
+    color: var(--text-secondary);
+    min-width: 0;
+    flex: 1;
+  }
+
+  .cheatsheet-keys {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    flex-shrink: 0;
+  }
+
+  .cheatsheet-plus {
+    font-size: 10px;
+    color: var(--text-muted);
+  }
+
+  .shortcut-kbd {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 20px;
+    padding: 1.5px 5px;
+    border-radius: 5px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-chip);
+    color: var(--text-primary);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1.3;
+    white-space: nowrap;
   }
 
   .inline-pair {
@@ -3361,6 +3853,8 @@
 
   @media (prefers-reduced-motion: reduce) {
     .settings-tab-btn,
+    .shortcut-recorder-btn,
+    .shortcut-clear-btn,
     .preset-pill-btn,
     .reset-link-btn,
     .pet-quick-hub-btn,
