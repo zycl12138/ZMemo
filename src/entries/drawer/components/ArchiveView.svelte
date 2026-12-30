@@ -28,6 +28,7 @@
     groups: GroupDto[];
     refreshToken: number;
     nowTick?: number;
+    initialTab?: ViewTabKind;
     onrestore: (note: NoteDto) => Promise<void>;
     ondelete: (note: NoteDto) => Promise<void>;
     onchanged?: () => Promise<void>;
@@ -39,6 +40,7 @@
     groups,
     refreshToken,
     nowTick,
+    initialTab = 'history',
     onrestore,
     ondelete,
     onchanged,
@@ -61,6 +63,9 @@
   ];
 
   let activeTab = $state<ViewTabKind>('history');
+  $effect(() => {
+    activeTab = initialTab;
+  });
   let search = $state('');
   let rangeKind = $state<TimeRangeKind>('all');
   let statusFilter = $state<StatusFilterKind>('all');

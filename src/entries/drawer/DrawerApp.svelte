@@ -7,6 +7,7 @@
   import SkinHeaderAccent from '../../lib/components/SkinHeaderAccent.svelte';
   import { ICONS } from '../../lib/components/icons';
   import {
+    captureClipboardToNote,
     checkForUpdate,
     closeStickyWindow,
     createGroup,
@@ -30,6 +31,7 @@
     emitPetSignal,
     emitUpdateDraftProbe,
     emitUpdateDraftReply,
+    exportNotesToFile,
     getAppVersion,
     getDrawerState,
     getInWindowPetHost,
@@ -40,6 +42,7 @@
     listGroups,
     listNotes,
     listStickyWindows,
+    onClipboardCaptured,
     onDockProximity,
     onDrawerFocus,
     onDrawerFocusOverdue,
@@ -71,6 +74,7 @@
   } from '../../lib/ipc';
   import type {
     AppSettingsDto,
+    ClipboardCaptureResultDto,
     DockProximityEvent,
     DockSide,
     DrawerResizeEdge,
@@ -99,6 +103,8 @@
   } from '../../lib/skins';
   import { createLocalDayWatcher } from '../../lib/utils/dayClock';
   import { formatShortDateTime, groupNotesByCreatedDay, toLocalDayKey } from '../../lib/utils/format';
+  import { detectInlineCalc } from '../../lib/utils/inlineCalc';
+  import type { CommandPaletteActionId } from '../../lib/utils/commandPalette';
   import { formatRemindRepeatLabel, parseQuickNoteInput } from '../../lib/utils/quickParse';
   import {
     getDirtyNoteFields,
@@ -112,6 +118,7 @@
     probeWindowsDraftSafety
   } from '../../lib/utils/updateGuard';
   import ArchiveView from './components/ArchiveView.svelte';
+  import CommandPalette from './components/CommandPalette.svelte';
   import Onboarding, {
     type OnboardingStep,
     type SpotlightRect
@@ -278,13 +285,17 @@
     listDensity: 'comfortable',
     defaultStickyOpacity: 100,
     reminderAutoDismissSeconds: 0,
-    reminderPetAdvanceMinutes: 5
+    reminderPetAdvanceMinutes: 5,
+    clipboardCaptureShortcut: 'Alt+Shift+V',
+    clipboardCaptureMode: 'drawer'
   });
 
   let updateCheck = $state<UpdateCheckResultDto | null>(null);
   let settingsLoaded = $state(false);
   let checkingMenuUpdate = $state(false);
-  let settingsInitialTab = $state<'general' | 'appearance' | 'pet' | 'about'>('general');
+  let settingsInitialTab = $state<'general' | 'shortcuts' | 'appearance' | 'pet' | 'about'>('general');
+  let commandPaletteOpen = $state(false);
+  let archiveInitialTab = $state<'history' | 'trash'>('history');
   let previewOpacity = $state<number | null>(null);
   let previewFontSizePx = $state<number | null>(null);
   let previewListDensity = $state<ListDensity | null>(null);
@@ -1373,7 +1384,7 @@
         let gotPetHostEvent = false;
 
         // Subscribe BEFORE initial fetches so startup settings / pet-host / drawer-state events are never missed.
-        const [u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12] = await Promise.all([
+        const [u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12, u13] = await Promise.all([
           onNotesChanged(() => {
             if (!active) return;
             void refreshData();
@@ -1455,6 +1466,10 @@
           onDrawerFocusOverdue(() => {
             if (!active) return;
             void focusEarliestOverdueNote();
+          }),
+          onClipboardCaptured((payload) => {
+            if (!active) return;
+            handleClipboardCaptured(payload);
           })
         ]);
 
@@ -1471,9 +1486,10 @@
           u10();
           u11();
           u12();
+          u13();
           return;
         }
-        unlisteners.push(u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12);
+        unlisteners.push(u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12, u13);
 
         const [initialDrawer, initialSettings, initialPetHost, initialVersion] = await Promise.all([
           getDrawerState(),
@@ -1798,7 +1814,7 @@
   });
 
   function openSettingsPopover(
-    tab: 'general' | 'appearance' | 'pet' | 'about' = 'general'
+    tab: 'general' | 'shortcuts' | 'appearance' | 'pet' | 'about' = 'general'
   ): void {
     settingsInitialTab = tab;
     activePopover = 'settings';
@@ -2799,9 +2815,22 @@
   }
 
   const quickParsed = $derived.by(() => parseQuickNoteInput(quickInput, groups, quickParseNow));
+  const quickInlineCalc = $derived.by(() => detectInlineCalc(quickInput));
   const showQuickParseBar = $derived(
     !quickParseBypassed && quickParsed.hasParsedMeta && quickInput.trim().length > 0
   );
+
+  function applyQuickInlineCalc(): void {
+    const match = quickInlineCalc;
+    if (!match) return;
+    quickInput = match.equationText;
+    quickParseNow = Date.now();
+    queueMicrotask(() => {
+      quickInputEl?.focus();
+      const len = quickInput.length;
+      quickInputEl?.setSelectionRange(len, len);
+    });
+  }
 
   function handleQuickInput(): void {
     quickParseNow = Date.now();
@@ -2885,6 +2914,21 @@
 
   function handleQuickKeydown(event: KeyboardEvent): void {
     const recentlyComposed = Date.now() - compositionEndedAt < 40;
+    if (
+      event.key === 'Tab' &&
+      !event.shiftKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      !event.isComposing &&
+      !isComposingInput &&
+      event.keyCode !== 229 &&
+      quickInlineCalc
+    ) {
+      event.preventDefault();
+      applyQuickInlineCalc();
+      return;
+    }
     if (
       event.key === 'Enter' &&
       !event.isComposing &&
@@ -3275,8 +3319,26 @@
   }
 
   function handleWindowKeydown(event: KeyboardEvent): void {
+    if (
+      (event.metaKey || event.ctrlKey) &&
+      !event.altKey &&
+      !event.shiftKey &&
+      event.key.toLowerCase() === 'k' &&
+      !drawerState.collapsed &&
+      !onboardingActive &&
+      !updateModalOpen
+    ) {
+      event.preventDefault();
+      commandPaletteOpen = !commandPaletteOpen;
+      if (commandPaletteOpen) {
+        activePopover = 'none';
+      }
+      return;
+    }
     if (event.key === 'Escape') {
-      if (updateModalOpen && !modalInstallingUpdate) {
+      if (commandPaletteOpen) {
+        commandPaletteOpen = false;
+      } else if (updateModalOpen && !modalInstallingUpdate) {
         updateModalOpen = false;
       } else if (onboardingActive) {
         handleOnboardingSkip();
@@ -3288,6 +3350,172 @@
       } else if (viewMode === 'archive') {
         viewMode = 'list';
       }
+    }
+  }
+
+  let lastClipboardToastSig = '';
+  let lastClipboardToastAt = 0;
+
+  function handleClipboardCaptured(payload: ClipboardCaptureResultDto): void {
+    const sig = `${payload.ok}:${payload.noteId ?? ''}:${payload.kind}`;
+    const now = Date.now();
+    if (sig === lastClipboardToastSig && now - lastClipboardToastAt < 800) return;
+    lastClipboardToastSig = sig;
+    lastClipboardToastAt = now;
+
+    if (!payload.ok || !payload.noteId) {
+      showToast(payload.message || '剪贴板里没有可记录的文字或截图', { durationMs: 2200 });
+      return;
+    }
+
+    const noteId = payload.noteId;
+    const rawTitle = (payload.title ?? '').trim();
+    const shortTitle = rawTitle.length > 16 ? `${rawTitle.slice(0, 16)}…` : rawTitle;
+    void refreshData();
+    if (settings.soundEnabled) {
+      playSkinSound(resolvedSkin, 'create');
+    }
+
+    if (payload.openedSticky) {
+      showToast(shortTitle ? `已撕出剪贴板便签「${shortTitle}」` : '已撕出剪贴板便签', {
+        durationMs: 2800
+      });
+      return;
+    }
+
+    const kindLabel = payload.kind === 'image' ? '剪贴板截图' : '剪贴板便签';
+    showToast(shortTitle ? `已存入${kindLabel}「${shortTitle}」` : `已存入${kindLabel}`, {
+      undoLabel: '撕到桌面',
+      durationMs: 4500,
+      onUndo: async () => {
+        try {
+          await openStickyWindow({ targetType: 'note', targetId: noteId });
+          await refreshData();
+        } catch (err) {
+          showToast(formatErrorMessage(err, '撕出桌面便签失败'));
+        }
+      }
+    });
+  }
+
+  function handleCommandPaletteSelectNote(noteId: string): void {
+    commandPaletteOpen = false;
+    activePopover = 'none';
+    viewMode = 'list';
+    const target = notes.find((n) => n.id === noteId);
+    if (!target) {
+      showToast('未找到该便签');
+      return;
+    }
+    if (selectedGroupId !== null && target.groupId !== selectedGroupId) {
+      selectedGroupId = null;
+    }
+    if (target.isDone && doneCollapsed) {
+      doneCollapsed = false;
+    }
+    expandedNoteId = target.id;
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        const card = todoListEl?.querySelector<HTMLElement>(
+          `[data-note-id="${CSS.escape(target.id)}"]`
+        );
+        card?.scrollIntoView({
+          block: 'center',
+          behavior: prefersReducedMotion() ? 'auto' : 'smooth'
+        });
+      });
+    });
+  }
+
+  async function handleCommandPaletteAction(
+    actionId: CommandPaletteActionId,
+    payload?: string
+  ): Promise<void> {
+    commandPaletteOpen = false;
+    activePopover = 'none';
+    switch (actionId) {
+      case 'new-note':
+        viewMode = 'list';
+        queueMicrotask(() => quickInputEl?.focus());
+        return;
+      case 'clipboard-capture':
+        try {
+          const res = await captureClipboardToNote();
+          handleClipboardCaptured(res);
+        } catch (err) {
+          showToast(formatErrorMessage(err, '读取剪贴板失败'));
+        }
+        return;
+      case 'open-compose-sticky':
+        await handlePinQuickCompose();
+        return;
+      case 'open-archive':
+        archiveInitialTab = 'history';
+        archiveRefreshToken += 1;
+        viewMode = 'archive';
+        return;
+      case 'open-trash':
+        archiveInitialTab = 'trash';
+        archiveRefreshToken += 1;
+        viewMode = 'archive';
+        return;
+      case 'open-settings-shortcuts':
+        openSettingsPopover('shortcuts');
+        return;
+      case 'open-settings':
+        openSettingsPopover('general');
+        return;
+      case 'restore-click-through':
+        await handleRestoreAllClickThrough();
+        return;
+      case 'toggle-click-through':
+        if (clickThroughCount > 0) {
+          await handleRestoreAllClickThrough();
+        } else if (openStickies.length > 0) {
+          try {
+            await Promise.all(openStickies.map((s) => setStickyClickThrough(s.id, true)));
+            await refreshData();
+            showToast(`已将 ${openStickies.length} 个桌面便签切为置顶穿透`);
+          } catch (err) {
+            showToast(formatErrorMessage(err, '开启穿透失败'));
+          }
+        } else {
+          showToast('当前没有打开的桌面浮窗');
+        }
+        return;
+      case 'toggle-pet-visibility':
+        if (settings.petId === 'none') {
+          openSettingsPopover('pet');
+          showToast('请先在宠物设置中选择一个桌面伙伴');
+          return;
+        }
+        try {
+          const nextMode = settings.petFocusMode === 'hidden' ? 'normal' : 'hidden';
+          settings = await petSetFocusMode(nextMode);
+          showToast(nextMode === 'hidden' ? '已暂时隐藏桌面伙伴' : '已恢复显示桌面伙伴');
+        } catch (err) {
+          showToast(formatErrorMessage(err, '切换宠物显示失败'));
+        }
+        return;
+      case 'open-pet-hub':
+        await handleOpenPetHubFromDrawer();
+        return;
+      case 'switch-skin':
+        if (payload) {
+          const ok = await handleUpdateSettings({ skinId: payload as AppSettingsDto['skinId'] });
+          if (ok) showToast('已切换皮肤');
+        }
+        return;
+      case 'export-backup':
+        try {
+          const exported = await exportNotesToFile('json');
+          if (exported?.fileName) {
+            showToast(`已导出备份：${exported.fileName}`, { durationMs: 3200 });
+          }
+        } catch (err) {
+          showToast(formatErrorMessage(err, '导出备份失败'));
+        }
+        return;
     }
   }
 
@@ -3665,6 +3893,7 @@
           {groups}
           refreshToken={archiveRefreshToken}
           {nowTick}
+          initialTab={archiveInitialTab}
           onrestore={handleRestoreFromArchive}
           ondelete={handleDeleteNote}
           onchanged={refreshData}
@@ -3947,6 +4176,20 @@
           </button>
         </div>
 
+        {#if quickInlineCalc}
+          <div class="quick-parse-bar is-calc-bar" aria-live="polite">
+            <span class="quick-parse-label">计算</span>
+            <button
+              type="button"
+              class="quick-parse-chip is-accent is-calc-btn"
+              title="按 Tab 或点击填入计算结果"
+              onclick={applyQuickInlineCalc}
+            >
+              = {quickInlineCalc.formatted}（Tab 填入）
+            </button>
+          </div>
+        {/if}
+
         {#if showQuickParseBar}
           <div class="quick-parse-bar" aria-live="polite">
             <span class="quick-parse-label">识别</span>
@@ -4161,6 +4404,7 @@
                         {#each dayGroup.items as note, idx (note.id)}
                           <div
                             class="todo-card"
+                            data-note-id={note.id}
                             class:is-done={note.isDone}
                             class:is-expanded={expandedNoteId === note.id}
                             class:is-onboarding-target={getTodoOnboardingMode(note.id) !== 'none'}
@@ -4674,6 +4918,23 @@
       {/if}
 
       <!-- 2-Second Undo Toast -->
+      <CommandPalette
+        open={commandPaletteOpen}
+        {notes}
+        {groups}
+        isMac={settings.resolvedPlatform === 'macos'}
+        currentSkinId={resolvedSkin}
+        petVisible={settings.petId !== 'none' && settings.petFocusMode !== 'hidden'}
+        {clickThroughCount}
+        clipboardShortcut={settings.clipboardCaptureShortcut ?? 'Alt+Shift+V'}
+        clickThroughShortcut={settings.clickThroughShortcut ?? 'Alt+Shift+P'}
+        onselectnote={handleCommandPaletteSelectNote}
+        onrunaction={(actionId, payload) => void handleCommandPaletteAction(actionId, payload)}
+        onclose={() => {
+          commandPaletteOpen = false;
+        }}
+      />
+
       {#if toast}
         <div
           class="toast-bar"
@@ -5858,6 +6119,21 @@
     border-color: transparent;
     color: var(--accent);
     font-weight: 500;
+  }
+
+  .quick-parse-chip.is-calc-btn {
+    cursor: pointer;
+    font-family: inherit;
+    font-size: inherit;
+    transition: filter 120ms ease, transform 120ms ease;
+  }
+
+  .quick-parse-chip.is-calc-btn:hover {
+    filter: brightness(1.06);
+  }
+
+  .quick-parse-chip.is-calc-btn:active {
+    transform: scale(0.97);
   }
 
   .quick-parse-chip .dot {
