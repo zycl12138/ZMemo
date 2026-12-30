@@ -7136,10 +7136,42 @@ pub fn sync_pet_memory_summary(app: &AppHandle, summary: &PetMemorySummaryDto) {
     }
 }
 
+fn resolve_runtime_pet_sprite_width(
+    pet_size: &str,
+    pet_id: &str,
+    custom_meta: Option<&(f64, String)>,
+) -> f64 {
+    if pet_size.trim().eq_ignore_ascii_case("auto") {
+        if let Some((default_width, _)) = custom_meta {
+            return default_width.clamp(68.0, 180.0);
+        }
+    }
+    resolve_pet_sprite_width(pet_size, pet_id)
+}
+
+fn resolve_runtime_habit_profile(
+    pet_id: &str,
+    skin_id: &str,
+    custom_meta: Option<&(f64, String)>,
+) -> HabitProfile {
+    if crate::db::parse_custom_pet_pack_id(pet_id.trim()).is_some() {
+        return match custom_meta
+            .map(|(_, profile)| profile.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("puppy") => HabitProfile::Puppy,
+            Some("pixel") => HabitProfile::Pixel,
+            _ => HabitProfile::Cat,
+        };
+    }
+    resolve_habit_profile(pet_id, skin_id)
+}
+
 /// Synchronize pet settings (`pet_size`, `pet_id`, `skin_id`, `pet_mischief_enabled`, `pet_routine_enabled`)
 /// live into the running desktop pet runtime, resizing immediately with ZERO feet jump!
 pub fn sync_pet_settings(app: &AppHandle, settings: &AppSettingsDto) {
     let monitors = collect_desktop_monitors(app);
+    let custom_meta = crate::pet_packs::resolve_custom_pack_runtime_meta(app, &settings.pet_id);
     let active_species = pet_memory::resolve_concrete_species(&settings.pet_id, &settings.skin_id)
         .unwrap_or("puppy");
     let companion_days = pet_memory::read_companion_days(app, active_species);
@@ -7155,7 +7187,8 @@ pub fn sync_pet_settings(app: &AppHandle, settings: &AppSettingsDto) {
         rt.pet_id = settings.pet_id.clone();
         rt.skin_id = settings.skin_id.clone();
         rt.pet_size = settings.pet_size.clone();
-        rt.habit_profile = resolve_habit_profile(&settings.pet_id, &settings.skin_id);
+        rt.habit_profile =
+            resolve_runtime_habit_profile(&settings.pet_id, &settings.skin_id, custom_meta.as_ref());
         rt.mischief_enabled = settings.pet_mischief_enabled;
         rt.routine_enabled = settings.pet_routine_enabled;
         let cleared_coin_from_rpg_off = rt.apply_rpg_enabled_setting(settings.pet_rpg_enabled);
@@ -7247,7 +7280,11 @@ pub fn sync_pet_settings(app: &AppHandle, settings: &AppSettingsDto) {
             changed = true;
         }
 
-        let target_width = resolve_pet_sprite_width(&settings.pet_size, &settings.pet_id);
+        let target_width = resolve_runtime_pet_sprite_width(
+            &settings.pet_size,
+            &settings.pet_id,
+            custom_meta.as_ref(),
+        );
         let mut move_args = None;
         if (target_width - rt.body.sprite_width).abs() > 0.5 {
             rt.body.resize_keeping_feet(target_width, &monitors);
@@ -7500,7 +7537,12 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
         .map(|s| s.repo.get_settings().unwrap_or_default())
         .unwrap_or_default();
 
-    let sprite_width = resolve_pet_sprite_width(&settings.pet_size, &settings.pet_id);
+    let custom_meta = crate::pet_packs::resolve_custom_pack_runtime_meta(app, &settings.pet_id);
+    let sprite_width = resolve_runtime_pet_sprite_width(
+        &settings.pet_size,
+        &settings.pet_id,
+        custom_meta.as_ref(),
+    );
     let window_size = resolve_pet_window_size(sprite_width);
     let (init_x, init_y) = initial_pet_position_for_size(&monitors, cursor, window_size);
     let init_scale = find_nearest_monitor_index(&monitors, init_x + window_size * 0.5, init_y + window_size * 0.5)
@@ -7554,7 +7596,8 @@ fn ensure_desktop_pet_running(app: &AppHandle) {
         rt.pet_id = settings.pet_id.clone();
         rt.skin_id = settings.skin_id.clone();
         rt.pet_size = settings.pet_size.clone();
-        rt.habit_profile = resolve_habit_profile(&settings.pet_id, &settings.skin_id);
+        rt.habit_profile =
+            resolve_runtime_habit_profile(&settings.pet_id, &settings.skin_id, custom_meta.as_ref());
 
         let mut resized_move = None;
         let mut recovered_off_work = false;
@@ -15959,6 +16002,54 @@ mod tests {
         assert!(
             NEEDY_CALM_LINES_XIAOMAN.contains(&line_n),
             "expected Xiaoman needy calm line, got {line_n:?}"
+        );
+    }
+
+    #[test]
+    fn custom_pack_runtime_width_and_habit_profile_resolution() {
+        let puppy_meta = (132.0, "puppy".to_string());
+        let pixel_meta = (250.0, "pixel".to_string());
+
+        // Auto size uses custom pack's default_width (clamped to 68..=180); missing pack falls back to 100.0
+        assert_eq!(
+            resolve_runtime_pet_sprite_width("auto", "custom:shiba", Some(&puppy_meta)),
+            132.0
+        );
+        assert_eq!(
+            resolve_runtime_pet_sprite_width("auto", "custom:pix", Some(&pixel_meta)),
+            180.0
+        );
+        assert_eq!(
+            resolve_runtime_pet_sprite_width("auto", "custom:missing", None),
+            100.0
+        );
+        // Explicit pet_size overrides custom pack default_width
+        assert_eq!(
+            resolve_runtime_pet_sprite_width("small", "custom:shiba", Some(&puppy_meta)),
+            68.0
+        );
+        assert_eq!(
+            resolve_runtime_pet_sprite_width("xlarge", "custom:shiba", Some(&puppy_meta)),
+            180.0
+        );
+
+        // Habit profile comes from the custom pack metadata (not skin_id), defaulting to Cat when absent
+        assert_eq!(
+            resolve_runtime_habit_profile("custom:shiba", "cloud-cat", Some(&puppy_meta)),
+            HabitProfile::Puppy
+        );
+        assert_eq!(
+            resolve_runtime_habit_profile("custom:pix", "creamy-puppy", Some(&pixel_meta)),
+            HabitProfile::Pixel
+        );
+        assert_eq!(
+            resolve_runtime_habit_profile("custom:missing", "pixel-pet", None),
+            HabitProfile::Cat
+        );
+        // Builtin pets remain unchanged
+        assert_eq!(
+            resolve_runtime_habit_profile("xiaoman", "pixel-pet", None),
+            HabitProfile::Cat
         );
     }
 }

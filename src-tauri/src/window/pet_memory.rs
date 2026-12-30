@@ -163,9 +163,14 @@ pub fn matches_annual_month_day(origin: CivilDate, today: CivilDate) -> bool {
 }
 
 /// Resolve concrete pet species (`"xiaoman" | "cat" | "puppy" | "pixel"`) from `pet_id` + `skin_id`.
+/// Custom sprite packs (`custom:<pack-id>`) map stably to `"cat"` so memory/dates do not drift with `skin_id`.
 /// Returns `None` only when `pet_id == "none"`.
 pub fn resolve_concrete_species(pet_id: &str, skin_id: &str) -> Option<&'static str> {
-    match pet_id.trim().to_lowercase().as_str() {
+    let trimmed = pet_id.trim();
+    if crate::db::parse_custom_pet_pack_id(trimmed).is_some() {
+        return Some("cat");
+    }
+    match trimmed.to_lowercase().as_str() {
         "none" => None,
         "xiaoman" => Some("xiaoman"),
         "cat" => Some("cat"),
