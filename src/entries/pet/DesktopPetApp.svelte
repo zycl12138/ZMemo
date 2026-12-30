@@ -24,6 +24,7 @@
     petDragMove,
     petDragStart,
     petFeedItem,
+    petJumpToHookAgent,
     petOpenHub,
     petOpenMysteryBox,
     petQuickNoteFromDrop,
@@ -337,6 +338,7 @@
   let completingPomodoroNote = false;
   let quickFeeding = false;
   let interactingToy = false;
+  let jumpingHookAgent = false;
 
   let lastHeartsTriggerAt = 0;
   let lastSnackBurstAt = 0;
@@ -2490,10 +2492,37 @@
     });
   }
 
-  function handleHookBadgeClick(event: MouseEvent): void {
+  async function handleHookBadgeClick(event: MouseEvent): Promise<void> {
+    event.stopPropagation();
+    if (jumpingHookAgent) return;
+    jumpingHookAgent = true;
+    try {
+      const res = await petJumpToHookAgent();
+      if (res.jumped) {
+        const target = res.targetName?.trim() || '来源窗口';
+        showLocalBubble(`已切回 ${target}`, 'care', 2000);
+      } else if (res.fallbackToHub) {
+        void petOpenHub('links').catch((err) => {
+          console.error('[ZMemo] desktop-pet fallback open links from hook badge failed:', err);
+        });
+      } else if (res.message) {
+        showLocalBubble(res.message, 'care', 2000);
+      }
+    } catch (err) {
+      console.error('[ZMemo] desktop-pet jump to hook agent failed:', err);
+      void petOpenHub('links').catch((openErr) => {
+        console.error('[ZMemo] desktop-pet open links after jump error failed:', openErr);
+      });
+    } finally {
+      jumpingHookAgent = false;
+    }
+  }
+
+  function handleHookBadgeContextMenu(event: MouseEvent): void {
+    event.preventDefault();
     event.stopPropagation();
     void petOpenHub('links').catch((err) => {
-      console.error('[ZMemo] desktop-pet open links from hook badge failed:', err);
+      console.error('[ZMemo] desktop-pet open links from hook badge context menu failed:', err);
     });
   }
 
@@ -2853,9 +2882,10 @@
         class:is-hook-working={hookBadgeTone === 'working'}
         bind:offsetHeight={hookBadgeHeight}
         style={hookBadgePlacementStyle}
-        title={`${trimmedHookSummary} · 点击打开多 Agent 联动面板`}
-        aria-label={`外部 Agent 状态：${trimmedHookSummary}，点击打开联动面板`}
+        title={`${trimmedHookSummary} · 左键跳回来源窗口，右键打开联动面板`}
+        aria-label={`${trimmedHookSummary} · 左键跳回来源窗口，右键打开联动面板`}
         onclick={handleHookBadgeClick}
+        oncontextmenu={handleHookBadgeContextMenu}
       >
         <span class="hook-badge-dot" aria-hidden="true"></span>
         <span class="hook-badge-text">{trimmedHookSummary}</span>

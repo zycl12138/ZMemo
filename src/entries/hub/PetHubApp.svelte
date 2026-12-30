@@ -26,6 +26,7 @@
     petExportBackup,
     petFeedItem,
     petImportBackup,
+    petJumpToHookAgent,
     petOpenMysteryBox,
     petSaveBackupFile,
     petScanLocalAgents,
@@ -289,6 +290,7 @@
   let scanningAgents = $state(false);
   let hasScannedAgents = $state(false);
   let togglingAgentId = $state<string | null>(null);
+  let jumpingAgentId = $state<string | null>(null);
   let backupBusy = $state(false);
   let tokenRevealed = $state(false);
   let anniversaryOpen = $state(false);
@@ -1226,6 +1228,23 @@
     ].join('\n');
     const ok = await copyPlainText(prompt);
     showToast(ok ? '已复制 AI Agent 通用接入提示词' : '复制失败，请检查剪贴板权限');
+  }
+
+  async function handleJumpHookAgent(agentId: string, label: string): Promise<void> {
+    if (hookBusy || jumpingAgentId !== null) return;
+    jumpingAgentId = agentId;
+    try {
+      const res = await petJumpToHookAgent(agentId);
+      if (res.jumped) {
+        showToast(res.message || `已切换到 ${res.targetName || label}`);
+      } else {
+        showToast(res.message || `未能自动切回「${label}」来源窗口`);
+      }
+    } catch (err) {
+      showToast(formatError(err, `跳转到「${label}」失败`));
+    } finally {
+      jumpingAgentId = null;
+    }
   }
 
   async function handleClearHookAgent(agentId: string | null): Promise<void> {
@@ -2242,14 +2261,25 @@
                         <span class="hub-agent-label">{agent.label}</span>
                         <code class="hub-agent-id">{agent.agentId}</code>
                       </div>
-                      <button
-                        type="button"
-                        class="hub-btn is-small"
-                        disabled={hookBusy}
-                        onclick={() => void handleClearHookAgent(agent.agentId)}
-                      >
-                        清除
-                      </button>
+                      <div class="hub-hook-mini-actions">
+                        <button
+                          type="button"
+                          class="hub-btn is-small"
+                          disabled={hookBusy || jumpingAgentId === agent.agentId}
+                          title={agent.sourceApp ? `跳转到 ${agent.sourceApp}` : '跳回来源窗口'}
+                          onclick={() => void handleJumpHookAgent(agent.agentId, agent.label)}
+                        >
+                          {jumpingAgentId === agent.agentId ? '跳转中' : '跳转'}
+                        </button>
+                        <button
+                          type="button"
+                          class="hub-btn is-small"
+                          disabled={hookBusy}
+                          onclick={() => void handleClearHookAgent(agent.agentId)}
+                        >
+                          清除
+                        </button>
+                      </div>
                     </div>
                     <div class="hub-agent-bottom">
                       <span class="hub-agent-note">{agent.note || '无附加说明'}</span>
