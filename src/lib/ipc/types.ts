@@ -750,6 +750,7 @@ export const EVENT_UPDATE_PROGRESS = 'zmemo://update-progress' as const;
 export const EVENT_UPDATE_DRAFT_PROBE = 'zmemo://update-draft-probe' as const;
 export const EVENT_UPDATE_DRAFT_REPLY = 'zmemo://update-draft-reply' as const;
 export const EVENT_UPDATE_DRAFT_READY = 'zmemo://update-draft-ready' as const;
+export const EVENT_DRAWER_FOCUS_OVERDUE = 'zmemo://drawer-focus-overdue' as const;
 export const EVENT_REMINDER_STATE = 'zmemo://reminder-state' as const;
 export const EVENT_PET_MEMORY_CHANGED = 'zmemo://pet-memory-changed' as const;
 export const EVENT_PET_RPG_CHANGED = 'zmemo://pet-rpg-changed' as const;

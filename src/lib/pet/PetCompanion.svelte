@@ -131,6 +131,7 @@
     shuttleTargets?: InWindowPetTargetDto[];
     todoStats?: { active: number; done: number };
     onshuttle?: (targetLabel: string | null, reason: string) => void;
+    onoverdueclick?: () => void;
   }
 
   let {
@@ -146,7 +147,8 @@
     arrivalReason = 'init',
     shuttleTargets = [],
     todoStats = { active: 0, done: 0 },
-    onshuttle
+    onshuttle,
+    onoverdueclick
   }: Props = $props();
 
   const MISCHIEF_COOLDOWN_MS = 14_000;
@@ -4289,18 +4291,27 @@
             {/key}
           </div>
         {:else if !menuOpen && overdueVisible && !isMutedFocus}
-          <div
+          <button
+            type="button"
             class="pet-overdue-sign"
             class:is-leaving={overdueLeaving}
             class:is-align-left={bubbleAlign === 'left'}
             class:is-align-center={bubbleAlign === 'center'}
             class:is-align-right={bubbleAlign === 'right'}
-            role="status"
+            disabled={overdueLeaving}
+            title="点击查看已到期的提醒待办"
+            aria-label="有已到期的提醒待办，点击查看"
+            onpointerdown={(e) => e.stopPropagation()}
+            onclick={(e) => {
+              e.stopPropagation();
+              if (overdueLeaving) return;
+              onoverdueclick?.();
+            }}
           >
             <span class="overdue-badge-dot" aria-hidden="true">!</span>
             <span>{OVERDUE_SIGN_TEXT}</span>
             <span class="overdue-stick" aria-hidden="true"></span>
-          </div>
+          </button>
         {/if}
 
         <!-- Sleeping Zzz bubble (finite 3-cycle float + smooth wake fade-out) -->
@@ -5133,7 +5144,7 @@
     animation: zm-pet-crumb-r 780ms ease-out 120ms 1 forwards;
   }
 
-  /* Overdue Mini Signboard */
+  /* Overdue Mini Signboard (clickable to jump straight to earliest overdue reminder) */
   .pet-overdue-sign {
     position: absolute;
     bottom: calc(100% + 7px);
@@ -5147,16 +5158,40 @@
     color: var(--danger);
     border: 1.5px solid var(--danger);
     box-shadow: var(--shadow-popover);
+    font-family: inherit;
     font-size: 10.5px;
     font-weight: 700;
     line-height: 1.3;
     white-space: nowrap;
-    pointer-events: none;
-    transition: bottom 220ms cubic-bezier(0.22, 1, 0.36, 1);
+    appearance: none;
+    outline: none;
+    pointer-events: auto;
+    cursor: pointer;
+    transition:
+      bottom 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      box-shadow 140ms ease,
+      filter 140ms ease;
     animation: zm-pet-bubble-in 220ms cubic-bezier(0.22, 1, 0.36, 1) 1 both;
   }
 
+  .pet-overdue-sign:not(.is-leaving):hover {
+    bottom: calc(100% + 9px);
+    filter: brightness(1.04);
+    box-shadow: 0 5px 14px rgba(239, 68, 68, 0.24);
+  }
+
+  .pet-overdue-sign:not(.is-leaving):active {
+    bottom: calc(100% + 6px);
+  }
+
+  .pet-overdue-sign:focus-visible {
+    box-shadow:
+      0 0 0 2px var(--danger),
+      var(--shadow-popover);
+  }
+
   .pet-overdue-sign.is-leaving {
+    pointer-events: none;
     animation: zm-pet-bubble-out 150ms ease-in 1 forwards;
   }
 

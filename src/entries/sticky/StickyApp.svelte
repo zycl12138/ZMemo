@@ -11,6 +11,8 @@
     closeStickyWindow,
     createNote,
     detectInitialPlatform,
+    drawerExpand,
+    emitDrawerFocusOverdue,
     emitPetSignal,
     emitUpdateDraftReady,
     emitUpdateDraftReply,
@@ -1621,6 +1623,10 @@
           onshuttle={(target, reason) => {
             void transferInWindowPet(target, reason).catch(() => {});
           }}
+          onoverdueclick={() => {
+            void drawerExpand().catch(() => {});
+            void emitDrawerFocusOverdue().catch(() => {});
+          }}
         />
       {/if}
 
@@ -2499,6 +2505,10 @@
           todoStats={{ active: Math.max(0, totalCount - doneCount), done: doneCount }}
           onshuttle={(target, reason) => {
             void transferInWindowPet(target, reason).catch(() => {});
+          }}
+          onoverdueclick={() => {
+            void drawerExpand().catch(() => {});
+            void emitDrawerFocusOverdue().catch(() => {});
           }}
         />
       {/if}

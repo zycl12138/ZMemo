@@ -291,6 +291,7 @@
 
   const PET_INTERACTIVE_OVERLAY_SELECTOR = [
     '.desktop-bubble.is-interactive',
+    '.desktop-emote.is-interactive',
     '.pet-mini-menu',
     '.desktop-mystery-box',
     '.desktop-pomo-pill',
@@ -1375,17 +1376,21 @@
         renderedEmoteMischief = mischief;
         emoteVisible = true;
         emoteLeaving = false;
+        scheduleHitRegionsImpl?.();
       } else if (prevEmoteShown && emoteVisible) {
         if (docHidden || isSleeping) {
           emoteVisible = false;
           emoteLeaving = false;
+          scheduleHitRegionsImpl?.();
         } else {
           emoteLeaving = true;
+          scheduleHitRegionsImpl?.();
           if (emoteLeaveTimer !== null) clearTimeout(emoteLeaveTimer);
           emoteLeaveTimer = setTimeout(() => {
             emoteLeaveTimer = null;
             emoteVisible = false;
             emoteLeaving = false;
+            scheduleHitRegionsImpl?.();
           }, 160);
         }
       }
@@ -2628,6 +2633,21 @@
       .catch(() => {});
   }
 
+  function handleEmoteBadgeClick(event: MouseEvent): void {
+    event.stopPropagation();
+    if (!petInteractive || isGhostFocus || emoteLeaving) return;
+    if (menuOpen) {
+      menuOpen = false;
+      return;
+    }
+    triggerHearts();
+    void petTriggerAction('petted')
+      .then((nextState) => {
+        applyIncomingPetState(nextState);
+      })
+      .catch(() => {});
+  }
+
   async function handleToyInteract(): Promise<void> {
     if (interactingToy || isGhostFocus || isHiddenFocus || isSleeping || menuOpen) return;
     interactingToy = true;
@@ -3000,15 +3020,25 @@
 
       {#if emoteVisible}
         {#key `${renderedEmoteMischief ? 'm' : 'n'}-${emoteKey}`}
-          <div
+          <button
+            type="button"
             class="desktop-emote"
             class:is-needy={!renderedEmoteMischief}
             class:is-mischief={renderedEmoteMischief}
+            class:is-interactive={petInteractive && !isGhostFocus && !emoteLeaving}
             class:is-leaving={emoteLeaving}
-            aria-hidden="true"
+            disabled={!petInteractive || isGhostFocus || emoteLeaving}
+            title={renderedEmoteMischief
+              ? '小家伙在捣蛋！点一下安抚摸摸头'
+              : '好久没理它啦！点一下回应并摸摸头'}
+            aria-label={renderedEmoteMischief
+              ? '宠物正在捣蛋，点击安抚摸摸头'
+              : '宠物正在求关注，点击回应并摸摸头'}
+            onpointerdown={(e) => e.stopPropagation()}
+            onclick={handleEmoteBadgeClick}
           >
             {renderedEmoteSymbol}
-          </div>
+          </button>
         {/key}
       {/if}
 
@@ -5041,26 +5071,54 @@
    * Finite Emotional Indicators & Particle Bursts
    * ============================================================ */
 
-  /* Playful "!" / "?" emote badge (1-shot pop, zero idle CPU) */
+  /* Playful "!" / "?" emote badge (1-shot pop, zero idle CPU, clickable to calm) */
   .desktop-emote {
     position: absolute;
-    top: -6px;
-    right: -4px;
-    min-width: 17px;
-    height: 17px;
-    padding: 0 4px;
+    top: -7px;
+    right: -5px;
+    min-width: 20px;
+    height: 20px;
+    padding: 0 5px;
     border-radius: 999px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    font-size: 11px;
+    font-family: inherit;
+    font-size: 12px;
     font-weight: 800;
     line-height: 1;
+    appearance: none;
+    outline: none;
     pointer-events: none;
     z-index: 9;
     box-shadow: 0 2px 6px rgba(15, 23, 42, 0.18);
-    transition: top 220ms cubic-bezier(0.22, 1, 0.36, 1);
+    transition:
+      top 220ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 140ms ease,
+      box-shadow 140ms ease,
+      filter 140ms ease;
     animation: zm-dp-emote-pop 460ms cubic-bezier(0.34, 1.56, 0.64, 1) 1 backwards;
+  }
+
+  .desktop-emote.is-interactive {
+    pointer-events: auto;
+    cursor: pointer;
+  }
+
+  .desktop-emote.is-interactive:hover {
+    transform: translateY(-1px) scale(1.12);
+    box-shadow: 0 4px 10px rgba(15, 23, 42, 0.24);
+    filter: brightness(1.06);
+  }
+
+  .desktop-emote.is-interactive:active {
+    transform: scale(0.94);
+  }
+
+  .desktop-emote.is-interactive:focus-visible {
+    box-shadow:
+      0 0 0 2px var(--accent, #5ac8fa),
+      0 3px 8px rgba(15, 23, 42, 0.22);
   }
 
   .desktop-emote.is-needy {

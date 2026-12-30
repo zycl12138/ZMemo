@@ -26,6 +26,7 @@ import {
   mockDrawerSetPinned,
   mockEmitPetOpacityPreview,
   mockEmitPetSignal,
+  mockEmitDrawerFocusOverdue,
   mockEmitUpdateDraftProbe,
   mockEmitUpdateDraftReady,
   mockEmitUpdateDraftReply,
@@ -83,6 +84,7 @@ import {
 } from './mock';
 import {
   EVENT_DESKTOP_PET_STATE,
+  EVENT_DRAWER_FOCUS_OVERDUE,
   EVENT_DOCK_PROXIMITY,
   EVENT_DRAWER_FOCUS,
   EVENT_DRAWER_STATE,
@@ -998,6 +1000,21 @@ export async function onUpdateDraftReady(
   return listen<UpdateDraftReadyPayload>(EVENT_UPDATE_DRAFT_READY, (event) =>
     handler(event.payload)
   );
+}
+
+export async function emitDrawerFocusOverdue(): Promise<void> {
+  if (!isTauriRuntime()) {
+    mockEmitDrawerFocusOverdue();
+    return;
+  }
+  await emit(EVENT_DRAWER_FOCUS_OVERDUE, {});
+}
+
+export async function onDrawerFocusOverdue(handler: () => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return mockListen<Record<string, never>>(EVENT_DRAWER_FOCUS_OVERDUE, () => handler());
+  }
+  return listen(EVENT_DRAWER_FOCUS_OVERDUE, () => handler());
 }
 
 export async function onReminderState(

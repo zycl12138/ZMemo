@@ -387,6 +387,49 @@ const XIAOMAN_PURR_LINES: &[&str] = &[
     "小满很满意，准许再摸一会儿",
 ];
 
+const MISCHIEF_CALM_LINES_XIAOMAN: &[&str] = &[
+    "被你抓包啦～好吧，小满乖乖听话 🐾",
+    "哼哼，谁让你这么久不理我…摸两下就原谅你啦 💖",
+    "呼噜～收爪收爪，不捣蛋啦，只蹭你手心 ✨",
+];
+
+const MISCHIEF_CALM_LINES_CAT: &[&str] = &[
+    "被你抓包啦～本喵马上乖乖收爪 🐾",
+    "哼，谁让你一直不理我…摸一下就算扯平啦 💖",
+    "呼噜～不捣蛋了，借你手心靠一会儿 ✨",
+];
+
+const MISCHIEF_CALM_LINES_PUPPY: &[&str] = &[
+    "汪呜！被你抓住啦～马上乖乖坐好摇尾巴 💖",
+    "嘿嘿，我就想引起你注意嘛！摸摸头最棒啦 ✨",
+];
+
+const MISCHIEF_CALM_LINES_PIXEL: &[&str] = &[
+    "ALERT CLEAR! 捣蛋协议已解除，乖巧模式上线 ✨",
+    "BEEP! 收到安抚指令，核心温度回归舒适 💖",
+];
+
+const NEEDY_CALM_LINES_XIAOMAN: &[&str] = &[
+    "嘿嘿我就知道你会点我！蹭蹭你手心～💖",
+    "终于理小满啦～呼噜呼噜，委屈全消散 ✨",
+    "贴贴贴贴！被记住的感觉毛茸茸的好暖 🐾",
+];
+
+const NEEDY_CALM_LINES_CAT: &[&str] = &[
+    "终于肯理本喵啦～蹭蹭手心，原谅你了 💖",
+    "呼噜呼噜…其实我一直在偷偷等你点我 ✨",
+];
+
+const NEEDY_CALM_LINES_PUPPY: &[&str] = &[
+    "汪！你终于来看我啦，尾巴摇成小风扇 💖",
+    "我就知道你没忘记我！快再摸一下～✨",
+];
+
+const NEEDY_CALM_LINES_PIXEL: &[&str] = &[
+    "SYNC OK! 等你好久啦，陪伴值 +100% 💖",
+    "BEEP♪ 收到回应，孤独告警已消除 ✨",
+];
+
 const HEAD_RUB_LINES_CAT: &[&str] = &[
     "摸头杀！小满最吃这一套啦～",
     "耳后挠一挠，呼噜引擎启动 💖",
@@ -3345,6 +3388,8 @@ impl PetRuntime {
     }
 
     fn handle_species_petted(&mut self, now: Instant) -> i64 {
+        let was_mischief = self.body.mood == "mischief" || self.mischief_stage >= 2;
+        let was_needy = !was_mischief && (self.body.mood == "needy" || self.mischief_stage == 1);
         if let Some(rp) = RestPose::parse(&self.body.pose) {
             self.last_rest_pose = rp;
         }
@@ -3363,7 +3408,7 @@ impl PetRuntime {
 
         let delta = match self.habit_profile {
             HabitProfile::Cat => {
-                if self.body.affection < 45 && self.pet_streak == 1 {
+                if !was_mischief && !was_needy && self.body.affection < 45 && self.pet_streak == 1 {
                     let line = self.pick_from(CAT_TSUNDERE_PAT_LINES);
                     self.body.mood = "cozy".to_string();
                     self.body.pose = "sit".to_string();
@@ -3376,11 +3421,25 @@ impl PetRuntime {
                     self.pending_reset_kind = RestSettleKind::Preserve;
                     1
                 } else {
-                    let line = self.pick_from(if self.is_xiaoman() {
-                        XIAOMAN_PURR_LINES
+                    let line = if was_mischief {
+                        self.pick_from(if self.is_xiaoman() {
+                            MISCHIEF_CALM_LINES_XIAOMAN
+                        } else {
+                            MISCHIEF_CALM_LINES_CAT
+                        })
+                    } else if was_needy {
+                        self.pick_from(if self.is_xiaoman() {
+                            NEEDY_CALM_LINES_XIAOMAN
+                        } else {
+                            NEEDY_CALM_LINES_CAT
+                        })
                     } else {
-                        CAT_PURR_LINES
-                    });
+                        self.pick_from(if self.is_xiaoman() {
+                            XIAOMAN_PURR_LINES
+                        } else {
+                            CAT_PURR_LINES
+                        })
+                    };
                     if self.is_xiaoman() {
                         let trigger_roll =
                             XIAOMAN_ROLL_ENABLED && self.pet_streak >= 2 && self.body.affection >= 45;
@@ -3424,7 +3483,13 @@ impl PetRuntime {
                 }
             }
             HabitProfile::Puppy => {
-                let line = self.pick_from(PUPPY_PAT_LINES);
+                let line = if was_mischief {
+                    self.pick_from(MISCHIEF_CALM_LINES_PUPPY)
+                } else if was_needy {
+                    self.pick_from(NEEDY_CALM_LINES_PUPPY)
+                } else {
+                    self.pick_from(PUPPY_PAT_LINES)
+                };
                 self.body.mood = "excited".to_string();
                 self.body.pose = "petted".to_string();
                 self.body.anim = "wag".to_string();
@@ -3436,7 +3501,13 @@ impl PetRuntime {
                 2
             }
             HabitProfile::Pixel => {
-                let line = self.pick_from(PIXEL_PAT_LINES);
+                let line = if was_mischief {
+                    self.pick_from(MISCHIEF_CALM_LINES_PIXEL)
+                } else if was_needy {
+                    self.pick_from(NEEDY_CALM_LINES_PIXEL)
+                } else {
+                    self.pick_from(PIXEL_PAT_LINES)
+                };
                 self.body.mood = "happy".to_string();
                 self.body.pose = "petted".to_string();
                 self.body.anim = "pixel-charge".to_string();
@@ -15835,6 +15906,59 @@ mod tests {
             (frame.scale - 1.5).abs() < 1e-6,
             "native toy frame on 1.5x monitor must resolve scale=1.5, got {}",
             frame.scale
+        );
+    }
+
+    #[test]
+    fn clicking_mischief_and_needy_emote_calms_mood_with_dedicated_lines() {
+        let now = Instant::now();
+        let monitors = vec![MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+            work_x: 0.0,
+            work_y: 0.0,
+            work_width: 1920.0,
+            work_height: 1040.0,
+            scale_factor: 1.0,
+            is_primary: true,
+        }];
+
+        // Even at low affection (< 45), calming "!" mischief or "?" needy must respond warmly (never snub).
+        let mut rt = PetRuntime::new_at(now);
+        rt.active = true;
+        rt.pet_id = "xiaoman".to_string();
+        rt.habit_profile = HabitProfile::Cat;
+        rt.body.affection = 20;
+        rt.update_cached_monitors(&monitors);
+
+        rt.trigger_mischief_stage2(now, &monitors, &[], Some(0));
+        assert_eq!(rt.body.mood, "mischief");
+        assert_eq!(rt.mischief_stage, 2);
+
+        let delta_m = rt.handle_species_petted(now + Duration::from_secs(2));
+        assert_eq!(delta_m, 2);
+        assert_eq!(rt.mischief_stage, 0);
+        assert_eq!(rt.body.mood, "happy");
+        let line_m = rt.body.bubble_text.as_deref().unwrap_or("");
+        assert!(
+            MISCHIEF_CALM_LINES_XIAOMAN.contains(&line_m),
+            "expected Xiaoman mischief calm line, got {line_m:?}"
+        );
+
+        rt.trigger_needy_stage1(now + Duration::from_secs(5), false);
+        assert_eq!(rt.body.mood, "needy");
+        assert_eq!(rt.mischief_stage, 1);
+
+        let delta_n = rt.handle_species_petted(now + Duration::from_secs(7));
+        assert_eq!(delta_n, 2);
+        assert_eq!(rt.mischief_stage, 0);
+        assert_eq!(rt.body.mood, "happy");
+        let line_n = rt.body.bubble_text.as_deref().unwrap_or("");
+        assert!(
+            NEEDY_CALM_LINES_XIAOMAN.contains(&line_n),
+            "expected Xiaoman needy calm line, got {line_n:?}"
         );
     }
 }

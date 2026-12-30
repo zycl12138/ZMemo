@@ -1,5 +1,6 @@
 import {
   EVENT_DESKTOP_PET_STATE,
+  EVENT_DRAWER_FOCUS_OVERDUE,
   EVENT_DRAWER_STATE,
   EVENT_INWINDOW_PET_HOST,
   EVENT_NOTES_CHANGED,
@@ -3074,6 +3075,10 @@ export function mockEmitUpdateDraftReply(payload: UpdateDraftReplyPayload): void
 
 export function mockEmitUpdateDraftReady(payload: UpdateDraftReadyPayload): void {
   emitEvent(EVENT_UPDATE_DRAFT_READY, payload);
+}
+
+export function mockEmitDrawerFocusOverdue(): void {
+  emitEvent(EVENT_DRAWER_FOCUS_OVERDUE, {});
 }
 
 let mockInWindowHost: InWindowPetHostDto = {

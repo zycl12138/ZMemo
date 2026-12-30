@@ -42,6 +42,7 @@
     listStickyWindows,
     onDockProximity,
     onDrawerFocus,
+    onDrawerFocusOverdue,
     onDrawerState,
     onInWindowPetHost,
     onNativeHover,
@@ -1372,7 +1373,7 @@
         let gotPetHostEvent = false;
 
         // Subscribe BEFORE initial fetches so startup settings / pet-host / drawer-state events are never missed.
-        const [u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11] = await Promise.all([
+        const [u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12] = await Promise.all([
           onNotesChanged(() => {
             if (!active) return;
             void refreshData();
@@ -1450,6 +1451,10 @@
             if (deferredAutoUpdateVersion && settings.autoInstallUpdates) {
               scheduleDeferredAutoUpdateRetry(1200);
             }
+          }),
+          onDrawerFocusOverdue(() => {
+            if (!active) return;
+            void focusEarliestOverdueNote();
           })
         ]);
 
@@ -1465,9 +1470,10 @@
           u9();
           u10();
           u11();
+          u12();
           return;
         }
-        unlisteners.push(u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11);
+        unlisteners.push(u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12);
 
         const [initialDrawer, initialSettings, initialPetHost, initialVersion] = await Promise.all([
           getDrawerState(),
@@ -3341,6 +3347,43 @@
       showToast(formatErrorMessage(err, '恢复宠物显示失败'));
     }
   }
+
+  async function focusEarliestOverdueNote(): Promise<void> {
+    if (drawerState.collapsed) {
+      try {
+        drawerState = await drawerExpand();
+      } catch {
+        // Continue focusing the note even if drawer expand returns an error in mock mode
+      }
+    }
+    activePopover = 'none';
+    viewMode = 'list';
+
+    const now = Date.now();
+    nowTick = now;
+    const overdue = notes
+      .filter((n) => !n.isArchived && !n.isDone && n.remindAt !== null && n.remindAt <= now)
+      .sort((a, b) => (a.remindAt ?? 0) - (b.remindAt ?? 0));
+    const target = overdue[0];
+    if (!target) {
+      await refreshData();
+      showToast('当前没有已到期的提醒待办');
+      return;
+    }
+
+    if (selectedGroupId !== null && target.groupId !== selectedGroupId) {
+      selectedGroupId = null;
+    }
+    expandedNoteId = target.id;
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        const card = todoListEl?.querySelector<HTMLElement>(
+          `[data-note-id="${CSS.escape(target.id)}"]`
+        );
+        card?.scrollIntoView({ block: 'center', behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
+      });
+    });
+  }
 </script>
 
 <svelte:window onkeydown={handleWindowKeydown} onmousedown={handleWindowMouseDown} />
@@ -4011,6 +4054,7 @@
                 {#each pinnedActiveNotes as note, idx (note.id)}
                   <div
                     class="todo-card"
+                    data-note-id={note.id}
                     class:is-done={note.isDone}
                     class:is-expanded={expandedNoteId === note.id}
                     class:is-onboarding-target={getTodoOnboardingMode(note.id) !== 'none'}
@@ -4043,6 +4087,7 @@
                 {#each dayGroup.items as note, idx (note.id)}
                   <div
                     class="todo-card"
+                    data-note-id={note.id}
                     class:is-done={note.isDone}
                     class:is-expanded={expandedNoteId === note.id}
                     class:is-onboarding-target={getTodoOnboardingMode(note.id) !== 'none'}
@@ -4714,6 +4759,9 @@
             todoStats={{ active: totalActiveCount, done: totalDoneCount }}
             onshuttle={(target, reason) => {
               void transferInWindowPet(target, reason).catch(() => {});
+            }}
+            onoverdueclick={() => {
+              void focusEarliestOverdueNote();
             }}
           />
         </div>
