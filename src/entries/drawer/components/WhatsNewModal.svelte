@@ -69,9 +69,9 @@
         </div>
         <p class="whats-new-sub">
           {#if activeNote?.date}
-            {activeNote.date} 发布 · 一眼看懂这次新增和变好用的地方
+            {activeNote.date} 发布 · 快速看懂本次新变化
           {:else}
-            一眼看懂这次新增和变好用的地方
+            快速看懂本次新变化
           {/if}
         </p>
       </div>
