@@ -68,6 +68,7 @@
     isCrossDayNote
   } from '../../lib/utils/format';
   import { formatRemindRepeatLabel, parseQuickNoteInput } from '../../lib/utils/quickParse';
+  import { detectInlineCalc, type InlineCalcMatch } from '../../lib/utils/inlineCalc';
   import { splitTextWithLinks } from '../../lib/utils/richtext';
   import {
     buildNoteUpdatePatch,
@@ -199,6 +200,7 @@
   let cardEl = $state<HTMLDivElement | null>(null);
   let composeInputEl = $state<HTMLInputElement | null>(null);
   let listQuickInputEl = $state<HTMLInputElement | null>(null);
+  let groupQuickInputEl = $state<HTMLInputElement | null>(null);
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
   let celebrateTimer: ReturnType<typeof setTimeout> | null = null;
   let composeFlashTimer: ReturnType<typeof setTimeout> | null = null;
@@ -259,6 +261,7 @@
   const hideSkinMascot = $derived(settings.petId !== 'none' || isComposeMode);
 
   const groupMap = $derived(new Map(groups.map((g) => [g.id, g])));
+  const composeInlineCalc = $derived.by<InlineCalcMatch | null>(() => detectInlineCalc(quickAdd));
   const quickParsed = $derived.by(() => parseQuickNoteInput(quickAdd, groups, quickParseNow));
   const showQuickParseBar = $derived(
     !quickParseBypassed && quickParsed.hasParsedMeta && quickAdd.trim().length > 0
@@ -444,11 +447,12 @@
 
   $effect(() => {
     if (!sticky || !cardEl || runtimeKind !== 'tauri' || isClickThrough) return;
-    // Re-measure after Svelte commits a skin, panel or pet change.
+    // Re-measure after Svelte commits a skin, panel, calc pill or pet change.
     void resolvedSkin;
     void showWindowPet;
     void skinPickerOpen;
     void composeGroupPickerOpen;
+    void composeInlineCalc;
     return trackSurfaces(cardEl, isComposeMode && !composeChromeVisible);
   });
 
@@ -1151,6 +1155,32 @@
     );
   }
 
+  function isQuickAddTab(event: KeyboardEvent): boolean {
+    return (
+      event.key === 'Tab' &&
+      !event.shiftKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      !event.isComposing &&
+      !isComposing &&
+      event.keyCode !== 229 &&
+      Date.now() - compositionEndedAt >= 40
+    );
+  }
+
+  function applyQuickInlineCalc(inputEl: HTMLInputElement | null): void {
+    if (!composeInlineCalc) return;
+    quickAdd = composeInlineCalc.equationText;
+    quickParseNow = Date.now();
+    queueMicrotask(() => {
+      if (!inputEl) return;
+      inputEl.focus();
+      const end = inputEl.value.length;
+      inputEl.setSelectionRange(end, end);
+    });
+  }
+
   function handleStickyContextMenu(event: MouseEvent): void {
     if (!isTauriRuntime() || event.defaultPrevented) return;
     const target = event.target as HTMLElement | null;
@@ -1464,6 +1494,32 @@
     }
   }
 </script>
+
+{#snippet inlineCalcPreview(isCompose: boolean, inputEl: HTMLInputElement | null)}
+  {#if composeInlineCalc}
+    <div
+      class="sticky-inline-calc-bar"
+      class:is-compose-calc={isCompose}
+      class:is-compose-box={isCompose}
+      aria-live="polite"
+    >
+      <button
+        type="button"
+        class="sticky-inline-calc-pill"
+        title={`点击或按 Tab 填入：${composeInlineCalc.equationText}`}
+        onmousedown={(e) => {
+          e.preventDefault();
+        }}
+        onclick={() => {
+          applyQuickInlineCalc(inputEl);
+        }}
+      >
+        <span class="sticky-calc-result">= {composeInlineCalc.formatted}</span>
+        <span class="sticky-calc-hint">（Tab 填入）</span>
+      </button>
+    </div>
+  {/if}
+{/snippet}
 
 {#snippet quickParsePreview(isCompose: boolean)}
   {#if showQuickParseBar}
@@ -1841,6 +1897,12 @@
             }}
             oninput={handleQuickAddInput}
             onkeydown={(e) => {
+              if (isQuickAddTab(e) && composeInlineCalc) {
+                e.preventDefault();
+                quietComposeChromeForTyping();
+                applyQuickInlineCalc(e.currentTarget);
+                return;
+              }
               if (isQuickAddEnter(e)) {
                 e.preventDefault();
                 void handleQuickAddNote(e.shiftKey);
@@ -1866,6 +1928,7 @@
             </button>
           {/if}
         </div>
+        {@render inlineCalcPreview(true, composeInputEl)}
         {@render quickParsePreview(true)}
         {#if stickyActionError}
           <div class="sticky-action-error is-compose-error" role="alert">
@@ -2299,6 +2362,11 @@
                 }}
                 oninput={handleQuickAddInput}
                 onkeydown={(e) => {
+                  if (isQuickAddTab(e) && composeInlineCalc) {
+                    e.preventDefault();
+                    applyQuickInlineCalc(e.currentTarget);
+                    return;
+                  }
                   if (isQuickAddEnter(e)) {
                     e.preventDefault();
                     void handleQuickAddNote(e.shiftKey);
@@ -2306,6 +2374,7 @@
                 }}
               />
             </div>
+            {@render inlineCalcPreview(false, listQuickInputEl)}
             {@render quickParsePreview(false)}
 
             {#if activeListNotes.length === 0 && doneListNotes.length === 0}
@@ -2414,6 +2483,7 @@
           <!-- Compact Group Checklist Mode -->
           <div class="group-sticky-wrap">
             <input
+              bind:this={groupQuickInputEl}
               type="text"
               class="group-quick-input"
               bind:value={quickAdd}
@@ -2427,12 +2497,18 @@
               }}
               oninput={handleQuickAddInput}
               onkeydown={(e) => {
+                if (isQuickAddTab(e) && composeInlineCalc) {
+                  e.preventDefault();
+                  applyQuickInlineCalc(e.currentTarget);
+                  return;
+                }
                 if (isQuickAddEnter(e)) {
                   e.preventDefault();
                   void handleQuickAddNote(e.shiftKey);
                 }
               }}
             />
+            {@render inlineCalcPreview(false, groupQuickInputEl)}
             {@render quickParsePreview(false)}
 
             {#if sortedGroupNotes.length === 0}
@@ -2579,7 +2655,8 @@
 
   .sticky-card.is-compose-card:not(.is-frameless),
   .compose-input-row,
-  .compose-skin-strip {
+  .compose-skin-strip,
+  .sticky-inline-calc-bar.is-compose-calc {
     pointer-events: auto;
   }
 
@@ -3382,6 +3459,49 @@
     opacity: 0.92;
   }
 
+  .sticky-inline-calc-bar {
+    display: flex;
+    align-items: center;
+    flex-shrink: 0;
+  }
+
+  .sticky-inline-calc-bar.is-compose-calc {
+    margin: 0 8px 4px;
+  }
+
+  .sticky-inline-calc-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    max-width: 100%;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-popover);
+    color: var(--text-primary);
+    font-size: 11px;
+    line-height: 1.4;
+    font-family: inherit;
+    cursor: pointer;
+    transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+  }
+
+  .sticky-inline-calc-pill:hover {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+
+  .sticky-calc-result {
+    color: var(--accent);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .sticky-calc-hint {
+    color: var(--text-muted);
+    font-size: 10px;
+  }
+
   .sticky-quick-parse-bar {
     display: flex;
     flex-wrap: wrap;
@@ -3688,6 +3808,7 @@
     .single-remind-add,
     .row-remind-chip,
     .row-remind-add,
+    .sticky-inline-calc-pill,
     .todo-card + :global(.todo-card::after) {
       transition-duration: 0ms;
     }
