@@ -598,6 +598,27 @@ function unesc(v) {
   gsub(/\001/, "\\", v)
   return v
 }
+function safe_trunc(s, max_b,   res, next_b, i) {
+  if (length(s) <= max_b) return s
+  res = substr(s, 1, max_b)
+  next_b = substr(s, max_b + 1, 1)
+  if (next_b >= "\200" && next_b <= "\277") {
+    i = length(res)
+    while (i > 0 && substr(res, i, 1) >= "\200" && substr(res, i, 1) <= "\277") i--
+    if (i > 0 && substr(res, i, 1) >= "\300") i--
+    res = substr(res, 1, i)
+  }
+  return res
+}
+function json_esc(s, max_b) {
+  gsub(/[\000-\037\177]/, "", s)
+  sub(/^[[:space:]]+/, "", s)
+  sub(/[[:space:]]+$/, "", s)
+  s = safe_trunc(s, max_b)
+  gsub(/\\/, "\\\\", s)
+  gsub(/"/, "\\\"", s)
+  return s
+}
 function want_str_key(k) {
   return (k == "session_id" || k == "conversation_id" || k == "conversationId" || \
           k == "cwd" || k == "notification_type" || k == "terminationReason" || \
@@ -909,11 +930,103 @@ END {
     label = prefix
   }
 
+  src_bundle = env_bundle_id
+  sub(/^[[:space:]]+/, "", src_bundle)
+  sub(/[[:space:]]+$/, "", src_bundle)
+  src_bundle_low = tolower(src_bundle)
+
+  tp = env_term_program
+  sub(/^[[:space:]]+/, "", tp)
+  sub(/[[:space:]]+$/, "", tp)
+  tp_low = tolower(tp)
+
+  tp_app = ""
+  tp_bundle = ""
+  if (tp_low == "apple_terminal") {
+    tp_app = "Terminal"
+    tp_bundle = "com.apple.Terminal"
+  } else if (tp_low == "iterm.app") {
+    tp_app = "iTerm2"
+    tp_bundle = "com.googlecode.iterm2"
+  } else if (tp_low == "wezterm") {
+    tp_app = "WezTerm"
+    tp_bundle = "com.github.wez.wezterm"
+  } else if (tp_low == "warpterminal") {
+    tp_app = "Warp"
+    tp_bundle = "dev.warp.Warp-Stable"
+  } else if (tp_low == "ghostty") {
+    tp_app = "Ghostty"
+    tp_bundle = "com.mitchellh.ghostty"
+  } else if (tp_low == "vscode") {
+    if (env_cursor_trace != "" || env_cursor_agent != "") {
+      tp_app = "Cursor"
+      tp_bundle = "com.todesktop.230313mzl4w4u92"
+    } else if (env_antigravity != "") {
+      tp_app = "Antigravity"
+    } else if ((env_orca_pane != "" || env_orca_cli != "") && (src_bundle == "" || index(src_bundle_low, "orca") > 0)) {
+      tp_app = "Orca"
+    } else {
+      tp_app = "Visual Studio Code"
+      tp_bundle = "com.microsoft.VSCode"
+    }
+  } else if (tp_low == "cursor") {
+    tp_app = "Cursor"
+    tp_bundle = "com.todesktop.230313mzl4w4u92"
+  } else if (tp_low == "antigravity") {
+    tp_app = "Antigravity"
+  } else if (tp_low == "orca") {
+    tp_app = "Orca"
+  } else if (tp_low == "workbuddy") {
+    tp_app = "WorkBuddy"
+  }
+
+  src_app = tp_app
+  if (src_bundle == "" && tp_bundle != "") {
+    src_bundle = tp_bundle
+    src_bundle_low = tolower(src_bundle)
+  }
+
+  if (src_app == "" && (env_orca_pane != "" || env_orca_cli != "") && (src_bundle == "" || index(src_bundle_low, "orca") > 0)) {
+    src_app = "Orca"
+  }
+
+  if (src_app == "" && src_bundle_low != "") {
+    if (src_bundle_low == "com.apple.terminal") src_app = "Terminal"
+    else if (src_bundle_low == "com.googlecode.iterm2") src_app = "iTerm2"
+    else if (src_bundle_low == "com.github.wez.wezterm") src_app = "WezTerm"
+    else if (src_bundle_low == "dev.warp.warp-stable") src_app = "Warp"
+    else if (src_bundle_low == "com.mitchellh.ghostty") src_app = "Ghostty"
+    else if (src_bundle_low == "com.todesktop.230313mzl4w4u92") src_app = "Cursor"
+    else if (src_bundle_low == "com.microsoft.vscode") src_app = "Visual Studio Code"
+  }
+
+  if (src_app == "") {
+    if (ag == "cursor") src_app = "Cursor"
+    else if (ag == "antigravity") src_app = "Antigravity"
+    else if (ag == "workbuddy") src_app = "WorkBuddy"
+  }
+
+  src_app_esc = json_esc(src_app, 48)
+  src_bundle_esc = json_esc(src_bundle, 128)
+  src_cwd_esc = json_esc(wd, 256)
+  src_pid = fallback_ppid
+  gsub(/[^0-9]/, "", src_pid)
+  if (src_pid != "" && (src_pid + 0) <= 0) src_pid = ""
+
+  payload = sprintf("{\"agentId\":\"%s\",\"label\":\"%s\",\"state\":\"%s\"", agent_id, label, st)
+  if (src_app_esc != "") payload = payload sprintf(",\"sourceApp\":\"%s\"", src_app_esc)
+  if (src_bundle_esc != "") payload = payload sprintf(",\"sourceBundleId\":\"%s\"", src_bundle_esc)
+  if (src_cwd_esc != "") payload = payload sprintf(",\"sourceCwd\":\"%s\"", src_cwd_esc)
+  if (src_pid != "") payload = payload sprintf(",\"sourcePid\":%s", src_pid)
+  payload = payload "}"
+
   print port
   print token
-  printf "{\"agentId\":\"%s\",\"label\":\"%s\",\"state\":\"%s\"}\n", agent_id, label, st
+  print payload
 }
 '
+
+AGY_ENV_HINT="${ANTIGRAVITY_AGENT:-}${ANTIGRAVITY_CLI:-}${ANTIGRAVITY_HOME:-}${ANTIGRAVITY_EDITOR:-}${ANTIGRAVITY_SESSION_ID:-}"
 
 if [ -t 0 ]; then
   AWK_OUT="$(LC_ALL=C "$AWK_BIN" \
@@ -923,6 +1036,13 @@ if [ -t 0 ]; then
     -v fallback_sid="${ORCA_PANE_KEY:-$PPID}" \
     -v fallback_ppid="$PPID" \
     -v fallback_pwd="$PWD" \
+    -v env_term_program="${TERM_PROGRAM:-}" \
+    -v env_bundle_id="${__CFBundleIdentifier:-}" \
+    -v env_orca_pane="${ORCA_PANE_KEY:-}" \
+    -v env_orca_cli="${ORCA_CLI_COMMAND:-}" \
+    -v env_cursor_trace="${CURSOR_TRACE_ID:-}" \
+    -v env_cursor_agent="${CURSOR_AGENT:-}" \
+    -v env_antigravity="$AGY_ENV_HINT" \
     "$AWK_PROG" </dev/null 2>/dev/null || :)"
 else
   AWK_OUT="$(LC_ALL=C "$AWK_BIN" \
@@ -932,6 +1052,13 @@ else
     -v fallback_sid="${ORCA_PANE_KEY:-$PPID}" \
     -v fallback_ppid="$PPID" \
     -v fallback_pwd="$PWD" \
+    -v env_term_program="${TERM_PROGRAM:-}" \
+    -v env_bundle_id="${__CFBundleIdentifier:-}" \
+    -v env_orca_pane="${ORCA_PANE_KEY:-}" \
+    -v env_orca_cli="${ORCA_CLI_COMMAND:-}" \
+    -v env_cursor_trace="${CURSOR_TRACE_ID:-}" \
+    -v env_cursor_agent="${CURSOR_AGENT:-}" \
+    -v env_antigravity="$AGY_ENV_HINT" \
     "$AWK_PROG" 2>/dev/null || :)"
 fi
 
@@ -1334,6 +1461,7 @@ try {
         }
     }
 
+    $detectedParentPid = [uint32]0
     if ([string]::IsNullOrWhiteSpace($sessionId)) {
         if (-not [string]::IsNullOrWhiteSpace($env:ORCA_PANE_KEY)) {
             $sessionId = $env:ORCA_PANE_KEY
@@ -1354,6 +1482,7 @@ try {
                 $curProcId = [System.Diagnostics.Process]::GetCurrentProcess().Id
                 $proc = Get-CimInstance Win32_Process -Filter "ProcessId = $curProcId" -ErrorAction SilentlyContinue
                 if ($null -ne $proc -and $proc.ParentProcessId) {
+                    $detectedParentPid = [uint32]$proc.ParentProcessId
                     $sessionId = "ppid-" + [string]$proc.ParentProcessId
                 }
             } catch {
@@ -1401,10 +1530,89 @@ try {
     }
     if ($label.Length -gt 16) { $label = $label.Substring(0, 16) }
 
+    $sourceApp = ""
+    $sourceBundleId = ""
+    $sourcePid = [uint32]0
+    $tp = if ($env:TERM_PROGRAM) { $env:TERM_PROGRAM.Trim().ToLowerInvariant() } else { "" }
+
+    if ($tp -eq "vscode" -or -not [string]::IsNullOrWhiteSpace($env:VSCODE_PID)) {
+        if (-not [string]::IsNullOrWhiteSpace($env:CURSOR_TRACE_ID) -or -not [string]::IsNullOrWhiteSpace($env:CURSOR_AGENT) -or $agentClean -eq "cursor") {
+            $sourceApp = "Cursor"
+            $sourceBundleId = "Cursor.exe"
+        } elseif ($agentClean -eq "workbuddy") {
+            $sourceApp = "WorkBuddy"
+            $sourceBundleId = "WorkBuddy.exe"
+        } elseif (-not [string]::IsNullOrWhiteSpace($env:ANTIGRAVITY_AGENT) -or -not [string]::IsNullOrWhiteSpace($env:ANTIGRAVITY_CLI) -or $agentClean -eq "antigravity") {
+            $sourceApp = "Antigravity"
+            $sourceBundleId = "Antigravity.exe"
+        } else {
+            $sourceApp = "Visual Studio Code"
+            $sourceBundleId = "Code.exe"
+        }
+        if (-not [string]::IsNullOrWhiteSpace($env:VSCODE_PID)) {
+            $parsedVscodePid = [uint32]0
+            if ([uint32]::TryParse($env:VSCODE_PID.Trim(), [ref]$parsedVscodePid) -and $parsedVscodePid -gt 0) {
+                $sourcePid = $parsedVscodePid
+            }
+        }
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:ORCA_PANE_KEY) -or -not [string]::IsNullOrWhiteSpace($env:ORCA_CLI_COMMAND)) {
+        $sourceApp = "Orca"
+        $sourceBundleId = "Orca.exe"
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:WT_SESSION)) {
+        $sourceApp = "Windows Terminal"
+        $sourceBundleId = "WindowsTerminal.exe"
+    } elseif ($tp -eq "wezterm") {
+        $sourceApp = "WezTerm"
+        $sourceBundleId = "wezterm-gui.exe"
+    } elseif ($tp -eq "warpterminal") {
+        $sourceApp = "Warp"
+        $sourceBundleId = "warp.exe"
+    } elseif ($tp -eq "mintty") {
+        $sourceApp = "Git Bash"
+        $sourceBundleId = "mintty.exe"
+    }
+
+    if ([string]::IsNullOrEmpty($sourceApp)) {
+        if ($agentClean -eq "cursor") {
+            $sourceApp = "Cursor"
+            $sourceBundleId = "Cursor.exe"
+        } elseif ($agentClean -eq "antigravity") {
+            $sourceApp = "Antigravity"
+            $sourceBundleId = "Antigravity.exe"
+        } elseif ($agentClean -eq "workbuddy") {
+            $sourceApp = "WorkBuddy"
+            $sourceBundleId = "WorkBuddy.exe"
+        }
+    }
+
+    if ($sourcePid -eq 0 -and $detectedParentPid -gt 0) {
+        $sourcePid = $detectedParentPid
+    }
+
+    $sourceCwd = ""
+    if (-not [string]::IsNullOrWhiteSpace($workDir)) {
+        $sourceCwd = $workDir.Trim()
+        if ($sourceCwd.Length -gt 256) {
+            $sourceCwd = $sourceCwd.Substring(0, 256)
+        }
+    }
+
     $payloadObj = @{
         agentId = $agentId
         label   = $label
         state   = $stateClean
+    }
+    if (-not [string]::IsNullOrEmpty($sourceApp)) {
+        $payloadObj["sourceApp"] = $sourceApp
+    }
+    if (-not [string]::IsNullOrEmpty($sourceBundleId)) {
+        $payloadObj["sourceBundleId"] = $sourceBundleId
+    }
+    if (-not [string]::IsNullOrEmpty($sourceCwd)) {
+        $payloadObj["sourceCwd"] = $sourceCwd
+    }
+    if ($sourcePid -gt 0) {
+        $payloadObj["sourcePid"] = $sourcePid
     }
     $payloadJson = $payloadObj | ConvertTo-Json -Compress
     $bytes = [System.Text.Encoding]::UTF8.GetBytes($payloadJson)
@@ -3909,6 +4117,14 @@ mod tests {
         assert!(!UNIX_HELPER_SCRIPT.contains("</dev/null >/dev/null 2>&1 &"));
         assert!(!UNIX_HELPER_SCRIPT.contains("python3"));
         assert!(!UNIX_HELPER_SCRIPT.contains("jq"));
+        assert!(!UNIX_HELPER_SCRIPT.contains("osascript"));
+        assert!(!UNIX_HELPER_SCRIPT.contains("lsof"));
+        assert!(UNIX_HELPER_SCRIPT.contains("__CFBundleIdentifier"));
+        assert!(UNIX_HELPER_SCRIPT.contains("TERM_PROGRAM"));
+        assert!(UNIX_HELPER_SCRIPT.contains("sourceApp"));
+        assert!(UNIX_HELPER_SCRIPT.contains("sourceBundleId"));
+        assert!(UNIX_HELPER_SCRIPT.contains("sourceCwd"));
+        assert!(UNIX_HELPER_SCRIPT.contains("sourcePid"));
         assert!(WIN_HELPER_CMD_SCRIPT.is_ascii());
         assert!(WIN_HELPER_PS1_SCRIPT.is_ascii());
         assert!(WIN_HELPER_CMD_SCRIPT.contains("-NoProfile -NonInteractive -NoLogo"));
@@ -3925,6 +4141,22 @@ mod tests {
         assert!(WIN_HELPER_PS1_SCRIPT.contains("SHA256"));
         assert!(WIN_HELPER_PS1_SCRIPT.contains("Unescape-JsonStr"));
         assert!(WIN_HELPER_PS1_SCRIPT.contains("$chunk.IndexOf('\"', $pos)"));
+        for meta_tok in [
+            "sourceApp",
+            "sourceBundleId",
+            "sourceCwd",
+            "sourcePid",
+            "WindowsTerminal.exe",
+            "Code.exe",
+            "Cursor.exe",
+            "WorkBuddy.exe",
+            "Orca.exe",
+        ] {
+            assert!(
+                WIN_HELPER_PS1_SCRIPT.contains(meta_tok),
+                "Windows PS1 missing source metadata token {meta_tok}"
+            );
+        }
         for key_tok in [
             "\"session_id\"",
             "\"conversation_id\"",
@@ -5042,5 +5274,182 @@ mod tests {
             ups.get("shell").is_none(),
             "healed WorkBuddy config must no longer force shell=powershell when pwsh is absent"
         );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn unix_helper_reports_lightweight_source_metadata_for_terminals_ides_and_orca() {
+        let t = TempEnvGuard::new("source-meta-e2e");
+        let sh_path = ensure_helper_scripts(&t.env.app_data_dir).unwrap();
+
+        let run_with_env = |agent: &str,
+                            state_arg: &str,
+                            stdin_json: &str,
+                            envs: &[(&str, &str)]|
+         -> Value {
+            let listener =
+                std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind test listener");
+            let port = listener.local_addr().unwrap().port();
+            sync_runtime_client_config_at(&t.env.app_data_dir, true, port, "tokMeta1").unwrap();
+            listener.set_nonblocking(true).unwrap();
+
+            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            let server = std::thread::spawn(move || {
+                let deadline =
+                    std::time::Instant::now() + std::time::Duration::from_millis(3000);
+                while std::time::Instant::now() < deadline {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ =
+                                stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                            let mut buf = Vec::with_capacity(512);
+                            let mut chunk = [0u8; 1024];
+                            let mut expected_total: Option<usize> = None;
+                            while buf.len() < 8192 {
+                                match std::io::Read::read(&mut stream, &mut chunk) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        buf.extend_from_slice(&chunk[..n]);
+                                        if expected_total.is_none() {
+                                            if let Some(pos) =
+                                                buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                            {
+                                                let hdr = String::from_utf8_lossy(&buf[..pos]);
+                                                let cl = hdr
+                                                    .lines()
+                                                    .find_map(|line| {
+                                                        let (k, v) = line.split_once(':')?;
+                                                        if k.trim()
+                                                            .eq_ignore_ascii_case("content-length")
+                                                        {
+                                                            v.trim().parse::<usize>().ok()
+                                                        } else {
+                                                            None
+                                                        }
+                                                    })
+                                                    .unwrap_or(0);
+                                                expected_total = Some(pos + 4 + cl);
+                                            }
+                                        }
+                                        if let Some(total) = expected_total {
+                                            if buf.len() >= total {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            let _ = std::io::Write::write_all(
+                                &mut stream,
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                            );
+                            let raw = String::from_utf8_lossy(&buf).into_owned();
+                            let body = raw
+                                .split_once("\r\n\r\n")
+                                .map(|(_, b)| b.to_string())
+                                .unwrap_or_default();
+                            let _ = tx.send(body);
+                            return;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.arg(&sh_path)
+                .arg(agent)
+                .arg(state_arg)
+                .arg("plain")
+                .env_remove("TERM_PROGRAM")
+                .env_remove("__CFBundleIdentifier")
+                .env_remove("ORCA_PANE_KEY")
+                .env_remove("ORCA_CLI_COMMAND")
+                .env_remove("CURSOR_TRACE_ID")
+                .env_remove("CURSOR_AGENT")
+                .env_remove("ANTIGRAVITY_AGENT")
+                .env_remove("ANTIGRAVITY_CLI")
+                .env_remove("ANTIGRAVITY_HOME")
+                .env_remove("ANTIGRAVITY_EDITOR")
+                .env_remove("ANTIGRAVITY_SESSION_ID")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null());
+            for (k, v) in envs {
+                cmd.env(k, v);
+            }
+
+            let mut child = cmd.spawn().expect("spawn unix hook helper");
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = std::io::Write::write_all(&mut stdin, stdin_json.as_bytes());
+            }
+            let out = child.wait_with_output().expect("wait hook helper");
+            assert!(out.status.success());
+
+            let body = rx
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .expect("expected POST body from unix hook helper");
+            let _ = server.join();
+            assert!(
+                body.len() <= crate::window::pet_hook::MAX_HTTP_BODY_BYTES,
+                "payload must stay well below MAX_HTTP_BODY_BYTES"
+            );
+            serde_json::from_str(&body)
+                .unwrap_or_else(|e| panic!("invalid JSON body `{body}`: {e}"))
+        };
+
+        // Case 1: iTerm2 via TERM_PROGRAM + cwd with quotes/Chinese
+        let p1 = run_with_env(
+            "claude",
+            "coding",
+            r#"{"session_id":"s1","cwd":"/Users/zy/项目 \"A\"/ZMemo"}"#,
+            &[("TERM_PROGRAM", "iTerm.app")],
+        );
+        assert_eq!(p1["agentId"], "claude:s1");
+        assert_eq!(p1["sourceApp"], "iTerm2");
+        assert_eq!(p1["sourceBundleId"], "com.googlecode.iterm2");
+        assert_eq!(p1["sourceCwd"], "/Users/zy/项目 \"A\"/ZMemo");
+        assert!(p1["sourcePid"].as_u64().unwrap_or(0) > 0);
+
+        // Case 2: __CFBundleIdentifier takes priority as exact bundleId; Cursor inside vscode TERM_PROGRAM
+        let p2 = run_with_env(
+            "codex",
+            "running",
+            r#"{"session_id":"s2","cwd":"/Users/zy/ZMemo"}"#,
+            &[
+                ("TERM_PROGRAM", "vscode"),
+                ("CURSOR_TRACE_ID", "trace-123"),
+                ("__CFBundleIdentifier", "com.todesktop.230313mzl4w4u92"),
+            ],
+        );
+        assert_eq!(p2["sourceApp"], "Cursor");
+        assert_eq!(p2["sourceBundleId"], "com.todesktop.230313mzl4w4u92");
+
+        // Case 3: ORCA_PANE_KEY without specific IDE bundleId tags sourceApp as Orca
+        let p3 = run_with_env(
+            "claude",
+            "thinking",
+            r#"{"session_id":"s3","cwd":"/Users/zy/ZMemo"}"#,
+            &[("ORCA_PANE_KEY", "pane-42")],
+        );
+        assert_eq!(p3["sourceApp"], "Orca");
+        assert!(p3.get("sourceBundleId").is_none());
+        assert_eq!(p3["sourceCwd"], "/Users/zy/ZMemo");
+
+        // Case 4: GUI IDE agent (cursor / antigravity / workbuddy) gets default sourceApp when env is bare
+        let p4 = run_with_env(
+            "antigravity",
+            "coding",
+            r#"{"conversationId":"conv-1","workspacePaths":["/Users/zy/ZMemo"]}"#,
+            &[],
+        );
+        assert_eq!(p4["agentId"], "antigravity:conv-1");
+        assert_eq!(p4["sourceApp"], "Antigravity");
+        assert_eq!(p4["sourceCwd"], "/Users/zy/ZMemo");
     }
 }

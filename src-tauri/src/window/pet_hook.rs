@@ -29,6 +29,9 @@ pub const SUCCESS_CELEBRATE_MS: i64 = 6_000;
 pub const MAX_LABEL_CHARS: usize = 16;
 pub const MAX_NOTE_CHARS: usize = 28;
 pub const MAX_AGENT_ID_CHARS: usize = 64;
+pub const MAX_SOURCE_APP_CHARS: usize = 48;
+pub const MAX_SOURCE_BUNDLE_ID_CHARS: usize = 128;
+pub const MAX_SOURCE_CWD_CHARS: usize = 256;
 pub const MAX_REWARD_DEDUP_KEYS: usize = 64;
 pub const MAX_REWARDS_PER_HOUR: usize = 12;
 pub const MAX_HTTP_BODY_BYTES: usize = 2048;
@@ -78,7 +81,7 @@ pub struct PetHookStatusDto {
     pub summary: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IncomingHookEvent {
     pub agent_id: String,
@@ -91,6 +94,14 @@ pub struct IncomingHookEvent {
     pub event_id: Option<String>,
     #[serde(default)]
     pub ttl_sec: Option<u64>,
+    #[serde(default)]
+    pub source_app: Option<String>,
+    #[serde(default)]
+    pub source_bundle_id: Option<String>,
+    #[serde(default)]
+    pub source_cwd: Option<String>,
+    #[serde(default)]
+    pub source_pid: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -108,10 +119,19 @@ struct AgentHookSlot {
     note: Option<String>,
     updated_at_ms: i64,
     expires_at_ms: i64,
+    source_app: Option<String>,
+    source_bundle_id: Option<String>,
+    source_cwd: Option<String>,
+    source_pid: Option<u32>,
 }
 
 fn truncate_chars(raw: &str, max_chars: usize) -> String {
     raw.trim().chars().take(max_chars).collect()
+}
+
+fn normalize_opt_field(raw: Option<&str>, max_chars: usize) -> Option<String> {
+    raw.map(|s| truncate_chars(s, max_chars))
+        .filter(|s| !s.is_empty())
 }
 
 pub fn is_valid_hook_state(state: &str) -> bool {
@@ -241,6 +261,19 @@ impl PetHookCore {
             }
         }
 
+        let prev = self.slots.get(&agent_id);
+        let source_app = normalize_opt_field(input.source_app.as_deref(), MAX_SOURCE_APP_CHARS)
+            .or_else(|| prev.and_then(|p| p.source_app.clone()));
+        let source_bundle_id =
+            normalize_opt_field(input.source_bundle_id.as_deref(), MAX_SOURCE_BUNDLE_ID_CHARS)
+                .or_else(|| prev.and_then(|p| p.source_bundle_id.clone()));
+        let source_cwd = normalize_opt_field(input.source_cwd.as_deref(), MAX_SOURCE_CWD_CHARS)
+            .or_else(|| prev.and_then(|p| p.source_cwd.clone()));
+        let source_pid = input
+            .source_pid
+            .filter(|&pid| pid > 0)
+            .or_else(|| prev.and_then(|p| p.source_pid));
+
         self.slots.insert(
             agent_id.clone(),
             AgentHookSlot {
@@ -250,6 +283,10 @@ impl PetHookCore {
                 note,
                 updated_at_ms: now_ts_ms,
                 expires_at_ms,
+                source_app,
+                source_bundle_id,
+                source_cwd,
+                source_pid,
             },
         );
 
@@ -411,14 +448,36 @@ impl PetHookCore {
                 note: s.note.clone(),
                 updated_at_ms: s.updated_at_ms,
                 expires_at_ms: s.expires_at_ms,
-                source_app: None,
-                source_bundle_id: None,
-                source_cwd: None,
-                source_pid: None,
+                source_app: s.source_app.clone(),
+                source_bundle_id: s.source_bundle_id.clone(),
+                source_cwd: s.source_cwd.clone(),
+                source_pid: s.source_pid,
             })
             .collect();
 
         (primary_state, summary, items)
+    }
+
+    pub fn resolve_jump_target(
+        &mut self,
+        agent_id: Option<&str>,
+        now_ts_ms: i64,
+    ) -> Option<crate::platform::window_focus::WindowFocusTarget> {
+        self.prune_expired(now_ts_ms);
+        let requested = agent_id.map(str::trim).filter(|s| !s.is_empty());
+        let (_, _, items) = self.arbitrate(now_ts_ms);
+        let chosen = match requested {
+            Some(id) => items.into_iter().find(|item| item.agent_id == id),
+            None => items.into_iter().next(),
+        }?;
+        Some(crate::platform::window_focus::WindowFocusTarget {
+            agent_id: chosen.agent_id,
+            label: chosen.label,
+            source_app: chosen.source_app,
+            source_bundle_id: chosen.source_bundle_id,
+            source_cwd: chosen.source_cwd,
+            source_pid: chosen.source_pid,
+        })
     }
 
     pub fn status_dto(&mut self, now_ts_ms: i64, include_token: bool) -> PetHookStatusDto {
@@ -1235,6 +1294,7 @@ pub fn inject_test_hook_event(
         note,
         event_id: None,
         ttl_sec: Some(DEFAULT_HOOK_TTL_SEC),
+        ..Default::default()
     };
     let (status, _) = {
         let mut guard = rt
@@ -1248,8 +1308,22 @@ pub fn inject_test_hook_event(
     Ok(status)
 }
 
-pub fn jump_to_hook_agent(_agent_id: Option<&str>) -> crate::db::HookJumpResultDto {
-    crate::platform::window_focus::focus_agent_window(&crate::platform::window_focus::WindowFocusTarget::default())
+pub fn jump_to_hook_agent(agent_id: Option<&str>) -> crate::db::HookJumpResultDto {
+    let rt = hook_runtime();
+    let ts = now_ms();
+    let target = match rt.core.lock() {
+        Ok(mut guard) => guard.resolve_jump_target(agent_id, ts),
+        Err(_) => None,
+    };
+    match target {
+        Some(focus_target) => crate::platform::window_focus::focus_agent_window(&focus_target),
+        None => crate::db::HookJumpResultDto {
+            jumped: false,
+            target_name: None,
+            fallback_to_hub: true,
+            message: "当前没有可跳转的活跃 Agent".to_string(),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -1297,6 +1371,7 @@ mod tests {
                 note: Some("写 Hub 页面".to_string()),
                 event_id: None,
                 ttl_sec: Some(600),
+                ..Default::default()
             },
             true,
             t0,
@@ -1311,6 +1386,7 @@ mod tests {
                 note: None,
                 event_id: None,
                 ttl_sec: Some(600),
+                ..Default::default()
             },
             true,
             t0 + 100,
@@ -1326,6 +1402,7 @@ mod tests {
                     note: Some("方案待确认".to_string()),
                     event_id: None,
                     ttl_sec: Some(600),
+                    ..Default::default()
                 },
                 true,
                 t0 + 200,
@@ -1348,6 +1425,7 @@ mod tests {
                     note: Some("单测全绿".to_string()),
                     event_id: Some("evt-1".to_string()),
                     ttl_sec: Some(600),
+                    ..Default::default()
                 },
                 true,
                 t0 + 300,
@@ -1385,6 +1463,7 @@ mod tests {
                     note: None,
                     event_id: None,
                     ttl_sec: Some(600),
+                    ..Default::default()
                 },
                 true,
                 t0 + 8000,
@@ -1409,6 +1488,7 @@ mod tests {
                     note: None,
                     event_id: None,
                     ttl_sec: Some(600),
+                    ..Default::default()
                 },
                 true,
                 t0 + 8500,
@@ -1439,6 +1519,7 @@ mod tests {
                     note: None,
                     event_id: Some("build-42".to_string()),
                     ttl_sec: Some(600),
+                    ..Default::default()
                 },
                 true,
                 t0,
@@ -1453,6 +1534,7 @@ mod tests {
                     note: None,
                     event_id: Some("build-42".to_string()),
                     ttl_sec: Some(600),
+                    ..Default::default()
                 },
                 true,
                 t0 + 500,
@@ -1473,6 +1555,7 @@ mod tests {
                         note: None,
                         event_id: Some(format!("evt-{i}")),
                         ttl_sec: Some(600),
+                        ..Default::default()
                     },
                     true,
                     t0 + (i as i64) * 1000,
@@ -1495,6 +1578,7 @@ mod tests {
                     note: None,
                     event_id: None,
                     ttl_sec: Some(600),
+                    ..Default::default()
                 },
                 false,
                 t0 + 20_000 + (i as i64) * 100,
@@ -1654,6 +1738,7 @@ mod tests {
                 note: Some("done".to_string()),
                 event_id: None,
                 ttl_sec: Some(60),
+                ..Default::default()
             },
             false,
             t0,
@@ -1755,5 +1840,123 @@ mod tests {
         );
         assert!(!core.lock().unwrap().running);
         drop(stalled);
+    }
+
+    #[test]
+    fn source_metadata_is_preserved_truncated_and_exposed_via_http_and_jump_target() {
+        let mut core = PetHookCore::default();
+        let t0 = 1_700_000_000_000_i64;
+
+        // 1. Initial event carries full source metadata (with oversized strings to test truncation)
+        let long_app = "A".repeat(80);
+        let long_bundle = "b".repeat(200);
+        let long_cwd = format!("/Users/zy/{}", "x".repeat(300));
+        let (st1, _) = core
+            .ingest_event(
+                IncomingHookEvent {
+                    agent_id: "claude:sess-1".to_string(),
+                    label: Some("Claude·ZMemo".to_string()),
+                    state: "coding".to_string(),
+                    note: Some("写代码".to_string()),
+                    source_app: Some(long_app),
+                    source_bundle_id: Some(long_bundle),
+                    source_cwd: Some(long_cwd),
+                    source_pid: Some(4321),
+                    ..Default::default()
+                },
+                false,
+                t0,
+            )
+            .unwrap();
+        let item1 = &st1.active_agents[0];
+        assert_eq!(item1.source_app.as_deref().unwrap().chars().count(), MAX_SOURCE_APP_CHARS);
+        assert_eq!(
+            item1.source_bundle_id.as_deref().unwrap().chars().count(),
+            MAX_SOURCE_BUNDLE_ID_CHARS
+        );
+        assert_eq!(item1.source_cwd.as_deref().unwrap().chars().count(), MAX_SOURCE_CWD_CHARS);
+        assert_eq!(item1.source_pid, Some(4321));
+
+        // 2. Follow-up event for same agent_id without source_* preserves prior non-empty metadata
+        let (st2, _) = core
+            .ingest_event(
+                IncomingHookEvent {
+                    agent_id: "claude:sess-1".to_string(),
+                    label: Some("Claude·ZMemo".to_string()),
+                    state: "needs_attention".to_string(),
+                    note: Some("等你确认".to_string()),
+                    source_app: None,
+                    source_bundle_id: Some("   ".to_string()),
+                    source_cwd: None,
+                    source_pid: Some(0),
+                    ..Default::default()
+                },
+                false,
+                t0 + 1000,
+            )
+            .unwrap();
+        let item2 = &st2.active_agents[0];
+        assert_eq!(item2.source_app, item1.source_app);
+        assert_eq!(item2.source_bundle_id, item1.source_bundle_id);
+        assert_eq!(item2.source_cwd, item1.source_cwd);
+        assert_eq!(item2.source_pid, Some(4321));
+
+        // 3. Second agent with lower priority -> resolve_jump_target(None) picks top priority (`needs_attention`)
+        core.ingest_event(
+            IncomingHookEvent {
+                agent_id: "cursor:conv-2".to_string(),
+                label: Some("Cursor·Web".to_string()),
+                state: "coding".to_string(),
+                source_app: Some("Cursor".to_string()),
+                source_bundle_id: Some("com.todesktop.230313mzl4w4u92".to_string()),
+                source_cwd: Some("/Users/zy/Web".to_string()),
+                source_pid: Some(8888),
+                ..Default::default()
+            },
+            false,
+            t0 + 2000,
+        )
+        .unwrap();
+
+        let top_target = core.resolve_jump_target(None, t0 + 2500).unwrap();
+        assert_eq!(top_target.agent_id, "claude:sess-1");
+        assert_eq!(top_target.source_pid, Some(4321));
+
+        let specific_target = core
+            .resolve_jump_target(Some("cursor:conv-2"), t0 + 2500)
+            .unwrap();
+        assert_eq!(specific_target.agent_id, "cursor:conv-2");
+        assert_eq!(specific_target.source_app.as_deref(), Some("Cursor"));
+        assert_eq!(
+            specific_target.source_bundle_id.as_deref(),
+            Some("com.todesktop.230313mzl4w4u92")
+        );
+        assert_eq!(specific_target.source_cwd.as_deref(), Some("/Users/zy/Web"));
+
+        // 4. HTTP POST /pet-hook deserializes camelCase source_* fields and returns them in DTO
+        let http_core = Arc::new(Mutex::new(PetHookCore {
+            enabled: true,
+            token: "tokSourceMetaTest1234567".to_string(),
+            ..Default::default()
+        }));
+        let handle =
+            HookServerHandle::start(0, Arc::clone(&http_core), None).expect("start server");
+        let port = handle.bound_port;
+        let payload = r#"{"agentId":"codex:s1","label":"Codex·ZMemo","state":"coding","sourceApp":"iTerm2","sourceBundleId":"com.googlecode.iterm2","sourceCwd":"/Users/zy/ZMemo","sourcePid":7777}"#;
+        let req = format!(
+            "POST /pet-hook HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-ZMemo-Token: tokSourceMetaTest1234567\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        let (code, body) = send_raw_http(port, &req);
+        assert_eq!(code, 200);
+        let dto: PetHookStatusDto = serde_json::from_str(&body).expect("parse status dto");
+        assert_eq!(dto.active_agents.len(), 1);
+        let a = &dto.active_agents[0];
+        assert_eq!(a.source_app.as_deref(), Some("iTerm2"));
+        assert_eq!(a.source_bundle_id.as_deref(), Some("com.googlecode.iterm2"));
+        assert_eq!(a.source_cwd.as_deref(), Some("/Users/zy/ZMemo"));
+        assert_eq!(a.source_pid, Some(7777));
+        handle.stop(&http_core);
     }
 }
