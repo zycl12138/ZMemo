@@ -1,6 +1,7 @@
 import type { GroupDto, NoteDto } from '../ipc/types';
 import { SKIN_MANIFESTS } from '../skins/registry';
 import type { ConcreteSkinId } from '../skins/types';
+import { formatPaletteNoteDisplay, isNotePrivate, PRIVACY_MASK_TITLE } from './privacyMask';
 import { richHtmlToPlainText } from './richtext';
 
 export type CommandPaletteActionId =
@@ -42,6 +43,7 @@ export interface CommandPaletteNoteItem {
   isPinned: boolean;
   isDone: boolean;
   isOverdue: boolean;
+  isPrivate: boolean;
 }
 
 export type CommandPaletteItem = CommandPaletteActionItem | CommandPaletteNoteItem;
@@ -159,7 +161,7 @@ function toNoteItem(
   nowMs: number
 ): CommandPaletteNoteItem {
   const rawTitle = note.title.trim();
-  const title =
+  const resolvedTitle =
     rawTitle ||
     plainText
       .split('\n')
@@ -168,17 +170,24 @@ function toNoteItem(
       ?.slice(0, 48) ||
     '无标题便签';
 
+  const plainSnippet = formatSnippet(plainText, resolvedTitle);
+  const display = formatPaletteNoteDisplay(
+    { title: resolvedTitle, isPrivate: note.isPrivate },
+    plainSnippet
+  );
+
   return {
     kind: 'note',
     id: `note:${note.id}`,
     noteId: note.id,
-    title,
-    snippet: formatSnippet(plainText, title),
+    title: display.title,
+    snippet: display.snippet,
     groupName: group ? group.name : null,
     groupColor: group ? group.color : null,
     isPinned: note.isPinned,
     isDone: note.isDone,
-    isOverdue: note.remindAt !== null && !note.isDone && note.remindAt < nowMs
+    isOverdue: note.remindAt !== null && !note.isDone && note.remindAt < nowMs,
+    isPrivate: display.masked
   };
 }
 
@@ -610,7 +619,7 @@ export function filterCommandPalette(
     });
 
     const topNotes = activeEligible.slice(0, EMPTY_QUERY_MAX_NOTES).map((note) => {
-      const plain = getFastPlainText(note.content);
+      const plain = isNotePrivate(note) ? '' : getFastPlainText(note.content);
       const group = note.groupId ? groupMap.get(note.groupId) ?? null : null;
       return toNoteItem(note, plain, group, nowMs);
     });
@@ -659,9 +668,11 @@ export function filterCommandPalette(
     const note = notes[i];
     if (note.deletedAt != null) continue;
 
+    const notePrivate = isNotePrivate(note);
     const titleLower = note.title.toLowerCase();
     const group = note.groupId ? groupMap.get(note.groupId) ?? null : null;
     const groupLower = group ? group.name.toLowerCase() : '';
+    const privacyLabelLower = PRIVACY_MASK_TITLE.toLowerCase();
 
     let plain: string | null = null;
     let plainLower: string | null = null;
@@ -687,6 +698,15 @@ export function filterCommandPalette(
       if (inGroup) {
         groupMatchCount += 1;
         continue;
+      }
+
+      if (notePrivate) {
+        if (privacyLabelLower.includes(tok)) {
+          groupMatchCount += 1;
+          continue;
+        }
+        matchedAll = false;
+        break;
       }
 
       if (note.content) {
@@ -743,7 +763,11 @@ export function filterCommandPalette(
   const totalMatchedNotes = scoredNotes.length;
   const topScoredNotes = scoredNotes.slice(0, SEARCH_MAX_NOTES);
   const noteItems = topScoredNotes.map((entry) => {
-    const plainText = entry.plain !== null ? entry.plain : getFastPlainText(entry.note.content);
+    const plainText = isNotePrivate(entry.note)
+      ? ''
+      : entry.plain !== null
+        ? entry.plain
+        : getFastPlainText(entry.note.content);
     return toNoteItem(entry.note, plainText, entry.group, nowMs);
   });
 

@@ -335,9 +335,11 @@
                 role="option"
                 aria-selected={activeIndex === idx}
                 data-palette-index={idx}
+                data-privacy-masked={item.isPrivate ? 'true' : 'false'}
                 class="cp-row"
                 class:is-active={activeIndex === idx}
                 class:is-done-note={item.isDone}
+                class:is-private-note={item.isPrivate}
                 onmouseenter={() => {
                   selectedIndex = idx;
                 }}
@@ -371,6 +373,9 @@
                   {/if}
                 </span>
                 <span class="cp-row-meta">
+                  {#if item.isPrivate}
+                    <span class="cp-pill is-private">隐私</span>
+                  {/if}
                   {#if item.isOverdue}
                     <span class="cp-pill is-danger">已过期</span>
                   {/if}
@@ -673,6 +678,17 @@
   .cp-pill.is-danger {
     color: var(--danger);
     font-weight: 600;
+  }
+
+  .cp-pill.is-private {
+    background: var(--bg-chip);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-muted);
+    font-weight: 500;
+  }
+
+  .cp-row.is-private-note .cp-row-title {
+    color: var(--text-secondary);
   }
 
   .cp-group-pill {
