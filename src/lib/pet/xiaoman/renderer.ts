@@ -21,6 +21,31 @@ import {
 
 export const MAX_CACHED_ATLASES = 5;
 
+type ExternalAtlasEvictor = () => void;
+const externalAtlasEvictors = new Set<ExternalAtlasEvictor>();
+
+/**
+ * Register a cycle-free callback to release decoded images from external pet renderers
+ * (such as local custom pet packs) whenever Xiaoman loads an atlas so total decoded
+ * atlas memory across the app strictly stays <= 5 atlases (< 12 MB).
+ */
+export function registerExternalAtlasEvictor(evictor: ExternalAtlasEvictor): () => void {
+  externalAtlasEvictors.add(evictor);
+  return () => {
+    externalAtlasEvictors.delete(evictor);
+  };
+}
+
+function evictExternalAtlases(): void {
+  for (const evictor of externalAtlasEvictors) {
+    try {
+      evictor();
+    } catch {
+      // Never allow an external evictor error to block Xiaoman rendering.
+    }
+  }
+}
+
 const atlasImages = new Map<AtlasId, HTMLImageElement>();
 const atlasPending = new Map<AtlasId, Promise<HTMLImageElement>>();
 const atlasLastUsed = new Map<AtlasId, number>();
@@ -55,6 +80,7 @@ export function isAtlasLoaded(id: AtlasId): boolean {
 }
 
 export async function loadAtlas(id: AtlasId): Promise<HTMLImageElement> {
+  evictExternalAtlases();
   const cached = atlasImages.get(id);
   if (cached) {
     atlasLastUsed.set(id, Date.now());
@@ -69,6 +95,7 @@ export async function loadAtlas(id: AtlasId): Promise<HTMLImageElement> {
       img.onload = () => {
         const done = (): void => {
           atlasPending.delete(id);
+          evictExternalAtlases();
           atlasImages.set(id, img);
           atlasLastUsed.set(id, Date.now());
           enforceAtlasCacheLimit(id);

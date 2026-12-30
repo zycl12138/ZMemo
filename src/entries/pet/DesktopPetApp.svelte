@@ -72,6 +72,7 @@
     DEFAULT_PET_GHOST_OPACITY,
     DEFAULT_PET_OPACITY,
     PET_SIZE_OPTIONS,
+    isCustomPetId,
     normalizePetAnim,
     normalizePetGhostOpacity,
     normalizePetOpacity,
@@ -84,6 +85,10 @@
     type PetPose,
     type PetSpecies
   } from '../../lib/pet/species';
+  import {
+    ensureCustomPetPacksLoaded,
+    getCustomPetPackByPetId
+  } from '../../lib/pet/customPack/store.svelte';
   import { isBigActionAnim } from '../../lib/pet/clickReaction';
   import { PET_CURSOR_VARS_STYLE } from '../../lib/pet/cursors';
   import { getClipHitbox, type ClipId } from '../../lib/pet/xiaoman/clips';
@@ -391,19 +396,29 @@
       (settings.resolvedPlatform === 'windows' || settings.resolvedPlatform === 'macos')
   );
   const resolvedSkin = $derived(resolveSkinId(settings.skinId, settings.resolvedPlatform));
+  const customPack = $derived(getCustomPetPackByPetId(settings.petId));
   const species = $derived.by((): PetSpecies | null => {
     if (settings.petId === 'none') return null;
-    return resolvePetSpecies(settings.petId, resolvedSkin) ?? 'puppy';
+    return resolvePetSpecies(settings.petId, resolvedSkin, customPack?.habitProfile) ?? 'puppy';
   });
-  const speciesLabel = $derived(species ? SPECIES_SHORT_LABELS[species] : '小狗');
+  const speciesLabel = $derived(
+    customPack ? customPack.name : species ? SPECIES_SHORT_LABELS[species] : '小狗'
+  );
   const currentPetSize = $derived<PetSize>(normalizePetSize(settings.petSize));
   // Mirrors the in-window pet: with interaction off it only rests quietly.
   const petInteractive = $derived(settings.petInteractive !== false);
   const spriteWidth = $derived(
     Math.round(
-      petState.spriteWidth ?? resolvePetSpriteWidth(settings.petSize, settings.petId)
+      petState.spriteWidth ??
+        resolvePetSpriteWidth(settings.petSize, settings.petId, customPack?.defaultWidth)
     )
   );
+
+  $effect(() => {
+    if (isCustomPetId(settings.petId)) {
+      void ensureCustomPetPacksLoaded().catch(() => {});
+    }
+  });
   const stageSize = $derived(
     Math.round(petState.windowSize ?? resolvePetWindowSize(spriteWidth))
   );
@@ -1581,6 +1596,33 @@
     maxW: number,
     maxH: number
   ): PetHitRegion | null {
+    if (customPack) {
+      const canvasEl = root.querySelector<HTMLCanvasElement>('.pet-custom-wrap canvas');
+      const rect = canvasEl?.getBoundingClientRect();
+      if (rect && rect.width > 4 && rect.height > 4) {
+        const isLowPose = visualPose === 'lie' || effectivePose === 'sleep';
+        const x0 = 0.14;
+        const x1 = 0.86;
+        const y0 = isLowPose ? 0.36 : 0.14;
+        const y1 = Math.min(1, Math.max(0.85, customPack.groundY || 0.95));
+        const rx = rect.x - stageRect.x + x0 * rect.width - PET_HIT_PAD_PX;
+        const ry = rect.y - stageRect.y + y0 * rect.height - PET_HIT_PAD_PX;
+        const rr = rect.x - stageRect.x + x1 * rect.width + PET_HIT_PAD_PX;
+        const rb = rect.y - stageRect.y + y1 * rect.height + PET_HIT_PAD_PX;
+        const x = Math.max(0, rx);
+        const y = Math.max(0, ry);
+        const width = Math.min(maxW, rr) - x;
+        const height = Math.min(maxH, rb) - y;
+        if (width > 2 && height > 2) {
+          const radius = Math.min(
+            Math.round(Math.min(width, height) * 0.28),
+            width * 0.5,
+            height * 0.5
+          );
+          return { x, y, width, height, radius };
+        }
+      }
+    }
     if (species === 'xiaoman') {
       const canvasEl = root.querySelector<HTMLCanvasElement>('.pet-xiaoman-wrap canvas');
       const rect = canvasEl?.getBoundingClientRect();
@@ -1736,6 +1778,8 @@
       !isDesktopPetMode ||
       !species;
     void [
+      customPack?.id,
+      customPack?.updatedAtMs,
       stageSize,
       rootWidth,
       rootHeight,
@@ -3173,7 +3217,7 @@
         class:is-petting={livePetting && !effectiveDragging}
         class:is-perched={isPerchedOnZmemo}
         class:is-drop-target={isDropTarget}
-        class:is-anim-land={effectiveAnim === 'land' && species !== 'xiaoman'}
+        class:is-anim-land={effectiveAnim === 'land' && species !== 'xiaoman' && !customPack}
         style={landImpactVars}
         title={actorTitle}
         aria-label="ZMemo 全桌面宠物，拖拽抛投、单击互动、双击快捷动作、拖入文本快记、右键打开菜单"
@@ -3203,9 +3247,11 @@
               class={`desktop-turn-wrap ${turnAnimClass}`}
               class:is-xiaoman-turn={species === 'xiaoman'}
             >
-              <span class="desktop-flip" class:is-facing-left={facingLeft}>
+              <span class="desktop-flip" class:is-facing-left={facingLeft && !customPack}>
                 <PetSprite
                   {species}
+                  {customPack}
+                  {facingLeft}
                   pose={effectivePose}
                   anim={effectiveAnim}
                   eyeX={petEyeX}
@@ -3222,7 +3268,11 @@
                   typingPace={petState.typingPace ?? 'normal'}
                   sleeping={isSleeping}
                   dormant={docHidden}
-                  peek={xiaomanPeekMode}
+                  peek={xiaomanPeekMode ||
+                    (Boolean(customPack) &&
+                      (petState.skitProp === 'box-hide' ||
+                        petState.skitProp === 'peek-edge' ||
+                        isTaxiInCar))}
                   onvisualpose={(p) => {
                     visualPose = p;
                   }}

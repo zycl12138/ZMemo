@@ -57,7 +57,11 @@
   } from '../../lib/ipc/types';
   import { formatCompanionDaysLabel, getTodayDateString } from '../../lib/pet/memory';
   import { getDialogueProvider, type PetDialogueContext } from '../../lib/pet/dialogueProvider';
-  import { normalizePetId, resolvePetSpecies, type PetSpecies } from '../../lib/pet/species';
+  import { isCustomPetId, normalizePetId, resolvePetSpecies, type PetSpecies } from '../../lib/pet/species';
+  import {
+    ensureCustomPetPacksLoaded,
+    getCustomPetPackByPetId
+  } from '../../lib/pet/customPack/store.svelte';
   import xiaomanAvatar from '../../lib/pet/xiaoman/assets/avatar.webp';
   import {
     PET_AVATAR_CAT_SVG,
@@ -316,9 +320,23 @@
   let prevHookPort = 47891;
 
   const resolvedSkin = $derived(resolveSkinId(settings.skinId, settings.resolvedPlatform));
+  const activeCustomPack = $derived(getCustomPetPackByPetId(settings.petId));
   const activePetSpecies = $derived<PetSpecies>(
-    resolvePetSpecies(normalizePetId(settings.petId), resolvedSkin) ?? 'puppy'
+    resolvePetSpecies(
+      normalizePetId(settings.petId),
+      resolvedSkin,
+      activeCustomPack?.habitProfile
+    ) ?? 'puppy'
   );
+  const activePetDisplayName = $derived(
+    activeCustomPack ? activeCustomPack.name : SPECIES_NAMES[activePetSpecies]
+  );
+
+  $effect(() => {
+    if (isCustomPetId(settings.petId)) {
+      void ensureCustomPetPacksLoaded().catch(() => {});
+    }
+  });
   const currentFocusMode = $derived<PetFocusMode>(settings.petFocusMode ?? 'normal');
   const maxDateValue = $derived(petMemory?.todayDate || getTodayDateString());
   const birthdayPillLabel = $derived.by(() => {
@@ -1413,7 +1431,9 @@
     >
       <div class="hub-identity">
         <div class="hub-avatar-ring" aria-hidden="true">
-          {#if activePetSpecies === 'xiaoman'}
+          {#if activeCustomPack && activeCustomPack.previewUrl}
+            <img src={activeCustomPack.previewUrl} width="28" height="28" alt="" draggable="false" />
+          {:else if activePetSpecies === 'xiaoman'}
             <img src={xiaomanAvatar} width="28" height="28" alt="" draggable="false" />
           {:else if activePetSpecies === 'cat'}
             {@html PET_AVATAR_CAT_SVG}
@@ -1425,7 +1445,7 @@
         </div>
         <div class="hub-title-block">
           <div class="hub-title-row">
-            <h1 class="hub-title">{SPECIES_NAMES[activePetSpecies]}</h1>
+            <h1 class="hub-title">{activePetDisplayName}</h1>
             <span class="hub-level-pill">Lv.{rpg.level}</span>
           </div>
           <div class="hub-sub-row">
@@ -1500,7 +1520,7 @@
         {#if anniversaryOpen}
           <section class="hub-card hub-anniversary-card" aria-label="伙伴纪念日">
             <div class="hub-card-head">
-              <h2 class="hub-card-title">🎂 {SPECIES_NAMES[activePetSpecies]}的纪念日</h2>
+              <h2 class="hub-card-title">🎂 {activePetDisplayName}的纪念日</h2>
               <button
                 type="button"
                 class="hub-btn is-small"
@@ -1584,7 +1604,7 @@
         <section class="hub-card hub-greeting-card" aria-label="伙伴悄悄话">
           <div class="hub-greeting-row">
             <div class="hub-greeting-body">
-              <span class="hub-greeting-tag">💬 {SPECIES_NAMES[activePetSpecies]}想对你说</span>
+              <span class="hub-greeting-tag">💬 {activePetDisplayName}想对你说</span>
               <p class="hub-greeting-text">
                 {greetingLine || '今天也在桌角乖乖陪着你，慢慢来就好～'}
               </p>

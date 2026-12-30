@@ -1,7 +1,9 @@
 <script lang="ts">
   import { untrack } from 'svelte';
+  import type { CustomPetPackDto } from '../ipc/types';
   import type { PetAnim, PetPose, PetSpecies } from './species';
   import PetSvgLayer from './PetSvgLayer.svelte';
+  import CustomPetSprite from './customPack/CustomPetSprite.svelte';
   import {
     buildMorphQueue,
     computeSwapEnvelope,
@@ -48,6 +50,10 @@
     onvisualpose?: (visualPose: PetPose) => void;
     /** Optional callback reporting Xiaoman's active clip so desktop silhouette hit-testing stays tight. */
     onxiaomanclip?: (clip: ClipId) => void;
+    /** Active local custom pet pack (when selected via `custom:<id>`). */
+    customPack?: CustomPetPackDto | null;
+    /** Horizontal facing hint for standalone/custom pack rendering. */
+    facingLeft?: boolean;
   }
 
   let {
@@ -72,7 +78,9 @@
     lookX = 0,
     lookY = 0,
     onvisualpose,
-    onxiaomanclip
+    onxiaomanclip,
+    customPack = null,
+    facingLeft = false
   }: Props = $props();
 
   const renderWidth = $derived(size ?? (compact ? 42 : 52));
@@ -128,6 +136,7 @@
   let pendingBounceSnap: VisualSnap | null = null;
   let prevTarget: {
     species: PetSpecies;
+    customPackId: string | null;
     pose: PetPose;
     anim: PetAnim;
     mode: 'normal' | 'empty';
@@ -516,6 +525,7 @@
 
   $effect(() => {
     const curSpecies = species;
+    const curCustomPackId = customPack?.id ?? null;
     const curPose = pose;
     const curAnim = anim;
     const curMode = mode;
@@ -524,14 +534,42 @@
     untrack(() => {
       const hidden = typeof document !== 'undefined' && document.hidden;
       const prev = prevTarget;
-      prevTarget = { species: curSpecies, pose: curPose, anim: curAnim, mode: curMode };
+      prevTarget = {
+        species: curSpecies,
+        customPackId: curCustomPackId,
+        pose: curPose,
+        anim: curAnim,
+        mode: curMode
+      };
 
-      // Xiaoman owns its own WebGL transitions in the sibling workspace; keep pass-through untouched
+      // Local custom pet packs own their 2D canvas zero-ghosting transitions
+      if (curCustomPackId !== null) {
+        clearAllPending();
+        resetTransformImmediate();
+        reportVisualPose(curPose);
+        if (prev && prev.customPackId !== curCustomPackId && !hidden && curMode === 'normal') {
+          fadeToggle = !fadeToggle;
+          speciesFadeClass = fadeToggle ? 'is-species-in-a' : 'is-species-in-b';
+          const dur = prefersReducedMotion() ? 105 : 210;
+          clearSpeciesTimer = setTimeout(() => {
+            clearSpeciesTimer = null;
+            speciesFadeClass = '';
+          }, dur + 25);
+        }
+        return;
+      }
+
+      // Xiaoman owns its own 2D canvas transitions; keep pass-through untouched
       if (curSpecies === 'xiaoman') {
         clearAllPending();
         resetTransformImmediate();
         reportVisualPose(curPose);
-        if (prev && prev.species !== 'xiaoman' && !hidden && curMode === 'normal') {
+        if (
+          prev &&
+          (prev.species !== 'xiaoman' || prev.customPackId !== null) &&
+          !hidden &&
+          curMode === 'normal'
+        ) {
           fadeToggle = !fadeToggle;
           speciesFadeClass = fadeToggle ? 'is-species-in-a' : 'is-species-in-b';
           const dur = prefersReducedMotion() ? 105 : 210;
@@ -553,8 +591,8 @@
         return;
       }
 
-      // Switching from Xiaoman -> SVG pet: clean single-layer fade-in
-      if (prev.species === 'xiaoman') {
+      // Switching from Xiaoman or Custom Pack -> SVG pet: clean single-layer fade-in
+      if (prev.species === 'xiaoman' || prev.customPackId !== null) {
         clearAllPending();
         shownOverride = { species: curSpecies, pose: curPose, anim: curAnim };
         resetTransformImmediate();
@@ -667,15 +705,37 @@
   );
 
   const displayedBranchKey = $derived(
-    species === 'xiaoman'
-      ? 'xiaoman'
-      : mode === 'empty'
-        ? `${species}:empty`
-        : resolveSvgBranchKey(shown.species, shown.pose, shown.anim)
+    customPack
+      ? `custom:${customPack.id}`
+      : species === 'xiaoman'
+        ? 'xiaoman'
+        : mode === 'empty'
+          ? `${species}:empty`
+          : resolveSvgBranchKey(shown.species, shown.pose, shown.anim)
   );
 </script>
 
-{#if species === 'xiaoman'}
+{#if customPack}
+  <span
+    class={`pet-custom-wrap ${speciesFadeClass}`}
+    style={mode === 'empty'
+      ? 'width:88px;height:76px;'
+      : `width:${renderWidth}px;height:${renderHeight}px;`}
+  >
+    <CustomPetSprite
+      pack={customPack}
+      pose={mode === 'empty' ? 'sleep' : pose}
+      anim={mode === 'empty' ? 'none' : anim}
+      width={mode === 'empty' ? 88 : renderWidth}
+      height={mode === 'empty' ? 76 : renderHeight}
+      {facingLeft}
+      paused={dormant}
+      {peek}
+      sleeping={mode === 'empty' ? true : sleeping}
+      {moveSpeed}
+    />
+  </span>
+{:else if species === 'xiaoman'}
   <span
     class={`pet-xiaoman-wrap ${speciesFadeClass}`}
     style={mode === 'empty'
@@ -729,7 +789,8 @@
 {/if}
 
 <style>
-  .pet-xiaoman-wrap {
+  .pet-xiaoman-wrap,
+  .pet-custom-wrap {
     position: relative;
     display: inline-flex;
     align-items: flex-end;
