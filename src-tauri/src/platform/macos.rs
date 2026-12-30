@@ -938,6 +938,7 @@ define_class!(
         #[unsafe(method(workspaceContextChanged:))]
         fn workspace_context_changed(&self, _notification: &NSNotification) {
             invalidate_fullscreen_cache();
+            crate::platform::active_app::handle_macos_app_activated(&self.ivars().app);
         }
 
         #[unsafe(method(mouseEntered:))]

@@ -23,6 +23,7 @@
     isTauriRuntime,
     listGroups,
     listNotes,
+    listRunningApps,
     onInWindowPetHost,
     onNotesChanged,
     onPetSignal,
@@ -34,6 +35,7 @@
     resizeSticky,
     setStickyAlwaysOnTop,
     setStickyBackdrop,
+    setStickyBoundApp,
     setStickyClickThrough,
     setStickySkin,
     startStickyDrag,
@@ -47,6 +49,7 @@
     InWindowPetHostDto,
     NoteDto,
     RemindRepeat,
+    RunningAppDto,
     StickyWindowDto,
     UnlistenFn,
     UpdateNoteInput
@@ -141,6 +144,10 @@
   let listItems = $state<NoteDto[]>([]);
   let loading = $state(true);
   let skinPickerOpen = $state(false);
+  let appPickerOpen = $state(false);
+  let runningApps = $state<RunningAppDto[]>([]);
+  let loadingRunningApps = $state(false);
+  let savingBoundApp = $state(false);
   let celebrating = $state(false);
   let quickAdd = $state('');
   let quickParseBypassed = $state(false);
@@ -217,6 +224,7 @@
   let closingSticky = $state(false);
   let closeCommitted = false;
   let contentRefreshSeq = 0;
+  let appListFetchSeq = 0;
   let addingQuickNote = false;
   let compositionEndedAt = 0;
 
@@ -225,15 +233,18 @@
   );
   // Chrome only appears while the mouse hovers the capsule, never just because the input is focused
   const composeChromeVisible = $derived(
-    (composeHovered && composeChromeArmed) || skinPickerOpen || resizeOrigin !== null
+    (composeHovered && composeChromeArmed) || skinPickerOpen || appPickerOpen || resizeOrigin !== null
   );
   const effectiveSkinSetting = $derived(sticky?.skinId ?? settings.skinId);
   const resolvedSkin = $derived(resolveSkinId(effectiveSkinSetting, settings.resolvedPlatform));
   const isComposeMode = $derived(sticky?.targetType === 'compose');
   const isClickThrough = $derived(Boolean(sticky?.clickThrough));
+  const isAppBound = $derived(Boolean(sticky?.boundAppId));
+  const boundAppLabel = $derived(sticky?.boundAppName || sticky?.boundAppId || '');
   const windowOpacity = $derived(
     !isClickThrough &&
       (skinPickerOpen ||
+        appPickerOpen ||
         composeGroupPickerOpen ||
         resizeOrigin ||
         (appearance.restoreOnHover && (composeHovered || cardHovered)))
@@ -451,9 +462,31 @@
     void resolvedSkin;
     void showWindowPet;
     void skinPickerOpen;
+    void appPickerOpen;
     void composeGroupPickerOpen;
     void composeInlineCalc;
     return trackSurfaces(cardEl, isComposeMode && !composeChromeVisible);
+  });
+
+  // Only bind outside-click / Escape dismissal while the app-binding menu is open (0 idle listeners).
+  $effect(() => {
+    if (!appPickerOpen || typeof window === 'undefined') return;
+    const onPointerDown = (event: PointerEvent): void => {
+      const target = event.target as HTMLElement | null;
+      if (target?.closest('[data-app-picker]')) return;
+      appPickerOpen = false;
+    };
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
+        appPickerOpen = false;
+      }
+    };
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
   });
 
   function setSingleDirty(dirty: boolean): void {
@@ -611,6 +644,7 @@
     const onBlur = (): void => {
       windowBlurred = true;
       skinPickerOpen = false;
+      appPickerOpen = false;
     };
     const onFocus = (): void => {
       windowBlurred = false;
@@ -664,10 +698,20 @@
                   sticky = reloaded;
                   if (reloaded.clickThrough) {
                     skinPickerOpen = false;
+                    appPickerOpen = false;
                     composeGroupPickerOpen = false;
                     composeHovered = false;
                     cardHovered = false;
                   }
+                })
+                .catch(() => {});
+              return;
+            }
+            if (evt.reason === 'sticky-bound-app-updated' && stickyId) {
+              void getStickyWindow(stickyId)
+                .then((reloaded) => {
+                  if (!active || !reloaded) return;
+                  sticky = reloaded;
                 })
                 .catch(() => {});
               return;
@@ -686,6 +730,7 @@
               remoteSleeping = evt.sleeping;
               if (evt.sleeping) {
                 skinPickerOpen = false;
+                appPickerOpen = false;
               }
             }
           }),
@@ -875,7 +920,7 @@
 
   // Typing inside the capsule keeps it frameless, even if the cursor rests over it
   function quietComposeChromeForTyping(): void {
-    if (skinPickerOpen) return;
+    if (skinPickerOpen || appPickerOpen) return;
     composeTypingQuietAt = { ...composeLastPointer };
     disarmComposeChrome();
   }
@@ -1395,6 +1440,54 @@
     }
   }
 
+  function isCurrentBoundApp(appId: string): boolean {
+    const current = sticky?.boundAppId?.trim().toLowerCase();
+    return Boolean(current && current === appId.trim().toLowerCase());
+  }
+
+  async function toggleAppPicker(): Promise<void> {
+    if (appPickerOpen) {
+      appPickerOpen = false;
+      return;
+    }
+    skinPickerOpen = false;
+    appPickerOpen = true;
+    loadingRunningApps = true;
+    const seq = ++appListFetchSeq;
+    try {
+      const apps = await listRunningApps();
+      if (seq === appListFetchSeq) {
+        runningApps = apps;
+      }
+    } catch (err) {
+      if (seq === appListFetchSeq) {
+        runningApps = [];
+        showStickyActionError(`获取运行中的应用失败：${formatStickyError(err)}`);
+      }
+    } finally {
+      if (seq === appListFetchSeq) {
+        loadingRunningApps = false;
+      }
+    }
+  }
+
+  async function handleSelectBoundApp(
+    appId: string | null,
+    appName: string | null
+  ): Promise<void> {
+    if (!sticky || savingBoundApp) return;
+    savingBoundApp = true;
+    try {
+      sticky = await setStickyBoundApp(sticky.id, appId, appName);
+      appPickerOpen = false;
+      dismissStickyActionError();
+    } catch (err) {
+      showStickyActionError(`设置按应用显隐失败：${formatStickyError(err)}`);
+    } finally {
+      savingBoundApp = false;
+    }
+  }
+
   async function handleToggleOnTop(): Promise<void> {
     if (!sticky) return;
     try {
@@ -1412,6 +1505,7 @@
       const updated = await setStickyClickThrough(sticky.id, next);
       if (next) {
         skinPickerOpen = false;
+        appPickerOpen = false;
         composeGroupPickerOpen = false;
         composeHovered = false;
         cardHovered = false;
@@ -1598,6 +1692,73 @@
   {/if}
 {/snippet}
 
+{#snippet appBindingMenu(isCompose: boolean)}
+  <div
+    class={isCompose ? 'compose-app-popover is-compose-box zm-scroll' : 'app-picker-popover zm-scroll'}
+    data-app-picker
+    role="menu"
+    aria-label="按应用自动显隐"
+  >
+    <div class="app-picker-header">
+      <span>仅在所选应用前台时自动显示</span>
+      {#if isCompose}
+        <button
+          type="button"
+          class="mini-tool is-compact-tool"
+          aria-label="关闭应用选择"
+          onclick={() => {
+            appPickerOpen = false;
+          }}
+        >
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+            <path d={ICONS.close} />
+          </svg>
+        </button>
+      {/if}
+    </div>
+
+    {#if isAppBound}
+      <button
+        type="button"
+        class="app-picker-unbind"
+        disabled={savingBoundApp}
+        onclick={() => void handleSelectBoundApp(null, null)}
+      >
+        <span>解除绑定（始终显示）</span>
+      </button>
+    {/if}
+
+    {#if loadingRunningApps}
+      <div class="app-picker-empty">正在检测运行中的应用…</div>
+    {:else if runningApps.length === 0}
+      <div class="app-picker-empty">暂未检测到其他运行中的应用</div>
+    {:else}
+      <div class="app-picker-list">
+        {#each runningApps as app (app.appId)}
+          <button
+            type="button"
+            role="menuitemradio"
+            aria-checked={isCurrentBoundApp(app.appId)}
+            class="app-picker-item"
+            class:is-selected={isCurrentBoundApp(app.appId)}
+            disabled={savingBoundApp}
+            title={app.appName}
+            onclick={() => void handleSelectBoundApp(app.appId, app.appName)}
+          >
+            <span class="app-picker-name">{app.appName}</span>
+            {#if app.isRecent}
+              <span class="app-picker-recent">刚刚</span>
+            {/if}
+            {#if isCurrentBoundApp(app.appId)}
+              <span class="app-picker-check" aria-hidden="true">✓</span>
+            {/if}
+          </button>
+        {/each}
+      </div>
+    {/if}
+  </div>
+{/snippet}
+
 {#snippet transparencyControls()}
   <div class="opacity-controls">
     <label class="opacity-slider">
@@ -1720,6 +1881,10 @@
         </div>
       {/if}
 
+      {#if appPickerOpen && sticky}
+        {@render appBindingMenu(true)}
+      {/if}
+
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div
         bind:this={cardEl}
@@ -1753,9 +1918,21 @@
             <svg viewBox="0 0 16 16" width="11" height="11" fill="currentColor" class="grip-icon" aria-hidden="true">
               <path d={ICONS.grip} />
             </svg>
+            {#if isAppBound}
+              <button
+                type="button"
+                class="bound-app-badge is-compose-badge"
+                data-app-picker
+                title={`仅在「${boundAppLabel}」前台时显示 · 点击管理`}
+                onclick={() => void toggleAppPicker()}
+              >
+                <span aria-hidden="true">📌</span>
+                <span class="bound-app-badge-text">{boundAppLabel}</span>
+              </button>
+            {/if}
           </div>
 
-          <div class="toolbar-actions is-compose-actions" class:is-visible={skinPickerOpen}>
+          <div class="toolbar-actions is-compose-actions" class:is-visible={skinPickerOpen || appPickerOpen}>
             {#if canShowWindowPet}
               <button
                 type="button"
@@ -1784,11 +1961,31 @@
               title="皮肤与透明度"
               aria-expanded={skinPickerOpen}
               onclick={() => {
+                appPickerOpen = false;
                 skinPickerOpen = !skinPickerOpen;
               }}
             >
               <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
                 <path d={ICONS.palette} />
+              </svg>
+            </button>
+
+            <button
+              type="button"
+              class="mini-tool is-compact-tool"
+              class:is-active={isAppBound || appPickerOpen}
+              data-app-picker
+              title={isAppBound
+                ? `仅在「${boundAppLabel}」前台时显示 · 点击管理`
+                : '按应用自动显隐（仅在指定应用前台时显示）'}
+              aria-label="按应用自动显隐"
+              aria-expanded={appPickerOpen}
+              onclick={() => void toggleAppPicker()}
+            >
+              <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="2" y="2.75" width="12" height="10.5" rx="2" />
+                <path d="M2 6h12" />
+                <circle cx="8" cy="9.6" r="1.35" />
               </svg>
             </button>
 
@@ -1908,6 +2105,7 @@
                 void handleQuickAddNote(e.shiftKey);
               } else if (e.key === 'Escape') {
                 skinPickerOpen = false;
+                appPickerOpen = false;
               }
               if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key !== 'Escape' && e.key !== 'Shift') {
                 quietComposeChromeForTyping();
@@ -1989,9 +2187,21 @@
           {:else}
             <span class="sticky-label">便签</span>
           {/if}
+          {#if isAppBound}
+            <button
+              type="button"
+              class="bound-app-badge"
+              data-app-picker
+              title={`仅在「${boundAppLabel}」前台时显示 · 点击管理`}
+              onclick={() => void toggleAppPicker()}
+            >
+              <span aria-hidden="true">📌</span>
+              <span class="bound-app-badge-text">{boundAppLabel}</span>
+            </button>
+          {/if}
         </div>
 
-        <div class="toolbar-actions" class:is-visible={skinPickerOpen}>
+        <div class="toolbar-actions" class:is-visible={skinPickerOpen || appPickerOpen}>
           {#if canShowWindowPet}
             <button
               type="button"
@@ -2020,11 +2230,31 @@
             title="皮肤与透明度"
             aria-expanded={skinPickerOpen}
             onclick={() => {
+              appPickerOpen = false;
               skinPickerOpen = !skinPickerOpen;
             }}
           >
             <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
               <path d={ICONS.palette} />
+            </svg>
+          </button>
+
+          <button
+            type="button"
+            class="mini-tool"
+            class:is-active={isAppBound || appPickerOpen}
+            data-app-picker
+            title={isAppBound
+              ? `仅在「${boundAppLabel}」前台时显示 · 点击管理`
+              : '按应用自动显隐（仅在指定应用前台时显示）'}
+            aria-label="按应用自动显隐"
+            aria-expanded={appPickerOpen}
+            onclick={() => void toggleAppPicker()}
+          >
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2" y="2.75" width="12" height="10.5" rx="2" />
+              <path d="M2 6h12" />
+              <circle cx="8" cy="9.6" r="1.35" />
             </svg>
           </button>
 
@@ -2101,6 +2331,11 @@
             </button>
           {/each}
         </div>
+      {/if}
+
+      <!-- Per-Sticky Foreground App Binding Popover -->
+      {#if appPickerOpen && sticky}
+        {@render appBindingMenu(false)}
       {/if}
 
       <!-- Body -->
@@ -2656,6 +2891,7 @@
   .sticky-card.is-compose-card:not(.is-frameless),
   .compose-input-row,
   .compose-skin-strip,
+  .compose-app-popover,
   .sticky-inline-calc-bar.is-compose-calc {
     pointer-events: auto;
   }
@@ -3020,6 +3256,43 @@
     font-size: var(--zm-font-meta, 11px);
     font-weight: 600;
     color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .bound-app-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    max-width: 112px;
+    padding: 1px 6px;
+    border: 1px solid transparent;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1.45;
+    font-family: inherit;
+    cursor: pointer;
+    min-width: 0;
+    flex-shrink: 1;
+    transition: border-color 140ms ease, background-color 140ms ease;
+  }
+
+  .bound-app-badge:hover {
+    border-color: var(--accent);
+  }
+
+  .bound-app-badge.is-compose-badge {
+    max-width: 124px;
+    padding: 0 5px;
+    font-size: 9.5px;
+  }
+
+  .bound-app-badge-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .toolbar-actions {
@@ -3132,6 +3405,146 @@
 
   .opt-swatch.is-auto {
     background: linear-gradient(135deg, #f5f6fa 50%, #1e2028 50%);
+  }
+
+  .app-picker-popover,
+  .compose-app-popover {
+    z-index: 26;
+    background: var(--bg-popover);
+    -webkit-backdrop-filter: blur(24px);
+    backdrop-filter: blur(24px);
+    border: 1px solid var(--border-subtle);
+    border-radius: 10px;
+    box-shadow: var(--shadow-popover);
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    color: var(--text-primary);
+  }
+
+  .app-picker-popover {
+    position: absolute;
+    top: 34px;
+    right: 8px;
+    width: min(228px, calc(100% - 16px));
+    max-height: min(256px, calc(100% - 42px));
+  }
+
+  .compose-app-popover {
+    position: absolute;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    max-height: calc(100% - 6px);
+    border-radius: 12px;
+  }
+
+  .app-picker-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 2px 4px 4px;
+    border-bottom: 1px solid var(--border-subtle);
+    font-size: 10.5px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .app-picker-unbind {
+    border: 1px solid rgba(229, 72, 77, 0.28);
+    border-radius: 7px;
+    background: rgba(229, 72, 77, 0.08);
+    color: var(--danger, #e5484d);
+    font-size: 11px;
+    font-weight: 600;
+    font-family: inherit;
+    padding: 5px 8px;
+    text-align: left;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color 140ms ease, border-color 140ms ease;
+  }
+
+  .app-picker-unbind:hover:not(:disabled) {
+    background: rgba(229, 72, 77, 0.14);
+    border-color: rgba(229, 72, 77, 0.45);
+  }
+
+  .app-picker-unbind:disabled,
+  .app-picker-item:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+
+  .app-picker-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .app-picker-item {
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 11.5px;
+    font-family: inherit;
+    padding: 5px 7px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    text-align: left;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+
+  .app-picker-item:hover:not(:disabled) {
+    background: var(--bg-chip);
+  }
+
+  .app-picker-item.is-selected {
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .app-picker-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .app-picker-recent {
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--bg-chip);
+    color: var(--text-muted);
+    font-size: 9.5px;
+    font-weight: 600;
+    line-height: 1.5;
+    flex-shrink: 0;
+  }
+
+  .app-picker-item.is-selected .app-picker-recent {
+    background: rgba(255, 255, 255, 0.18);
+    color: var(--accent);
+  }
+
+  .app-picker-check {
+    font-size: 11px;
+    font-weight: 700;
+    flex-shrink: 0;
+  }
+
+  .app-picker-empty {
+    padding: 10px 6px;
+    text-align: center;
+    font-size: 11px;
+    color: var(--text-muted);
   }
 
   .sticky-body {
@@ -3798,6 +4211,9 @@
     .toolbar-actions,
     .mini-tool,
     .skin-opt,
+    .bound-app-badge,
+    .app-picker-unbind,
+    .app-picker-item,
     .compose-swatch-btn,
     .compose-input-row,
     .list-filter-chip,
