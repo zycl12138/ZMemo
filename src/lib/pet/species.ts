@@ -1,7 +1,43 @@
-import type { DesktopPetPose, PetFocusMode, PetId, PetSize } from '../ipc/types';
+import type {
+  BuiltinPetId,
+  CustomPetId,
+  DesktopPetPose,
+  PetFocusMode,
+  PetId,
+  PetPackHabitProfile,
+  PetSize
+} from '../ipc/types';
 import type { ConcreteSkinId } from '../skins/types';
 
-export type { PetId, PetSize };
+export type { BuiltinPetId, CustomPetId, PetId, PetSize };
+export const CUSTOM_PET_ID_PREFIX = 'custom:' as const;
+export const BUILTIN_PET_IDS: readonly BuiltinPetId[] = [
+  'auto',
+  'none',
+  'puppy',
+  'cat',
+  'pixel',
+  'xiaoman'
+];
+const PET_PACK_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+
+export function isValidPetPackId(packId: string | null | undefined): boolean {
+  if (!packId) return false;
+  if (!PET_PACK_ID_RE.test(packId)) return false;
+  return !(BUILTIN_PET_IDS as readonly string[]).includes(packId);
+}
+
+export function parseCustomPetPackId(petId: string | null | undefined): string | null {
+  if (!petId) return null;
+  const trimmed = petId.trim();
+  if (!trimmed.startsWith(CUSTOM_PET_ID_PREFIX)) return null;
+  const packId = trimmed.slice(CUSTOM_PET_ID_PREFIX.length);
+  return isValidPetPackId(packId) ? packId : null;
+}
+
+export function isCustomPetId(petId: string | null | undefined): petId is CustomPetId {
+  return parseCustomPetPackId(petId) !== null;
+}
 export type PetSpecies = 'puppy' | 'cat' | 'pixel' | 'xiaoman';
 export type HabitProfile = 'cat' | 'puppy' | 'pixel';
 export type PetContext = 'drawer' | 'sticky' | 'compose' | 'empty' | 'desktop';
@@ -51,7 +87,7 @@ export type PetAnim =
   | 'pixel-charge';
 
 export interface PetOptionMeta {
-  id: PetId;
+  id: BuiltinPetId;
   label: string;
   title: string;
 }
@@ -95,17 +131,29 @@ export function normalizePetSize(petSize: string | null | undefined): PetSize {
 
 /**
  * Default logical sprite width (px) when `petSize === 'auto'`, resolved by pet ID.
- * Preserves 68px for the SVG pets; the photo pet `xiaoman` needs 140px for its fur to read.
+ * Preserves 68px for the SVG pets; the photo pet `xiaoman` needs 140px; custom packs default to 100px
+ * (or their manifest's clamped `defaultWidth` when provided).
  */
-export function autoPetWidthForId(petId: string | null | undefined): number {
-  const normalized = petId?.trim().toLowerCase() ?? '';
+export function autoPetWidthForId(
+  petId: string | null | undefined,
+  customDefaultWidth?: number | null
+): number {
+  const trimmed = petId?.trim() ?? '';
+  if (isCustomPetId(trimmed)) {
+    if (typeof customDefaultWidth === 'number' && Number.isFinite(customDefaultWidth)) {
+      return Math.max(68, Math.min(180, Math.round(customDefaultWidth)));
+    }
+    return 100;
+  }
+  const normalized = trimmed.toLowerCase();
   if (normalized === 'xiaoman') return 140;
   return 68;
 }
 
 export function resolvePetSpriteWidth(
   petSize: string | null | undefined,
-  petId: string | null | undefined
+  petId: string | null | undefined,
+  customDefaultWidth?: number | null
 ): number {
   switch (normalizePetSize(petSize)) {
     case 'small':
@@ -117,7 +165,7 @@ export function resolvePetSpriteWidth(
     case 'xlarge':
       return 180;
     default:
-      return autoPetWidthForId(petId);
+      return autoPetWidthForId(petId, customDefaultWidth);
   }
 }
 
@@ -133,9 +181,10 @@ export function resolvePetWindowSize(spriteWidth: number): number {
 export function resolveInWindowPetWidth(
   context: PetContext,
   petSize: string | null | undefined,
-  petId: string | null | undefined
+  petId: string | null | undefined,
+  customDefaultWidth?: number | null
 ): number {
-  const desktopWidth = resolvePetSpriteWidth(petSize, petId);
+  const desktopWidth = resolvePetSpriteWidth(petSize, petId, customDefaultWidth);
   if (context === 'drawer') {
     if (desktopWidth <= 68) return 52;
     if (desktopWidth <= 100) return 64;
@@ -156,25 +205,36 @@ export function resolveInWindowPetWidth(
 }
 
 export function normalizePetId(petId: string | null | undefined): PetId {
+  const trimmed = petId?.trim() ?? '';
   if (
-    petId === 'auto' ||
-    petId === 'none' ||
-    petId === 'puppy' ||
-    petId === 'cat' ||
-    petId === 'pixel' ||
-    petId === 'xiaoman'
+    trimmed === 'auto' ||
+    trimmed === 'none' ||
+    trimmed === 'puppy' ||
+    trimmed === 'cat' ||
+    trimmed === 'pixel' ||
+    trimmed === 'xiaoman'
   ) {
-    return petId;
+    return trimmed;
+  }
+  if (isCustomPetId(trimmed)) {
+    return trimmed;
   }
   return 'auto';
 }
 
 export function resolvePetSpecies(
   petId: string | null | undefined,
-  skinId: ConcreteSkinId
+  skinId: ConcreteSkinId,
+  customHabitProfile?: PetPackHabitProfile | null
 ): PetSpecies | null {
   const normalized = normalizePetId(petId);
   if (normalized === 'none') return null;
+  if (isCustomPetId(normalized)) {
+    if (customHabitProfile === 'puppy' || customHabitProfile === 'pixel') {
+      return customHabitProfile;
+    }
+    return 'cat';
+  }
   if (
     normalized === 'puppy' ||
     normalized === 'cat' ||
@@ -199,13 +259,21 @@ export function resolvePetSpecies(
 
 /**
  * Map any `petId` + `skinId` to a species habit table.
- * The real-photo pet `xiaoman` shares the `cat` habit table.
+ * The real-photo pet `xiaoman` shares the `cat` habit table; custom packs use their configured profile.
  */
 export function resolveHabitProfile(
   petId: string | null | undefined,
-  skinId: ConcreteSkinId
+  skinId: ConcreteSkinId,
+  customHabitProfile?: PetPackHabitProfile | null
 ): HabitProfile {
-  const normalized = petId?.trim().toLowerCase() ?? '';
+  const trimmed = petId?.trim() ?? '';
+  if (isCustomPetId(trimmed)) {
+    if (customHabitProfile === 'puppy' || customHabitProfile === 'pixel') {
+      return customHabitProfile;
+    }
+    return 'cat';
+  }
+  const normalized = trimmed.toLowerCase();
   if (normalized === 'cat' || normalized === 'xiaoman') return 'cat';
   if (normalized === 'puppy') return 'puppy';
   if (normalized === 'pixel') return 'pixel';

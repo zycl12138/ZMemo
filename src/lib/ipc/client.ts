@@ -11,6 +11,7 @@ import {
   mockConsumePetMealFeed,
   mockCreateGroup,
   mockCreateNote,
+  mockDeleteCustomPetPack,
   mockDeleteGroup,
   mockDeleteNote,
   mockDeleteNoteAttachment,
@@ -46,8 +47,10 @@ import {
   mockGetSettings,
   mockGetStickyWindow,
   mockGetSyncStatus,
+  mockImportCustomPetPack,
   mockImportNotesJson,
   mockInstallUpdate,
+  mockListCustomPetPacks,
   mockListDeletedNotes,
   mockListGroups,
   mockListNotes,
@@ -55,6 +58,7 @@ import {
   mockListStickyWindows,
   mockListen,
   mockOpenExternalUrl,
+  mockOpenPetPacksDir,
   mockOpenStickyWindow,
   mockPetDragEnd,
   mockPetDragMove,
@@ -84,7 +88,8 @@ import {
   mockUpdateNote,
   mockUpdatePetDates,
   mockUpdateSettings,
-  resolveMockAttachmentUrl
+  resolveMockAttachmentUrl,
+  resolveMockPetPackAssetUrl
 } from './mock';
 import {
   EVENT_CLIPBOARD_CAPTURED,
@@ -102,6 +107,7 @@ import {
   EVENT_PET_MENU_DISMISS,
   EVENT_PET_CURSOR_PROXIMITY,
   EVENT_PET_OPACITY_PREVIEW,
+  EVENT_PET_PACKS_CHANGED,
   EVENT_PET_RPG_CHANGED,
   EVENT_PET_SIGNAL,
   EVENT_REMINDER_STATE,
@@ -116,6 +122,9 @@ import {
   type ClipboardCaptureResultDto,
   type CreateGroupInput,
   type CreateNoteInput,
+  type CustomPetPackDto,
+  type CustomPetPacksListDto,
+  type DeleteCustomPetPackResultDto,
   type DesktopPetAction,
   type DesktopPetStateDto,
   type DetectedAgentHookDto,
@@ -132,6 +141,7 @@ import {
   type GroupDto,
   type HookJumpResultDto,
   type InWindowPetHostDto,
+  type ImportPetPackInput,
   type InstallUpdateOptions,
   type ListNotesQuery,
   type MysteryBoxRewardDto,
@@ -351,6 +361,62 @@ export function resolveAttachmentUrl(filename: string): string {
   return detectInitialPlatform() === 'windows'
     ? `http://zmemo-att.localhost/${safe}`
     : `zmemo-att://localhost/${safe}`;
+}
+
+export function resolvePetPackAssetUrl(
+  packId: string,
+  relPath: string,
+  version?: number
+): string {
+  const safeId = packId.trim();
+  const safePath = relPath.trim().replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!safeId || !safePath) return '';
+  if (!isTauriRuntime()) {
+    return resolveMockPetPackAssetUrl(safeId, safePath);
+  }
+  const encodedPath = safePath
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+  const suffix = typeof version === 'number' && Number.isFinite(version) && version > 0 ? `?v=${Math.round(version)}` : '';
+  return detectInitialPlatform() === 'windows'
+    ? `http://zmemo-pet.localhost/${encodeURIComponent(safeId)}/${encodedPath}${suffix}`
+    : `zmemo-pet://localhost/${encodeURIComponent(safeId)}/${encodedPath}${suffix}`;
+}
+
+export async function listCustomPetPacks(): Promise<CustomPetPacksListDto> {
+  if (!isTauriRuntime()) return mockListCustomPetPacks();
+  return invoke<CustomPetPacksListDto>('list_custom_pet_packs');
+}
+
+export async function importCustomPetPack(
+  input: ImportPetPackInput
+): Promise<CustomPetPackDto> {
+  if (!isTauriRuntime()) return mockImportCustomPetPack(input);
+  return invoke<CustomPetPackDto>('import_custom_pet_pack', { input });
+}
+
+export async function deleteCustomPetPack(
+  packId: string
+): Promise<DeleteCustomPetPackResultDto> {
+  if (!isTauriRuntime()) return mockDeleteCustomPetPack(packId);
+  return invoke<DeleteCustomPetPackResultDto>('delete_custom_pet_pack', { packId });
+}
+
+export async function openPetPacksDir(): Promise<string> {
+  if (!isTauriRuntime()) return mockOpenPetPacksDir();
+  return invoke<string>('open_pet_packs_dir');
+}
+
+export async function onPetPacksChanged(
+  handler: (list: CustomPetPacksListDto) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return mockListen<CustomPetPacksListDto>(EVENT_PET_PACKS_CHANGED, handler);
+  }
+  return listen<CustomPetPacksListDto>(EVENT_PET_PACKS_CHANGED, (event) =>
+    handler(event.payload)
+  );
 }
 
 // ============================================================

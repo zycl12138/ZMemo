@@ -6,7 +6,41 @@ export type DrawerResizeEdge = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw'
 export type StickyTargetType = 'note' | 'group' | 'list' | 'compose';
 export type ExportFormat = 'markdown' | 'json';
 export type RemindRepeat = 'daily' | 'weekdays' | 'weekly' | 'monthly';
-export type PetId = 'auto' | 'none' | 'puppy' | 'cat' | 'pixel' | 'xiaoman';
+export type BuiltinPetId = 'auto' | 'none' | 'puppy' | 'cat' | 'pixel' | 'xiaoman';
+export type CustomPetId = `custom:${string}`;
+export type PetId = BuiltinPetId | CustomPetId;
+export type PetPackHabitProfile = 'cat' | 'puppy' | 'pixel';
+export type PetPackFacing = 'right' | 'left';
+export type PetPackStateKey =
+  | 'idle'
+  | 'stand'
+  | 'sit'
+  | 'lie'
+  | 'loaf'
+  | 'sleep'
+  | 'walk'
+  | 'run'
+  | 'trot'
+  | 'happy'
+  | 'worried'
+  | 'climb'
+  | 'dangle'
+  | 'fall'
+  | 'eat'
+  | 'petted'
+  | 'peek'
+  | 'blink_purr'
+  | 'stand_to_lie'
+  | 'stretch'
+  | 'groom'
+  | 'yawn'
+  | 'knead'
+  | 'scratch'
+  | 'bat_paw'
+  | 'belly_roll'
+  | 'pounce'
+  | 'alert'
+  | 'pout';
 export type PetMode = 'in-window' | 'desktop';
 export type PetSize = 'auto' | 'small' | 'medium' | 'large' | 'xlarge';
 export type PetActivityLevel = 'quiet' | 'balanced' | 'lively';
@@ -770,6 +804,60 @@ export interface PetOpacityPreviewPayload {
   petGhostOpacity?: number;
 }
 
+export interface PetPackStateSpecDto {
+  src: string;
+  cols: number;
+  rows: number;
+  frameCount: number;
+  fps: number;
+  loop: boolean;
+}
+
+export interface CustomPetPackDto {
+  id: string;
+  petId: CustomPetId;
+  name: string;
+  author?: string | null;
+  version?: string | null;
+  description?: string | null;
+  schemaVersion: number;
+  previewSrc: string;
+  previewUrl: string;
+  defaultWidth: number;
+  habitProfile: PetPackHabitProfile;
+  groundY: number;
+  facing: PetPackFacing;
+  smoothTransition: boolean;
+  walkSpeedRef: number;
+  idleMicroActions: boolean;
+  updatedAtMs: number;
+  totalBytes: number;
+  fileCount: number;
+  animated: boolean;
+  states: Record<string, PetPackStateSpecDto>;
+}
+
+export interface ImportPetPackFileInput {
+  relPath: string;
+  dataBase64: string;
+}
+
+export interface ImportPetPackInput {
+  packIdHint?: string | null;
+  files: ImportPetPackFileInput[];
+}
+
+export interface CustomPetPacksListDto {
+  packsDir: string;
+  packs: CustomPetPackDto[];
+  warnings: string[];
+}
+
+export interface DeleteCustomPetPackResultDto {
+  deleted: boolean;
+  fallbackPetId?: PetId | null;
+}
+
 export const EVENT_NOTES_CHANGED = 'zmemo://notes-changed' as const;
 export const EVENT_CLIPBOARD_CAPTURED = 'zmemo://clipboard-captured' as const;
 export const EVENT_DRAWER_STATE = 'zmemo://drawer-state' as const;
@@ -795,5 +883,6 @@ export const EVENT_PET_OPACITY_PREVIEW = 'zmemo://pet-opacity-preview' as const;
 export const EVENT_PET_HOOK_CHANGED = 'zmemo://pet-hook-changed' as const;
 export const EVENT_PET_MENU_DISMISS = 'zmemo://pet-menu-dismiss' as const;
 export const EVENT_PET_CURSOR_PROXIMITY = 'zmemo://pet-cursor-proximity' as const;
+export const EVENT_PET_PACKS_CHANGED = 'zmemo://pet-packs-changed' as const;
 
 export type UnlistenFn = () => void;

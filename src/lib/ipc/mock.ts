@@ -8,6 +8,7 @@ import {
   EVENT_PET_FOCUS_CHANGED,
   EVENT_PET_MEMORY_CHANGED,
   EVENT_PET_OPACITY_PREVIEW,
+  EVENT_PET_PACKS_CHANGED,
   EVENT_PET_SIGNAL,
   EVENT_REMINDER_STATE,
   EVENT_SETTINGS_CHANGED,
@@ -19,6 +20,9 @@ import {
   type ClipboardCaptureResultDto,
   type CreateGroupInput,
   type CreateNoteInput,
+  type CustomPetPackDto,
+  type CustomPetPacksListDto,
+  type DeleteCustomPetPackResultDto,
   type DesktopPetAction,
   type DesktopPetPose,
   type DesktopPetStateDto,
@@ -33,6 +37,7 @@ import {
   type InWindowPetHostDto,
   type InWindowPetTargetDto,
   type InWindowPetTargetKind,
+  type ImportPetPackInput,
   type InstallUpdateOptions,
   type ListDensity,
   type ListNotesQuery,
@@ -53,6 +58,7 @@ import {
   type PetMicroEventDto,
   type PetMode,
   type PetOpacityPreviewPayload,
+  type PetPackStateSpecDto,
   type PetSceneBadgeKind,
   type PetSignalKind,
   type PetSize,
@@ -250,9 +256,7 @@ function readUrlPetPreview(): {
 
 const urlPetPreview = readUrlPetPreview();
 const previewSpeciesForInit: PetSpecies =
-  urlPetPreview.petId && urlPetPreview.petId !== 'auto' && urlPetPreview.petId !== 'none'
-    ? urlPetPreview.petId
-    : 'puppy';
+  resolvePetSpecies(urlPetPreview.petId, 'creamy-puppy') ?? 'puppy';
 const initialMockSpriteWidth = resolveMockPetSpriteWidth(
   urlPetPreview.petSize ?? 'auto',
   urlPetPreview.petId ?? 'auto'
@@ -3909,4 +3913,152 @@ export function restoreMockPetMemorySnapshot(raw: unknown): void {
   persistMockMemory(merged);
   const sp = resolveMockConcreteSpecies();
   emitEvent(EVENT_PET_MEMORY_CHANGED, buildMockMemorySummary(merged, sp));
+}
+
+// ============================================================
+// Mock Local Custom Pet Sprite Packs (Browser Preview)
+// ============================================================
+
+const mockCustomPetPacks = new Map<string, CustomPetPackDto>();
+const mockCustomPetAssets = new Map<string, string>();
+
+export function resolveMockPetPackAssetUrl(packId: string, relPath: string): string {
+  return mockCustomPetAssets.get(`${packId}/${relPath}`) ?? '';
+}
+
+export async function mockListCustomPetPacks(): Promise<CustomPetPacksListDto> {
+  const packs = Array.from(mockCustomPetPacks.values()).sort((a, b) =>
+    a.name.localeCompare(b.name, 'zh-CN')
+  );
+  return {
+    packsDir: '(browser-preview)/pet-packs',
+    packs,
+    warnings: []
+  };
+}
+
+export async function mockImportCustomPetPack(
+  input: ImportPetPackInput
+): Promise<CustomPetPackDto> {
+  const manifestFile = input.files.find(
+    (f) => f.relPath.replace(/\\/g, '/').replace(/^\/+/, '') === 'manifest.json'
+  );
+  if (!manifestFile) {
+    throw new Error('图集包缺少根目录 manifest.json');
+  }
+  const rawJson = atob(manifestFile.dataBase64.split(',').pop() ?? '');
+  const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+  const rawId =
+    (typeof parsed.id === 'string' && parsed.id.trim()) ||
+    (input.packIdHint ?? '').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-');
+  const id = rawId.replace(/^[^a-z0-9]+/, '').slice(0, 48);
+  if (!id || !/^[a-z0-9][a-z0-9_-]{0,47}$/.test(id)) {
+    throw new Error('无效的图集包 ID（需使用小写字母、数字、- 或 _）');
+  }
+  const name =
+    typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name.trim().slice(0, 32) : id;
+  const rawStates =
+    parsed.states && typeof parsed.states === 'object'
+      ? (parsed.states as Record<string, Record<string, unknown>>)
+      : {};
+  const states: Record<string, PetPackStateSpecDto> = {};
+  for (const [k, v] of Object.entries(rawStates)) {
+    if (!v || typeof v.src !== 'string' || !v.src.trim()) continue;
+    const cols = Math.max(1, Math.min(32, Number(v.cols) || 1));
+    const rows = Math.max(1, Math.min(32, Number(v.rows) || 1));
+    const frameCount = Math.max(1, Math.min(cols * rows, Number(v.frameCount) || cols * rows));
+    const rawFps = Number(v.fps) || 8;
+    const isIdleLike = k === 'idle' || k === 'stand' || k === 'sit' || k === 'lie' || k === 'loaf' || k === 'sleep';
+    const fps = Math.max(0.5, Math.min(isIdleLike ? 5 : 24, rawFps));
+    states[k] = {
+      src: v.src.replace(/\\/g, '/').replace(/^\/+/, ''),
+      cols,
+      rows,
+      frameCount,
+      fps,
+      loop: v.loop !== false
+    };
+  }
+  if (!states.idle) {
+    throw new Error('manifest.json 的 states 至少需包含 idle 状态');
+  }
+  let totalBytes = 0;
+  for (const file of input.files) {
+    const clean = file.relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+    const b64 = file.dataBase64.split(',').pop() ?? '';
+    totalBytes += Math.floor((b64.length * 3) / 4);
+    const ext = clean.split('.').pop()?.toLowerCase();
+    const mime =
+      ext === 'png'
+        ? 'image/png'
+        : ext === 'webp'
+          ? 'image/webp'
+          : ext === 'svg'
+            ? 'image/svg+xml'
+            : null;
+    if (mime) {
+      mockCustomPetAssets.set(`${id}/${clean}`, `data:${mime};base64,${b64}`);
+    }
+  }
+  const previewSrc =
+    typeof parsed.preview === 'string' && parsed.preview.trim()
+      ? parsed.preview.replace(/\\/g, '/').replace(/^\/+/, '')
+      : states.idle.src;
+  const now = Date.now();
+  const pack: CustomPetPackDto = {
+    id,
+    petId: `custom:${id}`,
+    name,
+    author: typeof parsed.author === 'string' ? parsed.author.trim() || null : null,
+    version: typeof parsed.version === 'string' ? parsed.version.trim() || null : null,
+    description: typeof parsed.description === 'string' ? parsed.description.trim() || null : null,
+    schemaVersion: Number(parsed.schemaVersion) || 1,
+    previewSrc,
+    previewUrl: resolveMockPetPackAssetUrl(id, previewSrc),
+    defaultWidth: Math.max(68, Math.min(180, Number(parsed.defaultWidth) || 100)),
+    habitProfile:
+      parsed.habitProfile === 'puppy' || parsed.habitProfile === 'pixel'
+        ? parsed.habitProfile
+        : 'cat',
+    groundY: Math.max(0.5, Math.min(1, Number(parsed.groundY) || 0.95)),
+    facing: parsed.facing === 'left' ? 'left' : 'right',
+    smoothTransition: parsed.smoothTransition !== false,
+    walkSpeedRef: Math.max(24, Math.min(240, Number(parsed.walkSpeedRef) || 72)),
+    idleMicroActions: parsed.idleMicroActions !== false,
+    updatedAtMs: now,
+    totalBytes,
+    fileCount: input.files.length,
+    animated: Object.keys(states).length > 1 || Object.values(states).some((s) => s.frameCount > 1),
+    states
+  };
+  mockCustomPetPacks.set(id, pack);
+  const list = await mockListCustomPetPacks();
+  emitEvent(EVENT_PET_PACKS_CHANGED, list);
+  return pack;
+}
+
+export async function mockDeleteCustomPetPack(
+  packId: string
+): Promise<DeleteCustomPetPackResultDto> {
+  const deleted = mockCustomPetPacks.delete(packId);
+  for (const key of Array.from(mockCustomPetAssets.keys())) {
+    if (key.startsWith(`${packId}/`)) {
+      mockCustomPetAssets.delete(key);
+    }
+  }
+  const store = readStore();
+  let fallbackPetId: PetId | null = null;
+  if (store.settings.petId === `custom:${packId}`) {
+    store.settings.petId = 'auto';
+    fallbackPetId = 'auto';
+    persistStore(store);
+    emitEvent(EVENT_SETTINGS_CHANGED, { ...store.settings });
+  }
+  const list = await mockListCustomPetPacks();
+  emitEvent(EVENT_PET_PACKS_CHANGED, list);
+  return { deleted, fallbackPetId };
+}
+
+export async function mockOpenPetPacksDir(): Promise<string> {
+  return '(browser-preview)/pet-packs';
 }

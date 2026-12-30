@@ -1,4 +1,5 @@
 use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const VALID_SKIN_IDS: &[&str] = &[
@@ -37,6 +38,8 @@ pub fn now_ms() -> i64 {
 }
 
 pub const VALID_PET_IDS: &[&str] = &["auto", "none", "puppy", "cat", "pixel", "xiaoman"];
+pub const CUSTOM_PET_ID_PREFIX: &str = "custom:";
+pub const MAX_PET_PACK_ID_LEN: usize = 48;
 pub const VALID_PET_MODES: &[&str] = &["in-window", "desktop"];
 pub const VALID_PET_SIZES: &[&str] = &["auto", "small", "medium", "large", "xlarge"];
 pub const VALID_PET_ACTIVITY_LEVELS: &[&str] = &["quiet", "balanced", "lively"];
@@ -86,8 +89,33 @@ pub fn is_valid_skin_id(skin_id: &str) -> bool {
     VALID_SKIN_IDS.contains(&skin_id)
 }
 
+pub fn is_valid_pet_pack_id(pack_id: &str) -> bool {
+    if pack_id.is_empty() || pack_id.len() > MAX_PET_PACK_ID_LEN {
+        return false;
+    }
+    if VALID_PET_IDS.contains(&pack_id) {
+        return false;
+    }
+    let bytes = pack_id.as_bytes();
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        return false;
+    }
+    bytes.iter().all(|&b| {
+        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'
+    })
+}
+
+pub fn parse_custom_pet_pack_id(pet_id: &str) -> Option<&str> {
+    let rest = pet_id.strip_prefix(CUSTOM_PET_ID_PREFIX)?;
+    if is_valid_pet_pack_id(rest) {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
 pub fn is_valid_pet_id(pet_id: &str) -> bool {
-    VALID_PET_IDS.contains(&pet_id)
+    VALID_PET_IDS.contains(&pet_id) || parse_custom_pet_pack_id(pet_id).is_some()
 }
 
 pub fn is_valid_pet_mode(pet_mode: &str) -> bool {
@@ -249,9 +277,13 @@ pub fn generate_pet_hook_token() -> String {
 }
 
 /// Default logical sprite width (px) when `petSize == "auto"`, resolved by pet ID.
-/// SVG pets stay at 68px; the real-photo pet `xiaoman` needs 140px for its fur to read.
+/// SVG pets stay at 68px; the real-photo pet `xiaoman` needs 140px; custom sprite packs default to 100px.
 pub fn auto_pet_width_for_id(pet_id: &str) -> f64 {
-    match pet_id.trim().to_lowercase().as_str() {
+    let trimmed = pet_id.trim();
+    if parse_custom_pet_pack_id(trimmed).is_some() {
+        return 100.0;
+    }
+    match trimmed.to_lowercase().as_str() {
         "xiaoman" => 140.0,
         _ => 68.0,
     }
@@ -1303,4 +1335,83 @@ pub struct ReminderCardItemDto {
 pub struct ReminderCardStateDto {
     pub items: Vec<ReminderCardItemDto>,
     pub revision: u64,
+}
+
+// ============================================================
+// Local Custom Pet Sprite Packs (Wave 3 #7)
+// ============================================================
+
+pub const EVENT_PET_PACKS_CHANGED: &str = "zmemo://pet-packs-changed";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PetPackStateSpecDto {
+    pub src: String,
+    pub cols: u16,
+    pub rows: u16,
+    pub frame_count: u16,
+    pub fps: f32,
+    #[serde(rename = "loop")]
+    pub loop_anim: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomPetPackDto {
+    pub id: String,
+    pub pet_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub schema_version: u32,
+    pub preview_src: String,
+    pub preview_url: String,
+    pub default_width: u16,
+    pub habit_profile: String,
+    pub ground_y: f32,
+    pub facing: String,
+    pub smooth_transition: bool,
+    pub walk_speed_ref: f32,
+    pub idle_micro_actions: bool,
+    pub updated_at_ms: i64,
+    pub total_bytes: u64,
+    pub file_count: usize,
+    pub animated: bool,
+    pub states: BTreeMap<String, PetPackStateSpecDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportPetPackFileInput {
+    pub rel_path: String,
+    pub data_base64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportPetPackInput {
+    #[serde(default)]
+    pub pack_id_hint: Option<String>,
+    pub files: Vec<ImportPetPackFileInput>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomPetPacksListDto {
+    pub packs_dir: String,
+    pub packs: Vec<CustomPetPackDto>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteCustomPetPackResultDto {
+    pub deleted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_pet_id: Option<String>,
 }

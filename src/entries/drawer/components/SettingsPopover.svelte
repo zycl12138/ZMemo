@@ -18,6 +18,7 @@
   } from '../../../lib/ipc';
   import type {
     AppSettingsDto,
+    BuiltinPetId,
     ClipboardCaptureMode,
     DockSide,
     ExportFormat,
@@ -61,7 +62,7 @@
   import { copyPlainText } from '../../../lib/utils/clipboard';
   import { shortDeviceId } from '../../../lib/utils/format';
 
-  const PET_AVATARS: Record<PetId, string> = {
+  const PET_AVATARS: Record<BuiltinPetId, string> = {
     auto: PET_AVATAR_AUTO_SVG,
     puppy: PET_AVATAR_PUPPY_SVG,
     cat: PET_AVATAR_CAT_SVG,
