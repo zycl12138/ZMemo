@@ -50,6 +50,37 @@ pub const VALID_LIST_DENSITIES: &[&str] = &["compact", "comfortable", "spacious"
 pub const VALID_REMINDER_AUTO_DISMISS_SECONDS: &[i32] = &[0, 15, 30];
 pub const VALID_REMINDER_PET_ADVANCE_MINUTES: &[i32] = &[0, 3, 5, 10];
 pub const VALID_STICKY_TARGET_TYPES: &[&str] = &["note", "group", "list", "compose"];
+pub const VALID_CLIPBOARD_CAPTURE_MODES: &[&str] = &["drawer", "sticky"];
+pub const ERR_SHORTCUT_CONFLICT: &str = "快捷键冲突：不能与已有全局快捷键重复";
+
+pub fn is_valid_clipboard_capture_mode(mode: &str) -> bool {
+    VALID_CLIPBOARD_CAPTURE_MODES.contains(&mode)
+}
+
+pub fn normalize_clipboard_capture_mode(mode: &str) -> String {
+    let trimmed = mode.trim().to_ascii_lowercase();
+    if is_valid_clipboard_capture_mode(&trimmed) {
+        trimmed
+    } else {
+        default_clipboard_capture_mode()
+    }
+}
+
+/// Case-insensitive duplicate check across non-empty global shortcut strings.
+pub fn validate_distinct_shortcut_strings(shortcuts: &[&str]) -> Result<(), String> {
+    let mut seen: Vec<String> = Vec::with_capacity(shortcuts.len());
+    for raw in shortcuts {
+        let normalized = raw.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            continue;
+        }
+        if seen.iter().any(|existing| existing == &normalized) {
+            return Err(ERR_SHORTCUT_CONFLICT.to_string());
+        }
+        seen.push(normalized);
+    }
+    Ok(())
+}
 
 pub fn is_valid_skin_id(skin_id: &str) -> bool {
     VALID_SKIN_IDS.contains(&skin_id)
@@ -368,6 +399,10 @@ pub struct AppSettingsDto {
     pub global_shortcut: String,
     #[serde(default = "default_click_through_shortcut")]
     pub click_through_shortcut: String,
+    #[serde(default = "default_clipboard_capture_shortcut")]
+    pub clipboard_capture_shortcut: String,
+    #[serde(default = "default_clipboard_capture_mode")]
+    pub clipboard_capture_mode: String,
     #[serde(default)]
     pub sound_enabled: bool,
     #[serde(default)]
@@ -498,6 +533,14 @@ fn default_global_shortcut() -> String {
 
 fn default_click_through_shortcut() -> String {
     "Alt+Shift+P".to_string()
+}
+
+fn default_clipboard_capture_shortcut() -> String {
+    "Alt+Shift+V".to_string()
+}
+
+fn default_clipboard_capture_mode() -> String {
+    "drawer".to_string()
 }
 
 fn default_true() -> bool {
@@ -647,6 +690,8 @@ impl Default for AppSettingsDto {
             auto_archive_done_hours: default_auto_archive_done_hours(),
             global_shortcut: default_global_shortcut(),
             click_through_shortcut: default_click_through_shortcut(),
+            clipboard_capture_shortcut: default_clipboard_capture_shortcut(),
+            clipboard_capture_mode: default_clipboard_capture_mode(),
             sound_enabled: false,
             content_protected: false,
             show_in_dock_or_taskbar: true,
@@ -825,6 +870,10 @@ pub struct UpdateSettingsInput {
     pub global_shortcut: Option<String>,
     #[serde(default)]
     pub click_through_shortcut: Option<String>,
+    #[serde(default)]
+    pub clipboard_capture_shortcut: Option<String>,
+    #[serde(default)]
+    pub clipboard_capture_mode: Option<String>,
     #[serde(default)]
     pub sound_enabled: Option<bool>,
     #[serde(default)]

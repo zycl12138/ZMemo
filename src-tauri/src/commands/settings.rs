@@ -125,16 +125,25 @@ fn update_settings_inner(
         .map(str::trim)
         .unwrap_or(previous.click_through_shortcut.as_str())
         .to_string();
+    let next_clipboard_shortcut = input
+        .clipboard_capture_shortcut
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or(previous.clipboard_capture_shortcut.as_str())
+        .to_string();
     let shortcuts_changed = next_drawer_shortcut != previous.global_shortcut
-        || next_ct_shortcut != previous.click_through_shortcut;
+        || next_ct_shortcut != previous.click_through_shortcut
+        || next_clipboard_shortcut != previous.clipboard_capture_shortcut;
 
     if shortcuts_changed {
         if let Err(err) = drawer::replace_app_shortcuts(
             app,
             &next_drawer_shortcut,
             &next_ct_shortcut,
+            &next_clipboard_shortcut,
             &previous.global_shortcut,
             &previous.click_through_shortcut,
+            &previous.clipboard_capture_shortcut,
         ) {
             if autostart_changed.is_some() {
                 let _ = apply_os_autostart(app, previous.launch_at_login);
@@ -157,8 +166,10 @@ fn update_settings_inner(
                     app,
                     &previous.global_shortcut,
                     &previous.click_through_shortcut,
+                    &previous.clipboard_capture_shortcut,
                     &next_drawer_shortcut,
                     &next_ct_shortcut,
+                    &next_clipboard_shortcut,
                 );
             }
             if autostart_changed.is_some() {

@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use ulid::Ulid;
 
@@ -8,15 +9,234 @@ use crate::db::repository::is_valid_attachment_filename;
 use crate::db::{
     CreateGroupInput, CreateNoteInput, FileExportDto, GroupDto, ListNotesQuery,
     NoteBackupImportPreviewDto, NoteBackupImportResultDto, NoteDto, NoteRepository,
-    NotesChangedPayload, SavedAttachmentDto, UpdateGroupInput, UpdateNoteInput,
+    NotesChangedPayload, OpenStickyWindowInput, SavedAttachmentDto, UpdateGroupInput,
+    UpdateNoteInput,
 };
+use crate::platform::clipboard::{read_system_clipboard, ClipboardContent};
 use crate::platform::tray::refresh_tray_badge;
 use crate::state::AppState;
 
 const EVENT_NOTES_CHANGED: &str = "zmemo://notes-changed";
+pub const EVENT_CLIPBOARD_CAPTURED: &str = "zmemo://clipboard-captured";
 const ERR_REMIND_AT_PAST: &str = "提醒时间必须晚于当前时间";
 const MAX_ATTACHMENT_BYTES: usize = 5 * 1024 * 1024;
 const MAX_EXTERNAL_URL_LEN: usize = 2048;
+const CLIPBOARD_TITLE_MAX_CHARS: usize = 72;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipboardCaptureResultDto {
+    pub ok: bool,
+    pub kind: String, // "text" | "image" | "empty"
+    pub note_id: Option<String>,
+    pub title: Option<String>,
+    pub opened_sticky: bool,
+    pub message: String,
+}
+
+/// Split raw clipboard text into `(title, content)` for note creation.
+///
+/// - Trims outer whitespace; returns `None` if empty.
+/// - First non-empty line trimmed:
+///   - If `<= 72` chars: used as `title`, remaining lines trimmed as `content`.
+///   - If `> 72` chars: truncated cleanly at char boundary + `"…"` as `title`,
+///     keeping the full trimmed text in `content`.
+pub(crate) fn split_clipboard_text_to_note(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines = normalized.lines();
+    let first_line = loop {
+        match lines.next() {
+            Some(line) => {
+                let candidate = line.trim();
+                if !candidate.is_empty() {
+                    break candidate;
+                }
+            }
+            None => return None,
+        }
+    };
+
+    if first_line.chars().count() <= CLIPBOARD_TITLE_MAX_CHARS {
+        let rest = lines.collect::<Vec<_>>().join("\n");
+        let content = rest.trim().to_string();
+        Some((first_line.to_string(), content))
+    } else {
+        let prefix: String = first_line.chars().take(CLIPBOARD_TITLE_MAX_CHARS).collect();
+        let title = format!("{}…", prefix.trim_end());
+        Some((title, normalized))
+    }
+}
+
+pub(crate) fn save_note_attachment_bytes(
+    app: &AppHandle,
+    bytes: &[u8],
+) -> Result<SavedAttachmentDto, String> {
+    if bytes.is_empty() {
+        return Err("图片数据为空".to_string());
+    }
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
+        return Err("单张图片不能超过 5 MB".to_string());
+    }
+    let ext = detect_image_extension(bytes)
+        .ok_or_else(|| "仅支持 PNG、JPEG 或 WebP 格式图片".to_string())?;
+
+    let dir = attachments_dir(app)?;
+    fs::create_dir_all(&dir).map_err(|e| format!("failed to create attachments dir: {e}"))?;
+
+    let filename = format!("{}.{ext}", Ulid::new().to_string().to_ascii_lowercase());
+    let path = dir.join(&filename);
+    fs::write(&path, bytes).map_err(|e| format!("failed to save attachment: {e}"))?;
+
+    Ok(SavedAttachmentDto {
+        url: attachment_protocol_url(&filename),
+        filename,
+        size_bytes: bytes.len(),
+    })
+}
+
+pub fn capture_clipboard_to_note_internal(
+    app: &AppHandle,
+    open_sticky_override: Option<bool>,
+) -> Result<ClipboardCaptureResultDto, String> {
+    let clipboard = read_system_clipboard()?;
+    let state = app.state::<AppState>();
+    let settings = state.repo.get_settings()?;
+    let should_open_sticky =
+        open_sticky_override.unwrap_or_else(|| settings.clipboard_capture_mode == "sticky");
+
+    let (kind, title, content) = match clipboard {
+        ClipboardContent::Empty => {
+            let empty_res = ClipboardCaptureResultDto {
+                ok: false,
+                kind: "empty".to_string(),
+                note_id: None,
+                title: None,
+                opened_sticky: false,
+                message: "剪贴板为空，暂无可保存的文本或截图".to_string(),
+            };
+            let _ = app.emit(EVENT_CLIPBOARD_CAPTURED, &empty_res);
+            return Ok(empty_res);
+        }
+        ClipboardContent::Text(raw_text) => {
+            let Some((title, content)) = split_clipboard_text_to_note(&raw_text) else {
+                let empty_res = ClipboardCaptureResultDto {
+                    ok: false,
+                    kind: "empty".to_string(),
+                    note_id: None,
+                    title: None,
+                    opened_sticky: false,
+                    message: "剪贴板为空，暂无可保存的文本或截图".to_string(),
+                };
+                let _ = app.emit(EVENT_CLIPBOARD_CAPTURED, &empty_res);
+                return Ok(empty_res);
+            };
+            ("text", title, content)
+        }
+        ClipboardContent::ImagePng(png_bytes) => {
+            let saved = save_note_attachment_bytes(app, &png_bytes)?;
+            let dt = crate::window::pet_memory::local_datetime_from_epoch_ms(crate::db::now_ms());
+            let title = format!(
+                "剪贴板截图 {:02}/{:02} {:02}:{:02}",
+                dt.date.month, dt.date.day, dt.hour, dt.minute
+            );
+            let html = format!(
+                "<p><img data-zmemo-att=\"{}\" alt=\"剪贴板截图\"></p>",
+                saved.filename
+            );
+            ("image", title, html)
+        }
+    };
+
+    let note = state.repo.create_note(CreateNoteInput {
+        title,
+        content: Some(content),
+        group_id: None,
+        remind_at: None,
+        remind_repeat: None,
+    })?;
+    crate::window::pet_memory::record_reliable_activity(app);
+    crate::window::pet_rpg::record_note_created(app);
+    notify_notes_changed(app, "clipboard-captured");
+
+    let mut opened_sticky = false;
+    if should_open_sticky {
+        match crate::window::sticky::open_sticky_window(
+            app,
+            OpenStickyWindowInput {
+                target_type: "note".to_string(),
+                target_id: note.id.clone(),
+                skin_id: None,
+            },
+        ) {
+            Ok(_) => {
+                opened_sticky = true;
+            }
+            Err(err) => {
+                crate::diagnostics::record_log(
+                    "WARN",
+                    "clipboard",
+                    format!("clipboard note saved but failed to open sticky window: {err}"),
+                );
+            }
+        }
+    }
+
+    let message = match (kind, opened_sticky) {
+        ("image", true) => "已将剪贴板截图撕成桌面便签".to_string(),
+        ("image", false) => "已将剪贴板截图存入抽屉".to_string(),
+        (_, true) => "已将剪贴板内容撕成桌面便签".to_string(),
+        (_, false) => "已将剪贴板内容存入抽屉".to_string(),
+    };
+
+    let result = ClipboardCaptureResultDto {
+        ok: true,
+        kind: kind.to_string(),
+        note_id: Some(note.id),
+        title: Some(note.title),
+        opened_sticky,
+        message,
+    };
+    let _ = app.emit(EVENT_CLIPBOARD_CAPTURED, &result);
+    Ok(result)
+}
+
+pub fn capture_clipboard_from_shortcut(app: &AppHandle) {
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(err) = capture_clipboard_to_note_internal(&app_handle, None) {
+            crate::diagnostics::record_log(
+                "WARN",
+                "clipboard",
+                format!("clipboard capture from shortcut failed: {err}"),
+            );
+            let fail_res = ClipboardCaptureResultDto {
+                ok: false,
+                kind: "empty".to_string(),
+                note_id: None,
+                title: None,
+                opened_sticky: false,
+                message: err,
+            };
+            let _ = app_handle.emit(EVENT_CLIPBOARD_CAPTURED, &fail_res);
+        }
+    });
+}
+
+#[tauri::command]
+pub async fn capture_clipboard_to_note(
+    app: AppHandle,
+    open_sticky_override: Option<bool>,
+) -> Result<ClipboardCaptureResultDto, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        capture_clipboard_to_note_internal(&app, open_sticky_override)
+    })
+    .await
+    .map_err(|e| format!("failed to join capture_clipboard_to_note task: {e}"))?
+}
 
 pub(crate) fn validate_create_remind_at(remind_at: Option<i64>, now_ms: i64) -> Result<(), String> {
     if let Some(ts) = remind_at {
@@ -268,27 +488,7 @@ pub fn save_note_attachment(
     data_base64: String,
 ) -> Result<SavedAttachmentDto, String> {
     let bytes = decode_base64_image(&data_base64)?;
-    if bytes.is_empty() {
-        return Err("图片数据为空".to_string());
-    }
-    if bytes.len() > MAX_ATTACHMENT_BYTES {
-        return Err("单张图片不能超过 5 MB".to_string());
-    }
-    let ext = detect_image_extension(&bytes)
-        .ok_or_else(|| "仅支持 PNG、JPEG 或 WebP 格式图片".to_string())?;
-
-    let dir = attachments_dir(&app)?;
-    fs::create_dir_all(&dir).map_err(|e| format!("failed to create attachments dir: {e}"))?;
-
-    let filename = format!("{}.{ext}", Ulid::new().to_string().to_ascii_lowercase());
-    let path = dir.join(&filename);
-    fs::write(&path, &bytes).map_err(|e| format!("failed to save attachment: {e}"))?;
-
-    Ok(SavedAttachmentDto {
-        url: attachment_protocol_url(&filename),
-        filename,
-        size_bytes: bytes.len(),
-    })
+    save_note_attachment_bytes(&app, &bytes)
 }
 
 #[tauri::command]
@@ -653,5 +853,40 @@ mod tests {
         let decoded = decode_base64_image(png_b64).expect("decode png");
         assert_eq!(detect_image_extension(&decoded), Some("png"));
         assert_eq!(detect_image_extension(b"not-an-image"), None);
+    }
+
+    #[test]
+    fn split_clipboard_text_to_note_handles_short_multiline_long_cjk_and_empty() {
+        assert_eq!(split_clipboard_text_to_note(""), None);
+        assert_eq!(split_clipboard_text_to_note("   \r\n\t  "), None);
+
+        // Single short line
+        assert_eq!(
+            split_clipboard_text_to_note("  记得买牛奶  "),
+            Some(("记得买牛奶".to_string(), String::new()))
+        );
+
+        // Multi-line with CRLF: first line as title, rest trimmed as content
+        assert_eq!(
+            split_clipboard_text_to_note("\n  发版检查清单 \r\n\r\n1. 跑单元测试\r\n2. 核对日志  "),
+            Some((
+                "发版检查清单".to_string(),
+                "1. 跑单元测试\n2. 核对日志".to_string()
+            ))
+        );
+
+        // Exactly 72 chars: NOT truncated
+        let exact_72: String = "测".repeat(72);
+        assert_eq!(
+            split_clipboard_text_to_note(&exact_72),
+            Some((exact_72, String::new()))
+        );
+
+        // > 72 chars CJK: cleanly truncated at char boundary + ellipsis, full text kept in content
+        let long_cjk = format!("{}\n第二行补充", "一二三四五六七八九十".repeat(8));
+        let (title, content) = split_clipboard_text_to_note(&long_cjk).expect("split long cjk");
+        assert_eq!(title.chars().count(), 73); // 72 chars + '…'
+        assert!(title.ends_with('…'));
+        assert_eq!(content, long_cjk);
     }
 }

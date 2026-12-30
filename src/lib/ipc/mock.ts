@@ -1,4 +1,5 @@
 import {
+  EVENT_CLIPBOARD_CAPTURED,
   EVENT_DESKTOP_PET_STATE,
   EVENT_DRAWER_FOCUS_OVERDUE,
   EVENT_DRAWER_STATE,
@@ -14,6 +15,8 @@ import {
   EVENT_UPDATE_DRAFT_READY,
   EVENT_UPDATE_DRAFT_REPLY,
   type AppSettingsDto,
+  type ClipboardCaptureMode,
+  type ClipboardCaptureResultDto,
   type CreateGroupInput,
   type CreateNoteInput,
   type DesktopPetAction,
@@ -519,6 +522,13 @@ function normalizeReminderPetAdvanceMinutes(raw: unknown): number {
   return 5;
 }
 
+function normalizeClipboardCaptureMode(raw: unknown): ClipboardCaptureMode {
+  if (typeof raw === 'string' && raw.trim().toLowerCase() === 'sticky') {
+    return 'sticky';
+  }
+  return 'drawer';
+}
+
 function normalizeMockUpdateMirrorUrl(rawInput: unknown): string {
   const raw = String(rawInput ?? '').trim();
   if (!raw) {
@@ -705,6 +715,8 @@ function createSeedStore(): MockStore {
       autoArchiveDoneHours: 24,
       globalShortcut: 'Alt+`',
       clickThroughShortcut: 'Alt+Shift+P',
+      clipboardCaptureShortcut: 'Alt+Shift+V',
+      clipboardCaptureMode: 'drawer',
       soundEnabled: false,
       contentProtected: false,
       showInDockOrTaskbar: true,
@@ -777,6 +789,14 @@ function readStore(): MockStore {
               typeof parsed.settings.onboardingDone === 'boolean'
                 ? parsed.settings.onboardingDone
                 : true,
+            clipboardCaptureShortcut:
+              typeof (parsed.settings as Partial<AppSettingsDto>).clipboardCaptureShortcut ===
+              'string'
+                ? String((parsed.settings as Partial<AppSettingsDto>).clipboardCaptureShortcut).trim()
+                : 'Alt+Shift+V',
+            clipboardCaptureMode: normalizeClipboardCaptureMode(
+              (parsed.settings as Partial<AppSettingsDto>).clipboardCaptureMode
+            ),
             petId: normalizePetId(parsed.settings.petId),
             petInteractive:
               typeof parsed.settings.petInteractive === 'boolean'
@@ -1799,14 +1819,21 @@ export async function mockUpdateSettings(input: Partial<AppSettingsDto>): Promis
   if (input.clickThroughShortcut !== undefined) {
     next.clickThroughShortcut = String(input.clickThroughShortcut).trim();
   }
-  const effectiveDrawerShortcut = (next.globalShortcut ?? '').trim();
-  const effectiveCtShortcut = (next.clickThroughShortcut ?? '').trim();
-  if (
-    effectiveDrawerShortcut &&
-    effectiveCtShortcut &&
-    effectiveDrawerShortcut.toLowerCase() === effectiveCtShortcut.toLowerCase()
-  ) {
-    throw new Error('一键穿透快捷键不能与全局呼出快捷键相同');
+  if (input.clipboardCaptureShortcut !== undefined) {
+    next.clipboardCaptureShortcut = String(input.clipboardCaptureShortcut).trim();
+  }
+  if (input.clipboardCaptureMode !== undefined) {
+    next.clipboardCaptureMode = normalizeClipboardCaptureMode(input.clipboardCaptureMode);
+  }
+  const activeShortcuts = [
+    (next.globalShortcut ?? '').trim(),
+    (next.clickThroughShortcut ?? '').trim(),
+    (next.clipboardCaptureShortcut ?? '').trim()
+  ]
+    .filter((s) => s.length > 0)
+    .map((s) => s.toLowerCase());
+  if (new Set(activeShortcuts).size !== activeShortcuts.length) {
+    throw new Error('快捷键冲突：不能与已有全局快捷键重复');
   }
   if (input.petId !== undefined) {
     const trimmed = String(input.petId).trim();
@@ -3739,6 +3766,75 @@ export function getMockPetMemorySnapshot(): PetMemoryStore {
     mealsFed: [...mem.mealsFed],
     lastLineIndices: { ...mem.lastLineIndices }
   };
+}
+
+export async function mockCaptureClipboardToNote(
+  openStickyOverride?: boolean
+): Promise<ClipboardCaptureResultDto> {
+  const store = readStore();
+  let rawText = '';
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.readText) {
+    try {
+      rawText = (await navigator.clipboard.readText()) ?? '';
+    } catch {
+      rawText = '';
+    }
+  }
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    const emptyRes: ClipboardCaptureResultDto = {
+      ok: false,
+      kind: 'empty',
+      noteId: null,
+      title: null,
+      openedSticky: false,
+      message: '剪贴板为空，暂无可保存的文本或截图'
+    };
+    emitEvent(EVENT_CLIPBOARD_CAPTURED, emptyRes);
+    return emptyRes;
+  }
+
+  const normalized = trimmed.replace(/\r\n?/g, '\n');
+  const lines = normalized.split('\n');
+  const firstIdx = lines.findIndex((line) => line.trim().length > 0);
+  const firstLine = (firstIdx >= 0 ? lines[firstIdx] : normalized).trim();
+  let title: string;
+  let content: string;
+  if ([...firstLine].length <= 72) {
+    title = firstLine;
+    content = lines
+      .slice(firstIdx + 1)
+      .join('\n')
+      .trim();
+  } else {
+    title = `${[...firstLine].slice(0, 72).join('').trimEnd()}…`;
+    content = normalized;
+  }
+
+  const note = await mockCreateNote({ title, content });
+  const shouldOpenSticky =
+    openStickyOverride !== undefined
+      ? openStickyOverride
+      : normalizeClipboardCaptureMode(store.settings.clipboardCaptureMode) === 'sticky';
+  let openedSticky = false;
+  if (shouldOpenSticky) {
+    try {
+      await mockOpenStickyWindow({ targetType: 'note', targetId: note.id });
+      openedSticky = true;
+    } catch {
+      openedSticky = false;
+    }
+  }
+  const res: ClipboardCaptureResultDto = {
+    ok: true,
+    kind: 'text',
+    noteId: note.id,
+    title: note.title,
+    openedSticky,
+    message: openedSticky ? '已将剪贴板内容撕成桌面便签' : '已将剪贴板内容存入抽屉'
+  };
+  emitEvent(EVENT_CLIPBOARD_CAPTURED, res);
+  return res;
 }
 
 export function restoreMockPetMemorySnapshot(raw: unknown): void {

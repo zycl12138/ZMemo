@@ -2663,3 +2663,63 @@ fn trash_lifecycle_group_update_and_idempotent_backup_import_work() {
     assert_eq!(res2.notes_updated, 0);
     assert_eq!(res2.notes_skipped, 1);
 }
+
+#[test]
+fn clipboard_capture_settings_defaults_normalize_and_enforce_shortcut_uniqueness() {
+    use crate::db::{AppSettingsDto, ERR_SHORTCUT_CONFLICT};
+
+    let repo = NoteRepository::open_in_memory().expect("open in-memory repo");
+    let initial = repo.get_settings().expect("default settings");
+    assert_eq!(initial.clipboard_capture_shortcut, "Alt+Shift+V");
+    assert_eq!(initial.clipboard_capture_mode, "drawer");
+
+    // Legacy JSON without new fields migrates cleanly via serde defaults
+    let legacy: AppSettingsDto = serde_json::from_str("{}").expect("deserialize legacy json");
+    assert_eq!(legacy.clipboard_capture_shortcut, "Alt+Shift+V");
+    assert_eq!(legacy.clipboard_capture_mode, "drawer");
+
+    // Mode normalizes strictly to "drawer" or "sticky"
+    let sticky_mode = repo
+        .update_settings(UpdateSettingsInput {
+            clipboard_capture_mode: Some("  STICKY ".to_string()),
+            ..Default::default()
+        })
+        .expect("update mode to sticky");
+    assert_eq!(sticky_mode.clipboard_capture_mode, "sticky");
+
+    let fallback_mode = repo
+        .update_settings(UpdateSettingsInput {
+            clipboard_capture_mode: Some("unknown-mode".to_string()),
+            ..Default::default()
+        })
+        .expect("normalize invalid mode");
+    assert_eq!(fallback_mode.clipboard_capture_mode, "drawer");
+
+    // Duplicate against drawer or click-through shortcut is rejected
+    let dup_drawer = repo
+        .update_settings(UpdateSettingsInput {
+            clipboard_capture_shortcut: Some("alt+`".to_string()),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(dup_drawer, ERR_SHORTCUT_CONFLICT);
+
+    let dup_ct = repo
+        .update_settings(UpdateSettingsInput {
+            clipboard_capture_shortcut: Some("ALT+SHIFT+p".to_string()),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(dup_ct, ERR_SHORTCUT_CONFLICT);
+
+    // Clearing multiple shortcuts to empty is allowed
+    let cleared = repo
+        .update_settings(UpdateSettingsInput {
+            click_through_shortcut: Some("".to_string()),
+            clipboard_capture_shortcut: Some("   ".to_string()),
+            ..Default::default()
+        })
+        .expect("clear shortcuts");
+    assert_eq!(cleared.click_through_shortcut, "");
+    assert_eq!(cleared.clipboard_capture_shortcut, "");
+}

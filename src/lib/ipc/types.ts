@@ -15,6 +15,7 @@ export type PetStripAlign = 'left' | 'center' | 'right';
 export type PetFocusMode = 'normal' | 'ghost' | 'hidden' | 'muted';
 export type PetDoubleClickAction = 'ball' | 'hub' | 'pomodoro' | 'ghost';
 export type PetEventFrequency = 'off' | 'low' | 'active';
+export type ClipboardCaptureMode = 'drawer' | 'sticky';
 
 export interface GroupDto {
   id: string;
@@ -77,6 +78,15 @@ export interface SavedAttachmentDto {
   sizeBytes: number;
 }
 
+export interface ClipboardCaptureResultDto {
+  ok: boolean;
+  kind: 'text' | 'image' | 'empty';
+  noteId: string | null;
+  title: string | null;
+  openedSticky: boolean;
+  message: string;
+}
+
 export interface StickyWindowDto {
   id: string;
   targetType: StickyTargetType;
@@ -100,6 +110,8 @@ export interface AppSettingsDto {
   autoArchiveDoneHours: number;
   globalShortcut: string;
   clickThroughShortcut?: string;
+  clipboardCaptureShortcut?: string;
+  clipboardCaptureMode?: ClipboardCaptureMode;
   soundEnabled: boolean;
   contentProtected: boolean;
   showInDockOrTaskbar: boolean;
@@ -736,6 +748,7 @@ export interface PetOpacityPreviewPayload {
 }
 
 export const EVENT_NOTES_CHANGED = 'zmemo://notes-changed' as const;
+export const EVENT_CLIPBOARD_CAPTURED = 'zmemo://clipboard-captured' as const;
 export const EVENT_DRAWER_STATE = 'zmemo://drawer-state' as const;
 export const EVENT_DRAWER_FOCUS = 'zmemo://drawer-focus' as const;
 export const EVENT_SETTINGS_CHANGED = 'zmemo://settings-changed' as const;
