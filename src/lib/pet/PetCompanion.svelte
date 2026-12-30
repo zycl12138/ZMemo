@@ -82,6 +82,7 @@
     DEFAULT_PET_GHOST_OPACITY,
     DEFAULT_PET_OPACITY,
     PET_SIZE_OPTIONS,
+    isCustomPetId,
     isLateNight,
     normalizePetAnim,
     normalizePetGhostOpacity,
@@ -95,6 +96,10 @@
     type PetContext,
     type PetPose
   } from './species';
+  import {
+    ensureCustomPetPacksLoaded,
+    getCustomPetPackByPetId
+  } from './customPack/store.svelte';
   import {
     RECENT_INTERACTION_WINDOW_MS,
     isRestPose,
@@ -244,10 +249,19 @@
     return 'normal';
   }
 
-  const species = $derived(resolvePetSpecies(petId, skinId));
-  const habitProfile = $derived(resolveHabitProfile(petId, skinId));
-  const petWidth = $derived(resolveInWindowPetWidth(context, petSize, petId));
+  const customPack = $derived(getCustomPetPackByPetId(petId));
+  const species = $derived(resolvePetSpecies(petId, skinId, customPack?.habitProfile));
+  const habitProfile = $derived(resolveHabitProfile(petId, skinId, customPack?.habitProfile));
+  const petWidth = $derived(
+    resolveInWindowPetWidth(context, petSize, petId, customPack?.defaultWidth)
+  );
   const petHeight = $derived(Math.round((petWidth * 52) / 60));
+
+  $effect(() => {
+    if (isCustomPetId(petId)) {
+      void ensureCustomPetPacksLoaded().catch(() => {});
+    }
+  });
   const isStageContext = $derived(context === 'drawer' || context === 'sticky');
   const otherShuttleTargets = $derived(
     shuttleTargets.filter((t) => t.label !== windowLabel)
@@ -3853,7 +3867,7 @@
       data-ctx="empty"
       data-active-timers="0"
     >
-      <PetSprite {species} pose="sit" mode="empty" sleeping={effectiveSleeping} dormant={effectiveSleeping} />
+      <PetSprite {species} {customPack} pose="sit" mode="empty" sleeping={effectiveSleeping} dormant={effectiveSleeping} />
       <p class="pet-empty-caption">{EMPTY_STATE_TEXT}</p>
     </div>
   {:else if context === 'compose'}
@@ -4026,6 +4040,7 @@
         >
           <PetSprite
             {species}
+            {customPack}
             {pose}
             {anim}
             size={petWidth}
@@ -4405,8 +4420,8 @@
           class:is-drop-target={isDropTarget}
           class:is-departing={isShuttleDeparting}
           class:is-arriving={isShuttleArriving}
-          class:is-anim-land={anim === 'land' && !isShuttleArriving && species !== 'xiaoman'}
-          class:is-anim-yawn={anim === 'yawn' && species !== 'xiaoman'}
+          class:is-anim-land={anim === 'land' && !isShuttleArriving && species !== 'xiaoman' && !customPack}
+          class:is-anim-yawn={anim === 'yawn' && species !== 'xiaoman' && !customPack}
           aria-label="桌面宠物，单击互动、双击快捷动作、拖动拎起、摸头撒娇、拖入文本快记、右键打开菜单"
           tabindex={interactive && !isGhostFocus ? 0 : -1}
           onpointerdown={handleActorPointerDown}
@@ -4425,9 +4440,11 @@
             style={isDragging ? `transform:rotate(${dangleTilt}deg);` : undefined}
           >
             <span class={`pet-turn-wrap ${turnAnimClass}`}>
-              <span class="pet-flip" class:is-facing-left={facing === 'left'}>
+              <span class="pet-flip" class:is-facing-left={facing === 'left' && !customPack}>
                 <PetSprite
                   {species}
+                  {customPack}
+                  facingLeft={facing === 'left'}
                   {pose}
                   {anim}
                   size={petWidth}

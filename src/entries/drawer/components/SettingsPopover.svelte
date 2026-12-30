@@ -2,15 +2,18 @@
   import { ICONS } from '../../../lib/components/icons';
   import {
     checkForUpdate,
+    deleteCustomPetPack,
     emitPetOpacityPreview,
     exportDiagnostics,
     exportNotes,
     exportNotesToFile,
     getAppVersion,
+    importCustomPetPack,
     importNotesJson,
     installUpdate,
     isTauriRuntime,
     onUpdateProgress,
+    openPetPacksDir,
     petOpenHub,
     petSetFocusMode,
     previewNotesImport,
@@ -20,8 +23,10 @@
     AppSettingsDto,
     BuiltinPetId,
     ClipboardCaptureMode,
+    CustomPetPackDto,
     DockSide,
     ExportFormat,
+    ImportPetPackFileInput,
     ListDensity,
     NoteBackupImportPreviewDto,
     PetActivityLevel,
@@ -51,6 +56,11 @@
     normalizePetOpacity,
     normalizePetSize
   } from '../../../lib/pet/species';
+  import {
+    ensureCustomPetPacksLoaded,
+    getCustomPetPacksState,
+    refreshCustomPetPacks
+  } from '../../../lib/pet/customPack/store.svelte';
   import {
     PET_AVATAR_AUTO_SVG,
     PET_AVATAR_CAT_SVG,
@@ -699,6 +709,207 @@
       return result !== false;
     } catch {
       return false;
+    }
+  }
+
+  const customPacksStore = getCustomPetPacksState();
+  const MAX_CUSTOM_PACK_FILES = 64;
+  const MAX_CUSTOM_PACK_FILE_BYTES = 2 * 1024 * 1024;
+  const MAX_CUSTOM_PACK_TOTAL_BYTES = 16 * 1024 * 1024;
+  const MINIMAL_PACK_MANIFEST_EXAMPLE = `{
+  "id": "my-pet",
+  "name": "我的小猫",
+  "states": { "idle": { "src": "idle.png" } }
+}`;
+
+  let customPackInputEl = $state<HTMLInputElement | null>(null);
+  let importingCustomPack = $state(false);
+  let deletingCustomPackId = $state<string | null>(null);
+  let confirmDeletePackId = $state<string | null>(null);
+  let showCustomPackGuide = $state(false);
+  let customPackNotice = $state<{ tone: 'ok' | 'err'; text: string } | null>(null);
+
+  $effect(() => {
+    if (activeTab === 'pet') {
+      void ensureCustomPetPacksLoaded().catch(() => {});
+    }
+  });
+
+  function arrayBufferToBase64(buf: ArrayBuffer): string {
+    const bytes = new Uint8Array(buf);
+    const chunkSize = 0x8000;
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+      binary += String.fromCharCode(...slice);
+    }
+    return btoa(binary);
+  }
+
+  function isIgnoredPackSystemFile(relPath: string): boolean {
+    const lower = relPath.toLowerCase();
+    const base = lower.split('/').pop() ?? lower;
+    return (
+      base === '.ds_store' ||
+      base === 'thumbs.db' ||
+      base === 'desktop.ini' ||
+      lower.startsWith('__macosx/') ||
+      lower.includes('/__macosx/')
+    );
+  }
+
+  function packStateBadgeText(pack: CustomPetPackDto): string {
+    const count = Object.keys(pack.states ?? {}).length;
+    if (!pack.animated && count <= 1) return '静态单帧';
+    return `${count} 动作`;
+  }
+
+  function triggerCustomPackImport(): void {
+    if (importingCustomPack) return;
+    customPackNotice = null;
+    if (customPackInputEl) {
+      customPackInputEl.value = '';
+      customPackInputEl.click();
+    }
+  }
+
+  async function handleCustomPackFilesSelected(event: Event): Promise<void> {
+    const input = event.currentTarget as HTMLInputElement | null;
+    const rawFiles = input?.files ? Array.from(input.files) : [];
+    if (input) input.value = '';
+    if (rawFiles.length === 0) return;
+
+    customPackNotice = null;
+    confirmDeletePackId = null;
+
+    let packIdHint: string | null = null;
+    const prepared: { file: File; relPath: string }[] = [];
+
+    for (const file of rawFiles) {
+      const rawRel = ((file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name)
+        .replace(/\\/g, '/')
+        .replace(/^\/+/, '');
+      const parts = rawRel.split('/').filter(Boolean);
+      let relPath = rawRel;
+      if (parts.length >= 2) {
+        if (!packIdHint) packIdHint = parts[0];
+        relPath = parts.slice(1).join('/');
+      }
+      if (!relPath || isIgnoredPackSystemFile(relPath)) continue;
+      prepared.push({ file, relPath });
+    }
+
+    if (prepared.length === 0) {
+      customPackNotice = { tone: 'err', text: '所选文件夹中没有可导入的文件' };
+      return;
+    }
+    if (prepared.length > MAX_CUSTOM_PACK_FILES) {
+      customPackNotice = {
+        tone: 'err',
+        text: `文件数量超限（${prepared.length} > ${MAX_CUSTOM_PACK_FILES} 个）`
+      };
+      return;
+    }
+    if (!prepared.some((item) => item.relPath === 'manifest.json')) {
+      customPackNotice = {
+        tone: 'err',
+        text: '图集包根目录缺少 manifest.json，请查看规范说明'
+      };
+      return;
+    }
+
+    let totalBytes = 0;
+    for (const item of prepared) {
+      if (item.file.size > MAX_CUSTOM_PACK_FILE_BYTES) {
+        customPackNotice = {
+          tone: 'err',
+          text: `文件「${item.relPath}」超过 2 MB 单文件上限`
+        };
+        return;
+      }
+      totalBytes += item.file.size;
+      if (totalBytes > MAX_CUSTOM_PACK_TOTAL_BYTES) {
+        customPackNotice = {
+          tone: 'err',
+          text: '图集包总大小超过 16 MB 上限，请压缩图片后重试'
+        };
+        return;
+      }
+    }
+
+    importingCustomPack = true;
+    try {
+      const encodedFiles: ImportPetPackFileInput[] = [];
+      for (const item of prepared) {
+        const buf = await item.file.arrayBuffer();
+        encodedFiles.push({
+          relPath: item.relPath,
+          dataBase64: arrayBufferToBase64(buf)
+        });
+      }
+      const imported = await importCustomPetPack({
+        packIdHint,
+        files: encodedFiles
+      });
+      await refreshCustomPetPacks().catch(() => {});
+      await onupdatesettings({ petId: imported.petId });
+      const msg = `已导入并启用「${imported.name}」`;
+      customPackNotice = { tone: 'ok', text: msg };
+      onnotify(msg);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err || '导入图集包失败');
+      customPackNotice = { tone: 'err', text: detail };
+    } finally {
+      importingCustomPack = false;
+    }
+  }
+
+  async function handleOpenPetPacksDir(): Promise<void> {
+    customPackNotice = null;
+    try {
+      const dir = await openPetPacksDir();
+      onnotify(dir ? `已打开图集包目录：${dir}` : '已打开本地图集包目录');
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err || '打开目录失败');
+      customPackNotice = { tone: 'err', text: detail };
+    }
+  }
+
+  async function handleRefreshCustomPetPacks(): Promise<void> {
+    customPackNotice = null;
+    confirmDeletePackId = null;
+    try {
+      const list = await refreshCustomPetPacks();
+      onnotify(`已刷新，共发现 ${list.packs.length} 个本地图集包`);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err || '刷新失败');
+      customPackNotice = { tone: 'err', text: detail };
+    }
+  }
+
+  async function handleConfirmDeleteCustomPack(pack: CustomPetPackDto): Promise<void> {
+    if (deletingCustomPackId) return;
+    deletingCustomPackId = pack.id;
+    customPackNotice = null;
+    const wasCurrent = currentPetId === pack.petId;
+    try {
+      const result = await deleteCustomPetPack(pack.id);
+      confirmDeletePackId = null;
+      await refreshCustomPetPacks().catch(() => {});
+      if (result.fallbackPetId) {
+        await onupdatesettings({ petId: result.fallbackPetId });
+      }
+      const msg =
+        wasCurrent || result.fallbackPetId
+          ? `已删除「${pack.name}」，已自动回退到默认宠物`
+          : `已删除「${pack.name}」`;
+      customPackNotice = { tone: 'ok', text: msg };
+      onnotify(msg);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err || '删除图集包失败');
+      customPackNotice = { tone: 'err', text: detail };
+    } finally {
+      deletingCustomPackId = null;
     }
   }
 
@@ -2041,6 +2252,185 @@
           {/each}
         </div>
 
+        <!-- Block 1.5: Local Custom Pet Packs -->
+        <div class="custom-pack-box">
+          <div class="custom-pack-head">
+            <span class="custom-pack-title">
+              本地自定义图集包
+              {#if customPacksStore.packs.length > 0}
+                <span class="custom-pack-count">{customPacksStore.packs.length}</span>
+              {/if}
+            </span>
+          </div>
+
+          <div class="custom-pack-toolbar">
+            <button
+              type="button"
+              class="custom-pack-tool-btn is-primary"
+              disabled={importingCustomPack}
+              onclick={triggerCustomPackImport}
+            >
+              {importingCustomPack ? '导入中…' : '导入图集包'}
+            </button>
+            <button
+              type="button"
+              class="custom-pack-tool-btn"
+              onclick={() => void handleOpenPetPacksDir()}
+            >
+              打开目录
+            </button>
+            <button
+              type="button"
+              class="custom-pack-tool-btn"
+              disabled={customPacksStore.loading}
+              onclick={() => void handleRefreshCustomPetPacks()}
+            >
+              {customPacksStore.loading ? '扫描中…' : '刷新'}
+            </button>
+            <button
+              type="button"
+              class="custom-pack-tool-btn"
+              class:is-active={showCustomPackGuide}
+              aria-expanded={showCustomPackGuide}
+              onclick={() => {
+                showCustomPackGuide = !showCustomPackGuide;
+              }}
+            >
+              规范说明
+            </button>
+          </div>
+
+          <input
+            bind:this={customPackInputEl}
+            type="file"
+            class="custom-pack-file-input"
+            webkitdirectory
+            multiple
+            tabindex="-1"
+            aria-hidden="true"
+            onchange={(e) => void handleCustomPackFilesSelected(e)}
+          />
+
+          {#if showCustomPackGuide}
+            <div class="custom-pack-guide">
+              <p class="custom-pack-guide-desc">
+                只需准备一个文件夹，放入 PNG/WebP 透明抠图和 5 行 <code>manifest.json</code> 即可导入（单文件 ≤ 2 MB，整包 ≤ 16 MB，≤ 64 文件）：
+              </p>
+              <pre class="custom-pack-code">{MINIMAL_PACK_MANIFEST_EXAMPLE}</pre>
+              <p class="custom-pack-guide-foot">
+                支持扩展 20+ 小满级动作（walk / sleep / groom / stretch 等），完整规范与抠图指南见仓库 <code>docs/CUSTOM_PET_PACKS.md</code>。
+              </p>
+            </div>
+          {/if}
+
+          {#if customPackNotice}
+            <p class="custom-pack-notice" class:is-error={customPackNotice.tone === 'err'}>
+              {customPackNotice.text}
+            </p>
+          {/if}
+
+          {#if customPacksStore.packs.length > 0}
+            <div class="custom-pack-list" role="radiogroup" aria-label="本地自定义图集包">
+              {#each customPacksStore.packs as pack (pack.id)}
+                <div
+                  class="custom-pack-item"
+                  class:is-selected={currentPetId === pack.petId}
+                >
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={currentPetId === pack.petId}
+                    class="custom-pack-select"
+                    title={pack.description || `${pack.name} (${pack.id})`}
+                    onclick={() => void handleSelectPet(pack.petId)}
+                  >
+                    <span class="custom-pack-thumb" aria-hidden="true">
+                      {#if pack.previewUrl}
+                        <img
+                          src={pack.previewUrl}
+                          width="28"
+                          height="28"
+                          alt=""
+                          draggable="false"
+                        />
+                      {:else}
+                        <span class="custom-pack-thumb-fallback">🐾</span>
+                      {/if}
+                    </span>
+                    <span class="custom-pack-info">
+                      <span class="custom-pack-name-row">
+                        <span class="custom-pack-name">{pack.name}</span>
+                        <span class="custom-pack-badge">{packStateBadgeText(pack)}</span>
+                      </span>
+                      <span class="custom-pack-meta">
+                        {#if pack.author || pack.version}
+                          {[pack.author, pack.version ? `v${pack.version}` : null]
+                            .filter(Boolean)
+                            .join(' · ')}
+                        {:else}
+                          {pack.id}
+                        {/if}
+                      </span>
+                    </span>
+                  </button>
+
+                  {#if confirmDeletePackId === pack.id}
+                    <div class="custom-pack-confirm">
+                      <button
+                        type="button"
+                        class="custom-pack-del-confirm"
+                        disabled={deletingCustomPackId === pack.id}
+                        onclick={() => void handleConfirmDeleteCustomPack(pack)}
+                      >
+                        {deletingCustomPackId === pack.id ? '删中' : '确认'}
+                      </button>
+                      <button
+                        type="button"
+                        class="custom-pack-del-cancel"
+                        disabled={deletingCustomPackId === pack.id}
+                        onclick={() => {
+                          confirmDeletePackId = null;
+                        }}
+                      >
+                        取消
+                      </button>
+                    </div>
+                  {:else}
+                    <button
+                      type="button"
+                      class="custom-pack-del-btn"
+                      title={`删除图集包「${pack.name}」`}
+                      aria-label={`删除图集包 ${pack.name}`}
+                      onclick={() => {
+                        confirmDeletePackId = pack.id;
+                      }}
+                    >
+                      删除
+                    </button>
+                  {/if}
+                </div>
+              {/each}
+            </div>
+          {:else if customPacksStore.loaded && !customPacksStore.loading}
+            <p class="custom-pack-empty">
+              暂无本地图集包，可点击「导入图集包」导入自家宠物照片或图集。
+            </p>
+          {/if}
+
+          {#if customPacksStore.warnings.length > 0}
+            <details class="custom-pack-warnings">
+              <summary class="custom-pack-warnings-summary">
+                扫描告警（{customPacksStore.warnings.length}）
+              </summary>
+              <ul class="custom-pack-warnings-list">
+                {#each customPacksStore.warnings as warn, idx (`${idx}-${warn}`)}
+                  <li>{warn}</li>
+                {/each}
+              </ul>
+            </details>
+          {/if}
+        </div>
+
         <!-- Block 2: Roaming Mode (Merged 2-in-1) -->
         <div class="pet-mode-box">
           <div class="pet-mode-head">活动方式</div>
@@ -3309,6 +3699,325 @@
     font-size: 10px;
     line-height: 1.2;
     white-space: nowrap;
+  }
+
+  .custom-pack-box {
+    padding: 8px 9px;
+    border-radius: 8px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .custom-pack-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .custom-pack-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-primary);
+  }
+
+  .custom-pack-count {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 16px;
+    height: 16px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--bg-chip);
+    color: var(--text-secondary);
+    font-size: 10px;
+    font-weight: 600;
+  }
+
+  .custom-pack-toolbar {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 4px;
+  }
+
+  .custom-pack-tool-btn {
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    background: var(--bg-chip);
+    color: var(--text-secondary);
+    font-family: inherit;
+    font-size: 10px;
+    font-weight: 500;
+    padding: 4px 3px;
+    cursor: pointer;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+  }
+
+  .custom-pack-tool-btn:hover:not(:disabled) {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .custom-pack-tool-btn.is-primary {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .custom-pack-tool-btn.is-active {
+    border-color: var(--accent);
+    color: var(--accent);
+    background: var(--bg-popover);
+  }
+
+  .custom-pack-tool-btn:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+
+  .custom-pack-file-input {
+    display: none;
+  }
+
+  .custom-pack-guide {
+    padding: 7px 8px;
+    border-radius: 7px;
+    background: var(--bg-chip);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .custom-pack-guide-desc,
+  .custom-pack-guide-foot {
+    margin: 0;
+    font-size: 10px;
+    line-height: 1.45;
+    color: var(--text-secondary);
+  }
+
+  .custom-pack-guide code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 9.5px;
+    padding: 0 3px;
+    border-radius: 4px;
+    background: var(--bg-popover);
+    color: var(--text-primary);
+  }
+
+  .custom-pack-code {
+    margin: 0;
+    padding: 6px 7px;
+    border-radius: 6px;
+    background: var(--bg-popover);
+    border: 1px solid var(--border-subtle);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 9.5px;
+    line-height: 1.4;
+    color: var(--text-primary);
+    overflow-x: auto;
+    white-space: pre;
+  }
+
+  .custom-pack-notice {
+    margin: 0;
+    font-size: 10.5px;
+    line-height: 1.4;
+    color: var(--accent);
+  }
+
+  .custom-pack-notice.is-error {
+    color: #ef4444;
+  }
+
+  .custom-pack-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .custom-pack-item {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 5px;
+    border-radius: 7px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-chip);
+    transition: border-color 140ms ease, background-color 140ms ease;
+  }
+
+  .custom-pack-item.is-selected {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+
+  .custom-pack-select {
+    flex: 1;
+    min-width: 0;
+    border: 0;
+    padding: 0;
+    background: transparent;
+    color: inherit;
+    font-family: inherit;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .custom-pack-thumb {
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    background: var(--bg-popover);
+    border: 1px solid var(--border-subtle);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    overflow: hidden;
+  }
+
+  .custom-pack-thumb img {
+    width: 28px;
+    height: 28px;
+    object-fit: contain;
+    display: block;
+  }
+
+  .custom-pack-thumb-fallback {
+    font-size: 13px;
+    line-height: 1;
+  }
+
+  .custom-pack-info {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .custom-pack-name-row {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+  }
+
+  .custom-pack-name {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .custom-pack-item.is-selected .custom-pack-name {
+    color: var(--accent);
+  }
+
+  .custom-pack-badge {
+    flex-shrink: 0;
+    font-size: 9.5px;
+    line-height: 1.2;
+    padding: 1px 5px;
+    border-radius: 999px;
+    background: var(--bg-popover);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+  }
+
+  .custom-pack-meta {
+    font-size: 9.5px;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .custom-pack-del-btn,
+  .custom-pack-del-confirm,
+  .custom-pack-del-cancel {
+    flex-shrink: 0;
+    border: 1px solid var(--border-subtle);
+    border-radius: 5px;
+    background: var(--bg-popover);
+    color: var(--text-muted);
+    font-family: inherit;
+    font-size: 9.5px;
+    padding: 2px 6px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
+  }
+
+  .custom-pack-del-btn:hover {
+    border-color: #ef4444;
+    color: #ef4444;
+  }
+
+  .custom-pack-confirm {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    flex-shrink: 0;
+  }
+
+  .custom-pack-del-confirm {
+    border-color: #ef4444;
+    background: rgba(239, 68, 68, 0.12);
+    color: #ef4444;
+    font-weight: 600;
+  }
+
+  .custom-pack-del-cancel:hover {
+    color: var(--text-primary);
+  }
+
+  .custom-pack-empty {
+    margin: 0;
+    font-size: 10.5px;
+    line-height: 1.4;
+    color: var(--text-muted);
+  }
+
+  .custom-pack-warnings {
+    border-radius: 6px;
+    background: var(--bg-chip);
+    border: 1px solid var(--border-subtle);
+    padding: 4px 7px;
+  }
+
+  .custom-pack-warnings-summary {
+    font-size: 10px;
+    color: #d97706;
+    cursor: pointer;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  .custom-pack-warnings-list {
+    margin: 4px 0 2px;
+    padding-left: 14px;
+    font-size: 9.5px;
+    line-height: 1.45;
+    color: var(--text-secondary);
   }
 
   .pet-mode-box {

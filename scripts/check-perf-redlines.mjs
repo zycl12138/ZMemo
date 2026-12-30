@@ -239,8 +239,11 @@ for (const filePath of files) {
     );
   }
 
-  // 7. ZERO Canvas2D ctx.clip() loops in xiaoman/partMesh.ts (prevents WebKit Metal stencil GPU storm)
-  if (relFromScan === 'lib/pet/xiaoman/partMesh.ts') {
+  // 7. ZERO Canvas2D ctx.clip() loops in xiaoman/partMesh.ts & customPack/CustomPetSprite.svelte
+  if (
+    relFromScan === 'lib/pet/xiaoman/partMesh.ts' ||
+    relFromScan === 'lib/pet/customPack/CustomPetSprite.svelte'
+  ) {
     const commentFreeSource = stripAllComments(source);
     scanRegex(
       PARTMESH_CLIP_RE,
@@ -248,7 +251,7 @@ for (const filePath of files) {
       1,
       'no-canvas2d-clip-mesh-loop',
       relDisplay,
-      'Forbidden ctx.clip() in partMesh (must use zero-clip ImageData warp)',
+      'Forbidden ctx.clip() in pet canvas renderer (must stay zero-clip)',
       violations
     );
   }
@@ -310,6 +313,38 @@ for (const filePath of files) {
         line: m ? lineNumberAt(commentFreeSource, m.index) : 1,
         detail: `MAX_CACHED_ATLASES=${m ? m[1] : 'missing'} violates <20MB decoded atlas cache redline (must be <= 6)`
       });
+    }
+  }
+
+  if (relFromScan === 'lib/pet/customPack/cache.ts') {
+    const commentFreeSource = stripAllComments(source);
+    const m = /export\s+const\s+MAX_CUSTOM_PACK_IMAGES\s*=\s*(\d+)/.exec(commentFreeSource);
+    if (!m || Number(m[1]) > 5) {
+      violations.push({
+        rule: 'custom-pack-cache-lru-cap',
+        file: relDisplay,
+        line: m ? lineNumberAt(commentFreeSource, m.index) : 1,
+        detail: `MAX_CUSTOM_PACK_IMAGES=${m ? m[1] : 'missing'} violates <=5 decoded images (<10MB) redline`
+      });
+    }
+  }
+
+  if (relFromScan === 'lib/pet/customPack/resolver.ts') {
+    const commentFreeSource = stripAllComments(source);
+    for (const [name, minMs, desc] of [
+      ['CUSTOM_IDLE_MIN_STEP_MS', 200, 'idle <=5fps'],
+      ['CUSTOM_INTERACTIVE_MIN_STEP_MS', 33, 'interactive <=30fps'],
+      ['CUSTOM_BRIDGE_STEP_MS', 33, 'optical bridge <=30fps']
+    ]) {
+      const m = new RegExp(`export\\s+const\\s+${name}\\s*=\\s*(\\d+)`).exec(commentFreeSource);
+      if (!m || Number(m[1]) < minMs) {
+        violations.push({
+          rule: 'custom-pack-fps-redline',
+          file: relDisplay,
+          line: m ? lineNumberAt(commentFreeSource, m.index) : 1,
+          detail: `${name}=${m ? m[1] + 'ms' : 'missing'} violates ${desc} redline (must be >= ${minMs}ms)`
+        });
+      }
     }
   }
 }
