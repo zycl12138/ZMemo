@@ -22,6 +22,7 @@
     stripAttachmentTagsFromHtml,
     type RichFontSize
   } from '../utils/richtext';
+  import { detectInlineCalc, type InlineCalcMatch } from '../utils/inlineCalc';
 
   interface Props {
     value: string;
@@ -63,6 +64,7 @@
   let lightboxAtt = $state<string | null>(null);
   let lightboxCopyState = $state<'idle' | 'copied' | 'error'>('idle');
   let activeLinkHref = $state<string | null>(null);
+  let activeInlineCalc = $state<InlineCalcMatch | null>(null);
   let lightboxCopyTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Active formatting states for toolbar button feedback
@@ -347,8 +349,143 @@
     }
   }
 
+  const BLOCK_BOUNDARY_TAGS = new Set(['DIV', 'P', 'LI', 'BLOCKQUOTE', 'UL', 'OL']);
+
+  function getCaretLineRange(): Range | null {
+    if (!editorEl || typeof window === 'undefined' || !isSelectionInsideEditor()) {
+      return null;
+    }
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0 || !sel.isCollapsed) return null;
+
+    const caretRange = sel.getRangeAt(0);
+    if (findClosestTag(caretRange.startContainer, ['code', 'a'])) {
+      return null;
+    }
+
+    let blockEl: HTMLElement = editorEl;
+    let cur: Node | null = caretRange.startContainer;
+    while (cur && cur !== editorEl) {
+      if (cur.nodeType === 1) {
+        const tag = (cur as HTMLElement).tagName;
+        if (tag === 'DIV' || tag === 'P' || tag === 'LI' || tag === 'BLOCKQUOTE') {
+          blockEl = cur as HTMLElement;
+          break;
+        }
+      }
+      cur = cur.parentNode;
+    }
+
+    const lineRange = document.createRange();
+    lineRange.selectNodeContents(blockEl);
+
+    let skippedNestedBlock: HTMLElement | null = null;
+    const walker = document.createTreeWalker(blockEl, NodeFilter.SHOW_ELEMENT);
+    let node = walker.nextNode();
+    while (node) {
+      const el = node as HTMLElement;
+      if (skippedNestedBlock && skippedNestedBlock.contains(el)) {
+        node = walker.nextNode();
+        continue;
+      }
+      const tag = el.tagName;
+      if (tag === 'BR' || BLOCK_BOUNDARY_TAGS.has(tag)) {
+        const markerRange = document.createRange();
+        markerRange.selectNode(el);
+        // Range.START_TO_END compares markerRange.end against caretRange.start
+        if (markerRange.compareBoundaryPoints(Range.START_TO_END, caretRange) <= 0) {
+          lineRange.setStartAfter(el);
+          if (BLOCK_BOUNDARY_TAGS.has(tag)) {
+            skippedNestedBlock = el;
+          }
+        } else {
+          lineRange.setEndBefore(el);
+          break;
+        }
+      }
+      node = walker.nextNode();
+    }
+
+    return lineRange;
+  }
+
+  function updateInlineCalcState(): void {
+    if (!focused || isComposing) {
+      activeInlineCalc = null;
+      return;
+    }
+    const lineRange = getCaretLineRange();
+    if (!lineRange) {
+      activeInlineCalc = null;
+      return;
+    }
+    const lineText = lineRange
+      .toString()
+      .replace(/\u200B/g, '')
+      .replace(/\u00A0/g, ' ');
+    activeInlineCalc = detectInlineCalc(lineText);
+  }
+
+  function applyEditorInlineCalc(): void {
+    if (!editorEl || typeof window === 'undefined') return;
+    const lineRange = getCaretLineRange();
+    if (!lineRange) {
+      activeInlineCalc = null;
+      return;
+    }
+    const rawLine = lineRange
+      .toString()
+      .replace(/\u200B/g, '')
+      .replace(/\u00A0/g, ' ');
+    const match = detectInlineCalc(rawLine);
+    if (!match) {
+      activeInlineCalc = null;
+      return;
+    }
+
+    const sel = window.getSelection();
+    if (!sel) return;
+
+    let textToInsert = '';
+    if (match.mode === 'suffix') {
+      const insertRange = lineRange.cloneRange();
+      insertRange.collapse(false);
+      sel.removeAllRanges();
+      sel.addRange(insertRange);
+      textToInsert = /\s$/.test(rawLine) ? match.formatted : ` ${match.formatted}`;
+    } else {
+      const leadingWs = /^[\t ]*/.exec(rawLine)?.[0] ?? '';
+      textToInsert = `${leadingWs}${match.equationText}`;
+      sel.removeAllRanges();
+      sel.addRange(lineRange);
+    }
+
+    let inserted = false;
+    try {
+      inserted = document.execCommand('insertText', false, textToInsert);
+    } catch {
+      inserted = false;
+    }
+    if (!inserted && sel.rangeCount > 0) {
+      const range = sel.getRangeAt(0);
+      range.deleteContents();
+      const textNode = document.createTextNode(textToInsert);
+      range.insertNode(textNode);
+      const after = document.createRange();
+      after.setStartAfter(textNode);
+      after.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(after);
+    }
+
+    activeInlineCalc = null;
+    emitCurrentHtml();
+    updateToolbarState();
+  }
+
   function updateToolbarState(): void {
     if (!editorEl || !isSelectionInsideEditor()) {
+      activeInlineCalc = null;
       return;
     }
     const sel = window.getSelection();
@@ -375,6 +512,8 @@
     activeHighlight = markEl?.style.backgroundColor
       ? sanitizeHighlightColor(markEl.style.backgroundColor)
       : null;
+
+    updateInlineCalcState();
   }
 
   function emitCurrentHtml(): void {
@@ -1186,13 +1325,28 @@
     if (!editorEl) return;
     if (isComposing) {
       isEmpty = (editorEl.textContent ?? '').replace(/\u200B/g, '').trim() === '';
+      activeInlineCalc = null;
       return;
     }
     emitCurrentHtml();
+    updateInlineCalcState();
   }
 
   function handleEditorKeydown(event: KeyboardEvent): void {
     if (isComposing || event.isComposing) return;
+
+    if (
+      event.key === 'Tab' &&
+      !event.shiftKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      activeInlineCalc
+    ) {
+      event.preventDefault();
+      applyEditorInlineCalc();
+      return;
+    }
 
     if (event.key === ' ' || event.key === 'Enter') {
       autoLinkifyWordBeforeCaret();
@@ -1253,6 +1407,7 @@
         focused = false;
         openPopover = 'none';
         activeLinkHref = null;
+        activeInlineCalc = null;
         emitCurrentHtml();
         onfocuschange?.(false);
       }
@@ -1600,6 +1755,7 @@
     oncompositionend={() => {
       isComposing = false;
       emitCurrentHtml();
+      updateInlineCalcState();
     }}
     oninput={handleEditorInput}
     onpaste={handlePaste}
@@ -1607,6 +1763,21 @@
     onkeyup={updateToolbarState}
     onmouseup={updateToolbarState}
   ></div>
+
+  {#if focused && activeInlineCalc}
+    <div class="rt-calc-bar" role="status" aria-live="polite">
+      <button
+        type="button"
+        class="rt-calc-chip"
+        title={`点击或按 Tab 填入：${activeInlineCalc.equationText}`}
+        onmousedown={preventToolbarFocusLoss}
+        onclick={applyEditorInlineCalc}
+      >
+        <span class="rt-calc-value">= {activeInlineCalc.formatted}</span>
+        <span class="rt-calc-hint">· 点击/Tab填入</span>
+      </button>
+    </div>
+  {/if}
 
   {#if uploadingAttachment || attachmentError}
     <div class="att-status-row" class:is-error={Boolean(attachmentError)}>
@@ -2133,6 +2304,51 @@
     flex-shrink: 0;
   }
 
+  .rt-calc-bar {
+    display: flex;
+    align-items: center;
+    padding: 3px 4px 2px;
+    flex-shrink: 0;
+  }
+
+  .rich-editor.is-compact .rt-calc-bar {
+    padding: 3px 6px 4px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .rt-calc-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 100%;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-chip);
+    color: var(--text-primary);
+    font-size: 10.5px;
+    line-height: 1.4;
+    font-family: inherit;
+    cursor: pointer;
+    transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
+  }
+
+  .rt-calc-chip:hover {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+
+  .rt-calc-value {
+    color: var(--accent);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .rt-calc-hint {
+    color: var(--text-muted);
+    font-size: 10px;
+  }
+
   .att-status-row {
     display: flex;
     align-items: center;
@@ -2273,7 +2489,8 @@
     .rt-btn,
     .rt-size-btn,
     .rt-popover-reset,
-    .rt-swatch-btn {
+    .rt-swatch-btn,
+    .rt-calc-chip {
       transition-duration: 0ms;
     }
   }

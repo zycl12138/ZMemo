@@ -104,4 +104,98 @@ const now = new Date(2026, 11, 26, 14, 0, 0, 0).getTime();
   assert.equal(r2.title, '明天 9:00');
 }
 
-console.log('[quickParse-regressions] ALL PASS (5 suites)');
+// 6. Leading spoken short countdowns (minutes, decimal hours, 半小时, 一刻钟, 分后)
+{
+  const cases = [
+    ['15m 拿外卖', '拿外卖', 15],
+    ['15min 拿外卖', '拿外卖', 15],
+    ['15MIN 拿外卖', '拿外卖', 15],
+    ['15分钟 拿外卖', '拿外卖', 15],
+    ['15分钟后 拿外卖', '拿外卖', 15],
+    ['15分后 拿外卖', '拿外卖', 15],
+    ['1h 复盘', '复盘', 60],
+    ['1.5h 跑步', '跑步', 90],
+    ['0.5h 喝水', '喝水', 30],
+    ['2小时 关火', '关火', 120],
+    ['1.5小时后 开会', '开会', 90],
+    ['半小时 喝水', '喝水', 30],
+    ['半个小时 喝水', '喝水', 30],
+    ['半小时后 喝水', '喝水', 30],
+    ['一刻钟 拉伸', '拉伸', 15],
+    ['一刻钟后 拉伸', '拉伸', 15],
+    ['24h 续费提醒', '续费提醒', 1440],
+    ['1440m 续费提醒', '续费提醒', 1440]
+  ];
+  for (const [input, expectedTitle, expectedMins] of cases) {
+    const r = parseQuickNoteInput(input, groups, now);
+    assert.equal(r.hasParsedMeta, true, `expected meta for: ${input}`);
+    assert.equal(r.title, expectedTitle, `title mismatch for: ${input}`);
+    assert.equal(r.remindAt, now + expectedMins * 60_000, `remindAt mismatch for: ${input}`);
+    assert.ok(r.remindLabel, `remindLabel missing for: ${input}`);
+  }
+
+  // Multi-day offset still preserved
+  const rDays = parseQuickNoteInput('3天后 复查', groups, now);
+  assert.equal(rDays.title, '复查');
+  assert.equal(rDays.remindAt, now + 3 * 86_400_000);
+}
+
+// 7. Trailing spoken short countdowns (including combined with #group)
+{
+  const cases = [
+    ['拿外卖 15m', '拿外卖', 15, null],
+    ['煮水 25分钟', '煮水', 25, null],
+    ['开会 1小时后', '开会', 60, null],
+    ['开会1小时后', '开会', 60, null],
+    ['跑步 1.5h', '跑步', 90, null],
+    ['喝水 半小时 #生活', '喝水', 30, 'g-life'],
+    ['拉伸 一刻钟', '拉伸', 15, null],
+    ['关火 15分后', '关火', 15, null]
+  ];
+  for (const [input, expectedTitle, expectedMins, expectedGroupId] of cases) {
+    const r = parseQuickNoteInput(input, groups, now);
+    assert.equal(r.hasParsedMeta, true, `expected meta for: ${input}`);
+    assert.equal(r.title, expectedTitle, `title mismatch for: ${input}`);
+    assert.equal(r.remindAt, now + expectedMins * 60_000, `remindAt mismatch for: ${input}`);
+    assert.equal(r.groupId, expectedGroupId, `groupId mismatch for: ${input}`);
+  }
+
+  // When an explicit leading date/time already matched, trailing duration stays part of title
+  const rMeeting = parseQuickNoteInput('明天 9:30 评审 1h', groups, now);
+  assert.equal(rMeeting.title, '评审 1h');
+  assert.equal(new Date(rMeeting.remindAt).getDate(), 27);
+  assert.equal(new Date(rMeeting.remindAt).getHours(), 9);
+}
+
+// 8. Strict false-positive & range guards for spoken countdowns
+{
+  const nonMatches = [
+    '15个苹果',
+    '3分钟热度',
+    '半小时车程',
+    '2小时电影',
+    '一刻钟而已',
+    '100分满分',
+    '5分好评',
+    '99分 试卷',
+    '试卷 99分',
+    '15mb 文件',
+    '文件 15mb',
+    '延迟 15ms',
+    '0m 拿外卖',
+    '25h 拿外卖',
+    '1441m 拿外卖',
+    '拿外卖 0m',
+    '拿外卖 25h',
+    '15m',
+    '半小时',
+    '一刻钟'
+  ];
+  for (const input of nonMatches) {
+    const r = parseQuickNoteInput(input, groups, now);
+    assert.equal(r.remindAt, null, `must NOT parse countdown for: ${input}`);
+    assert.equal(r.title, input, `title must remain untouched for: ${input}`);
+  }
+}
+
+console.log('[quickParse-regressions] ALL PASS (8 suites)');

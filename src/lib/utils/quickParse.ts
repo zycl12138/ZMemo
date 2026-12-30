@@ -215,6 +215,118 @@ function resolveNextDailyOrWeekdayMs(
   return now.getTime() + 86_400_000;
 }
 
+const MIN_COUNTDOWN_MINUTES = 1;
+const MAX_COUNTDOWN_MINUTES = 1440;
+
+/**
+ * Parse a spoken short countdown token into total minutes (1..1440, up to 24h).
+ *
+ * Supported forms:
+ * - Phrases: `半小时`, `半个小时`, `一刻钟` (optional trailing `后`)
+ * - Minutes: `<int>m`, `<int>min`, `<int>mins`, `<int>分钟` (optional `后`), `<int>分后`
+ *   (Bare `分` without `后` is intentionally rejected to avoid score/grade false positives
+ *   like `100分满分`, `5分好评`, `99分 试卷`.)
+ * - Hours: `<num>h`, `<num>hr`, `<num>hrs`, `<num>小时`, `<num>个小时` (supports decimals like `1.5h`)
+ */
+function parseSpokenCountdownMinutes(rawToken: string): number | null {
+  const token = rawToken.trim();
+  if (!token) return null;
+
+  if (/^半(?:个)?小时后?$/.test(token)) return 30;
+  if (/^一刻钟后?$/.test(token)) return 15;
+
+  // Bare `分` is allowed ONLY when immediately followed by `后` (e.g. `15分后`)
+  const bareFenHou = /^(\d{1,4})\s*分后$/.exec(token);
+  if (bareFenHou) {
+    const mins = Number(bareFenHou[1]);
+    return Number.isInteger(mins) && mins >= MIN_COUNTDOWN_MINUTES && mins <= MAX_COUNTDOWN_MINUTES
+      ? mins
+      : null;
+  }
+
+  const minMatch = /^(\d{1,4})(?:\s*(?:个)?分钟|(?:mins?|m))后?$/i.exec(token);
+  if (minMatch) {
+    const mins = Number(minMatch[1]);
+    return Number.isInteger(mins) && mins >= MIN_COUNTDOWN_MINUTES && mins <= MAX_COUNTDOWN_MINUTES
+      ? mins
+      : null;
+  }
+
+  const hourMatch = /^(\d{1,2}(?:\.\d{1,2})?)(?:\s*(?:个)?小时|(?:hrs?|h))后?$/i.exec(token);
+  if (hourMatch) {
+    const hours = Number(hourMatch[1]);
+    if (!Number.isFinite(hours) || hours <= 0) return null;
+    const mins = Math.round(hours * 60);
+    return mins >= MIN_COUNTDOWN_MINUTES && mins <= MAX_COUNTDOWN_MINUTES ? mins : null;
+  }
+
+  return null;
+}
+
+function extractLeadingSpokenCountdown(
+  text: string
+): { minutes: number; rest: string } | null {
+  // 1. With explicit `后`: trailing whitespace is optional (e.g. `15分钟后 拿外卖`, `15分钟后拿外卖`, `15分后 拿外卖`)
+  const withHouRe =
+    /^(半(?:个)?小时后|一刻钟后|\d{1,4}(?:\s*(?:个)?分钟|\s*分|(?:mins?|m))后|\d{1,2}(?:\.\d{1,2})?(?:\s*(?:个)?小时|(?:hrs?|h))后)\s*/i;
+  let m = withHouRe.exec(text);
+  if (m) {
+    const minutes = parseSpokenCountdownMinutes(m[1]);
+    const rest = text.slice(m[0].length).trim();
+    if (minutes !== null && rest) {
+      return { minutes, rest };
+    }
+  }
+
+  // 2. Without `后`: mandatory whitespace separator required and bare `分` disallowed
+  //    (prevents `3分钟热度`, `半小时车程`, `99分 试卷`, `15mb 文件`)
+  const withSpaceRe =
+    /^(半(?:个)?小时|一刻钟|\d{1,4}(?:\s*(?:个)?分钟|(?:mins?|m))|\d{1,2}(?:\.\d{1,2})?(?:\s*(?:个)?小时|(?:hrs?|h)))\s+/i;
+  m = withSpaceRe.exec(text);
+  if (m) {
+    const minutes = parseSpokenCountdownMinutes(m[1]);
+    const rest = text.slice(m[0].length).trim();
+    if (minutes !== null && rest) {
+      return { minutes, rest };
+    }
+  }
+
+  return null;
+}
+
+function extractTrailingSpokenCountdown(
+  text: string
+): { minutes: number; title: string } | null {
+  // 1. Separated by whitespace (e.g. `拿外卖 15m`, `煮水 25分钟`, `开会 1小时后`, `跑步 1.5h`)
+  const withSpaceRe =
+    /^(.*\S)\s+(半(?:个)?小时后?|一刻钟后?|\d{1,4}(?:\s*(?:个)?分钟后?|\s*分后|(?:mins?|m)后?)|\d{1,2}(?:\.\d{1,2})?(?:\s*(?:个)?小时后?|(?:hrs?|h)后?))$/i;
+  let m = withSpaceRe.exec(text);
+  if (m) {
+    const title = m[1].trim();
+    const minutes = parseSpokenCountdownMinutes(m[2]);
+    if (minutes !== null && title) {
+      return { minutes, title };
+    }
+  }
+
+  // 2. Compact trailing with explicit `后` right after non-ASCII-alphanumeric text (e.g. `开会1小时后`)
+  const compactHouRe =
+    /^(.*\S)(半(?:个)?小时后|一刻钟后|\d{1,4}(?:\s*(?:个)?分钟|\s*分|(?:mins?|m))后|\d{1,2}(?:\.\d{1,2})?(?:\s*(?:个)?小时|(?:hrs?|h))后)$/i;
+  m = compactHouRe.exec(text);
+  if (m) {
+    const title = m[1].trim();
+    const lastChar = title ? title[title.length - 1] : '';
+    if (title && lastChar && !/[A-Za-z0-9._-]/.test(lastChar)) {
+      const minutes = parseSpokenCountdownMinutes(m[2]);
+      if (minutes !== null) {
+        return { minutes, title };
+      }
+    }
+  }
+
+  return null;
+}
+
 /**
  * Parse natural Chinese quick-memo input into clean title + optional `#group` + `remindAt` + `remindRepeat`.
  * Strictly zero-dependency and conservative: only extracts clean leading/trailing tokens so ordinary
@@ -326,31 +438,19 @@ export function parseQuickNoteInput(
 
   // 3. If no repeat prefix matched, try leading one-shot relative or date/time prefix
   if (remindAt === null) {
-    // 3a. Relative offset: "10分钟后 ...", "半小时后 ...", "2小时后 ...", "3天后 ..."
-    const relHalfRe = /^半(?:个)?小时后\s*/;
-    const relNumRe = /^(\d{1,3})\s*(?:个)?(分钟|分|小时|天)后\s*/;
+    // 3a. Leading spoken short countdown (1..1440 min) or multi-day offset ("3天后 ...")
+    const countdown = extractLeadingSpokenCountdown(working);
+    const relDaysRe = /^(\d{1,3})\s*天后\s*/;
 
-    if ((m = relHalfRe.exec(working))) {
+    if (countdown) {
+      remindAt = Math.ceil((nowMs + countdown.minutes * 60_000) / 60_000) * 60_000;
+      working = countdown.rest;
+    } else if ((m = relDaysRe.exec(working))) {
+      const days = Number(m[1]);
       const nextTitle = working.slice(m[0].length).trim();
-      if (nextTitle) {
-        remindAt = Math.ceil((nowMs + 30 * 60_000) / 60_000) * 60_000;
+      if (nextTitle && days > 0 && days <= 366) {
+        remindAt = Math.ceil((nowMs + days * 86_400_000) / 60_000) * 60_000;
         working = nextTitle;
-      }
-    } else if ((m = relNumRe.exec(working))) {
-      const amount = Number(m[1]);
-      const unit = m[2];
-      const nextTitle = working.slice(m[0].length).trim();
-      if (nextTitle && amount > 0) {
-        const deltaMs =
-          unit === '天'
-            ? amount * 86_400_000
-            : unit === '小时'
-              ? amount * 3_600_000
-              : amount * 60_000;
-        if (deltaMs <= 366 * 86_400_000) {
-          remindAt = Math.ceil((nowMs + deltaMs) / 60_000) * 60_000;
-          working = nextTitle;
-        }
       }
     }
   }
@@ -465,6 +565,15 @@ export function parseQuickNoteInput(
         remindAt = cand;
         working = clk.rest.trim();
       }
+    }
+  }
+
+  // 3f. Trailing spoken short countdown (e.g. "拿外卖 15m", "煮水 25分钟", "开会 1小时后")
+  if (remindAt === null) {
+    const trailing = extractTrailingSpokenCountdown(working);
+    if (trailing) {
+      remindAt = Math.ceil((nowMs + trailing.minutes * 60_000) / 60_000) * 60_000;
+      working = trailing.title;
     }
   }
 
