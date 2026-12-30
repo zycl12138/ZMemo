@@ -16,7 +16,8 @@ use crate::db::models::{
     is_valid_reminder_pet_advance_minutes, is_valid_skin_id, is_valid_update_mirror_mode,
     normalize_clipboard_capture_mode, normalize_default_sticky_opacity,
     normalize_drawer_collapsed_width, normalize_drawer_height, normalize_drawer_opacity,
-    normalize_drawer_width, normalize_font_size_px, normalize_pet_ghost_opacity,
+    normalize_drawer_width, normalize_font_size_px, normalize_last_seen_version_opt,
+    normalize_pet_ghost_opacity,
     normalize_pet_hook_port, normalize_pet_opacity, normalize_pet_sedentary_minutes,
     normalize_pet_strip_width_pct, normalize_reminder_auto_dismiss_seconds,
     normalize_reminder_pet_advance_minutes, normalize_update_check_interval_minutes,
@@ -2146,6 +2147,10 @@ impl NoteRepository {
         }
         settings.update_mirror_url =
             normalize_update_mirror_url(&settings.update_mirror_url).unwrap_or_default();
+        settings.last_seen_version = settings
+            .last_seen_version
+            .as_deref()
+            .and_then(normalize_last_seen_version_opt);
         settings.drawer_width = normalize_drawer_width(settings.drawer_width);
         settings.drawer_height = normalize_drawer_height(settings.drawer_height);
         settings.drawer_opacity = normalize_drawer_opacity(settings.drawer_opacity);
@@ -2359,6 +2364,9 @@ impl NoteRepository {
         }
         if let Some(url) = input.update_mirror_url {
             settings.update_mirror_url = normalize_update_mirror_url(&url)?;
+        }
+        if let Some(ver) = input.last_seen_version {
+            settings.last_seen_version = normalize_last_seen_version_opt(&ver);
         }
         if let Some(v) = input.launch_at_login {
             settings.launch_at_login = v;

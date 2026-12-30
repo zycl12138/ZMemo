@@ -194,6 +194,7 @@ export interface AppSettingsDto {
   autoInstallUpdates: boolean;
   updateMirrorMode?: UpdateMirrorMode;
   updateMirrorUrl?: string;
+  lastSeenVersion?: string | null;
   launchAtLogin: boolean;
   drawerWidth?: number;
   drawerHeight?: number;

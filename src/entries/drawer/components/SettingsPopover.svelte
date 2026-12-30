@@ -1,5 +1,6 @@
 <script lang="ts">
   import { ICONS } from '../../../lib/components/icons';
+  import ReleaseNotesView from '../../../lib/components/ReleaseNotesView.svelte';
   import {
     checkForUpdate,
     deleteCustomPetPack,
@@ -102,6 +103,7 @@
     onupdatechecked: (result: UpdateCheckResultDto) => void;
     onupdatesettings: (patch: Partial<AppSettingsDto>) => Promise<boolean | void> | boolean | void;
     onarchived: () => Promise<void>;
+    onopenwhatsnew?: () => void;
     onnotify: (message: string) => void;
     onclose: () => void;
   }
@@ -115,6 +117,7 @@
     onupdatechecked,
     onupdatesettings,
     onarchived,
+    onopenwhatsnew,
     onnotify,
     onclose
   }: Props = $props();
@@ -2823,7 +2826,18 @@
       <div class="setting-group">
         <div class="group-heading-row">
           <span class="group-heading">版本与更新</span>
-          <span class="version-pill">v{updateResult?.currentVersion || appVersion}</span>
+          <div class="version-pill-group">
+            {#if onopenwhatsnew}
+              <button
+                type="button"
+                class="version-whatsnew-btn"
+                onclick={() => onopenwhatsnew?.()}
+              >
+                更新亮点
+              </button>
+            {/if}
+            <span class="version-pill">v{updateResult?.currentVersion || appVersion}</span>
+          </div>
         </div>
 
         <div class="about-card">
@@ -2965,7 +2979,9 @@
                 {/if}
               </div>
               {#if updateResult.body}
-                <div class="update-notes zm-scroll">{updateResult.body}</div>
+                <div class="update-notes zm-scroll">
+                  <ReleaseNotesView markdown={updateResult.body} compact />
+                </div>
               {/if}
               {#if installingUpdate && updateProgress}
                 <div class="update-progress-wrap">
@@ -4288,6 +4304,29 @@
     gap: 8px;
   }
 
+  .version-pill-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .version-whatsnew-btn {
+    border: 1px solid var(--border-subtle);
+    border-radius: 999px;
+    background: var(--bg-card);
+    color: var(--accent);
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 1px 8px;
+    cursor: pointer;
+    transition: border-color 140ms ease, background 140ms ease;
+  }
+
+  .version-whatsnew-btn:hover {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+
   .version-pill {
     font-size: 10.5px;
     font-weight: 600;
@@ -4410,13 +4449,9 @@
   }
 
   .update-notes {
-    max-height: 76px;
+    max-height: 150px;
     overflow-y: auto;
-    font-size: 11px;
-    line-height: 1.45;
-    color: var(--text-primary);
-    white-space: pre-wrap;
-    word-break: break-word;
+    padding-right: 2px;
   }
 
   .update-install-btn {

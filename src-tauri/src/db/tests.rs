@@ -3149,3 +3149,39 @@ fn custom_pet_pack_id_validation_persistence_and_auto_width_extension() {
         Some("cat")
     );
 }
+
+#[test]
+fn last_seen_version_defaults_persists_normalizes_and_keeps_legacy_compat() {
+    let repo = NoteRepository::open_in_memory().expect("open in-memory repo");
+    assert_eq!(repo.get_settings().expect("fresh").last_seen_version, None);
+
+    // Legacy settings JSON without lastSeenVersion stays None cleanly
+    repo.set_meta(
+        META_APP_SETTINGS_JSON,
+        r#"{"onboardingDone":true,"petId":"auto"}"#,
+    )
+    .expect("seed legacy json");
+    assert_eq!(repo.get_settings().expect("legacy read").last_seen_version, None);
+
+    // Normalizes leading `v` and whitespace
+    let updated = repo
+        .update_settings(UpdateSettingsInput {
+            last_seen_version: Some(" v0.4.2 ".to_string()),
+            ..Default::default()
+        })
+        .expect("update last_seen_version");
+    assert_eq!(updated.last_seen_version.as_deref(), Some("0.4.2"));
+    assert_eq!(
+        repo.get_settings().expect("reloaded").last_seen_version.as_deref(),
+        Some("0.4.2")
+    );
+
+    // Invalid/empty value clears cleanly to None
+    let cleared = repo
+        .update_settings(UpdateSettingsInput {
+            last_seen_version: Some("   ".to_string()),
+            ..Default::default()
+        })
+        .expect("clear last_seen_version");
+    assert_eq!(cleared.last_seen_version, None);
+}

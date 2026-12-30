@@ -754,6 +754,7 @@ function createSeedStore(): MockStore {
       autoInstallUpdates: false,
       updateMirrorMode: 'auto',
       updateMirrorUrl: '',
+      lastSeenVersion: null,
       launchAtLogin: false,
       drawerWidth: 348,
       drawerHeight: 580,
@@ -906,6 +907,10 @@ function readStore(): MockStore {
               typeof (parsed.settings as Partial<AppSettingsDto>).updateMirrorUrl === 'string'
                 ? String((parsed.settings as Partial<AppSettingsDto>).updateMirrorUrl)
                 : '',
+            lastSeenVersion:
+              typeof (parsed.settings as Partial<AppSettingsDto>).lastSeenVersion === 'string'
+                ? String((parsed.settings as Partial<AppSettingsDto>).lastSeenVersion).trim().replace(/^v/i, '') || null
+                : null,
             launchAtLogin:
               typeof (parsed.settings as Partial<AppSettingsDto>).launchAtLogin === 'boolean'
                 ? Boolean((parsed.settings as Partial<AppSettingsDto>).launchAtLogin)
@@ -1965,6 +1970,13 @@ export async function mockUpdateSettings(input: Partial<AppSettingsDto>): Promis
   }
   if (input.updateMirrorUrl !== undefined) {
     next.updateMirrorUrl = normalizeMockUpdateMirrorUrl(input.updateMirrorUrl);
+  }
+  if (input.lastSeenVersion !== undefined) {
+    const cleaned =
+      typeof input.lastSeenVersion === 'string'
+        ? input.lastSeenVersion.trim().replace(/^v/i, '')
+        : '';
+    next.lastSeenVersion = cleaned || null;
   }
   if (input.drawerWidth !== undefined) {
     next.drawerWidth = normalizeClampedFloat(input.drawerWidth, 300, 640, store.settings.drawerWidth ?? 348);

@@ -523,6 +523,8 @@ pub struct AppSettingsDto {
     pub update_mirror_mode: String,
     #[serde(default)]
     pub update_mirror_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_version: Option<String>,
     #[serde(default)]
     pub launch_at_login: bool,
     #[serde(default = "default_drawer_width")]
@@ -702,6 +704,20 @@ pub fn is_valid_update_mirror_mode(mode: &str) -> bool {
     matches!(mode, "auto" | "direct" | "custom")
 }
 
+pub fn normalize_last_seen_version_opt(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return None;
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'+')
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 /// Validate and normalize a custom GitHub release mirror prefix URL.
 /// Empty string clears the custom mirror; non-empty values must be valid `https://` URLs
 /// without credentials, query strings, or fragments, normalized with a single trailing `/`.
@@ -780,6 +796,7 @@ impl Default for AppSettingsDto {
             auto_install_updates: false,
             update_mirror_mode: default_update_mirror_mode(),
             update_mirror_url: String::new(),
+            last_seen_version: None,
             launch_at_login: false,
             drawer_width: default_drawer_width(),
             drawer_height: default_drawer_height(),
@@ -1000,6 +1017,8 @@ pub struct UpdateSettingsInput {
     pub update_mirror_mode: Option<String>,
     #[serde(default)]
     pub update_mirror_url: Option<String>,
+    #[serde(default)]
+    pub last_seen_version: Option<String>,
     #[serde(default)]
     pub launch_at_login: Option<bool>,
     #[serde(default)]

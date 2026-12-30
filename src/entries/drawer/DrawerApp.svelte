@@ -127,6 +127,13 @@
     type SpotlightRect
   } from './components/Onboarding.svelte';
   import SettingsPopover from './components/SettingsPopover.svelte';
+  import WhatsNewModal from './components/WhatsNewModal.svelte';
+  import ReleaseNotesView from '../../lib/components/ReleaseNotesView.svelte';
+  import {
+    normalizeReleaseVersion,
+    resolveWhatsNewToShow,
+    type BundledReleaseNote
+  } from '../../lib/utils/releaseNotes';
   import SkinGalleryPopover from './components/SkinGalleryPopover.svelte';
   import TodoItem, { type InlineEditSession } from './components/TodoItem.svelte';
 
@@ -305,6 +312,13 @@
   let updateModalOpen = $state(false);
   let modalInstallingUpdate = $state(false);
   let modalUpdateProgress = $state<UpdateProgressEvent | null>(null);
+  const bundledReleaseNotes: readonly BundledReleaseNote[] =
+    typeof __RELEASE_NOTES__ !== 'undefined' && Array.isArray(__RELEASE_NOTES__)
+      ? __RELEASE_NOTES__
+      : [];
+  let whatsNewOpen = $state(false);
+  let whatsNewIsPostUpdate = $state(false);
+  let whatsNewDismissedThisSession = $state(false);
 
   let syncStatus = $state<SyncStatusDto>({
     enabled: false,
@@ -721,6 +735,39 @@
     resolvedSkin === 'creamy-puppy' || resolvedSkin === 'cyber-neon'
   );
   const displayedAppVersion = $derived(updateCheck?.currentVersion || appVersion);
+
+  function handleCloseWhatsNew(): void {
+    whatsNewOpen = false;
+    whatsNewDismissedThisSession = true;
+    const targetVer = normalizeReleaseVersion(displayedAppVersion);
+    if (targetVer && normalizeReleaseVersion(settings.lastSeenVersion) !== targetVer) {
+      settings = { ...settings, lastSeenVersion: targetVer };
+      void handleUpdateSettings({ lastSeenVersion: targetVer });
+    }
+  }
+
+  $effect(() => {
+    if (
+      !settingsLoaded ||
+      whatsNewOpen ||
+      whatsNewDismissedThisSession ||
+      updateModalOpen ||
+      activePopover !== 'none'
+    ) {
+      return;
+    }
+    const candidate = resolveWhatsNewToShow({
+      currentVersion: displayedAppVersion,
+      lastSeenVersion: settings.lastSeenVersion,
+      onboardingDone: settings.onboardingDone,
+      collapsed: drawerState.collapsed,
+      bundledNotes: bundledReleaseNotes
+    });
+    if (candidate) {
+      whatsNewIsPostUpdate = true;
+      whatsNewOpen = true;
+    }
+  });
   const hasFooterContent = $derived(
     hasFooterQuote || runtimeKind === 'browser' || Boolean(displayedAppVersion)
   );
@@ -1310,6 +1357,7 @@
         !isResizing &&
         !onboardingActive &&
         !updateModalOpen &&
+        !whatsNewOpen &&
         activePopover === 'none' &&
         expandedNoteId === null &&
         !quickGroupPickerOpen &&
@@ -1330,6 +1378,7 @@
             isResizing ||
             onboardingActive ||
             updateModalOpen ||
+            whatsNewOpen ||
             activePopover !== 'none' ||
             expandedNoteId !== null ||
             quickGroupPickerOpen ||
@@ -2241,6 +2290,7 @@
       isResizing ||
       onboardingActive ||
       updateModalOpen ||
+      whatsNewOpen ||
       drawerState.pinned ||
       activePopover !== 'none' ||
       expandedNoteId !== null ||
@@ -2265,6 +2315,7 @@
         isResizing ||
         onboardingActive ||
         updateModalOpen ||
+        whatsNewOpen ||
         activePopover !== 'none' ||
         expandedNoteId !== null ||
         isComposingInput ||
@@ -2740,7 +2791,10 @@
       onboardingPracticeStickyId = null;
     }
 
-    await handleUpdateSettings({ onboardingDone: true });
+    await handleUpdateSettings({
+      onboardingDone: true,
+      lastSeenVersion: normalizeReleaseVersion(displayedAppVersion) || appVersion
+    });
     if (deletedNoteId) {
       const idToRestore = deletedNoteId;
       showToast('已清理示例便签，开始使用吧', {
@@ -2764,7 +2818,10 @@
       const { deletedNoteId } = await cleanupOnboardingPractice().catch(() => ({
         deletedNoteId: null
       }));
-      await handleUpdateSettings({ onboardingDone: true });
+      await handleUpdateSettings({
+      onboardingDone: true,
+      lastSeenVersion: normalizeReleaseVersion(displayedAppVersion) || appVersion
+    });
       if (deletedNoteId) {
         showToast('已跳过入门指引（已清理示例便签）', {
           undoLabel: '恢复',
@@ -2784,7 +2841,10 @@
       onboardingFeedback = null;
       void (async () => {
         const { deletedNoteId } = await cleanupOnboardingPractice();
-        await handleUpdateSettings({ onboardingDone: true });
+        await handleUpdateSettings({
+      onboardingDone: true,
+      lastSeenVersion: normalizeReleaseVersion(displayedAppVersion) || appVersion
+    });
         action();
         if (deletedNoteId) {
           showToast('已清理示例便签', {
@@ -3344,7 +3404,8 @@
       event.key.toLowerCase() === 'k' &&
       !drawerState.collapsed &&
       !onboardingActive &&
-      !updateModalOpen
+      !updateModalOpen &&
+      !whatsNewOpen
     ) {
       event.preventDefault();
       commandPaletteOpen = !commandPaletteOpen;
@@ -3356,6 +3417,8 @@
     if (event.key === 'Escape') {
       if (commandPaletteOpen) {
         commandPaletteOpen = false;
+      } else if (whatsNewOpen) {
+        handleCloseWhatsNew();
       } else if (updateModalOpen && !modalInstallingUpdate) {
         updateModalOpen = false;
       } else if (onboardingActive) {
@@ -4853,6 +4916,12 @@
           }}
           onupdatesettings={handleUpdateSettings}
           onarchived={refreshData}
+          onopenwhatsnew={() => {
+            clearAppearancePreview();
+            activePopover = 'none';
+            whatsNewIsPostUpdate = false;
+            whatsNewOpen = true;
+          }}
           onnotify={(msg) => {
             if (Date.now() - lastSettingsErrorAt < 80) return;
             showToast(msg);
@@ -4898,7 +4967,9 @@
             </div>
 
             {#if updateCheck.body}
-              <div class="update-modal-notes zm-scroll">{updateCheck.body}</div>
+              <div class="update-modal-notes zm-scroll">
+                <ReleaseNotesView markdown={updateCheck.body} compact />
+              </div>
             {:else}
               <p class="update-modal-desc">
                 ZMemo v{updateCheck.version} 已发布，点击下方按钮将自动校验签名并重启升级。
@@ -4947,6 +5018,17 @@
             {/if}
           </div>
         </div>
+      {/if}
+
+      <!-- Post-Update "What's New" Modal (auto-shown once after upgrade on first drawer expand) -->
+      {#if whatsNewOpen && bundledReleaseNotes.length > 0}
+        <WhatsNewModal
+          currentVersion={displayedAppVersion}
+          notes={bundledReleaseNotes}
+          isPostUpdate={whatsNewIsPostUpdate}
+          {motionDuration}
+          onclose={handleCloseWhatsNew}
+        />
       {/if}
 
       <!-- Drag-and-Drop Overlay -->
@@ -6818,16 +6900,9 @@
   }
 
   .update-modal-notes {
-    max-height: 150px;
-    font-size: 11.5px;
-    line-height: 1.5;
-    color: var(--text-secondary);
-    white-space: pre-wrap;
-    word-break: break-word;
-    background: var(--bg-card);
-    border: 1px solid var(--border-subtle);
-    border-radius: 8px;
-    padding: 8px 9px;
+    max-height: 210px;
+    overflow-y: auto;
+    padding-right: 2px;
   }
 
   .update-modal-desc {
