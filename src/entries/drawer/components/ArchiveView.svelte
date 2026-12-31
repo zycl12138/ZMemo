@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import PrivacyMaskCover from '../../../lib/components/PrivacyMaskCover.svelte';
   import { ICONS } from '../../../lib/components/icons';
   import {
@@ -188,7 +189,9 @@
   // Reset transient confirmations when switching between history and trash
   $effect(() => {
     void mode;
-    clearAllConfirmations();
+    untrack(() => {
+      clearAllConfirmations();
+    });
   });
 
   // Click anywhere outside armed danger buttons cancels confirmation
