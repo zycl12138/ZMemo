@@ -6593,6 +6593,54 @@ pub fn notify_pet_quick_note_created(app: &AppHandle, title: &str) {
     }
 }
 
+/// Show a lightweight 2.8s desktop-pet bubble for global clipboard capture feedback without
+/// starting any polling loop. Respects `muted` and `hidden` focus modes.
+pub fn notify_pet_clipboard_captured(app: &AppHandle, message: &str, duplicate: bool) {
+    let maybe_dto = {
+        let mut rt = match engine().inner.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if !rt.active
+            || rt.focus_mode == PetFocusMode::Hidden
+            || rt.focus_mode == PetFocusMode::Muted
+        {
+            None
+        } else {
+            let now = Instant::now();
+            rt.record_user_activity(now);
+            rt.body.sleeping = false;
+            if duplicate {
+                rt.body.mood = "cozy".to_string();
+            } else {
+                rt.body.mood = "happy".to_string();
+                rt.body.pose = "happy".to_string();
+                rt.body.anim = "hop".to_string();
+                rt.pose_reset_at = Some(now + Duration::from_millis(1400));
+                rt.pending_reset_kind = RestSettleKind::Natural;
+            }
+            rt.body.bubble_kind = "note".to_string();
+            let trimmed = message.trim();
+            let line = if trimmed.is_empty() {
+                if duplicate {
+                    "✓ 已在清单中，未重复添加".to_string()
+                } else {
+                    "✓ 已记下剪贴板内容".to_string()
+                }
+            } else {
+                trimmed.chars().take(36).collect()
+            };
+            rt.body.bubble_text = Some(line);
+            rt.bubble_clear_at = Some(now + Duration::from_millis(2800));
+            Some(rt.dto())
+        }
+    };
+    engine().wake.notify_all();
+    if let Some(dto) = maybe_dto {
+        emit_state(app, &dto);
+    }
+}
+
 pub fn notify_pet_expedition_started(app: &AppHandle, route_name: &str, duration_minutes: u32) {
     let maybe_dto = {
         let mut rt = match engine().inner.lock() {

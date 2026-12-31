@@ -25,6 +25,8 @@ pub struct FocusWindowCandidate {
     pub pid: u32,
     /// macOS `bundleIdentifier` or Windows executable basename (e.g. `"Code.exe"`).
     pub bundle_id: Option<String>,
+    /// macOS `.app` bundle filesystem path (from `NSRunningApplication.bundleURL`), if available.
+    pub bundle_path: Option<String>,
     /// macOS `localizedName` or Windows executable stem / friendly app name.
     pub app_name: Option<String>,
     /// Optional top-level window title (used to disambiguate multi-window IDEs/terminals by cwd).
@@ -45,6 +47,44 @@ fn strip_exe_suffix(raw: &str) -> &str {
     } else {
         trimmed
     }
+}
+
+fn extract_bundle_app_stem(bundle_path: Option<&str>) -> Option<&str> {
+    let raw = bundle_path?.trim().trim_end_matches(['/', '\\']);
+    if raw.is_empty() {
+        return None;
+    }
+    let leaf = raw.rsplit(['/', '\\']).next()?.trim();
+    if leaf.is_empty() {
+        return None;
+    }
+    let stem = if leaf.len() > 4 && leaf[leaf.len() - 4..].eq_ignore_ascii_case(".app") {
+        &leaf[..leaf.len() - 4]
+    } else {
+        leaf
+    };
+    let stem = stem.trim();
+    if stem.is_empty() {
+        None
+    } else {
+        Some(stem)
+    }
+}
+
+/// Build `/usr/bin/open` arguments to bring a macOS app to the foreground via LaunchServices.
+/// Intentionally omits `-g` so macOS 14+ activates the app, unminimizes its windows, and switches
+/// Spaces without requiring Accessibility or Automation permissions.
+pub fn build_macos_open_args(
+    bundle_path: Option<&str>,
+    bundle_id: Option<&str>,
+) -> Option<Vec<String>> {
+    if let Some(path) = bundle_path.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(vec![path.to_string()]);
+    }
+    if let Some(bid) = bundle_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(vec!["-b".to_string(), bid.to_string()]);
+    }
+    None
 }
 
 fn is_self_identity(
@@ -70,6 +110,11 @@ fn is_self_identity(
     }
     if let Some(name) = candidate.app_name.as_deref().map(normalize_token) {
         if name == "zmemo" || name == "zmemo.exe" {
+            return true;
+        }
+    }
+    if let Some(stem) = extract_bundle_app_stem(candidate.bundle_path.as_deref()).map(normalize_token) {
+        if stem == "zmemo" {
             return true;
         }
     }
@@ -109,12 +154,19 @@ fn known_aliases_for_app_name(app_name: &str) -> (&'static [&'static str], &'sta
         "cursor" => (&["com.todesktop.230313mzl4w4u92"], &["cursor.exe"]),
         "visual studio code" | "vscode" | "code" => (&["com.microsoft.vscode"], &["code.exe"]),
         "windows terminal" => (&[], &["windowsterminal.exe"]),
-        "orca" => (&["com.orca.app", "dev.orca.orca", "ai.orca.app"], &["orca.exe"]),
+        "orca" => (
+            &["com.stablyai.orca", "com.orca.app", "dev.orca.orca", "ai.orca.app"],
+            &["orca.exe"],
+        ),
         "antigravity" | "google antigravity" => {
             (&["com.google.antigravity"], &["antigravity.exe"])
         }
         "workbuddy" | "codebuddy" => (
-            &["com.tencent.workbuddy", "com.tencent.codebuddy"],
+            &[
+                "com.tencent.workbuddy.mac",
+                "com.tencent.workbuddy",
+                "com.tencent.codebuddy",
+            ],
             &["workbuddy.exe", "codebuddy.exe"],
         ),
         _ => (&[], &[]),
@@ -139,7 +191,16 @@ pub fn infer_fallback_hints(agent_id: &str, label: &str) -> FallbackHints {
 
     let kind = if matches!(
         id_prefix.as_str(),
-        "cursor" | "antigravity" | "agy" | "workbuddy" | "codebuddy" | "claude" | "codex" | "gemini_cli" | "gemini"
+        "cursor"
+            | "antigravity"
+            | "agy"
+            | "workbuddy"
+            | "codebuddy"
+            | "orca"
+            | "claude"
+            | "codex"
+            | "gemini_cli"
+            | "gemini"
     ) {
         id_prefix.as_str()
     } else {
@@ -157,9 +218,23 @@ pub fn infer_fallback_hints(agent_id: &str, label: &str) -> FallbackHints {
             bundle_ids: vec!["com.google.antigravity"],
             exe_names: vec!["Antigravity.exe"],
         },
+        "orca" => FallbackHints {
+            app_names: vec!["Orca"],
+            bundle_ids: vec![
+                "com.stablyai.orca",
+                "com.orca.app",
+                "dev.orca.orca",
+                "ai.orca.app",
+            ],
+            exe_names: vec!["Orca.exe"],
+        },
         "workbuddy" | "codebuddy" => FallbackHints {
             app_names: vec!["WorkBuddy", "CodeBuddy"],
-            bundle_ids: vec!["com.tencent.workbuddy", "com.tencent.codebuddy"],
+            bundle_ids: vec![
+                "com.tencent.workbuddy.mac",
+                "com.tencent.workbuddy",
+                "com.tencent.codebuddy",
+            ],
             exe_names: vec!["WorkBuddy.exe", "CodeBuddy.exe"],
         },
         "claude" | "codex" | "gemini_cli" | "gemini" => FallbackHints {
@@ -175,6 +250,7 @@ pub fn infer_fallback_hints(agent_id: &str, label: &str) -> FallbackHints {
                 "Visual Studio Code",
             ],
             bundle_ids: vec![
+                "com.stablyai.orca",
                 "com.googlecode.iterm2",
                 "com.apple.Terminal",
                 "dev.warp.Warp-Stable",
@@ -244,6 +320,8 @@ pub fn score_candidate(
     }
 
     let cand_bundle = candidate.bundle_id.as_deref().map(str::trim).unwrap_or("");
+    let cand_bundle_stem =
+        extract_bundle_app_stem(candidate.bundle_path.as_deref()).unwrap_or("");
     let cand_name = candidate.app_name.as_deref().map(str::trim).unwrap_or("");
     let cand_title = candidate.title.as_deref().map(str::trim).unwrap_or("");
 
@@ -277,9 +355,12 @@ pub fn score_candidate(
         }
     }
 
-    // 3. source_app name / canonical alias / title match
+    // 3. source_app name / bundleURL stem / canonical alias / title match
     if let Some(expected_app) = src_app {
-        if !cand_name.is_empty() && cand_name.eq_ignore_ascii_case(expected_app) {
+        if (!cand_name.is_empty() && cand_name.eq_ignore_ascii_case(expected_app))
+            || (!cand_bundle_stem.is_empty()
+                && cand_bundle_stem.eq_ignore_ascii_case(expected_app))
+        {
             base_score = base_score.max(500);
         } else if !cand_bundle.is_empty() && bundle_or_exe_matches(expected_app, cand_bundle) {
             base_score = base_score.max(480);
@@ -299,6 +380,13 @@ pub fn score_candidate(
                 && (contains_ascii_or_unicode_ci(cand_name, expected_app)
                     || (cand_name.chars().count() >= 3
                         && contains_ascii_or_unicode_ci(expected_app, cand_name)))
+            {
+                base_score = base_score.max(440);
+            } else if !cand_bundle_stem.is_empty()
+                && expected_app.chars().count() >= 3
+                && (contains_ascii_or_unicode_ci(cand_bundle_stem, expected_app)
+                    || (cand_bundle_stem.chars().count() >= 3
+                        && contains_ascii_or_unicode_ci(expected_app, cand_bundle_stem)))
             {
                 base_score = base_score.max(440);
             } else if !cand_bundle.is_empty()
@@ -336,12 +424,11 @@ pub fn score_candidate(
                 base_score = base_score.max(260u32.saturating_sub((idx as u32) * 5));
             }
         }
-        if base_score == 0 && !cand_name.is_empty() {
-            if let Some(idx) = hints
-                .app_names
-                .iter()
-                .position(|n| cand_name.eq_ignore_ascii_case(n))
-            {
+        if base_score == 0 && (!cand_name.is_empty() || !cand_bundle_stem.is_empty()) {
+            if let Some(idx) = hints.app_names.iter().position(|n| {
+                (!cand_name.is_empty() && cand_name.eq_ignore_ascii_case(n))
+                    || (!cand_bundle_stem.is_empty() && cand_bundle_stem.eq_ignore_ascii_case(n))
+            }) {
                 base_score = base_score.max(220u32.saturating_sub((idx as u32) * 5));
             }
         }
@@ -442,13 +529,22 @@ pub fn focus_agent_window(target: &WindowFocusTarget) -> HookJumpResultDto {
 mod macos_impl {
     use std::ffi::c_void;
     use std::mem::size_of;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
 
+    use objc2::msg_send;
+    use objc2::rc::Retained;
     use objc2_app_kit::{
         NSApplicationActivationOptions, NSApplicationActivationPolicy, NSRunningApplication,
         NSWorkspace,
     };
+    use objc2_foundation::{NSObject, NSString};
 
-    use super::{fallback_not_found, select_best_candidate, FocusWindowCandidate, WindowFocusTarget};
+    use super::{
+        build_macos_open_args, fallback_not_found, select_best_candidate, FocusWindowCandidate,
+        WindowFocusTarget,
+    };
     use crate::db::HookJumpResultDto;
 
     const PROC_PIDTBSDINFO: i32 = 3;
@@ -537,6 +633,66 @@ mod macos_impl {
         app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps)
     }
 
+    fn read_running_app_bundle_path(app: &NSRunningApplication) -> Option<String> {
+        // Read `bundleURL.path` via dynamic message send so we do not require adding the
+        // `NSURL` feature to `Cargo.toml`.
+        unsafe {
+            let url: Option<Retained<NSObject>> = msg_send![app, bundleURL];
+            let url = url?;
+            let is_file: bool = msg_send![&*url, isFileURL];
+            if !is_file {
+                return None;
+            }
+            let path: Option<Retained<NSString>> = msg_send![&*url, path];
+            path.map(|s| s.to_string())
+                .filter(|s| !s.trim().is_empty())
+        }
+    }
+
+    fn run_macos_open(args: &[String]) -> Result<(), String> {
+        let mut child = Command::new("/usr/bin/open")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("failed to spawn /usr/bin/open {:?}: {e}", args))?;
+
+        let deadline = Instant::now() + Duration::from_millis(600);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if status.success() {
+                        return Ok(());
+                    }
+                    return Err(format!(
+                        "/usr/bin/open {:?} exited with code {:?}",
+                        args,
+                        status.code()
+                    ));
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        // LaunchServices handoff is already in flight; reap without blocking.
+                        std::thread::spawn(move || {
+                            let _ = child.wait();
+                        });
+                        crate::diagnostics::record_log(
+                            "WARN",
+                            "window-focus",
+                            format!("/usr/bin/open {:?} exceeded 600ms wait; continuing", args),
+                        );
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(e) => {
+                    return Err(format!("failed waiting on /usr/bin/open {:?}: {e}", args));
+                }
+            }
+        }
+    }
+
     pub fn focus_agent_window(target: &WindowFocusTarget) -> HookJumpResultDto {
         let self_pid = std::process::id();
         let self_bundle_id = NSRunningApplication::currentApplication()
@@ -561,11 +717,13 @@ mod macos_impl {
             let is_regular =
                 app.activationPolicy() == NSApplicationActivationPolicy::Regular;
             let bundle_id = app.bundleIdentifier().map(|s| s.to_string());
+            let bundle_path = read_running_app_bundle_path(&app);
             let app_name = app.localizedName().map(|s| s.to_string());
 
             candidates.push(FocusWindowCandidate {
                 pid: pid as u32,
                 bundle_id,
+                bundle_path,
                 app_name,
                 title: None,
                 is_regular_app: is_regular,
@@ -589,8 +747,59 @@ mod macos_impl {
         if chosen_app.isHidden() {
             let _ = chosen_app.unhide();
         }
-        let activated = activate_running_app(chosen_app);
-        if !activated {
+
+        // On macOS 14+, cooperative activation ignores `NSRunningApplication.activateWithOptions`
+        // when triggered from a non-activating NSPanel. Invoke LaunchServices via `/usr/bin/open`
+        // (without `-g`) so macOS brings background/minimized windows to the front and switches
+        // Spaces with zero Accessibility/Automation prompts.
+        let valid_bundle_path = chosen_cand
+            .bundle_path
+            .as_deref()
+            .filter(|p| Path::new(p).exists());
+        let bundle_id = chosen_cand.bundle_id.as_deref();
+
+        let mut launched_via_open = false;
+        if let Some(primary_args) = build_macos_open_args(valid_bundle_path, bundle_id) {
+            match run_macos_open(&primary_args) {
+                Ok(()) => {
+                    launched_via_open = true;
+                }
+                Err(err) => {
+                    crate::diagnostics::record_log(
+                        "WARN",
+                        "window-focus",
+                        format!("LaunchServices primary open failed: {err}"),
+                    );
+                    if valid_bundle_path.is_some() {
+                        if let Some(fallback_args) = build_macos_open_args(None, bundle_id) {
+                            match run_macos_open(&fallback_args) {
+                                Ok(()) => {
+                                    launched_via_open = true;
+                                }
+                                Err(err2) => {
+                                    crate::diagnostics::record_log(
+                                        "WARN",
+                                        "window-focus",
+                                        format!("LaunchServices fallback open -b failed: {err2}"),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let appkit_activated = activate_running_app(chosen_app);
+        if !launched_via_open && !appkit_activated {
+            crate::diagnostics::record_log(
+                "WARN",
+                "window-focus",
+                format!(
+                    "macOS focus activation failed for pid={} bundle={:?} path={:?}",
+                    chosen_cand.pid, chosen_cand.bundle_id, chosen_cand.bundle_path
+                ),
+            );
             return fallback_not_found(target);
         }
 
@@ -635,10 +844,12 @@ mod windows_impl {
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW,
-        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-        SetForegroundWindow, ShowWindow, GWL_EXSTYLE, SW_RESTORE, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+        AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetClassNameW,
+        GetForegroundWindow, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow, SetWindowPos,
+        ShowWindow, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_SHOWWINDOW, SW_RESTORE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT,
     };
 
     use super::{
@@ -749,6 +960,7 @@ mod windows_impl {
             candidate: FocusWindowCandidate {
                 pid,
                 bundle_id: exe_basename,
+                bundle_path: None,
                 app_name,
                 title: Some(title),
                 is_regular_app: true,
@@ -759,30 +971,67 @@ mod windows_impl {
         1
     }
 
-    fn activate_hwnd(hwnd: HWND) -> bool {
+    fn activate_hwnd(hwnd: HWND, target_pid: u32) -> bool {
         unsafe {
             if IsIconic(hwnd) != 0 {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
-            let _ = BringWindowToTop(hwnd);
-            if SetForegroundWindow(hwnd) != 0 {
-                return true;
+            if target_pid != 0 {
+                let _ = AllowSetForegroundWindow(target_pid);
             }
 
-            // Lightweight Foreground Lock workaround: briefly attach to current foreground
-            // thread's input queue, activate target window, and detach immediately.
             let fg_hwnd = GetForegroundWindow();
             let fg_tid = if !fg_hwnd.is_null() {
                 GetWindowThreadProcessId(fg_hwnd, std::ptr::null_mut())
             } else {
                 0
             };
+            let target_tid = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
             let cur_tid = GetCurrentThreadId();
-            let attached =
+
+            let attached_fg =
                 fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+            let attached_target = target_tid != 0
+                && target_tid != cur_tid
+                && target_tid != fg_tid
+                && AttachThreadInput(cur_tid, target_tid, 1) != 0;
+
             let _ = BringWindowToTop(hwnd);
-            let ok = SetForegroundWindow(hwnd) != 0;
-            if attached {
+            let mut ok = SetForegroundWindow(hwnd) != 0;
+
+            if !ok {
+                // Transient topmost lift fallback to bypass Windows 11 Foreground Lock from a
+                // non-focused tool window; immediately drop back to HWND_NOTOPMOST so the target
+                // window is NEVER left permanently topmost.
+                let was_topmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST) != 0;
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+                if !was_topmost {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_NOTOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                    );
+                }
+                let _ = BringWindowToTop(hwnd);
+                ok = SetForegroundWindow(hwnd) != 0;
+            }
+
+            if attached_target {
+                let _ = AttachThreadInput(cur_tid, target_tid, 0);
+            }
+            if attached_fg {
                 let _ = AttachThreadInput(cur_tid, fg_tid, 0);
             }
             ok
@@ -810,7 +1059,7 @@ mod windows_impl {
         };
 
         let chosen = &ctx.entries[best_idx];
-        if !activate_hwnd(chosen.hwnd) {
+        if !activate_hwnd(chosen.hwnd, chosen.candidate.pid) {
             return fallback_not_found(target);
         }
 
@@ -848,6 +1097,7 @@ mod tests {
         FocusWindowCandidate {
             pid,
             bundle_id: bundle_id.map(str::to_string),
+            bundle_path: None,
             app_name: app_name.map(str::to_string),
             title: title.map(str::to_string),
             is_regular_app,
@@ -1119,5 +1369,113 @@ mod tests {
             select_best_candidate(&target_ancestor, &candidates, 999, None, &[9001, 8002]),
             Some(1)
         );
+    }
+
+    #[test]
+    fn real_orca_and_workbuddy_bundle_ids_and_bundle_url_stem_match_accurately() {
+        let candidates = vec![
+            FocusWindowCandidate {
+                pid: 9101,
+                bundle_id: Some("com.stablyai.orca".to_string()),
+                bundle_path: Some("/Applications/Orca.app".to_string()),
+                app_name: Some("Orca".to_string()),
+                title: None,
+                is_regular_app: true,
+                is_minimized: false,
+            },
+            FocusWindowCandidate {
+                pid: 9102,
+                bundle_id: Some("com.tencent.workbuddy.mac".to_string()),
+                bundle_path: Some("/Applications/WorkBuddy.app".to_string()),
+                app_name: Some("WorkBuddy".to_string()),
+                title: None,
+                is_regular_app: true,
+                is_minimized: true,
+            },
+            FocusWindowCandidate {
+                pid: 9103,
+                bundle_id: Some("com.example.custom".to_string()),
+                bundle_path: Some("/Applications/SpecialIDE.app".to_string()),
+                app_name: Some("LocalizedName".to_string()),
+                title: None,
+                is_regular_app: true,
+                is_minimized: false,
+            },
+        ];
+
+        // 1. Real Orca bundle ID `com.stablyai.orca` matches both explicit sourceApp and claude fallback hints
+        let target_orca_alias = WindowFocusTarget {
+            agent_id: "claude:orca-1".to_string(),
+            label: "Claude·ZMemo".to_string(),
+            source_app: Some("Orca".to_string()),
+            source_bundle_id: None,
+            source_cwd: None,
+            source_pid: None,
+        };
+        assert_eq!(
+            select_best_candidate(&target_orca_alias, &candidates, 999, None, &[]),
+            Some(0)
+        );
+
+        let target_claude_fallback = WindowFocusTarget {
+            agent_id: "claude:orca-2".to_string(),
+            label: "Claude·ZMemo".to_string(),
+            source_app: None,
+            source_bundle_id: None,
+            source_cwd: None,
+            source_pid: None,
+        };
+        assert_eq!(
+            select_best_candidate(&target_claude_fallback, &candidates, 999, None, &[]),
+            Some(0),
+            "claude fallback hints must prioritize real Orca bundle id com.stablyai.orca"
+        );
+
+        // 2. Real WorkBuddy bundle ID `com.tencent.workbuddy.mac` matches fallback hints and alias
+        let target_workbuddy = WindowFocusTarget {
+            agent_id: "workbuddy:wb-1".to_string(),
+            label: "WorkBuddy·ZMemo".to_string(),
+            source_app: None,
+            source_bundle_id: None,
+            source_cwd: None,
+            source_pid: None,
+        };
+        assert_eq!(
+            select_best_candidate(&target_workbuddy, &candidates, 999, None, &[]),
+            Some(1),
+            "workbuddy fallback hints must match real com.tencent.workbuddy.mac"
+        );
+
+        // 3. Matching by bundleURL `.app` stem works even when localizedName differs
+        let target_by_bundle_stem = WindowFocusTarget {
+            agent_id: "custom:ide".to_string(),
+            label: "SpecialIDE".to_string(),
+            source_app: Some("SpecialIDE".to_string()),
+            source_bundle_id: None,
+            source_cwd: None,
+            source_pid: None,
+        };
+        assert_eq!(
+            select_best_candidate(&target_by_bundle_stem, &candidates, 999, None, &[]),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn build_macos_open_args_prefers_bundle_path_or_bundle_id_and_never_uses_background_flag() {
+        let with_both =
+            build_macos_open_args(Some("/Applications/Orca.app"), Some("com.stablyai.orca"))
+                .expect("args with both");
+        assert_eq!(with_both, vec!["/Applications/Orca.app"]);
+        assert!(!with_both.iter().any(|a| a == "-g"));
+
+        let with_bundle_only =
+            build_macos_open_args(None, Some("com.tencent.workbuddy.mac"))
+                .expect("args with bundle id");
+        assert_eq!(with_bundle_only, vec!["-b", "com.tencent.workbuddy.mac"]);
+        assert!(!with_bundle_only.iter().any(|a| a == "-g"));
+
+        assert_eq!(build_macos_open_args(Some("   "), Some("")), None);
+        assert_eq!(build_macos_open_args(None, None), None);
     }
 }

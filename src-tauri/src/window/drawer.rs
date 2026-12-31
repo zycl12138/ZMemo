@@ -421,6 +421,69 @@ pub fn get_drawer_state(app: &AppHandle) -> Result<DrawerStateDto, String> {
     Ok(guard.clone())
 }
 
+pub fn is_drawer_collapsed(app: &AppHandle) -> bool {
+    app.try_state::<AppState>()
+        .and_then(|state| state.drawer_state.lock().ok().map(|guard| guard.collapsed))
+        .unwrap_or(false)
+}
+
+/// Temporarily expand a collapsed edge-docked drawer to display a transient notification (e.g.
+/// global clipboard capture feedback) WITHOUT stealing keyboard focus from the active foreground
+/// application. Keeps `pinned = false` so `DrawerApp` can auto-collapse after its toast timeout.
+/// Returns `true` only when the drawer was actually expanded from its collapsed edge-docked state.
+pub fn drawer_peek_for_notification(app: &AppHandle) -> bool {
+    if DRAWER_DRAGGING.load(Ordering::Relaxed) || DRAWER_RESIZING.load(Ordering::Relaxed) {
+        return false;
+    }
+    let prefs = read_drawer_prefs(app);
+    if !prefs.edge_dock_enabled {
+        return false;
+    }
+    let Some(state) = app.try_state::<AppState>() else {
+        return false;
+    };
+
+    let snapshot = {
+        let Ok(mut guard) = state.drawer_state.lock() else {
+            return false;
+        };
+        if !guard.collapsed || !guard.docked {
+            return false;
+        }
+        guard.collapsed = false;
+        guard.docked = true;
+        guard.sleeping = false;
+        guard.pinned = false;
+        guard.clone()
+    };
+
+    DRAWER_PEEKING.store(false, Ordering::SeqCst);
+
+    let skin_id = state
+        .repo
+        .get_settings()
+        .map(|s| s.skin_id)
+        .unwrap_or_else(|_| "auto".to_string());
+    let side = DockSide::parse(&snapshot.dock_side).unwrap_or(DockSide::Right);
+
+    if let Some(window) = app.get_webview_window(DRAWER_LABEL) {
+        let _ = snap_drawer_window_mode(&window, side, DrawerSizeMode::Expanded);
+        if DRAWER_OPACITY_VIBRANCY_SUPPRESSED.load(Ordering::Relaxed) {
+            set_drawer_vibrancy_enabled(&window, false, "");
+        } else {
+            reveal_drawer_vibrancy(&window, &skin_id);
+        }
+        platform::sync_drawer_taskbar_style(&window, false, prefs.show_in_dock_or_taskbar);
+        let _ = platform::show_window_no_activate(&window);
+        apply_drawer_always_on_top(&window, false, prefs.always_on_top);
+        sync_drawer_hover_tracking(&window, &snapshot, prefs);
+    }
+
+    let _ = app.emit(EVENT_DRAWER_STATE, &snapshot);
+    crate::window::pet::sync_inwindow_pet_host(app, "sync");
+    true
+}
+
 /// Expand the drawer on its current monitor (used when hovering the collapsed edge strip).
 /// When the drawer is already expanded and freely floating (`!collapsed && !docked`), shows and
 /// focuses it in place without snapping to an edge.

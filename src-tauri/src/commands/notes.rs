@@ -1,11 +1,13 @@
+use std::collections::{HashSet, VecDeque};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use ulid::Ulid;
 
-use crate::db::repository::is_valid_attachment_filename;
+use crate::db::repository::{extract_attachment_names_from_html, is_valid_attachment_filename};
 use crate::db::{
     CreateGroupInput, CreateNoteInput, FileExportDto, GroupDto, ListNotesQuery,
     NoteBackupImportPreviewDto, NoteBackupImportResultDto, NoteDto, NoteRepository,
@@ -22,6 +24,136 @@ const ERR_REMIND_AT_PAST: &str = "提醒时间必须晚于当前时间";
 const MAX_ATTACHMENT_BYTES: usize = 5 * 1024 * 1024;
 const MAX_EXTERNAL_URL_LEN: usize = 2048;
 const CLIPBOARD_TITLE_MAX_CHARS: usize = 72;
+const CLIPBOARD_IMAGE_CACHE_LIMIT: usize = 32;
+const CLIPBOARD_IMAGE_DB_SCAN_LIMIT: usize = 16;
+
+type ClipboardImageCacheEntry = (u64, usize, String, String);
+
+fn clipboard_image_cache() -> &'static Mutex<VecDeque<ClipboardImageCacheEntry>> {
+    static CACHE: OnceLock<Mutex<VecDeque<ClipboardImageCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(CLIPBOARD_IMAGE_CACHE_LIMIT)))
+}
+
+/// Pure standard-library 64-bit FNV-1a content fingerprint for screenshot deduplication.
+pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
+    const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x100000001b3;
+    let mut hash = FNV_OFFSET_BASIS;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+pub(crate) fn record_clipboard_image_cache(
+    cache: &Mutex<VecDeque<ClipboardImageCacheEntry>>,
+    hash: u64,
+    len: usize,
+    note_id: String,
+    filename: String,
+) {
+    let Ok(mut guard) = cache.lock() else {
+        return;
+    };
+    guard.retain(|(_, _, existing_id, existing_file)| {
+        !(existing_id == &note_id && existing_file == &filename)
+    });
+    while guard.len() >= CLIPBOARD_IMAGE_CACHE_LIMIT {
+        guard.pop_front();
+    }
+    guard.push_back((hash, len, note_id, filename));
+}
+
+pub(crate) fn find_duplicate_clipboard_image(
+    repo: &NoteRepository,
+    att_dir: &Path,
+    png_bytes: &[u8],
+    cache: &Mutex<VecDeque<ClipboardImageCacheEntry>>,
+) -> Result<Option<NoteDto>, String> {
+    let hash = fnv1a_64(png_bytes);
+    let len = png_bytes.len();
+
+    // 1. Fast path: check in-memory LRU/FIFO cache (max 32 entries) and validate DB + disk file.
+    let cached_candidates: Vec<(String, String)> = cache
+        .lock()
+        .map(|guard| {
+            guard
+                .iter()
+                .rev()
+                .filter(|(h, l, _, _)| *h == hash && *l == len)
+                .map(|(_, _, nid, fname)| (nid.clone(), fname.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut stale_entries: Vec<(String, String)> = Vec::new();
+    for (note_id, filename) in cached_candidates {
+        let valid_note = match repo.get_note(&note_id)? {
+            Some(note) if !note.is_archived => Some(note),
+            _ => None,
+        };
+        let Some(note) = valid_note else {
+            stale_entries.push((note_id, filename));
+            continue;
+        };
+        let path = att_dir.join(&filename);
+        let matches_disk = fs::metadata(&path)
+            .map(|m| m.is_file() && m.len() as usize == len)
+            .unwrap_or(false)
+            && fs::read(&path).map(|b| b == png_bytes).unwrap_or(false);
+        if matches_disk {
+            if !stale_entries.is_empty() {
+                if let Ok(mut guard) = cache.lock() {
+                    guard.retain(|(_, _, nid, fname)| {
+                        !stale_entries
+                            .iter()
+                            .any(|(snid, sfname)| snid == nid && sfname == fname)
+                    });
+                }
+            }
+            return Ok(Some(note));
+        }
+        stale_entries.push((note_id, filename));
+    }
+
+    if !stale_entries.is_empty() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.retain(|(_, _, nid, fname)| {
+                !stale_entries
+                    .iter()
+                    .any(|(snid, sfname)| snid == nid && sfname == fname)
+            });
+        }
+    }
+
+    // 2. Restart-safe fallback: scan the 16 most recent active attachment notes by file size & bytes.
+    if !att_dir.is_dir() {
+        return Ok(None);
+    }
+    let recent_notes = repo.list_recent_active_attachment_notes(CLIPBOARD_IMAGE_DB_SCAN_LIMIT)?;
+    for note in recent_notes {
+        let mut filenames = HashSet::new();
+        extract_attachment_names_from_html(&note.content, &mut filenames);
+        for filename in filenames {
+            let path = att_dir.join(&filename);
+            let size_matches = fs::metadata(&path)
+                .map(|m| m.is_file() && m.len() as usize == len)
+                .unwrap_or(false);
+            if !size_matches {
+                continue;
+            }
+            if let Ok(disk_bytes) = fs::read(&path) {
+                if disk_bytes == png_bytes {
+                    record_clipboard_image_cache(cache, hash, len, note.id.clone(), filename);
+                    return Ok(Some(note));
+                }
+            }
+        }
+    }
+
+    Ok(None)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -106,73 +238,124 @@ pub fn capture_clipboard_to_note_internal(
     app: &AppHandle,
     open_sticky_override: Option<bool>,
 ) -> Result<ClipboardCaptureResultDto, String> {
+    let drawer_was_collapsed = crate::window::drawer::is_drawer_collapsed(app);
     let clipboard = read_system_clipboard()?;
     let state = app.state::<AppState>();
     let settings = state.repo.get_settings()?;
     let should_open_sticky =
         open_sticky_override.unwrap_or_else(|| settings.clipboard_capture_mode == "sticky");
 
-    let (kind, title, content) = match clipboard {
+    let emit_empty = |app: &AppHandle| -> ClipboardCaptureResultDto {
+        let empty_res = ClipboardCaptureResultDto {
+            ok: false,
+            kind: "empty".to_string(),
+            note_id: None,
+            title: None,
+            opened_sticky: false,
+            duplicate: false,
+            drawer_was_collapsed,
+            message: "剪贴板为空，暂无可保存的文本或截图".to_string(),
+        };
+        crate::window::pet::notify_pet_clipboard_captured(
+            app,
+            "剪贴板为空，暂无可保存内容",
+            false,
+        );
+        let _ = crate::window::drawer::drawer_peek_for_notification(app);
+        let _ = app.emit(EVENT_CLIPBOARD_CAPTURED, &empty_res);
+        empty_res
+    };
+
+    let (kind, note, duplicate) = match clipboard {
         ClipboardContent::Empty => {
-            let empty_res = ClipboardCaptureResultDto {
-                ok: false,
-                kind: "empty".to_string(),
-                note_id: None,
-                title: None,
-                opened_sticky: false,
-                duplicate: false,
-                drawer_was_collapsed: false,
-                message: "剪贴板为空，暂无可保存的文本或截图".to_string(),
-            };
-            let _ = app.emit(EVENT_CLIPBOARD_CAPTURED, &empty_res);
-            return Ok(empty_res);
+            return Ok(emit_empty(app));
         }
         ClipboardContent::Text(raw_text) => {
             let Some((title, content)) = split_clipboard_text_to_note(&raw_text) else {
-                let empty_res = ClipboardCaptureResultDto {
-                    ok: false,
-                    kind: "empty".to_string(),
-                    note_id: None,
-                    title: None,
-                    opened_sticky: false,
-                    duplicate: false,
-                    drawer_was_collapsed: false,
-                    message: "剪贴板为空，暂无可保存的文本或截图".to_string(),
-                };
-                let _ = app.emit(EVENT_CLIPBOARD_CAPTURED, &empty_res);
-                return Ok(empty_res);
+                return Ok(emit_empty(app));
             };
-            ("text", title, content)
+            if let Some(existing) = state.repo.find_duplicate_active_note(&title, &content)? {
+                ("text", existing, true)
+            } else {
+                let created = state.repo.create_note(CreateNoteInput {
+                    title,
+                    content: Some(content),
+                    group_id: None,
+                    remind_at: None,
+                    remind_repeat: None,
+                    is_private: None,
+                })?;
+                crate::window::pet_memory::record_reliable_activity(app);
+                crate::window::pet_rpg::record_note_created(app);
+                notify_notes_changed(app, "clipboard-captured");
+                ("text", created, false)
+            }
         }
         ClipboardContent::ImagePng(png_bytes) => {
-            let saved = save_note_attachment_bytes(app, &png_bytes)?;
-            let dt = crate::window::pet_memory::local_datetime_from_epoch_ms(crate::db::now_ms());
-            let title = format!(
-                "剪贴板截图 {:02}/{:02} {:02}:{:02}",
-                dt.date.month, dt.date.day, dt.hour, dt.minute
-            );
-            let html = format!(
-                "<p><img data-zmemo-att=\"{}\" alt=\"剪贴板截图\"></p>",
-                saved.filename
-            );
-            ("image", title, html)
+            if png_bytes.is_empty() {
+                return Err("图片数据为空".to_string());
+            }
+            if png_bytes.len() > MAX_ATTACHMENT_BYTES {
+                return Err("单张图片不能超过 5 MB".to_string());
+            }
+            if detect_image_extension(&png_bytes).is_none() {
+                return Err("仅支持 PNG、JPEG 或 WebP 格式图片".to_string());
+            }
+
+            let att_dir = attachments_dir(app)?;
+            if let Some(existing) = find_duplicate_clipboard_image(
+                &state.repo,
+                &att_dir,
+                &png_bytes,
+                clipboard_image_cache(),
+            )? {
+                ("image", existing, true)
+            } else {
+                let saved = save_note_attachment_bytes(app, &png_bytes)?;
+                let dt =
+                    crate::window::pet_memory::local_datetime_from_epoch_ms(crate::db::now_ms());
+                let title = format!(
+                    "剪贴板截图 {:02}/{:02} {:02}:{:02}",
+                    dt.date.month, dt.date.day, dt.hour, dt.minute
+                );
+                let html = format!(
+                    "<p><img data-zmemo-att=\"{}\" alt=\"剪贴板截图\"></p>",
+                    saved.filename
+                );
+                let created = state.repo.create_note(CreateNoteInput {
+                    title,
+                    content: Some(html),
+                    group_id: None,
+                    remind_at: None,
+                    remind_repeat: None,
+                    is_private: None,
+                })?;
+                record_clipboard_image_cache(
+                    clipboard_image_cache(),
+                    fnv1a_64(&png_bytes),
+                    png_bytes.len(),
+                    created.id.clone(),
+                    saved.filename,
+                );
+                crate::window::pet_memory::record_reliable_activity(app);
+                crate::window::pet_rpg::record_note_created(app);
+                notify_notes_changed(app, "clipboard-captured");
+                ("image", created, false)
+            }
         }
     };
 
-    let note = state.repo.create_note(CreateNoteInput {
-        title,
-        content: Some(content),
-        group_id: None,
-        remind_at: None,
-        remind_repeat: None,
-        is_private: None,
-    })?;
-    crate::window::pet_memory::record_reliable_activity(app);
-    crate::window::pet_rpg::record_note_created(app);
-    notify_notes_changed(app, "clipboard-captured");
-
     let mut opened_sticky = false;
+    let mut newly_spawned_sticky_label: Option<String> = None;
     if should_open_sticky {
+        let had_live_sticky = state
+            .repo
+            .find_sticky_by_target("note", &note.id)
+            .ok()
+            .flatten()
+            .map(|s| crate::window::sticky::sticky_label(&s.id))
+            .is_some_and(|label| app.get_webview_window(&label).is_some());
+
         match crate::window::sticky::open_sticky_window(
             app,
             OpenStickyWindowInput {
@@ -181,8 +364,12 @@ pub fn capture_clipboard_to_note_internal(
                 skin_id: None,
             },
         ) {
-            Ok(_) => {
+            Ok(sticky_dto) => {
                 opened_sticky = true;
+                if !had_live_sticky {
+                    newly_spawned_sticky_label =
+                        Some(crate::window::sticky::sticky_label(&sticky_dto.id));
+                }
             }
             Err(err) => {
                 crate::diagnostics::record_log(
@@ -194,12 +381,26 @@ pub fn capture_clipboard_to_note_internal(
         }
     }
 
-    let message = match (kind, opened_sticky) {
-        ("image", true) => "已将剪贴板截图撕成桌面便签".to_string(),
-        ("image", false) => "已将剪贴板截图存入抽屉".to_string(),
-        (_, true) => "已将剪贴板内容撕成桌面便签".to_string(),
-        (_, false) => "已将剪贴板内容存入抽屉".to_string(),
+    let message = match (duplicate, kind, opened_sticky) {
+        (true, _, true) => "剪贴板内容已在清单中，已为你定位原便签".to_string(),
+        (true, _, false) => "剪贴板内容已在清单中，未重复添加".to_string(),
+        (false, "image", true) => "已将剪贴板截图撕成桌面便签".to_string(),
+        (false, "image", false) => "已将剪贴板截图存入抽屉".to_string(),
+        (false, _, true) => "已将剪贴板内容撕成桌面便签".to_string(),
+        (false, _, false) => "已将剪贴板内容存入抽屉".to_string(),
     };
+
+    let pet_bubble = match (duplicate, kind, opened_sticky) {
+        (true, _, true) => "✓ 已在清单中，已为你定位",
+        (true, _, false) => "✓ 已在清单中，未重复添加",
+        (false, "image", _) => "✓ 已记下剪贴板截图",
+        (false, _, _) => "✓ 已记下剪贴板内容",
+    };
+    crate::window::pet::notify_pet_clipboard_captured(app, pet_bubble, duplicate);
+
+    if !opened_sticky {
+        let _ = crate::window::drawer::drawer_peek_for_notification(app);
+    }
 
     let result = ClipboardCaptureResultDto {
         ok: true,
@@ -207,23 +408,43 @@ pub fn capture_clipboard_to_note_internal(
         note_id: Some(note.id),
         title: Some(note.title),
         opened_sticky,
-        duplicate: false,
-        drawer_was_collapsed: false,
+        duplicate,
+        drawer_was_collapsed,
         message,
     };
     let _ = app.emit(EVENT_CLIPBOARD_CAPTURED, &result);
+
+    // If a fresh sticky WebView was just spawned, its JS listeners may still be mounting;
+    // send bounded one-shot targeted re-emits so the inline receipt banner arrives reliably
+    // (the frontend deduplicates by signature so it never flashes twice).
+    if let Some(target_label) = newly_spawned_sticky_label {
+        let app_retry = app.clone();
+        let result_retry = result.clone();
+        std::thread::spawn(move || {
+            for delay_ms in [450u64, 500u64] {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                if app_retry.get_webview_window(&target_label).is_none() {
+                    break;
+                }
+                let _ = app_retry.emit_to(&target_label, EVENT_CLIPBOARD_CAPTURED, &result_retry);
+            }
+        });
+    }
+
     Ok(result)
 }
 
 pub fn capture_clipboard_from_shortcut(app: &AppHandle) {
     let app_handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let drawer_was_collapsed = crate::window::drawer::is_drawer_collapsed(&app_handle);
         if let Err(err) = capture_clipboard_to_note_internal(&app_handle, None) {
             crate::diagnostics::record_log(
                 "WARN",
                 "clipboard",
                 format!("clipboard capture from shortcut failed: {err}"),
             );
+            let _ = crate::window::drawer::drawer_peek_for_notification(&app_handle);
             let fail_res = ClipboardCaptureResultDto {
                 ok: false,
                 kind: "empty".to_string(),
@@ -231,7 +452,7 @@ pub fn capture_clipboard_from_shortcut(app: &AppHandle) {
                 title: None,
                 opened_sticky: false,
                 duplicate: false,
-                drawer_was_collapsed: false,
+                drawer_was_collapsed,
                 message: err,
             };
             let _ = app_handle.emit(EVENT_CLIPBOARD_CAPTURED, &fail_res);
@@ -902,5 +1123,106 @@ mod tests {
         assert_eq!(title.chars().count(), 73); // 72 chars + '…'
         assert!(title.ends_with('…'));
         assert_eq!(content, long_cjk);
+    }
+
+    #[test]
+    fn fnv1a_64_and_clipboard_image_dedupe_cover_cache_restart_and_invalidation() {
+        let img_a = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR-image-A-bytes".to_vec();
+        let img_b = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR-image-B-bytes".to_vec();
+        assert_eq!(img_a.len(), img_b.len());
+        assert_eq!(fnv1a_64(&img_a), fnv1a_64(&img_a));
+        assert_ne!(fnv1a_64(&img_a), fnv1a_64(&img_b));
+
+        let repo = NoteRepository::open_in_memory().expect("in-memory repo");
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "zmemo-clip-img-dedupe-{}",
+            Ulid::new().to_string().to_ascii_lowercase()
+        ));
+        fs::create_dir_all(&tmp_dir).expect("create tmp att dir");
+
+        let filename_a = "01clipimgaaa01.png".to_string();
+        fs::write(tmp_dir.join(&filename_a), &img_a).expect("write img_a");
+        let note_a = repo
+            .create_note(CreateNoteInput {
+                title: "剪贴板截图 01/01 10:00".to_string(),
+                content: Some(format!(
+                    "<p><img data-zmemo-att=\"{filename_a}\" alt=\"剪贴板截图\"></p>"
+                )),
+                group_id: None,
+                remind_at: None,
+                remind_repeat: None,
+                is_private: None,
+            })
+            .expect("create note_a");
+
+        // 1. Restart simulation (empty memory cache): disk scan of recent 16 active notes hits
+        let cache: Mutex<VecDeque<ClipboardImageCacheEntry>> = Mutex::new(VecDeque::new());
+        let restart_hit = find_duplicate_clipboard_image(&repo, &tmp_dir, &img_a, &cache)
+            .expect("restart scan")
+            .expect("should match via disk scan");
+        assert_eq!(restart_hit.id, note_a.id);
+        assert_eq!(
+            cache.lock().unwrap().len(),
+            1,
+            "disk fallback hit should warm the in-memory cache"
+        );
+
+        // 2. Different bytes of identical length must NOT match
+        assert!(find_duplicate_clipboard_image(&repo, &tmp_dir, &img_b, &cache)
+            .expect("scan different bytes")
+            .is_none());
+
+        // 3. Cache hit path validates DB status: archiving invalidates cache entry
+        repo.set_note_archived(&note_a.id, true).expect("archive note_a");
+        assert!(find_duplicate_clipboard_image(&repo, &tmp_dir, &img_a, &cache)
+            .expect("scan after archive")
+            .is_none());
+        assert_eq!(
+            cache.lock().unwrap().len(),
+            0,
+            "stale archived entry must be evicted from cache"
+        );
+
+        // 4. Unarchive + soft-delete: deleted note must NOT match
+        repo.set_note_archived(&note_a.id, false).expect("unarchive note_a");
+        record_clipboard_image_cache(
+            &cache,
+            fnv1a_64(&img_a),
+            img_a.len(),
+            note_a.id.clone(),
+            filename_a.clone(),
+        );
+        repo.delete_note(&note_a.id).expect("delete note_a");
+        assert!(find_duplicate_clipboard_image(&repo, &tmp_dir, &img_a, &cache)
+            .expect("scan after delete")
+            .is_none());
+
+        // 5. Restore, then remove disk file: missing attachment must NOT match
+        repo.restore_note(&note_a.id).expect("restore note_a");
+        record_clipboard_image_cache(
+            &cache,
+            fnv1a_64(&img_a),
+            img_a.len(),
+            note_a.id.clone(),
+            filename_a.clone(),
+        );
+        fs::remove_file(tmp_dir.join(&filename_a)).expect("remove disk file");
+        assert!(find_duplicate_clipboard_image(&repo, &tmp_dir, &img_a, &cache)
+            .expect("scan after file removal")
+            .is_none());
+
+        // 6. Cache capacity stays strictly bounded at 32 entries
+        for i in 0..40usize {
+            record_clipboard_image_cache(
+                &cache,
+                i as u64,
+                100 + i,
+                format!("note-{i}"),
+                format!("01file{i:06}.png"),
+            );
+        }
+        assert_eq!(cache.lock().unwrap().len(), CLIPBOARD_IMAGE_CACHE_LIMIT);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

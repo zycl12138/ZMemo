@@ -444,6 +444,94 @@ impl NoteRepository {
         read_note_by_id(&conn, id, false)
     }
 
+    /// Find the newest active (non-deleted, non-archived) note whose normalized `title` and
+    /// `content` (CRLF/CR -> LF, outer whitespace trimmed) exactly match the given values.
+    pub fn find_duplicate_active_note(
+        &self,
+        title: &str,
+        content: &str,
+    ) -> Result<Option<NoteDto>, String> {
+        let norm_title = normalize_note_dedupe_text(title);
+        if norm_title.is_empty() {
+            return Ok(None);
+        }
+        let norm_content = normalize_note_dedupe_text(content);
+
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, title, content
+                 FROM notes
+                 WHERE deleted_at IS NULL AND is_archived = 0
+                 ORDER BY updated_at DESC, created_at DESC",
+            )
+            .map_err(|e| format!("failed to prepare find_duplicate_active_note: {e}"))?;
+
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| format!("failed to query active notes for dedupe: {e}"))?;
+
+        let mut matched_id: Option<String> = None;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| format!("failed to read active note row for dedupe: {e}"))?
+        {
+            let row_id: String = row
+                .get(0)
+                .map_err(|e| format!("failed to decode note id for dedupe: {e}"))?;
+            let row_title: String = row
+                .get(1)
+                .map_err(|e| format!("failed to decode note title for dedupe: {e}"))?;
+            if normalize_note_dedupe_text(&row_title) != norm_title {
+                continue;
+            }
+            let row_content: String = row
+                .get(2)
+                .map_err(|e| format!("failed to decode note content for dedupe: {e}"))?;
+            if normalize_note_dedupe_text(&row_content) == norm_content {
+                matched_id = Some(row_id);
+                break;
+            }
+        }
+        drop(rows);
+        drop(stmt);
+
+        match matched_id {
+            Some(id) => read_note_by_id(&conn, &id, false),
+            None => Ok(None),
+        }
+    }
+
+    /// Return the most recent active (non-deleted, non-archived) notes that embed at least one
+    /// local attachment (`data-zmemo-att=`), ordered newest-first, for restart-safe image dedupe.
+    pub fn list_recent_active_attachment_notes(&self, limit: usize) -> Result<Vec<NoteDto>, String> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, group_id, title, content, is_done, done_at, is_pinned,
+                        is_menubar_pinned, is_archived, is_private, sort_order, remind_at, remind_repeat,
+                        created_at, updated_at, deleted_at, version, device_id, sync_status
+                 FROM notes
+                 WHERE deleted_at IS NULL AND is_archived = 0 AND content LIKE '%data-zmemo-att=%'
+                 ORDER BY updated_at DESC, created_at DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| format!("failed to prepare list_recent_active_attachment_notes: {e}"))?;
+
+        let rows = stmt
+            .query_map(params![limit as i64], map_note_row)
+            .map_err(|e| format!("failed to query recent attachment notes: {e}"))?;
+
+        let mut notes = Vec::new();
+        for row in rows {
+            notes.push(row.map_err(|e| format!("failed to decode attachment note row: {e}"))?);
+        }
+        Ok(notes)
+    }
+
     pub fn create_note(&self, input: CreateNoteInput) -> Result<NoteDto, String> {
         let title = input.title.trim().to_string();
         if title.is_empty() {
@@ -3460,7 +3548,11 @@ pub(crate) fn compute_next_repeat_ms_with_offset(
     None
 }
 
-fn extract_attachment_names_from_html(html: &str, out: &mut HashSet<String>) {
+fn normalize_note_dedupe_text(raw: &str) -> String {
+    raw.replace("\r\n", "\n").replace('\r', "\n").trim().to_string()
+}
+
+pub(crate) fn extract_attachment_names_from_html(html: &str, out: &mut HashSet<String>) {
     let needle = "data-zmemo-att=\"";
     let mut rest = html;
     while let Some(idx) = rest.find(needle) {
