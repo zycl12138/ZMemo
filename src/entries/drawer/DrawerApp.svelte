@@ -40,6 +40,7 @@
     getSyncStatus,
     installUpdate,
     isTauriRuntime,
+    listDeletedNotes,
     listGroups,
     listNotes,
     listStickyWindows,
@@ -104,6 +105,11 @@
     resolveSkinId
   } from '../../lib/skins';
   import { createLocalDayWatcher } from '../../lib/utils/dayClock';
+  import {
+    canExecuteClipboardPeekCollapse,
+    resolveClipboardFeedbackPlan,
+    type DrawerNavMode
+  } from '../../lib/utils/archiveFilter';
   import { formatShortDateTime, groupNotesByCreatedDay, toLocalDayKey } from '../../lib/utils/format';
   import { detectInlineCalc } from '../../lib/utils/inlineCalc';
   import { buildNotePrivacyPatch, isNotePrivate, PRIVACY_MASK_TITLE } from '../../lib/utils/privacyMask';
@@ -305,7 +311,9 @@
   let checkingMenuUpdate = $state(false);
   let settingsInitialTab = $state<'general' | 'shortcuts' | 'appearance' | 'pet' | 'about'>('general');
   let commandPaletteOpen = $state(false);
-  let archiveInitialTab = $state<'history' | 'trash'>('history');
+  let activeNav = $state<DrawerNavMode>('list');
+  let trashCount = $state(0);
+  let openRowMenuNoteId = $state<string | null>(null);
   let previewOpacity = $state<number | null>(null);
   let previewFontSizePx = $state<number | null>(null);
   let previewListDensity = $state<ListDensity | null>(null);
@@ -334,7 +342,6 @@
   // Per-entry group override for the quick input; auto-resets whenever the group tab changes
   let quickGroupOverride = $state<{ forTab: string | null; groupId: string | null } | null>(null);
   let quickGroupPickerOpen = $state(false);
-  let viewMode = $state<'list' | 'archive'>('list');
   let activePopover = $state<
     'none' | 'more' | 'floating' | 'skins' | 'settings' | 'new-group' | 'edit-group'
   >(
@@ -481,6 +488,7 @@
   let hoverTimer: ReturnType<typeof setTimeout> | null = null;
   let leaveTimer: ReturnType<typeof setTimeout> | null = null;
   let blurCollapseTimer: ReturnType<typeof setTimeout> | null = null;
+  let clipboardPeekCollapseTimer: ReturnType<typeof setTimeout> | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   let celebrateTimer: ReturnType<typeof setTimeout> | null = null;
   let cascadeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -728,8 +736,8 @@
   const totalDoneCount = $derived(notes.filter((n) => !n.isArchived && n.isDone).length);
   const totalActiveCount = $derived(totalUnarchivedCount - totalDoneCount);
   const dropletBadgeText = $derived(totalActiveCount > 99 ? '99+' : String(totalActiveCount));
-  const heroActiveCount = $derived(viewMode === 'archive' ? totalActiveCount : activeNotes.length);
-  const heroDoneCount = $derived(viewMode === 'archive' ? totalDoneCount : doneNotes.length);
+  const heroActiveCount = $derived(activeNav !== 'list' ? totalActiveCount : activeNotes.length);
+  const heroDoneCount = $derived(activeNav !== 'list' ? totalDoneCount : doneNotes.length);
   const currentQuote = $derived(CREAMY_PUPPY_QUOTES[quoteIndex % CREAMY_PUPPY_QUOTES.length]);
   const hasFooterQuote = $derived(
     resolvedSkin === 'creamy-puppy' || resolvedSkin === 'cyber-neon'
@@ -1148,7 +1156,8 @@
       onboardingPracticeStickyId = null;
       onboardingCompletedSteps = {};
       activePopover = 'none';
-      viewMode = 'list';
+      activeNav = 'list';
+      openRowMenuNoteId = null;
       selectedGroupId = null;
       expandedNoteId = null;
       inlineEditSession = null;
@@ -1179,8 +1188,11 @@
     const _doneCollapsed = doneCollapsed;
     void [_skinDep, _dockDep, _target2, _target3, _activeLen, _doneLen, _doneCollapsed];
 
-    if (viewMode !== 'list') {
-      viewMode = 'list';
+    if (activeNav !== 'list') {
+      activeNav = 'list';
+    }
+    if (openRowMenuNoteId !== null) {
+      openRowMenuNoteId = null;
     }
     if (stepNow < 5 && activePopover !== 'none') {
       activePopover = 'none';
@@ -1258,10 +1270,12 @@
         }
       }, animMs);
 
-      if (viewMode === 'list' && activePopover === 'none' && !onboardingActive) {
+      if (activeNav === 'list' && activePopover === 'none' && !onboardingActive) {
         queueMicrotask(() => quickInputEl?.focus());
       }
     } else if (!wasCollapsed && collapsedNow) {
+      cancelClipboardPeekCollapse();
+      openRowMenuNoteId = null;
       if (expandAnimTimer) {
         clearTimeout(expandAnimTimer);
         expandAnimTimer = null;
@@ -1283,16 +1297,20 @@
   });
 
   async function refreshData(): Promise<void> {
-    const [nextGroups, nextNotes, nextSync, allStickies] = await Promise.all([
+    const [nextGroups, nextNotes, nextSync, allStickies, nextTrashCount] = await Promise.all([
       listGroups(),
       listNotes({ includeArchived: false }),
       getSyncStatus(),
-      listStickyWindows().catch(() => [] as StickyWindowDto[])
+      listStickyWindows().catch(() => [] as StickyWindowDto[]),
+      listDeletedNotes()
+        .then((items) => items.length)
+        .catch(() => trashCount)
     ]);
     groups = nextGroups;
     notes = nextNotes;
     syncStatus = nextSync;
     openStickies = allStickies.filter((s) => s.isOpen);
+    trashCount = nextTrashCount;
     // If a sample note's title or content was edited (e.g. inside an open sticky window),
     // immediately promote it to a user-owned note so onboarding never deletes it or closes its sticky.
     if (onboardingSessionNoteIsSample && onboardingSessionNoteId) {
@@ -1314,6 +1332,9 @@
       expandedNoteId = null;
       inlineEditSession = null;
       inlineEditSaving = false;
+    }
+    if (openRowMenuNoteId && !nextNotes.some((n) => n.id === openRowMenuNoteId)) {
+      openRowMenuNoteId = null;
     }
     archiveRefreshToken += 1;
     if (!drawerState.collapsed) {
@@ -1360,6 +1381,7 @@
         !whatsNewOpen &&
         activePopover === 'none' &&
         expandedNoteId === null &&
+        openRowMenuNoteId === null &&
         !quickGroupPickerOpen &&
         !isComposingInput &&
         !expandedNoteDirty &&
@@ -1381,6 +1403,7 @@
             whatsNewOpen ||
             activePopover !== 'none' ||
             expandedNoteId !== null ||
+            openRowMenuNoteId !== null ||
             quickGroupPickerOpen ||
             isComposingInput ||
             expandedNoteDirty ||
@@ -1389,6 +1412,7 @@
             return;
           }
           expandedNoteId = null;
+          openRowMenuNoteId = null;
           activePopover = 'none';
           void collapseWithAnimation();
         }, 120);
@@ -1603,10 +1627,18 @@
     };
   });
 
+  function cancelClipboardPeekCollapse(): void {
+    if (clipboardPeekCollapseTimer) {
+      clearTimeout(clipboardPeekCollapseTimer);
+      clipboardPeekCollapseTimer = null;
+    }
+  }
+
   function clearAllTimers(): void {
     if (hoverTimer) clearTimeout(hoverTimer);
     if (leaveTimer) clearTimeout(leaveTimer);
     if (blurCollapseTimer) clearTimeout(blurCollapseTimer);
+    cancelClipboardPeekCollapse();
     if (toastTimer) clearTimeout(toastTimer);
     if (celebrateTimer) clearTimeout(celebrateTimer);
     if (updateCheckTimer) clearTimeout(updateCheckTimer);
@@ -2270,6 +2302,7 @@
   // Expanded drawer hover/leave -> auto-collapse when unpinned & idle
   function handleDrawerEnter(): void {
     drawerHovered = true;
+    cancelClipboardPeekCollapse();
     if (leaveTimer) {
       clearTimeout(leaveTimer);
       leaveTimer = null;
@@ -2294,6 +2327,7 @@
       drawerState.pinned ||
       activePopover !== 'none' ||
       expandedNoteId !== null ||
+      openRowMenuNoteId !== null ||
       isComposingInput ||
       quickInput.trim().length > 0 ||
       expandPhase === 'collapsing'
@@ -2318,6 +2352,7 @@
         whatsNewOpen ||
         activePopover !== 'none' ||
         expandedNoteId !== null ||
+        openRowMenuNoteId !== null ||
         isComposingInput ||
         quickInput.trim().length > 0 ||
         expandPhase === 'collapsing'
@@ -2354,6 +2389,8 @@
     activeDragPointerId = event.pointerId;
     dragDownClientX = event.clientX;
     dragDownClientY = event.clientY;
+    cancelClipboardPeekCollapse();
+    openRowMenuNoteId = null;
     if (leaveTimer) {
       clearTimeout(leaveTimer);
       leaveTimer = null;
@@ -2625,6 +2662,7 @@
 
   async function collapseWithAnimation(): Promise<void> {
     if (drawerState.collapsed || expandPhase === 'collapsing' || isDraggingDrawer || isResizing) return;
+    cancelClipboardPeekCollapse();
     if (leaveTimer) {
       clearTimeout(leaveTimer);
       leaveTimer = null;
@@ -2638,6 +2676,7 @@
       expandAnimTimer = null;
     }
     activePopover = 'none';
+    openRowMenuNoteId = null;
     const dims = getEffectiveDrawerDimensions();
     expandRevealRadius = computeRevealRadius(Math.round(dims.height * 0.5), dims.width, dims.height);
     collapsingFromFrontend = true;
@@ -2899,6 +2938,7 @@
   }
 
   function handleQuickInput(): void {
+    cancelClipboardPeekCollapse();
     quickParseNow = Date.now();
     if (!quickInput.trim()) {
       quickParseBypassed = false;
@@ -3396,94 +3436,35 @@
     }
   }
 
-  function handleWindowKeydown(event: KeyboardEvent): void {
-    if (
-      (event.metaKey || event.ctrlKey) &&
-      !event.altKey &&
-      !event.shiftKey &&
-      event.key.toLowerCase() === 'k' &&
-      !drawerState.collapsed &&
-      !onboardingActive &&
-      !updateModalOpen &&
-      !whatsNewOpen
-    ) {
-      event.preventDefault();
-      commandPaletteOpen = !commandPaletteOpen;
-      if (commandPaletteOpen) {
-        activePopover = 'none';
-      }
-      return;
+  function switchNav(next: DrawerNavMode): void {
+    cancelClipboardPeekCollapse();
+    openRowMenuNoteId = null;
+    if (activePopover !== 'none') {
+      activePopover = 'none';
     }
-    if (event.key === 'Escape') {
-      if (commandPaletteOpen) {
-        commandPaletteOpen = false;
-      } else if (whatsNewOpen) {
-        handleCloseWhatsNew();
-      } else if (updateModalOpen && !modalInstallingUpdate) {
-        updateModalOpen = false;
-      } else if (onboardingActive) {
-        handleOnboardingSkip();
-      } else if (activePopover !== 'none') {
-        activePopover = 'none';
-      } else if (expandedNoteId !== null) {
-        expandedNoteId = null;
-        inlineEditSession = null;
-      } else if (viewMode === 'archive') {
-        viewMode = 'list';
-      }
+    if (next !== 'list') {
+      expandedNoteId = null;
+      inlineEditSession = null;
+      inlineEditSaving = false;
+      archiveRefreshToken += 1;
+    }
+    activeNav = next;
+    if (next === 'list' && !onboardingActive) {
+      queueMicrotask(() => quickInputEl?.focus());
     }
   }
 
-  let lastClipboardToastSig = '';
-  let lastClipboardToastAt = 0;
-
-  function handleClipboardCaptured(payload: ClipboardCaptureResultDto): void {
-    const sig = `${payload.ok}:${payload.noteId ?? ''}:${payload.kind}`;
-    const now = Date.now();
-    if (sig === lastClipboardToastSig && now - lastClipboardToastAt < 800) return;
-    lastClipboardToastSig = sig;
-    lastClipboardToastAt = now;
-
-    if (!payload.ok || !payload.noteId) {
-      showToast(payload.message || '剪贴板里没有可记录的文字或截图', { durationMs: 2200 });
-      return;
-    }
-
-    const noteId = payload.noteId;
-    const rawTitle = (payload.title ?? '').trim();
-    const shortTitle = rawTitle.length > 16 ? `${rawTitle.slice(0, 16)}…` : rawTitle;
-    void refreshData();
-    if (settings.soundEnabled) {
-      playSkinSound(resolvedSkin, 'create');
-    }
-
-    if (payload.openedSticky) {
-      showToast(shortTitle ? `已撕出剪贴板便签「${shortTitle}」` : '已撕出剪贴板便签', {
-        durationMs: 2800
-      });
-      return;
-    }
-
-    const kindLabel = payload.kind === 'image' ? '剪贴板截图' : '剪贴板便签';
-    showToast(shortTitle ? `已存入${kindLabel}「${shortTitle}」` : `已存入${kindLabel}`, {
-      undoLabel: '撕到桌面',
-      durationMs: 4500,
-      onUndo: async () => {
-        try {
-          await openStickyWindow({ targetType: 'note', targetId: noteId });
-          await refreshData();
-        } catch (err) {
-          showToast(formatErrorMessage(err, '撕出桌面便签失败'));
-        }
-      }
-    });
-  }
-
-  function handleCommandPaletteSelectNote(noteId: string): void {
+  async function locateAndFocusNote(noteId: string): Promise<void> {
+    cancelClipboardPeekCollapse();
     commandPaletteOpen = false;
     activePopover = 'none';
-    viewMode = 'list';
-    const target = notes.find((n) => n.id === noteId);
+    openRowMenuNoteId = null;
+    activeNav = 'list';
+    let target = notes.find((n) => n.id === noteId);
+    if (!target) {
+      await refreshData();
+      target = notes.find((n) => n.id === noteId);
+    }
     if (!target) {
       showToast('未找到该便签');
       return;
@@ -3508,15 +3489,149 @@
     });
   }
 
+  function handleWindowKeydown(event: KeyboardEvent): void {
+    if (
+      (event.metaKey || event.ctrlKey) &&
+      !event.altKey &&
+      !event.shiftKey &&
+      event.key.toLowerCase() === 'k' &&
+      !drawerState.collapsed &&
+      !onboardingActive &&
+      !updateModalOpen &&
+      !whatsNewOpen
+    ) {
+      event.preventDefault();
+      cancelClipboardPeekCollapse();
+      openRowMenuNoteId = null;
+      commandPaletteOpen = !commandPaletteOpen;
+      if (commandPaletteOpen) {
+        activePopover = 'none';
+      }
+      return;
+    }
+    if (event.key === 'Escape') {
+      if (commandPaletteOpen) {
+        commandPaletteOpen = false;
+      } else if (whatsNewOpen) {
+        handleCloseWhatsNew();
+      } else if (updateModalOpen && !modalInstallingUpdate) {
+        updateModalOpen = false;
+      } else if (onboardingActive) {
+        handleOnboardingSkip();
+      } else if (activePopover !== 'none') {
+        activePopover = 'none';
+      } else if (openRowMenuNoteId !== null) {
+        openRowMenuNoteId = null;
+      } else if (expandedNoteId !== null) {
+        expandedNoteId = null;
+        inlineEditSession = null;
+      } else if (activeNav !== 'list') {
+        activeNav = 'list';
+      }
+    }
+  }
+
+  let lastClipboardToastSig = '';
+  let lastClipboardToastAt = 0;
+
+  function scheduleClipboardPeekCollapse(delayMs: number): void {
+    cancelClipboardPeekCollapse();
+    if (delayMs <= 0) return;
+    clipboardPeekCollapseTimer = setTimeout(() => {
+      clipboardPeekCollapseTimer = null;
+      const allowed = canExecuteClipboardPeekCollapse({
+        collapsed: drawerState.collapsed,
+        pinned: drawerState.pinned,
+        docked: drawerState.docked,
+        edgeDockEnabled: settings.drawerEdgeDockEnabled !== false,
+        drawerHovered,
+        activePopover,
+        expandedNoteId,
+        openRowMenuNoteId,
+        quickInput,
+        isComposingInput,
+        commandPaletteOpen,
+        onboardingActive,
+        updateModalOpen,
+        whatsNewOpen,
+        isDraggingDrawer,
+        isResizing,
+        expandPhase
+      });
+      if (allowed) {
+        void collapseWithAnimation();
+      }
+    }, delayMs);
+  }
+
+  function handleClipboardCaptured(payload: ClipboardCaptureResultDto): void {
+    const sig = `${payload.ok}:${payload.noteId ?? ''}:${payload.kind}:${Boolean(payload.duplicate)}`;
+    const now = Date.now();
+    if (sig === lastClipboardToastSig && now - lastClipboardToastAt < 800) return;
+    lastClipboardToastSig = sig;
+    lastClipboardToastAt = now;
+
+    const plan = resolveClipboardFeedbackPlan(payload, {
+      pinned: drawerState.pinned,
+      docked: drawerState.docked,
+      edgeDockEnabled: settings.drawerEdgeDockEnabled !== false
+    });
+
+    if (plan.shouldRefresh) {
+      void refreshData();
+    }
+    if (plan.shouldPlaySound && settings.soundEnabled) {
+      playSkinSound(resolvedSkin, 'create');
+    }
+
+    const noteId = payload.noteId;
+    if (plan.actionKind === 'locate' && noteId) {
+      showToast(plan.toastMessage, {
+        undoLabel: plan.actionLabel ?? '定位',
+        durationMs: plan.durationMs,
+        onUndo: async () => {
+          cancelClipboardPeekCollapse();
+          await locateAndFocusNote(noteId);
+        }
+      });
+    } else if (plan.actionKind === 'tearoff' && noteId) {
+      showToast(plan.toastMessage, {
+        undoLabel: plan.actionLabel ?? '撕到桌面',
+        durationMs: plan.durationMs,
+        onUndo: async () => {
+          cancelClipboardPeekCollapse();
+          try {
+            await openStickyWindow({ targetType: 'note', targetId: noteId });
+            await refreshData();
+          } catch (err) {
+            showToast(formatErrorMessage(err, '撕出桌面便签失败'));
+          }
+        }
+      });
+    } else {
+      showToast(plan.toastMessage, { durationMs: plan.durationMs });
+    }
+
+    if (plan.shouldSchedulePeekCollapse) {
+      scheduleClipboardPeekCollapse(plan.peekCollapseDelayMs);
+    }
+  }
+
+  function handleCommandPaletteSelectNote(noteId: string): void {
+    void locateAndFocusNote(noteId);
+  }
+
   async function handleCommandPaletteAction(
     actionId: CommandPaletteActionId,
     payload?: string
   ): Promise<void> {
     commandPaletteOpen = false;
     activePopover = 'none';
+    openRowMenuNoteId = null;
+    cancelClipboardPeekCollapse();
     switch (actionId) {
       case 'new-note':
-        viewMode = 'list';
+        activeNav = 'list';
         queueMicrotask(() => quickInputEl?.focus());
         return;
       case 'clipboard-capture':
@@ -3531,14 +3646,10 @@
         await handlePinQuickCompose();
         return;
       case 'open-archive':
-        archiveInitialTab = 'history';
-        archiveRefreshToken += 1;
-        viewMode = 'archive';
+        switchNav('history');
         return;
       case 'open-trash':
-        archiveInitialTab = 'trash';
-        archiveRefreshToken += 1;
-        viewMode = 'archive';
+        switchNav('trash');
         return;
       case 'open-settings-shortcuts':
         openSettingsPopover('shortcuts');
@@ -3685,7 +3796,9 @@
       }
     }
     activePopover = 'none';
-    viewMode = 'list';
+    openRowMenuNoteId = null;
+    cancelClipboardPeekCollapse();
+    activeNav = 'list';
 
     const now = Date.now();
     nowTick = now;
@@ -3988,19 +4101,61 @@
         hideMascot={hideSkinMascot}
       />
 
-      {#if viewMode === 'archive'}
+      <!-- Unified 3-Segment Top Navigation -->
+      <div class="drawer-nav-bar" role="tablist" aria-label="主视图切换">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeNav === 'list'}
+          class="drawer-nav-pill"
+          class:is-active={activeNav === 'list'}
+          onclick={() => switchNav('list')}
+        >
+          <span>待办</span>
+          {#if totalActiveCount > 0}
+            <span class="drawer-nav-badge">{totalActiveCount > 99 ? '99+' : totalActiveCount}</span>
+          {/if}
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeNav === 'history'}
+          class="drawer-nav-pill"
+          class:is-active={activeNav === 'history'}
+          onclick={() => switchNav('history')}
+        >
+          <span>历史</span>
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeNav === 'trash'}
+          class="drawer-nav-pill"
+          class:is-active={activeNav === 'trash'}
+          onclick={() => switchNav('trash')}
+        >
+          <span>回收站</span>
+          {#if trashCount > 0}
+            <span class="drawer-nav-badge is-trash">{trashCount > 99 ? '99+' : trashCount}</span>
+          {/if}
+        </button>
+      </div>
+
+      {#if activeNav === 'history' || activeNav === 'trash'}
         <ArchiveView
+          mode={activeNav}
           {groups}
           refreshToken={archiveRefreshToken}
           {nowTick}
-          initialTab={archiveInitialTab}
           onrestore={handleRestoreFromArchive}
           ondelete={handleDeleteNote}
           onchanged={refreshData}
-          onnotify={(msg) => showToast(msg)}
-          onclose={() => {
-            viewMode = 'list';
+          ontrashcountchange={(count) => {
+            trashCount = count;
           }}
+          onnotify={(msg) => showToast(msg)}
         />
       {:else}
         <!-- Color-Dot Group Bar -->
@@ -4219,7 +4374,7 @@
           bind:this={quickComposeEl}
           class="quick-compose"
           class:is-picker-open={quickGroupPickerOpen}
-          class:is-onboarding-step1={onboardingActive && onboardingStep === 1 && viewMode === 'list'}
+          class:is-onboarding-step1={onboardingActive && onboardingStep === 1 && activeNav === 'list'}
         >
           {#if resolvedSkin === 'cyber-neon'}
             <span class="compose-prefix" aria-hidden="true">&gt;_</span>
@@ -4347,6 +4502,8 @@
               }
             }}
             onexpand={(id) => {
+              cancelClipboardPeekCollapse();
+              openRowMenuNoteId = null;
               if (id !== expandedNoteId) {
                 inlineEditSession = null;
                 inlineEditSaving = false;
@@ -4355,6 +4512,15 @@
               if (id === null) {
                 inlineEditSession = null;
                 inlineEditSaving = false;
+              }
+            }}
+            menuOpen={openRowMenuNoteId === note.id}
+            onmenuopenchange={(open) => {
+              if (open) {
+                cancelClipboardPeekCollapse();
+                openRowMenuNoteId = note.id;
+              } else if (openRowMenuNoteId === note.id) {
+                openRowMenuNoteId = null;
               }
             }}
             ontoggle={(n) => void handleToggleDone(n)}
@@ -4401,6 +4567,7 @@
                     data-note-id={note.id}
                     class:is-done={note.isDone}
                     class:is-expanded={expandedNoteId === note.id}
+                    class:is-menu-open={openRowMenuNoteId === note.id}
                     class:is-onboarding-target={getTodoOnboardingMode(note.id) !== 'none'}
                     class:is-cascading={cascadeAnimating}
                     style={cascadeAnimating ? `--cascade-delay:${Math.min(idx, 4) * 30}ms` : undefined}
@@ -4434,6 +4601,7 @@
                     data-note-id={note.id}
                     class:is-done={note.isDone}
                     class:is-expanded={expandedNoteId === note.id}
+                    class:is-menu-open={openRowMenuNoteId === note.id}
                     class:is-onboarding-target={getTodoOnboardingMode(note.id) !== 'none'}
                     class:is-cascading={cascadeAnimating}
                     style={cascadeAnimating ? `--cascade-delay:${Math.min(idx, 4) * 30}ms` : undefined}
@@ -4508,6 +4676,7 @@
                             data-note-id={note.id}
                             class:is-done={note.isDone}
                             class:is-expanded={expandedNoteId === note.id}
+                            class:is-menu-open={openRowMenuNoteId === note.id}
                             class:is-onboarding-target={getTodoOnboardingMode(note.id) !== 'none'}
                             class:is-cascading={cascadeAnimating}
                             style={cascadeAnimating
@@ -4760,24 +4929,6 @@
               <path d={ICONS.palette} />
             </svg>
             <span>皮肤与贴纸</span>
-          </button>
-
-          <button
-            type="button"
-            role="menuitem"
-            class="more-menu-item"
-            class:is-active={viewMode === 'archive'}
-            onclick={() => {
-              activePopover = 'none';
-              finishOnboardingForMenuAction(() => {
-                viewMode = viewMode === 'archive' ? 'list' : 'archive';
-              });
-            }}
-          >
-            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d={ICONS.archive} />
-            </svg>
-            <span>{viewMode === 'archive' ? '返回主清单' : '历史归档与搜索'}</span>
           </button>
 
           <button
@@ -6029,6 +6180,78 @@
     cursor: default;
   }
 
+  /* Unified 3-Segment Top Navigation */
+  .drawer-nav-bar {
+    position: relative;
+    z-index: 3;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    align-items: center;
+    gap: 3px;
+    margin: 2px 12px 4px;
+    padding: 2px;
+    height: 30px;
+    border-radius: 9px;
+    background: var(--bg-chip);
+    border: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+  }
+
+  .drawer-nav-pill {
+    height: 100%;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 0 6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1),
+      color 140ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .drawer-nav-pill:hover {
+    color: var(--text-primary);
+  }
+
+  .drawer-nav-pill.is-active {
+    background: var(--bg-card);
+    color: var(--accent);
+    font-weight: 600;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+  }
+
+  .drawer-nav-badge {
+    min-width: 15px;
+    padding: 0 4.5px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1.45;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .drawer-nav-badge.is-trash {
+    background: var(--bg-card);
+    color: var(--text-muted);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .drawer-nav-pill.is-active .drawer-nav-badge.is-trash {
+    background: var(--accent-soft);
+    color: var(--accent);
+    border-color: transparent;
+  }
+
   /* Group Bar */
   .group-bar {
     position: relative;
@@ -6620,6 +6843,11 @@
     background: var(--row-bg-hover, var(--bg-chip, rgba(15, 23, 42, 0.045)));
     border-color: var(--border-subtle);
     box-shadow: var(--focus-ring, 0 0 0 3px var(--accent-soft));
+  }
+
+  .todo-card.is-menu-open {
+    z-index: 20;
+    opacity: 1;
   }
 
   /* Hairline row divider on ::after only (::before reserved for skins) */
