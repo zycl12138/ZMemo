@@ -107,6 +107,8 @@
     ondelete: (note: NoteDto) => void;
     onrowhover?: (rowEl: HTMLElement) => void;
     ondirtychange?: (dirty: boolean) => void;
+    menuOpen?: boolean;
+    onmenuopenchange?: (open: boolean) => void;
     suppressTearoffTip?: boolean;
     onboardingMode?: 'none' | 'checkbox' | 'tearoff';
   }
@@ -133,6 +135,8 @@
     ondelete,
     onrowhover,
     ondirtychange,
+    menuOpen = false,
+    onmenuopenchange,
     suppressTearoffTip = false,
     onboardingMode = 'none'
   }: Props = $props();
@@ -162,12 +166,78 @@
   let saving = $state(false);
   let togglingPrivate = $state(false);
   let rowEl = $state<HTMLDivElement | null>(null);
+  let moreBtnEl = $state<HTMLButtonElement | null>(null);
+  let moreMenuEl = $state<HTMLDivElement | null>(null);
+  let localMenuOpen = $state(false);
+  let menuDropUp = $state(false);
   let showTearoffTip = $state(false);
   let tearoffTipTimer: ReturnType<typeof setTimeout> | null = null;
   let wasExpanded = false;
   let draftSyncedNoteId = '';
   let lastSeenRemoteVersion = -1;
   let hydratingSession = false;
+
+  const isRowMenuOpen = $derived(onmenuopenchange ? Boolean(menuOpen) : localMenuOpen);
+
+  function setRowMenuOpen(next: boolean): void {
+    if (onmenuopenchange) {
+      onmenuopenchange(next);
+    } else {
+      localMenuOpen = next;
+    }
+  }
+
+  function toggleRowMenu(event: MouseEvent): void {
+    event.stopPropagation();
+    dismissTearoffTip();
+    if (isRowMenuOpen) {
+      setRowMenuOpen(false);
+      return;
+    }
+    if (moreBtnEl) {
+      const btnRect = moreBtnEl.getBoundingClientRect();
+      const scrollHost =
+        moreBtnEl.closest('.todo-list') ?? moreBtnEl.closest('.zm-scroll');
+      const hostRect = scrollHost
+        ? scrollHost.getBoundingClientRect()
+        : { top: 0, bottom: window.innerHeight };
+      const spaceBelow = hostRect.bottom - btnRect.bottom;
+      const spaceAbove = btnRect.top - hostRect.top;
+      menuDropUp = spaceBelow < 188 && spaceAbove > spaceBelow;
+    } else {
+      menuDropUp = false;
+    }
+    setRowMenuOpen(true);
+  }
+
+  $effect(() => {
+    if (expanded && isRowMenuOpen) {
+      setRowMenuOpen(false);
+    }
+  });
+
+  $effect(() => {
+    if (!isRowMenuOpen) return;
+    const handleOutsideMouseDown = (event: MouseEvent): void => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (moreMenuEl?.contains(target) || moreBtnEl?.contains(target)) return;
+      setRowMenuOpen(false);
+    };
+    const handleMenuKeydown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        setRowMenuOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', handleOutsideMouseDown, true);
+    window.addEventListener('keydown', handleMenuKeydown, true);
+    return () => {
+      window.removeEventListener('mousedown', handleOutsideMouseDown, true);
+      window.removeEventListener('keydown', handleMenuKeydown, true);
+    };
+  });
 
   $effect(() => {
     return () => {
@@ -394,7 +464,14 @@
   const isPrivateNote = $derived(isNotePrivate(note));
   const isContentMasked = $derived(shouldMaskNoteContent(isPrivateNote, false, expanded));
   const hasNonSensitiveMeta = $derived(
-    Boolean(group || note.remindAt || isCrossDay || note.isPinned || note.isMenubarPinned)
+    Boolean(
+      group ||
+        note.remindAt ||
+        isCrossDay ||
+        note.isPinned ||
+        note.isMenubarPinned ||
+        isPrivateNote
+    )
   );
 
   async function handleTogglePrivate(): Promise<void> {
@@ -678,6 +755,13 @@
               </svg>
             </span>
           {/if}
+          {#if isPrivateNote}
+            <span class="meta-icon is-accent" title="已开启隐私遮罩" aria-label="已开启隐私遮罩">
+              <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d={LOCK_CLOSED_ICON} />
+              </svg>
+            </span>
+          {/if}
           {#if isCrossDay}
             <span class="meta-recorded" title={`录入时间：${formatShortDateTime(note.createdAt, effectiveNow)}`}>
               {recordedAtLabel}
@@ -739,6 +823,13 @@
               </svg>
             </span>
           {/if}
+          {#if isPrivateNote}
+            <span class="meta-icon is-accent" title="已开启隐私遮罩" aria-label="已开启隐私遮罩">
+              <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d={LOCK_CLOSED_ICON} />
+              </svg>
+            </span>
+          {/if}
           {#if isCrossDay}
             <span class="meta-recorded" title={`录入时间：${formatShortDateTime(note.createdAt, effectiveNow)}`}>
               {recordedAtLabel}
@@ -787,6 +878,7 @@
   <div
     class="todo-actions"
     class:has-tip={showTearoffTip}
+    class:is-menu-open={isRowMenuOpen}
     class:is-onboarding-visible={onboardingMode === 'tearoff'}
     class:is-onboarding-muted={onboardingMode === 'checkbox'}
   >
@@ -799,9 +891,11 @@
       class:is-onboarding-highlight={onboardingMode === 'tearoff'}
       data-onboarding-tearoff={onboardingMode === 'tearoff' ? 'true' : undefined}
       title="撕出为桌面便签"
+      aria-label="撕出为桌面便签"
       onclick={(e) => {
         e.stopPropagation();
         dismissTearoffTip();
+        setRowMenuOpen(false);
         ontearoff(note);
       }}
     >
@@ -811,82 +905,121 @@
     </button>
 
     <button
+      bind:this={moreBtnEl}
       type="button"
       class="action-btn"
-      class:is-active={note.isMenubarPinned}
-      title={note.isMenubarPinned ? '取消钉在菜单栏' : '钉在菜单栏'}
-      onclick={(e) => {
-        e.stopPropagation();
-        onpinmenubar(note);
-      }}
+      class:is-active={isRowMenuOpen}
+      title="更多操作"
+      aria-label="更多操作"
+      aria-haspopup="menu"
+      aria-expanded={isRowMenuOpen}
+      onclick={toggleRowMenu}
     >
-      <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-        <path d={ICONS.menubar} />
+      <svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor" aria-hidden="true">
+        <path d={ICONS.more} />
       </svg>
     </button>
 
-    <button
-      type="button"
-      class="action-btn"
-      class:is-active={note.isPinned}
-      title={note.isPinned ? '取消置顶' : '列表置顶'}
-      onclick={(e) => {
-        e.stopPropagation();
-        onpintop(note);
-      }}
-    >
-      <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-        <path d={ICONS.star} />
-      </svg>
-    </button>
-
-    <button
-      type="button"
-      class="action-btn"
-      class:is-active={Boolean(note.isPrivate)}
-      title={note.isPrivate ? '取消隐私遮罩' : '开启隐私遮罩（防偷窥）'}
-      aria-label={note.isPrivate ? '取消隐私遮罩' : '开启隐私遮罩（防偷窥）'}
-      aria-pressed={Boolean(note.isPrivate)}
-      disabled={togglingPrivate}
-      onclick={(e) => {
-        e.stopPropagation();
-        void handleTogglePrivate();
-      }}
-    >
-      <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-        <path d={note.isPrivate ? LOCK_CLOSED_ICON : LOCK_OPEN_ICON} />
-      </svg>
-    </button>
-
-    {#if note.isDone && onarchive}
-      <button
-        type="button"
-        class="action-btn"
-        title="移入归档"
-        onclick={(e) => {
-          e.stopPropagation();
-          onarchive(note);
-        }}
+    {#if isRowMenuOpen}
+      <div
+        bind:this={moreMenuEl}
+        class="row-more-menu"
+        class:is-drop-up={menuDropUp}
+        role="menu"
+        tabindex="-1"
+        aria-label="便签操作"
       >
-        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-          <path d={ICONS.archive} />
-        </svg>
-      </button>
-    {/if}
+        <button
+          type="button"
+          role="menuitem"
+          class="row-menu-item"
+          class:is-active={note.isPinned}
+          onclick={(e) => {
+            e.stopPropagation();
+            setRowMenuOpen(false);
+            onpintop(note);
+          }}
+        >
+          <svg viewBox="0 0 16 16" width="13" height="13" fill={note.isPinned ? 'currentColor' : 'none'} stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d={ICONS.star} />
+          </svg>
+          <span>{note.isPinned ? '取消置顶' : '列表置顶'}</span>
+        </button>
 
-    <button
-      type="button"
-      class="action-btn is-danger"
-      title="删除"
-      onclick={(e) => {
-        e.stopPropagation();
-        ondelete(note);
-      }}
-    >
-      <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-        <path d={ICONS.trash} />
-      </svg>
-    </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="row-menu-item"
+          class:is-active={note.isMenubarPinned}
+          onclick={(e) => {
+            e.stopPropagation();
+            setRowMenuOpen(false);
+            onpinmenubar(note);
+          }}
+        >
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d={ICONS.menubar} />
+          </svg>
+          <span>{note.isMenubarPinned ? '取消菜单栏' : '钉在菜单栏'}</span>
+        </button>
+
+        <button
+          type="button"
+          role="menuitemcheckbox"
+          class="row-menu-item"
+          class:is-active={Boolean(note.isPrivate)}
+          aria-label={note.isPrivate ? '取消隐私遮罩' : '开启隐私遮罩（防偷窥）'}
+          aria-checked={Boolean(note.isPrivate)}
+          disabled={togglingPrivate}
+          onclick={(e) => {
+            e.stopPropagation();
+            setRowMenuOpen(false);
+            void handleTogglePrivate();
+          }}
+        >
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d={note.isPrivate ? LOCK_CLOSED_ICON : LOCK_OPEN_ICON} />
+          </svg>
+          <span>{note.isPrivate ? '取消遮罩' : '隐私遮罩'}</span>
+        </button>
+
+        {#if note.isDone && onarchive}
+          <button
+            type="button"
+            role="menuitem"
+            class="row-menu-item"
+            onclick={(e) => {
+              e.stopPropagation();
+              setRowMenuOpen(false);
+              onarchive(note);
+            }}
+          >
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d={ICONS.archive} />
+            </svg>
+            <span>移入归档</span>
+          </button>
+        {/if}
+
+        <div class="row-menu-divider" role="separator"></div>
+
+        <button
+          type="button"
+          role="menuitem"
+          class="row-menu-item is-danger"
+          onclick={(e) => {
+            e.stopPropagation();
+            setRowMenuOpen(false);
+            ondelete(note);
+          }}
+        >
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d={ICONS.trash} />
+          </svg>
+          <span>删除</span>
+        </button>
+      </div>
+    {/if}
   </div>
 </div>
 
@@ -1237,10 +1370,15 @@
   :global(.todo-card:focus-within) .todo-actions,
   :global(.todo-card.is-expanded) .todo-actions,
   .todo-actions.has-tip,
+  .todo-actions.is-menu-open,
   .todo-actions.is-onboarding-visible {
     opacity: 1;
     pointer-events: auto;
     transform: translate3d(0, 0, 0);
+  }
+
+  .todo-actions.is-menu-open {
+    z-index: 24;
   }
 
   .todo-actions.is-onboarding-muted {
@@ -1319,9 +1457,84 @@
     background: var(--accent-soft);
   }
 
-  .action-btn.is-danger:hover {
-    color: var(--danger);
+  .row-more-menu {
+    position: absolute;
+    top: calc(100% + 4px);
+    right: 0;
+    min-width: 132px;
+    padding: 4px;
+    border-radius: 10px;
+    background: var(--bg-popover, #ffffff);
+    border: 1px solid var(--border-subtle, rgba(15, 23, 42, 0.1));
+    box-shadow: var(--shadow-popover, 0 8px 24px rgba(15, 23, 42, 0.14));
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    z-index: 30;
+  }
+
+  .row-more-menu.is-drop-up {
+    top: auto;
+    bottom: calc(100% + 4px);
+  }
+
+  .row-menu-item {
+    width: 100%;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 11.5px;
+    line-height: 1.3;
+    padding: 6px 8px;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    cursor: pointer;
+    text-align: left;
+    white-space: nowrap;
+    transition: background-color 130ms ease, color 130ms ease;
+  }
+
+  .row-menu-item svg {
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .row-menu-item:hover:not(:disabled) {
+    background: var(--bg-chip);
+  }
+
+  .row-menu-item.is-active {
+    color: var(--accent);
+    font-weight: 500;
+  }
+
+  .row-menu-item.is-active svg {
+    color: var(--accent);
+  }
+
+  .row-menu-item.is-danger {
+    color: var(--danger, #e5484d);
+  }
+
+  .row-menu-item.is-danger svg {
+    color: var(--danger, #e5484d);
+  }
+
+  .row-menu-item.is-danger:hover:not(:disabled) {
     background: rgba(229, 72, 77, 0.12);
+  }
+
+  .row-menu-item:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .row-menu-divider {
+    height: 1px;
+    margin: 3px 4px;
+    background: var(--border-subtle);
   }
 
   .inline-editor {
