@@ -963,8 +963,10 @@ END {
       tp_bundle = "com.todesktop.230313mzl4w4u92"
     } else if (env_antigravity != "") {
       tp_app = "Antigravity"
+      tp_bundle = "com.google.antigravity"
     } else if ((env_orca_pane != "" || env_orca_cli != "") && (src_bundle == "" || index(src_bundle_low, "orca") > 0)) {
       tp_app = "Orca"
+      tp_bundle = "com.stablyai.orca"
     } else {
       tp_app = "Visual Studio Code"
       tp_bundle = "com.microsoft.VSCode"
@@ -974,10 +976,13 @@ END {
     tp_bundle = "com.todesktop.230313mzl4w4u92"
   } else if (tp_low == "antigravity") {
     tp_app = "Antigravity"
+    tp_bundle = "com.google.antigravity"
   } else if (tp_low == "orca") {
     tp_app = "Orca"
+    tp_bundle = "com.stablyai.orca"
   } else if (tp_low == "workbuddy") {
     tp_app = "WorkBuddy"
+    tp_bundle = "com.tencent.workbuddy.mac"
   }
 
   src_app = tp_app
@@ -988,6 +993,10 @@ END {
 
   if (src_app == "" && (env_orca_pane != "" || env_orca_cli != "") && (src_bundle == "" || index(src_bundle_low, "orca") > 0)) {
     src_app = "Orca"
+    if (src_bundle == "") {
+      src_bundle = "com.stablyai.orca"
+      src_bundle_low = "com.stablyai.orca"
+    }
   }
 
   if (src_app == "" && src_bundle_low != "") {
@@ -998,12 +1007,22 @@ END {
     else if (src_bundle_low == "com.mitchellh.ghostty") src_app = "Ghostty"
     else if (src_bundle_low == "com.todesktop.230313mzl4w4u92") src_app = "Cursor"
     else if (src_bundle_low == "com.microsoft.vscode") src_app = "Visual Studio Code"
+    else if (src_bundle_low == "com.stablyai.orca" || src_bundle_low == "com.orca.app" || src_bundle_low == "dev.orca.orca" || src_bundle_low == "ai.orca.app") src_app = "Orca"
+    else if (src_bundle_low == "com.tencent.workbuddy.mac" || src_bundle_low == "com.tencent.workbuddy" || src_bundle_low == "com.tencent.codebuddy") src_app = "WorkBuddy"
+    else if (src_bundle_low == "com.google.antigravity") src_app = "Antigravity"
   }
 
   if (src_app == "") {
-    if (ag == "cursor") src_app = "Cursor"
-    else if (ag == "antigravity") src_app = "Antigravity"
-    else if (ag == "workbuddy") src_app = "WorkBuddy"
+    if (ag == "cursor") {
+      src_app = "Cursor"
+      if (src_bundle == "") src_bundle = "com.todesktop.230313mzl4w4u92"
+    } else if (ag == "antigravity") {
+      src_app = "Antigravity"
+      if (src_bundle == "") src_bundle = "com.google.antigravity"
+    } else if (ag == "workbuddy") {
+      src_app = "WorkBuddy"
+      if (src_bundle == "") src_bundle = "com.tencent.workbuddy.mac"
+    }
   }
 
   src_app_esc = json_esc(src_app, 48)
@@ -1545,6 +1564,9 @@ try {
         } elseif (-not [string]::IsNullOrWhiteSpace($env:ANTIGRAVITY_AGENT) -or -not [string]::IsNullOrWhiteSpace($env:ANTIGRAVITY_CLI) -or $agentClean -eq "antigravity") {
             $sourceApp = "Antigravity"
             $sourceBundleId = "Antigravity.exe"
+        } elseif (-not [string]::IsNullOrWhiteSpace($env:ORCA_PANE_KEY) -or -not [string]::IsNullOrWhiteSpace($env:ORCA_CLI_COMMAND)) {
+            $sourceApp = "Orca"
+            $sourceBundleId = "Orca.exe"
         } else {
             $sourceApp = "Visual Studio Code"
             $sourceBundleId = "Code.exe"
@@ -1555,9 +1577,18 @@ try {
                 $sourcePid = $parsedVscodePid
             }
         }
-    } elseif (-not [string]::IsNullOrWhiteSpace($env:ORCA_PANE_KEY) -or -not [string]::IsNullOrWhiteSpace($env:ORCA_CLI_COMMAND)) {
+    } elseif ($tp -eq "orca" -or -not [string]::IsNullOrWhiteSpace($env:ORCA_PANE_KEY) -or -not [string]::IsNullOrWhiteSpace($env:ORCA_CLI_COMMAND)) {
         $sourceApp = "Orca"
         $sourceBundleId = "Orca.exe"
+    } elseif ($tp -eq "workbuddy") {
+        $sourceApp = "WorkBuddy"
+        $sourceBundleId = "WorkBuddy.exe"
+    } elseif ($tp -eq "cursor") {
+        $sourceApp = "Cursor"
+        $sourceBundleId = "Cursor.exe"
+    } elseif ($tp -eq "antigravity") {
+        $sourceApp = "Antigravity"
+        $sourceBundleId = "Antigravity.exe"
     } elseif (-not [string]::IsNullOrWhiteSpace($env:WT_SESSION)) {
         $sourceApp = "Windows Terminal"
         $sourceBundleId = "WindowsTerminal.exe"
@@ -5430,7 +5461,7 @@ mod tests {
         assert_eq!(p2["sourceApp"], "Cursor");
         assert_eq!(p2["sourceBundleId"], "com.todesktop.230313mzl4w4u92");
 
-        // Case 3: ORCA_PANE_KEY without specific IDE bundleId tags sourceApp as Orca
+        // Case 3: ORCA_PANE_KEY without specific IDE bundleId tags sourceApp as Orca + real bundle ID
         let p3 = run_with_env(
             "claude",
             "thinking",
@@ -5438,10 +5469,10 @@ mod tests {
             &[("ORCA_PANE_KEY", "pane-42")],
         );
         assert_eq!(p3["sourceApp"], "Orca");
-        assert!(p3.get("sourceBundleId").is_none());
+        assert_eq!(p3["sourceBundleId"], "com.stablyai.orca");
         assert_eq!(p3["sourceCwd"], "/Users/zy/ZMemo");
 
-        // Case 4: GUI IDE agent (cursor / antigravity / workbuddy) gets default sourceApp when env is bare
+        // Case 4: GUI IDE agent (cursor / antigravity / workbuddy) gets default sourceApp & bundleId when env is bare
         let p4 = run_with_env(
             "antigravity",
             "coding",
@@ -5450,6 +5481,37 @@ mod tests {
         );
         assert_eq!(p4["agentId"], "antigravity:conv-1");
         assert_eq!(p4["sourceApp"], "Antigravity");
+        assert_eq!(p4["sourceBundleId"], "com.google.antigravity");
         assert_eq!(p4["sourceCwd"], "/Users/zy/ZMemo");
+
+        // Case 5: WorkBuddy bare env gets real macOS bundle ID `com.tencent.workbuddy.mac`
+        let p5 = run_with_env(
+            "workbuddy",
+            "coding",
+            r#"{"session_id":"wb-1","cwd":"/Users/zy/ZMemo"}"#,
+            &[],
+        );
+        assert_eq!(p5["agentId"], "workbuddy:wb-1");
+        assert_eq!(p5["sourceApp"], "WorkBuddy");
+        assert_eq!(p5["sourceBundleId"], "com.tencent.workbuddy.mac");
+
+        // Case 6: __CFBundleIdentifier with real Orca & WorkBuddy bundle IDs resolves sourceApp cleanly
+        let p6 = run_with_env(
+            "codex",
+            "coding",
+            r#"{"session_id":"s6","cwd":"/Users/zy/ZMemo"}"#,
+            &[("__CFBundleIdentifier", "com.stablyai.orca")],
+        );
+        assert_eq!(p6["sourceApp"], "Orca");
+        assert_eq!(p6["sourceBundleId"], "com.stablyai.orca");
+
+        let p7 = run_with_env(
+            "claude",
+            "coding",
+            r#"{"session_id":"s7","cwd":"/Users/zy/ZMemo"}"#,
+            &[("__CFBundleIdentifier", "com.tencent.workbuddy.mac")],
+        );
+        assert_eq!(p7["sourceApp"], "WorkBuddy");
+        assert_eq!(p7["sourceBundleId"], "com.tencent.workbuddy.mac");
     }
 }

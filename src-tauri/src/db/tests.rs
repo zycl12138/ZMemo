@@ -3185,3 +3185,129 @@ fn last_seen_version_defaults_persists_normalizes_and_keeps_legacy_compat() {
         .expect("clear last_seen_version");
     assert_eq!(cleared.last_seen_version, None);
 }
+
+#[test]
+fn find_duplicate_active_note_normalizes_crlf_ignores_archived_and_deleted_and_returns_newest() {
+    let repo = NoteRepository::open_in_memory().expect("open in-memory repo");
+
+    // Seed an active note with LF content
+    let first = repo
+        .create_note(CreateNoteInput {
+            title: "剪贴板会议纪要".to_string(),
+            content: Some("第一行\n第二行".to_string()),
+            group_id: None,
+            remind_at: None,
+            remind_repeat: None,
+            is_private: None,
+        })
+        .expect("create first note");
+
+    // Exact match + CRLF + surrounding whitespace should hit
+    let hit = repo
+        .find_duplicate_active_note("  剪贴板会议纪要  ", "\r\n第一行\r\n第二行  \r\n")
+        .expect("find duplicate")
+        .expect("should match first note");
+    assert_eq!(hit.id, first.id);
+
+    // Different content with same title must not match
+    assert!(repo
+        .find_duplicate_active_note("剪贴板会议纪要", "第一行\n第三行")
+        .expect("query different content")
+        .is_none());
+
+    // Archived note must NOT be treated as an active duplicate
+    repo.set_note_archived(&first.id, true).expect("archive first");
+    assert!(repo
+        .find_duplicate_active_note("剪贴板会议纪要", "第一行\n第二行")
+        .expect("query archived")
+        .is_none());
+
+    // Unarchive then soft-delete: deleted note must NOT be treated as duplicate
+    repo.set_note_archived(&first.id, false).expect("unarchive first");
+    repo.delete_note(&first.id).expect("delete first");
+    assert!(repo
+        .find_duplicate_active_note("剪贴板会议纪要", "第一行\n第二行")
+        .expect("query deleted")
+        .is_none());
+
+    // Restore makes it matchable again
+    repo.restore_note(&first.id).expect("restore first");
+    let restored_hit = repo
+        .find_duplicate_active_note("剪贴板会议纪要", "第一行\n第二行")
+        .expect("query restored")
+        .expect("restored note should match");
+    assert_eq!(restored_hit.id, first.id);
+
+    // When multiple active duplicates exist, return the newest one by updated_at
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let newer = repo
+        .create_note(CreateNoteInput {
+            title: "剪贴板会议纪要".to_string(),
+            content: Some("第一行\r\n第二行".to_string()),
+            group_id: None,
+            remind_at: None,
+            remind_repeat: None,
+            is_private: None,
+        })
+        .expect("create newer duplicate");
+    let newest_hit = repo
+        .find_duplicate_active_note("剪贴板会议纪要", "第一行\n第二行")
+        .expect("query newest")
+        .expect("should return newest duplicate");
+    assert_eq!(newest_hit.id, newer.id);
+}
+
+#[test]
+fn list_recent_active_attachment_notes_filters_active_only_and_respects_limit() {
+    let repo = NoteRepository::open_in_memory().expect("open in-memory repo");
+
+    let plain = repo
+        .create_note(CreateNoteInput {
+            title: "普通文本".to_string(),
+            content: Some("不含附件".to_string()),
+            group_id: None,
+            remind_at: None,
+            remind_repeat: None,
+            is_private: None,
+        })
+        .expect("plain");
+    let att_active = repo
+        .create_note(CreateNoteInput {
+            title: "截图1".to_string(),
+            content: Some("<p><img data-zmemo-att=\"01active00001.png\"></p>".to_string()),
+            group_id: None,
+            remind_at: None,
+            remind_repeat: None,
+            is_private: None,
+        })
+        .expect("att_active");
+    let att_archived = repo
+        .create_note(CreateNoteInput {
+            title: "截图2".to_string(),
+            content: Some("<p><img data-zmemo-att=\"01archived002.png\"></p>".to_string()),
+            group_id: None,
+            remind_at: None,
+            remind_repeat: None,
+            is_private: None,
+        })
+        .expect("att_archived");
+    repo.set_note_archived(&att_archived.id, true).expect("archive");
+    let att_deleted = repo
+        .create_note(CreateNoteInput {
+            title: "截图3".to_string(),
+            content: Some("<p><img data-zmemo-att=\"01deleted0003.png\"></p>".to_string()),
+            group_id: None,
+            remind_at: None,
+            remind_repeat: None,
+            is_private: None,
+        })
+        .expect("att_deleted");
+    repo.delete_note(&att_deleted.id).expect("delete");
+
+    let listed = repo
+        .list_recent_active_attachment_notes(16)
+        .expect("list active attachment notes");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, att_active.id);
+    assert_ne!(listed[0].id, plain.id);
+}

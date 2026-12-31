@@ -25,6 +25,7 @@
     listGroups,
     listNotes,
     listRunningApps,
+    onClipboardCaptured,
     onInWindowPetHost,
     onNotesChanged,
     onPetSignal,
@@ -46,6 +47,7 @@
   } from '../../lib/ipc';
   import type {
     AppSettingsDto,
+    ClipboardCaptureResultDto,
     GroupDto,
     InWindowPetHostDto,
     NoteDto,
@@ -217,6 +219,13 @@
   let celebrateTimer: ReturnType<typeof setTimeout> | null = null;
   let composeFlashTimer: ReturnType<typeof setTimeout> | null = null;
   let actionErrorTimer: ReturnType<typeof setTimeout> | null = null;
+  let clipboardBannerText = $state<string | null>(null);
+  let clipboardBannerDuplicate = $state(false);
+  let clipboardBannerTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastClipboardBannerSig = '';
+  let lastClipboardBannerAt = 0;
+  let pendingClipboardPayload: { payload: ClipboardCaptureResultDto; receivedAt: number } | null =
+    null;
   let spotlightRaf: number | null = null;
   let lastTypingSignalAt = 0;
   let singleDirty = false;
@@ -695,7 +704,7 @@
         let gotPetHostEvent = false;
 
         // Subscribe BEFORE initial fetches so startup settings / pet-host / notes events are never missed.
-        const [u1, u2, u3, u4, u5, u6, u7] = await Promise.all([
+        const [u1, u2, u3, u4, u5, u6, u7, u8] = await Promise.all([
           onNotesChanged((evt) => {
             if (!active) return;
             if (evt.reason === 'sticky-windows-changed') {
@@ -784,6 +793,10 @@
               safe: safety.safe,
               reason: safety.reason
             }).catch(() => {});
+          }),
+          onClipboardCaptured((payload) => {
+            if (!active) return;
+            handleStickyClipboardCaptured(payload);
           })
         ]);
 
@@ -795,9 +808,10 @@
           u5();
           u6();
           u7();
+          u8();
           return;
         }
-        unlisteners.push(u1, u2, u3, u4, u5, u6, u7);
+        unlisteners.push(u1, u2, u3, u4, u5, u6, u7, u8);
 
         const [initialSettings, loadedSticky, initialPetHost] = await Promise.all([
           getSettings(),
@@ -810,6 +824,13 @@
           settingsLoaded = true;
         }
         sticky = loadedSticky;
+        if (pendingClipboardPayload) {
+          const buffered = pendingClipboardPayload;
+          pendingClipboardPayload = null;
+          if (Date.now() - buffered.receivedAt < 3000) {
+            handleStickyClipboardCaptured(buffered.payload);
+          }
+        }
         if (
           initialPetHost &&
           (!gotPetHostEvent || initialPetHost.transferSeq >= inWindowPetHost.transferSeq)
@@ -863,6 +884,7 @@
       if (celebrateTimer) clearTimeout(celebrateTimer);
       if (composeFlashTimer) clearTimeout(composeFlashTimer);
       if (actionErrorTimer) clearTimeout(actionErrorTimer);
+      if (clipboardBannerTimer) clearTimeout(clipboardBannerTimer);
       if (composeHoverTimer) clearTimeout(composeHoverTimer);
       if (spotlightRaf !== null) cancelAnimationFrame(spotlightRaf);
       if (composeResizeRaf !== null) {
@@ -880,6 +902,37 @@
     celebrateTimer = setTimeout(() => {
       celebrating = false;
     }, 900);
+  }
+
+  function handleStickyClipboardCaptured(payload: ClipboardCaptureResultDto): void {
+    if (!payload.ok || !payload.noteId) return;
+    if (!sticky) {
+      pendingClipboardPayload = { payload, receivedAt: Date.now() };
+      return;
+    }
+    const currentNoteId =
+      sticky.targetType === 'note' ? sticky.targetId : noteItem?.id ?? null;
+    if (!currentNoteId || payload.noteId !== currentNoteId) return;
+
+    const sig = `${payload.noteId}:${payload.duplicate ? '1' : '0'}:${payload.kind}`;
+    const now = Date.now();
+    if (sig === lastClipboardBannerSig && now - lastClipboardBannerAt < 3000) return;
+    lastClipboardBannerSig = sig;
+    lastClipboardBannerAt = now;
+
+    clipboardBannerDuplicate = Boolean(payload.duplicate);
+    if (payload.duplicate) {
+      clipboardBannerText = '✓ 已在清单中，已为你定位';
+    } else if (payload.kind === 'image') {
+      clipboardBannerText = '✓ 已从剪贴板收录截图';
+    } else {
+      clipboardBannerText = '✓ 已从剪贴板收录';
+    }
+    if (clipboardBannerTimer) clearTimeout(clipboardBannerTimer);
+    clipboardBannerTimer = setTimeout(() => {
+      clipboardBannerText = null;
+      clipboardBannerTimer = null;
+    }, 2400);
   }
 
   function armComposeChromeSoon(): void {
@@ -2393,6 +2446,16 @@
 
       <!-- Body -->
       <main class="sticky-body zm-scroll">
+        {#if clipboardBannerText}
+          <div
+            class="sticky-clipboard-banner"
+            class:is-duplicate={clipboardBannerDuplicate}
+            role="status"
+            aria-live="polite"
+          >
+            <span>{clipboardBannerText}</span>
+          </div>
+        {/if}
         {#if stickyActionError}
           <div class="sticky-action-error" role="alert">
             <span>{stickyActionError}</span>
@@ -3697,6 +3760,28 @@
     font-size: var(--zm-font-meta, 11px);
     line-height: 1.4;
     flex-shrink: 0;
+  }
+
+  .sticky-clipboard-banner {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin-bottom: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: var(--zm-font-meta, 11px);
+    font-weight: 500;
+    line-height: 1.3;
+    flex-shrink: 0;
+    transition: opacity 150ms ease;
+  }
+
+  .sticky-clipboard-banner.is-duplicate {
+    background: var(--bg-chip);
+    color: var(--text-secondary);
   }
 
   .sticky-action-error {
