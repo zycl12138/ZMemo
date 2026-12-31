@@ -3876,7 +3876,15 @@ export async function mockCaptureClipboardToNote(
     content = normalized;
   }
 
-  const note = await mockCreateNote({ title, content });
+  const existing = store.notes.find(
+    (n) =>
+      n.deletedAt === null &&
+      !n.isArchived &&
+      n.title.trim() === title.trim() &&
+      n.content.trim() === content.trim()
+  );
+  const duplicate = Boolean(existing);
+  const note = existing ? stripDeleted(existing) : await mockCreateNote({ title, content });
   const shouldOpenSticky =
     openStickyOverride !== undefined
       ? openStickyOverride
@@ -3896,7 +3904,15 @@ export async function mockCaptureClipboardToNote(
     noteId: note.id,
     title: note.title,
     openedSticky,
-    message: openedSticky ? '已将剪贴板内容撕成桌面便签' : '已将剪贴板内容存入抽屉'
+    duplicate,
+    drawerWasCollapsed: store.drawer.collapsed,
+    message: duplicate
+      ? openedSticky
+        ? '剪贴板内容已在清单中，已为你打开原便签'
+        : '剪贴板内容已在清单中，未重复创建'
+      : openedSticky
+        ? '已将剪贴板内容撕成桌面便签'
+        : '已将剪贴板内容存入抽屉'
   };
   emitEvent(EVENT_CLIPBOARD_CAPTURED, res);
   return res;

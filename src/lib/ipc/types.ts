@@ -119,6 +119,8 @@ export interface ClipboardCaptureResultDto {
   noteId: string | null;
   title: string | null;
   openedSticky: boolean;
+  duplicate?: boolean;
+  drawerWasCollapsed?: boolean;
   message: string;
 }
 

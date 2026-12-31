@@ -31,6 +31,10 @@ pub struct ClipboardCaptureResultDto {
     pub note_id: Option<String>,
     pub title: Option<String>,
     pub opened_sticky: bool,
+    #[serde(default)]
+    pub duplicate: bool,
+    #[serde(default)]
+    pub drawer_was_collapsed: bool,
     pub message: String,
 }
 
@@ -116,6 +120,8 @@ pub fn capture_clipboard_to_note_internal(
                 note_id: None,
                 title: None,
                 opened_sticky: false,
+                duplicate: false,
+                drawer_was_collapsed: false,
                 message: "剪贴板为空，暂无可保存的文本或截图".to_string(),
             };
             let _ = app.emit(EVENT_CLIPBOARD_CAPTURED, &empty_res);
@@ -129,6 +135,8 @@ pub fn capture_clipboard_to_note_internal(
                     note_id: None,
                     title: None,
                     opened_sticky: false,
+                    duplicate: false,
+                    drawer_was_collapsed: false,
                     message: "剪贴板为空，暂无可保存的文本或截图".to_string(),
                 };
                 let _ = app.emit(EVENT_CLIPBOARD_CAPTURED, &empty_res);
@@ -199,6 +207,8 @@ pub fn capture_clipboard_to_note_internal(
         note_id: Some(note.id),
         title: Some(note.title),
         opened_sticky,
+        duplicate: false,
+        drawer_was_collapsed: false,
         message,
     };
     let _ = app.emit(EVENT_CLIPBOARD_CAPTURED, &result);
@@ -220,6 +230,8 @@ pub fn capture_clipboard_from_shortcut(app: &AppHandle) {
                 note_id: None,
                 title: None,
                 opened_sticky: false,
+                duplicate: false,
+                drawer_was_collapsed: false,
                 message: err,
             };
             let _ = app_handle.emit(EVENT_CLIPBOARD_CAPTURED, &fail_res);
